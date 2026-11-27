@@ -145,7 +145,7 @@ routes: {deepseek-v4.1-flash: {strategy: load_balance, targets: [{model: deepsee
 #   quota_poll_interval: 5m # (default 5m) background quota poll cadence
 #   quota_switch_margin: 15 # (default 15) switch provider if another's effective remaining beats current by >= this many pct points
 #   quality_error_weight: 100 # (default 100 = 1.0) penalty per unit error-rate EWMA (2m half-life), subtracted from surplus; 0 disables
-#   quality_ttft_weight: 20 # (default 20 = 0.2) penalty per unit normalized TTFT EWMA (10s reference); 0 disables
+#   quality_ttft_weight: 20 # (default 20 = 0.2) penalty per unit normalized TTFT EWMA (10s reference, streamed answers only); 0 disables
 # Active override (defaults in the commented block above apply to the rest):
 scheduling:
   sticky_dwell: 1m # idle sessions return to the preferred provider after 1m instead of 10m

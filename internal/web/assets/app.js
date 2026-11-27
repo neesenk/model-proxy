@@ -8207,7 +8207,7 @@ const SETTINGS_GROUPS = [
       },
       {
         key: 'quality_ttft_weight', label: 'quality_ttft_weight', type: 'number', def: '20',
-        help: 'Surplus penalty per unit normalized TTFT EWMA (10s reference), in percent (20 = 0.2). 0 disables the signal.',
+        help: 'Surplus penalty per unit normalized TTFT EWMA (10s reference, streamed answers only), in percent (20 = 0.2). 0 disables the signal.',
       },
     ],
   },

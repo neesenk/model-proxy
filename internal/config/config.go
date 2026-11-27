@@ -782,7 +782,7 @@ type Scheduling struct {
 	// same switch-margin gate. Percent-style weights; pointers so an explicit
 	// 0 DISABLES the signal while unset keeps the default.
 	QualityErrorWeight *int `yaml:"quality_error_weight"` // penalty per unit error-rate EWMA (default 100 = 1.0)
-	QualityTTFTWeight  *int `yaml:"quality_ttft_weight"`  // penalty per unit normalized TTFT EWMA, 10s reference (default 20 = 0.2)
+	QualityTTFTWeight  *int `yaml:"quality_ttft_weight"`  // penalty per unit normalized TTFT EWMA, 10s reference, streamed answers only (default 20 = 0.2)
 }
 
 func (s Scheduling) Threshold() int {

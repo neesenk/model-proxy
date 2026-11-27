@@ -100,10 +100,14 @@ func TestCommittedTTFTStaleGenerationDropped(t *testing.T) {
 		Routes:    map[string][]configdomain.RouteTarget{},
 	})
 
+	// A streamed answer: its TTFT is the first-token observation this
+	// generation gate is about (a buffered answer carries none — see
+	// TestCommittedBufferedTTFTIsNotQualityEvidence).
 	committed := targetexec.AttemptDTO{
 		Target:           configdomain.RouteTarget{Provider: "p", Model: "m"},
 		Response:         &http.Response{StatusCode: http.StatusOK},
 		TTFTMilliseconds: 500,
+		Streamed:         true,
 	}
 
 	// The request started under generation 1 (the constructor's generation);
@@ -121,6 +125,40 @@ func TestCommittedTTFTStaleGenerationDropped(t *testing.T) {
 	fresh.Committed(committed)
 	if got := p.runtimeState.Dashboard(time.Now()).Quality["p"].TTFTMilliseconds; got < 490 || got > 500 {
 		t.Fatalf("current-generation TTFT = %dms, want ~500ms recorded", got)
+	}
+}
+
+// TestCommittedBufferedTTFTIsNotQualityEvidence (11-27 daily check): a
+// buffered answer's first byte is the whole answer, so its TTFT is the
+// generation time, not the wait for the first token. Pre-fix Committed folded
+// it anyway: the 118 non-stream image calls of 2026-11-27 (55–100s each) all
+// sampled the 10s reference cap — the maximum TTFT penalty for an account that
+// merely drew a long completion. A buffered commit leaves the quality EWMA
+// untouched; the same timings on a streamed answer are evidence, capped.
+func TestCommittedBufferedTTFTIsNotQualityEvidence(t *testing.T) {
+	p := newTestProxy(t, &configdomain.Config{
+		Providers: map[string]configdomain.Provider{},
+		Routes:    map[string][]configdomain.RouteTarget{},
+	})
+	effects := targetExecutionEffects{proxy: p, generation: p.SnapshotRuntime().Generation}
+	buffered := targetexec.AttemptDTO{
+		Target:            configdomain.RouteTarget{Provider: "p", Model: "m"},
+		Response:          &http.Response{StatusCode: http.StatusOK},
+		TotalMilliseconds: 98040,
+		TTFTMilliseconds:  98000,
+	}
+
+	effects.Committed(buffered)
+	if q := p.runtimeState.Dashboard(time.Now()).Quality["p"].TTFTMilliseconds; q != 0 {
+		t.Fatalf("buffered answer folded its TTFT into the quality EWMA: %dms, want no sample", q)
+	}
+
+	// Control: the same timings on a streamed answer are evidence, at the 10s
+	// reference cap (decayed by the tiny record→dashboard interval).
+	buffered.Streamed = true
+	effects.Committed(buffered)
+	if got := p.runtimeState.Dashboard(time.Now()).Quality["p"].TTFTMilliseconds; got < 9900 || got > 10000 {
+		t.Fatalf("streamed answer TTFT = %dms, want the 10s reference cap", got)
 	}
 }
 

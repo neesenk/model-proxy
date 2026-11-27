@@ -739,6 +739,53 @@ func TestExecutorRecordsModeAdaptedResponsesStateOnce(t *testing.T) {
 	}
 }
 
+// TestExecutorCommittedStreamedFlag: the committed attempt reports whether
+// its answer streamed end to end — the upstream produced it incrementally
+// AND the client body is that stream — because only then is TTFT the wait for
+// the first token (the app folds it into the scheduling quality EWMA). Every
+// buffered shape writes its first byte only once the whole answer exists: a
+// non-stream upstream, a JSON answer expanded to SSE for a stream caller, a
+// stream folded into JSON for a non-stream caller.
+func TestExecutorCommittedStreamedFlag(t *testing.T) {
+	streamCall := `{"model":"k3","stream":true,"messages":[]}`
+	bufferedCall := `{"model":"k3","messages":[]}`
+	cases := []struct {
+		name        string
+		clientProto protocol.Protocol
+		clientBody  string
+		upstream    string
+		contentType string
+		want        bool
+	}{
+		{name: "passthrough stream", clientProto: protocol.OpenAI, clientBody: streamCall, upstream: aliasChatSSE, contentType: "text/event-stream", want: true},
+		{name: "passthrough buffered", clientProto: protocol.OpenAI, clientBody: bufferedCall, upstream: aliasChatCompletion, contentType: "application/json", want: false},
+		{name: "stream caller, buffered upstream expanded to SSE", clientProto: protocol.Responses, clientBody: streamCall, upstream: aliasChatCompletion, contentType: "application/json", want: false},
+		{name: "non-stream caller, streaming upstream folded to JSON", clientProto: protocol.Responses, clientBody: bufferedCall, upstream: aliasChatSSE, contentType: "text/event-stream", want: false},
+		{name: "converted stream", clientProto: protocol.Responses, clientBody: streamCall, upstream: aliasChatSSE, contentType: "text/event-stream", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Same-name target and called model: no alias rewrite, so the
+			// passthrough rows stay on the zero-copy path.
+			attempt, writer := modelNormalizeAttempt(tc.clientProto, protocol.OpenAI, aliasTargetModel, aliasTargetModel, tc.clientBody)
+			upstream := testResponse(http.StatusOK, tc.upstream)
+			upstream.Header.Set("content-type", tc.contentType)
+			effects := &executorEffects{}
+			result := (Executor{
+				Client:  &sequenceDoer{responses: []*http.Response{upstream}},
+				State:   &executorState{},
+				Effects: effects,
+			}).Execute(attempt)
+			if !result.Committed || writer.Code != http.StatusOK || effects.commits != 1 {
+				t.Fatalf("result=%+v client status=%d commits=%d body=%s", result, writer.Code, effects.commits, writer.Body.String())
+			}
+			if got := effects.lastCommit.Streamed; got != tc.want {
+				t.Fatalf("Streamed = %v, want %v (client body %q, upstream %s)", got, tc.want, writer.Body.Bytes()[:min(40, writer.Body.Len())], tc.contentType)
+			}
+		})
+	}
+}
+
 // fastFailConnError builds the production error shape: *url.Error wrapping the
 // connection-level sentinel, exactly what http.Client.Do surfaces when the
 // peer severs an established connection mid-exchange.

@@ -115,8 +115,17 @@ type AttemptDTO struct {
 	// streamed-vs-bulk arrival shape for the generation-window classification
 	// (stats.GenerationWindowMs).
 	BodyReads int
-	Usage     Usage
-	Scope     Scope
+	// Streamed reports that the answer reached the client as a live stream —
+	// the upstream produced it incrementally AND the client body is that
+	// stream — so TTFTMilliseconds is the wait for the first token. A buffered
+	// answer (a non-stream upstream, a JSON answer expanded to SSE for a
+	// stream caller, or a stream folded into JSON for a non-stream caller)
+	// writes its first byte only once the whole answer exists: its TTFT is the
+	// generation time, which is no evidence of how fast the account starts
+	// answering.
+	Streamed bool
+	Usage    Usage
+	Scope    Scope
 }
 
 // Usage is deliberately independent of root metrics/token types.
@@ -860,6 +869,12 @@ func (executor Executor) commit(
 		dto.TTFTMilliseconds = timedWriter.firstByte.Sub(dto.Started).Milliseconds()
 	}
 	dto.BodyReads = counting.Reads
+	// TTFT is first-token evidence only when the answer streamed end to end:
+	// the upstream produced it incrementally and the client body is that
+	// stream. On a mode mismatch the proxy buffered one side (a stream folded
+	// into JSON, or JSON expanded into SSE), so the first client byte waited
+	// for the whole answer.
+	dto.Streamed = upstreamStream && clientStream
 	if executor.Effects != nil {
 		executor.Effects.Committed(dto)
 	}

@@ -307,11 +307,18 @@ func (effects targetExecutionEffects) Committed(attempt targetexec.AttemptDTO) {
 		// — "committed 2xx only", matching manager_quality and
 		// runtime-state.md (a committed 3xx is not a generation result).
 		// (Error EWMA already moved via RecordSuccess/RecordFailure upstream.)
-		effects.proxy.recordAttemptQuality(
-			target.Provider,
-			time.Duration(attempt.TTFTMilliseconds)*time.Millisecond,
-			effects.generation,
-		)
+		// Only a STREAMED answer is first-token evidence: a buffered one
+		// writes its first byte when the whole answer exists, so its TTFT is
+		// the generation time (2026-11-27: 118 non-stream calls of 55–100s
+		// each sampled the 10s reference cap — the maximum TTFT penalty for
+		// the account that merely drew a long completion).
+		if attempt.Streamed {
+			effects.proxy.recordAttemptQuality(
+				target.Provider,
+				time.Duration(attempt.TTFTMilliseconds)*time.Millisecond,
+				effects.generation,
+			)
+		}
 	}
 	if effects.proxy.metrics != nil && success {
 		effects.proxy.metrics.Inc(target.Provider, target.Model, counters.EvRequests)

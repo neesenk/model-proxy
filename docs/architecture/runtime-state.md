@@ -366,7 +366,12 @@ Dashboard 复用同一预投影与指针复核流程。
 排序键实际是 `score = surplus − qualityPenalty`：
 
 - 每个 provider 维护两个 EWMA（半衰期 2m，代码常量）：错误率（RecordFailure=1 /
-  RecordSuccess=0）与归一化 TTFT（Committed 成功 2xx 时采样，10s 参考值封顶）。
+  RecordSuccess=0）与归一化 TTFT（Committed 成功 2xx **且应答流式到达**时采样，10s
+  参考值封顶）。TTFT 只在首 token 可观测时有意义：缓冲到达的应答——非流式上游的完整
+  JSON、JSON 展开成 SSE 给流式调用方、流折叠成 JSON 给非流式调用方——首字节即整答，
+  TTFT 等于生成时长而不是「多快开始应答」，不采样、不推进锚点（执行器按 `upstreamStream
+  && clientStream` 判定，经 `targetexec.AttemptDTO.Streamed` 交给 Committed；依据见
+  `docs/decisions/intentional-behaviors.md` 条目 59）。
   两个信号各自持有独立的采样锚点时间——错误样本只推进错误率锚点，TTFT 样本只推进
   TTFT 锚点：共享锚点会让持续失败期把旧 TTFT 罚分"保鲜"，且恢复后的首个 TTFT 样本
   以 dt≈0 混入而几乎不动陈旧罚分。模型级失败（RecordModelFailure）、429 冷却与网关拒绝

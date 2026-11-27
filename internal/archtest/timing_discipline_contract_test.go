@@ -93,6 +93,11 @@ var testSleepSnapshot = map[string]map[string]int{
 	"internal/adjudicate/adjudicate_test.go": {"TestBlockedContentIndex_Semantics": 1, "waitFor": 1},
 	"internal/app/forward_retry_test.go":     {"TestUC_ClientCancelDuringHeadersStopsFailoverAndKeepsCircuitClosed": 2},
 	"internal/app/forward_test.go":           {"TestForward_CommittedSSEStreamMidFailureIsNotRecalled": 1},
+	// TestForward_QualityTTFTOnlyFromStreamedAnswers: the upstream delay is
+	// the generation time under measurement — a buffered answer's TTFT folded
+	// into the quality EWMA in spite of the fix must be measurable (the same
+	// clock input as TestForward_RecordsLatency below).
+	"internal/app/forward_quality_ttft_test.go": {"TestForward_QualityTTFTOnlyFromStreamedAnswers": 1},
 	// The shared upstream delay is a measured behavior input, not a
 	// synchronization primitive.
 	"internal/app/upstream_test_support_test.go":          {"hitScript": 1},
