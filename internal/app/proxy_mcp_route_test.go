@@ -476,6 +476,48 @@ func TestMCPRoute_SessionDiscipline(t *testing.T) {
 	r.Body.Close()
 }
 
+// TestMCPRoute_DiscoverProbeSignalsLegacyEra: clients speaking the 2026-07-28
+// revision (Claude Code 2.1.332 on the live gateway, 2026-11-26/27) open every
+// connection with a sessionless `server/discover` probe. The proxy-owned
+// session faces answer it like any other pre-session request — 400 with a
+// plain JSON-RPC error — and that is exactly the era signal the spec
+// defines: a dual-era client treats a 4xx whose body is not a recognized
+// modern JSON-RPC error (UnsupportedProtocolVersionError,
+// MissingRequiredClientCapabilityError, HeaderMismatch) as a legacy server and
+// falls back to initialize. A 200, or a modern error code, would tell the
+// client the server is modern and it would skip the handshake.
+func TestMCPRoute_DiscoverProbeSignalsLegacyEra(t *testing.T) {
+	_, _, servers, routes := twoRouteBackends(t)
+	srv := newMCPRouteTestProxy(t, []string{"k-A"}, servers, routes)
+
+	const probe = `{"jsonrpc":"2.0","id":"server-discover-probe-1","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"claude-code","version":"2.1.332"},"io.modelcontextprotocol/clientCapabilities":{}}}}`
+	r := mcpPost(t, srv.URL+"/mcp/web-search", "", probe)
+	body := mustRead(r)
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("discover probe = %d, want 400 (the legacy-era signal); body %s", r.StatusCode, body)
+	}
+	var frame struct {
+		ID    any `json:"id"`
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(body), &frame); err != nil {
+		t.Fatalf("discover probe answer does not parse: %v (%s)", err, body)
+	}
+	if frame.ID != "server-discover-probe-1" || frame.Error.Code != -32600 {
+		t.Fatalf("discover probe answer = %s, want the plain -32600 session-required error echoing the probe id", body)
+	}
+
+	// The fallback the spec prescribes then completes: initialize mints the session.
+	resp := mcpPost(t, srv.URL+"/mcp/web-search", "", routeInitBody)
+	sid := resp.Header.Get("Mcp-Session-Id")
+	resp.Body.Close()
+	if sid == "" {
+		t.Fatal("initialize after the probe minted no session")
+	}
+}
+
 // TestMCPRoute_ToolsListDegradation: a down backend is skipped — the route
 // still exposes the surviving target's canonical surface.
 func TestMCPRoute_ToolsListDegradation(t *testing.T) {

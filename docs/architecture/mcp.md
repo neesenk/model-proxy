@@ -120,6 +120,16 @@ frozen/cooldown；离线 CLI `mcp test` 不经 daemon，看不到运行时 freez
 - `initialize` 由 proxy 自己应答（protocolVersion 回显客户端请求值，serverInfo 为
   `model-proxy route <name>`），铸造路由会话（`SessionTable.PutRoute`）。其余方法必须
   带路由会话：无会话 400、未知/过期/pinned 会话 404；GET 一律 405（聚合面无单一上游可流）。
+- **2026-07-28 版协议客户端的 `server/discover` 探测拿到的就是上面的「无会话 400」**：
+  Claude Code 2.1.332（线上 11-26/11-27 实测版本）每次连接先发一个无会话的
+  `server/discover`，路由面回 `-32600 session required — POST initialize first`，stdio 面
+  同理——这恰是规范给双时代客户端定义的 legacy 服务器识别信号：Streamable HTTP 上「4xx 且
+  应答体不是现代 JSON-RPC 错误（`UnsupportedProtocolVersionError` /
+  `MissingRequiredClientCapabilityError` / `HeaderMismatch`）」、stdio 上「任何非现代
+  错误」→ 回退 `initialize`，兼容矩阵里这一格是 Works。不要改成 200 或现代错误码：那等于
+  宣告自己是 modern 服务器，客户端会跳过 `initialize`。pinned 透传面把探测当普通无会话
+  请求转给上游，由上游应答。代价是每次握手多一个往返，MCP 面板的 errors（status ≥ 400）
+  多计一条（`docs/decisions/intentional-behaviors.md` 条目 60）。
 - **子会话懒建**（`mcpRouteEnsureSub`）：首个需要某后端的调用才对其 initialize +
   notifications/initialized，各自独立选账号（池内 RR）、记录上游 session id 与**该后端
   协商的协议版本**（后续子会话请求以 `protoOverride` 覆盖 `MCP-Protocol-Version`，
