@@ -555,9 +555,13 @@ func pricingProxy(t *testing.T, stub string) *Proxy {
 }
 
 // pricingRefreshInFlight reads the single-flight flag: a refresh is STARTED
-// synchronously inside pricingSnapshot, so the flag is the deterministic
-// observation of "this call asked the source" — the stub's request counter
-// only moves once the background fetch actually arrives there.
+// synchronously inside pricingSnapshot, so the flag observes "this call asked
+// the source" — but only while the refresh cannot finish first. The task
+// clears the flag as soon as the fetch returns, and a source that fails at
+// once (a 500, a refused connection) can do so before the caller's very next
+// statement runs; on a loaded runner that read a cleared flag and failed CI
+// (run 46175585664). Read the flag as "started" only against a source that
+// holds the request until released, or observe the start at the loader.
 func pricingRefreshInFlight(proxy *Proxy) bool {
 	proxy.pricingMu.Lock()
 	defer proxy.pricingMu.Unlock()
@@ -643,11 +647,24 @@ func TestPricingSnapshotNeverWaitsOnTheRefresh(t *testing.T) {
 func TestPricingSnapshotBacksOffAfterAFailedRefresh(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	var requests atomic.Int32
+	releaseRetry := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRetry) }) }
 	unreachable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		// The retry is held here until the test has read the in-flight
+		// flag: a retry that fails at once settles before the caller's
+		// next statement, and the read sees a cleared flag.
+		<-releaseRetry
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
-	defer unreachable.Close()
+	// Registered ahead of the proxy's Close, so it unwinds after it: the
+	// stopped lifecycle cancels the fetch, the release frees a handler the
+	// cancel did not, and only then may Close wait on handlers.
+	t.Cleanup(func() { release(); unreachable.Close() })
 	proxy := pricingProxy(t, unreachable.URL)
 	t.Cleanup(proxy.Close)
 
@@ -672,15 +689,23 @@ func TestPricingSnapshotBacksOffAfterAFailedRefresh(t *testing.T) {
 		t.Fatalf("pricing source requests during the backoff = %d, want 1", got)
 	}
 
-	// The interval passes: the next caller starts the next attempt.
+	// The interval passes: the next caller starts the next attempt. It is
+	// held at the source, so the flag is read while the refresh provably is
+	// in flight (no refresh at all times out on reaching the source).
 	proxy.pricingMu.Lock()
 	proxy.pricingRetryAt = time.Now().Add(-time.Second)
 	proxy.pricingMu.Unlock()
 	proxy.pricingSnapshot()
+	testsyn.WaitUntil(t, "the retried refresh to reach the source", func() bool { return requests.Load() == 2 })
 	if !pricingRefreshInFlight(proxy) {
 		t.Fatal("a call after the backoff elapsed started no refresh")
 	}
-	testsyn.WaitUntil(t, "the retried refresh to reach the source", func() bool { return requests.Load() == 2 })
+	release()
+	testsyn.WaitUntil(t, "the retried refresh to settle", func() bool {
+		proxy.pricingMu.Lock()
+		defer proxy.pricingMu.Unlock()
+		return !proxy.pricingRefreshing && time.Now().Before(proxy.pricingRetryAt) // the backoff re-armed
+	})
 }
 
 // The same backoff when the source cannot even be reached (a refused
@@ -694,8 +719,22 @@ func TestPricingSnapshotBacksOffAfterUnreachableSource(t *testing.T) {
 	proxy := pricingProxy(t, url)
 	t.Cleanup(proxy.Close)
 
+	// A refused connection fails within microseconds — the refresh settles
+	// before the flag could be read — so "this call started a refresh" is
+	// observed where the refresh task enters: the loader.
+	entered := make(chan struct{}, 1)
+	inner := proxy.pricingLoader
+	proxy.pricingLoader = func(options pricing.RefreshOptions) (*pricing.Catalog, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		return inner(options)
+	}
 	proxy.pricingSnapshot()
-	if !pricingRefreshInFlight(proxy) {
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
 		t.Fatal("the first call started no refresh")
 	}
 	testsyn.WaitUntil(t, "the failed refresh to settle", func() bool {
