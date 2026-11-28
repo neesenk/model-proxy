@@ -118,6 +118,55 @@ func TestForward_ChatPassthroughTruncationSynthesizesErrorChunk(t *testing.T) {
 	}
 }
 
+// The upstream does not always end on a frame boundary. On 2026-11-28 an
+// aqp stream ended with a relay error line the gateway wrote straight into
+// the SSE body, without a trailing newline; the synthesized error chunk came
+// out glued to it on one line, where no SSE parser sees a data: event — the
+// client effectively got the bare EOF the watcher exists to prevent. The
+// terminal must start on its own line: the upstream bytes stay byte-identical
+// and only the missing line terminator is inserted.
+func TestForward_ChatPassthroughTruncationAfterUnterminatedLineKeepsErrorChunkFramed(t *testing.T) {
+	partial := `data: {"id":"c1","model":"gpt-x","choices":[{"index":0,"delta":{"role":"assistant","content":"he"}}]}` + "\n\n" +
+		`data: {"id":"c1","model":"gpt-x","choices":[{"index":0,"delta":{"content":"llo"}}]}` + "\n\n"
+	relayError := `{"retcode":50000,"message":"read chat completions stream: received error while streaming"}`
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/event-stream")
+		io.WriteString(w, partial+relayError)
+	}))
+	defer up.Close()
+
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{"oai": {OpenAIBaseURL: up.URL, Provider: testProviderID}},
+		Routes:    map[string][]configdomain.RouteTarget{"gpt-x": {{Provider: "oai", Model: "gpt-x"}}},
+	}
+	p := newTestProxy(t, cfg)
+	p.providers["oai"] = &testProv{key: "k"}
+	px := httptest.NewServer(http.HandlerFunc(p.Handler))
+	defer px.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-x","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	resp, err := http.DefaultClient.Do(req.WithContext(context.Background()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("client read failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	errorChunk := `data: {"error":{"code":null,"message":"upstream stream ended without a terminal finish_reason","param":null,"type":"api_error"}}`
+	// Byte-exact: the upstream bytes, the one missing line terminator, then
+	// the error chunk as its own SSE event (own line, blank line after).
+	if want := partial + relayError + "\n" + errorChunk + "\n\n"; string(body) != want {
+		t.Fatalf("client stream = %q\nwant            %q", body, want)
+	}
+}
+
 // A complete passthrough stream must stay byte-identical: the watcher is a
 // scanner, never a rewriter.
 func TestForward_AnthropicPassthroughCompleteStreamUntouched(t *testing.T) {

@@ -555,3 +555,65 @@ func TestTerminalWatcher_AllocationsDoNotScaleWithFrames(t *testing.T) {
 		t.Errorf("allocations: 3000 chunks = %v, 1500 chunks = %v; want no per-chunk allocation", full, half)
 	}
 }
+
+// TestTerminalWatcher_SynthesizedTerminalStartsOnItsOwnLine pins the framing
+// of the synthesized terminal when the upstream does not end on a frame
+// boundary. On 2026-11-28 23:36 an aqp stream ended with a relay error line
+// the gateway wrote straight into the SSE body, without a trailing newline;
+// the synthesized `data:` frame was appended right after it, both shared one
+// line and no SSE parser could see the error event — the client got the bare
+// EOF decision 43 exists to prevent while serve.log credited "(delivered)".
+// Every upstream byte still forwards unchanged; only the line/frame
+// separators the upstream left out are inserted ahead of the terminal.
+func TestTerminalWatcher_SynthesizedTerminalStartsOnItsOwnLine(t *testing.T) {
+	const chatSynth = `data: {"error":{"code":null,"message":"upstream stream ended without a terminal finish_reason","param":null,"type":"api_error"}}` + "\n\n"
+	cases := []struct {
+		name string
+		tail string
+		sep  string
+	}{
+		{"clean frame boundary", "", ""},
+		{"unterminated non-data line (relay error written into the stream)",
+			`{"retcode":50000,"message":"read chat completions stream: received error while streaming"}`, "\n"},
+		{"unterminated data line", `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"par`, "\n\n"},
+		{"complete data line without the closing blank line", `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"par"}}]}` + "\n", "\n"},
+		{"unterminated event line", "event: ping", "\n\n"},
+		{"unterminated comment line", ": keep-alive", "\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &chunkSource{chunks: [][]byte{[]byte(watchChatPartial + tc.tail)}}
+			w := WatchStreamTerminal(src, OpenAI)
+			out, err := drainAll(t, w)
+			if err != io.EOF {
+				t.Fatalf("end error = %v, want io.EOF", err)
+			}
+			if want := watchChatPartial + tc.tail + tc.sep + chatSynth; string(out) != want {
+				t.Errorf("stream = %q\nwant    %q", out, want)
+			}
+			if !w.Synthesized() {
+				t.Error("Synthesized() = false, want true")
+			}
+		})
+	}
+
+	// The separators precede whatever terminal shape the protocol emits.
+	const anthropicTail = `{"retcode":50000,"message":"upstream_error"}`
+	src := &chunkSource{chunks: [][]byte{[]byte(watchAnthropicPartial + anthropicTail)}}
+	out, err := drainAll(t, WatchStreamTerminal(src, Anthropic))
+	if err != io.EOF {
+		t.Fatalf("anthropic end error = %v, want io.EOF", err)
+	}
+	if want := watchAnthropicPartial + anthropicTail + "\n" + "event: error\n" +
+		`data: {"type":"error","error":{"type":"api_error","message":"upstream stream ended before message_stop"}}` + "\n\n"; string(out) != want {
+		t.Errorf("anthropic stream = %q\nwant            %q", out, want)
+	}
+	src = &chunkSource{chunks: [][]byte{[]byte(watchResponsesPartial + `data: {"type":"response.output_text.delta","delta":"par`)}}
+	out, err = drainAll(t, WatchStreamTerminal(src, Responses))
+	if err != io.EOF {
+		t.Fatalf("responses end error = %v, want io.EOF", err)
+	}
+	if !strings.HasPrefix(string(out), watchResponsesPartial+`data: {"type":"response.output_text.delta","delta":"par`+"\n\n"+"event: response.failed\n") {
+		t.Errorf("responses stream does not close the truncated frame before the failed event:\n%s", out)
+	}
+}

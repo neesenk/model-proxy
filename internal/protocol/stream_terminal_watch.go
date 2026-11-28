@@ -252,9 +252,32 @@ func (w *TerminalWatcher) finish(err error) {
 	w.done = true
 	w.end = err
 	if !w.observe && !w.terminal && !w.sawError && w.sawData && !w.gaveUp {
-		w.synth = w.synthesize()
+		w.synth = append(w.synthSeparator(), w.synthesize()...)
 		w.synthed = true
 	}
+}
+
+// synthSeparator returns the line and frame terminators the synthesized
+// terminal needs ahead of it so it starts on its own SSE line and forms its
+// own event. The upstream may stop anywhere: a partial last line would
+// otherwise swallow the terminal's `data:`/`event:` prefix (2026-11-28: a
+// relay error written into the stream body without a trailing newline), and
+// a frame the upstream opened but never closed with a blank line would fold
+// the terminal into the truncated frame's payload. Upstream bytes are never
+// touched — the separators only close what the upstream left open.
+func (w *TerminalWatcher) synthSeparator() []byte {
+	open := w.dataOpen || len(w.frameEvent) > 0
+	var sep []byte
+	if len(w.pend) > 0 {
+		sep = append(sep, '\n')
+		// Completing the line runs the same classification the scanner would.
+		line := bytes.TrimRight(w.pend, "\r")
+		open = open || bytes.HasPrefix(line, []byte("data:")) || bytes.HasPrefix(line, []byte("event:"))
+	}
+	if open {
+		sep = append(sep, '\n')
+	}
+	return sep
 }
 
 // scan feeds forwarded bytes through the shadow scanner. Chunk boundaries are
