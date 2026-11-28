@@ -16,13 +16,14 @@ type StatusHealth struct {
 }
 
 type StatusCounters struct {
-	Requests      uint64 `json:"requests"`
-	Failovers     uint64 `json:"failovers"`
-	RateLimited   uint64 `json:"rate_limited_429"`
-	Failures      uint64 `json:"failures"`
-	LastRequestAt int64  `json:"last_request_at"` // unix seconds
-	LatencySum    uint64 `json:"latency_ms_sum"`
-	TTFTSum       uint64 `json:"ttft_ms_sum"`
+	Requests       uint64 `json:"requests"`
+	Failovers      uint64 `json:"failovers"`
+	RateLimited    uint64 `json:"rate_limited_429"`
+	Failures       uint64 `json:"failures"`
+	LastRequestAt  int64  `json:"last_request_at"` // unix seconds
+	LatencySum     uint64 `json:"latency_ms_sum"`
+	TTFTSum        uint64 `json:"ttft_ms_sum"`
+	FirstByteCount uint64 `json:"first_byte_count"` // LAT/TTFT divide by it, not by requests
 }
 
 // Quota windows come from *provider.QuotaSnapshot: PascalCase, no json tags upstream.

@@ -1321,8 +1321,9 @@ func newMetricsTestServer(t *testing.T) *Server {
 	t.Helper()
 	reads := &readAPIStub{dashboard: appapi.Dashboard{
 		Counters: map[string]appapi.Metrics{
-			"zhipu":    {Requests: 5, Failures: 1, LatencySum: 1000, TTFTSum: 400},
-			"deepseek": {}, // idle: must not emit series
+			"zhipu":    {Requests: 5, Failures: 1, LatencySum: 1000, TTFTSum: 400, FirstByteCount: 5},
+			"deepseek": {},            // idle: must not emit series
+			"batch":    {Requests: 9}, // buffered answers only: requests, no first byte
 		},
 	}}
 	s, err := New(Options{Reads: reads, Commands: &testCommandAPI{}, Version: "t"})
@@ -1350,6 +1351,7 @@ func TestMetricsEndpointPrometheusExposition(t *testing.T) {
 		`model_proxy_failures_total{provider="zhipu"} 1`,
 		`model_proxy_latency_milliseconds_sum{provider="zhipu"} 1000`,
 		`model_proxy_ttft_milliseconds_sum{provider="zhipu"} 400`,
+		`model_proxy_first_byte_samples_total{provider="zhipu"} 5`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("exposition missing %q:\n%s", want, body)
@@ -1357,6 +1359,17 @@ func TestMetricsEndpointPrometheusExposition(t *testing.T) {
 	}
 	if strings.Contains(body, `provider="deepseek"`) {
 		t.Errorf("idle provider must not emit series:\n%s", body)
+	}
+	// A provider with requests but no streamed answer has no first-byte
+	// evidence: none of the latency/ttft/sample series may appear for it
+	// (its request counter still does).
+	for _, series := range []string{"model_proxy_latency_milliseconds_sum", "model_proxy_ttft_milliseconds_sum", "model_proxy_first_byte_samples_total"} {
+		if strings.Contains(body, series+`{provider="batch"}`) {
+			t.Errorf("buffered-only provider emitted %s:\n%s", series, body)
+		}
+	}
+	if !strings.Contains(body, `model_proxy_requests_total{provider="batch"} 9`) {
+		t.Errorf("buffered-only provider must still count its requests:\n%s", body)
 	}
 }
 

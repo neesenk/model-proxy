@@ -31,9 +31,12 @@ type Totals struct {
 	Output         uint64   `json:"output"`
 	CacheCreation  uint64   `json:"cache_creation"`
 	CacheRead      uint64   `json:"cache_read"`
-	Tokens         uint64   `json:"tokens"`         // four-bucket total
-	AvgLatencyMs   *float64 `json:"avg_latency_ms"` // null when no requests
-	AvgTtftMs      *float64 `json:"avg_ttft_ms"`    // null when no requests
+	Tokens         uint64   `json:"tokens"` // four-bucket total
+	// FirstByteCount is the latency observations behind AvgLatencyMs and
+	// AvgTtftMs (streamed answers; see observestats.Counters.FirstByteCount).
+	FirstByteCount uint64   `json:"first_byte_count"`
+	AvgLatencyMs   *float64 `json:"avg_latency_ms"` // sum / first_byte_count; null without a sample
+	AvgTtftMs      *float64 `json:"avg_ttft_ms"`    // sum / first_byte_count; null without a sample
 	TokSec         *float64 `json:"tok_sec"`        // output / generation-window seconds (streamed: duration−TTFT; bulk arrival: full call); null without call time
 	CacheHitPct    *float64 `json:"cache_hit_pct"`  // reads / full prompt workload; null without reads
 	Cost           *float64 `json:"cost"`           // nil when nothing in the window is priced
@@ -44,16 +47,20 @@ type Totals struct {
 // definitions. Bucket-average fields keep the store's 0-baseline (the raw
 // sums stay reconstructible); the rate fields carry the null semantics.
 type Point struct {
-	Bucket         int64    `json:"bucket"`
-	Requests       uint64   `json:"requests"`
-	Failovers      uint64   `json:"failovers"`
-	RateLimited429 uint64   `json:"rate_limited_429"`
-	Failures       uint64   `json:"failures"`
-	Input          uint64   `json:"input"`
-	Output         uint64   `json:"output"`
-	CacheCreation  uint64   `json:"cache_creation"`
-	CacheRead      uint64   `json:"cache_read"`
-	Tokens         uint64   `json:"tokens"`
+	Bucket         int64  `json:"bucket"`
+	Requests       uint64 `json:"requests"`
+	Failovers      uint64 `json:"failovers"`
+	RateLimited429 uint64 `json:"rate_limited_429"`
+	Failures       uint64 `json:"failures"`
+	Input          uint64 `json:"input"`
+	Output         uint64 `json:"output"`
+	CacheCreation  uint64 `json:"cache_creation"`
+	CacheRead      uint64 `json:"cache_read"`
+	Tokens         uint64 `json:"tokens"`
+	// FirstByteCount is the sample count behind AvgLatencyMs and AvgTtftMs:
+	// client-side folds weight the averages by it, and a point with no count
+	// has no first-byte average to plot.
+	FirstByteCount uint64   `json:"first_byte_count"`
 	AvgLatencyMs   float64  `json:"avg_latency_ms"`
 	AvgTtftMs      float64  `json:"avg_ttft_ms"`
 	AvgDurationMs  float64  `json:"avg_duration_ms"`
@@ -101,8 +108,9 @@ func NewPoint(b observestats.AnalyticsBucket, overrides map[string]pricing.Overr
 		RateLimited429: b.RateLimited429, Failures: b.Failures,
 		Input: b.Input, Output: b.Output,
 		CacheCreation: b.CacheCreation, CacheRead: b.CacheRead,
-		Tokens:       b.Input + b.Output + b.CacheCreation + b.CacheRead,
-		AvgLatencyMs: b.AvgLatencyMs, AvgTtftMs: b.AvgTtftMs, AvgDurationMs: b.AvgDurationMs,
+		Tokens:         b.Input + b.Output + b.CacheCreation + b.CacheRead,
+		FirstByteCount: b.FirstByteCount,
+		AvgLatencyMs:   b.AvgLatencyMs, AvgTtftMs: b.AvgTtftMs, AvgDurationMs: b.AvgDurationMs,
 	}
 	if genSec := float64(generationMs(b)) / 1000; genSec > 0 {
 		tokSec := float64(b.Output) / genSec
@@ -124,7 +132,8 @@ func NewPoint(b observestats.AnalyticsBucket, overrides map[string]pricing.Overr
 }
 
 // FoldTotals folds one window of buckets into the unified derived-metric
-// block. Requests-weighted averages round to one decimal (the same
+// block. The latency/ttft averages divide by the first-byte sample count —
+// folded like the sums — and round to one decimal (the same
 // averageMilliseconds convention as the store's per-bucket projection).
 func FoldTotals(buckets []observestats.AnalyticsBucket, overrides map[string]pricing.Override, catalog *pricing.Catalog, aliases map[string]string) Totals {
 	var t Totals
@@ -141,6 +150,7 @@ func FoldTotals(buckets []observestats.AnalyticsBucket, overrides map[string]pri
 		t.CacheRead += b.CacheRead
 		latencySum += b.LatencySum
 		ttftSum += b.TTFTSum
+		t.FirstByteCount += b.FirstByteCount
 		// Per-bucket windows (never a cross-bucket subtraction): the bulk
 		// fallback is not linear, so each bucket classifies on its own sums.
 		genSum += generationMs(b)
@@ -155,9 +165,14 @@ func FoldTotals(buckets []observestats.AnalyticsBucket, overrides map[string]pri
 	t.Tokens = t.Input + t.Output + t.CacheCreation + t.CacheRead
 	if t.Requests > 0 {
 		errPct := float64(t.Failures) / float64(t.Requests) * 100
-		lat := math.Round(float64(latencySum)/float64(t.Requests)*10) / 10
-		ttft := math.Round(float64(ttftSum)/float64(t.Requests)*10) / 10
-		t.ErrPct, t.AvgLatencyMs, t.AvgTtftMs = &errPct, &lat, &ttft
+		t.ErrPct = &errPct
+	}
+	// No first-byte sample in the window (buffered answers only) leaves the
+	// averages null — no data is never a fabricated zero.
+	if t.FirstByteCount > 0 {
+		lat := math.Round(float64(latencySum)/float64(t.FirstByteCount)*10) / 10
+		ttft := math.Round(float64(ttftSum)/float64(t.FirstByteCount)*10) / 10
+		t.AvgLatencyMs, t.AvgTtftMs = &lat, &ttft
 	}
 	if genSec := float64(genSum) / 1000; genSec > 0 {
 		tokSec := float64(t.Output) / genSec

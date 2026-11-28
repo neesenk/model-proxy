@@ -6227,7 +6227,7 @@ function renderProvidersCard(target, st) {
       <td class="num">${fmtNum(c.failovers)}</td>
       <td class="num${c.rate_limited_429 > 0 ? ' err' : ''}">${fmtNum(c.rate_limited_429)}</td>
       <td class="num${c.failures > 0 ? ' err' : ''}">${fmtNum(c.failures)}</td>
-      <td class="num">${fmtNum(avgLatencyMs(c))}</td>
+      <td class="num">${avgLatencyMs(c) == null ? '—' : fmtNum(avgLatencyMs(c))}</td>
       <td class="num subdue">${esc(fmtUnix(c.last_request_at))}</td>
     </tr>`;
     // Per-account expanded list: one sub-row spanning all columns, showing each

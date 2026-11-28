@@ -10,6 +10,14 @@ import (
 
 func almostEqual(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 
+// orNaN renders a nullable metric for failure messages.
+func orNaN(v *float64) float64 {
+	if v == nil {
+		return math.NaN()
+	}
+	return *v
+}
+
 var pricedCatalog = &pricing.Catalog{ByModel: map[string]pricing.Entry{
 	"priced": {Prompt: .001, Completion: .002, CacheRead: .003, CacheWrite: .004},
 }}
@@ -17,7 +25,7 @@ var pricedCatalog = &pricing.Catalog{ByModel: map[string]pricing.Entry{
 func TestFoldTotalsDerivesUnifiedMetrics(t *testing.T) {
 	buckets := []observestats.AnalyticsBucket{
 		// 2 requests, 4s call time, 10 in / 5 out / 2 read / 1 written.
-		{Provider: "p", Model: "priced", Bucket: 100, Requests: 2, Failovers: 1, RateLimited429: 2, Input: 10, Output: 5, CacheRead: 2, CacheCreation: 1, LatencySum: 600, TTFTSum: 60, DurationSum: 4000},
+		{Provider: "p", Model: "priced", Bucket: 100, Requests: 2, Failovers: 1, RateLimited429: 2, Input: 10, Output: 5, CacheRead: 2, CacheCreation: 1, LatencySum: 600, TTFTSum: 60, FirstByteCount: 2, DurationSum: 4000},
 		// 1 request, no duration, no tokens, 3 retried failovers.
 		{Provider: "p", Model: "unpriced", Bucket: 200, Requests: 1, Failovers: 3, RateLimited429: 1},
 	}
@@ -31,13 +39,14 @@ func TestFoldTotalsDerivesUnifiedMetrics(t *testing.T) {
 		t.Errorf("Tokens = %d, want 18", got.Tokens)
 	}
 	// tok/s = 5 output over the 3.94s generation window (4s call time minus
-	// the 60ms pre-first-token wait); latency/ttft requests-weighted over
-	// BOTH buckets ((600+0)/3, (60+0)/3); err% 0 with requests.
+	// the 60ms pre-first-token wait); latency/ttft over the 2 first-byte
+	// samples — the request without a first byte contributes no sample
+	// (600/2, 60/2); err% 0 with requests.
 	if got.TokSec == nil || !almostEqual(*got.TokSec, 5.0/3.94) {
 		t.Errorf("TokSec = %v, want 5/3.94", got.TokSec)
 	}
-	if got.AvgLatencyMs == nil || !almostEqual(*got.AvgLatencyMs, 200) || got.AvgTtftMs == nil || !almostEqual(*got.AvgTtftMs, 20) {
-		t.Errorf("averages = %v/%v, want 200/20", got.AvgLatencyMs, got.AvgTtftMs)
+	if got.AvgLatencyMs == nil || !almostEqual(*got.AvgLatencyMs, 300) || got.AvgTtftMs == nil || !almostEqual(*got.AvgTtftMs, 30) {
+		t.Errorf("averages = %v/%v, want 300/30", got.AvgLatencyMs, got.AvgTtftMs)
 	}
 	if got.ErrPct == nil || *got.ErrPct != 0 {
 		t.Errorf("ErrPct = %v, want non-null 0", got.ErrPct)
@@ -52,6 +61,46 @@ func TestFoldTotalsDerivesUnifiedMetrics(t *testing.T) {
 	}
 }
 
+// TestFoldTotalsAveragesDivideByFirstByteSamples: the latency/ttft totals
+// divide by the sample count, not requests — a buffered answer is a request
+// and a duration but brings no first byte (2026-11-27: 118 non-stream calls
+// of 55–100s raised every account's mean by 34–55%). Counts fold like the
+// sums; a window with nothing to average yields null, never a fabricated
+// zero.
+func TestFoldTotalsAveragesDivideByFirstByteSamples(t *testing.T) {
+	counted := FoldTotals([]observestats.AnalyticsBucket{
+		{Provider: "p", Model: "m", Requests: 3, LatencySum: 800, TTFTSum: 860, FirstByteCount: 2, DurationSum: 20000},
+		{Provider: "p", Model: "m", Requests: 2, LatencySum: 1000, TTFTSum: 1100, FirstByteCount: 2, DurationSum: 9000},
+	}, nil, nil, nil)
+	if counted.Requests != 5 || counted.FirstByteCount != 4 || counted.AvgLatencyMs == nil || !almostEqual(*counted.AvgLatencyMs, 450) ||
+		counted.AvgTtftMs == nil || !almostEqual(*counted.AvgTtftMs, 490) {
+		t.Errorf("counted fold = requests %d samples %d lat %v ttft %v, want 5 / 4 / 450 / 490", counted.Requests, counted.FirstByteCount, orNaN(counted.AvgLatencyMs), orNaN(counted.AvgTtftMs))
+	}
+
+	// The upgrade window mixes pre-column rows (backfilled with their request
+	// count) and counted ones: sums add, and so do the counts.
+	mixed := FoldTotals([]observestats.AnalyticsBucket{
+		{Requests: 4, LatencySum: 1000, TTFTSum: 2000, FirstByteCount: 4},
+		{Requests: 5, LatencySum: 1800, TTFTSum: 1960, FirstByteCount: 4},
+	}, nil, nil, nil)
+	if mixed.AvgLatencyMs == nil || !almostEqual(*mixed.AvgLatencyMs, 350) || mixed.AvgTtftMs == nil || !almostEqual(*mixed.AvgTtftMs, 495) {
+		t.Errorf("mixed fold = lat %v ttft %v, want 350 / 495", orNaN(mixed.AvgLatencyMs), orNaN(mixed.AvgTtftMs))
+	}
+
+	// Buffered-only window: requests and durations exist, no first byte.
+	buffered := FoldTotals([]observestats.AnalyticsBucket{{Requests: 5, DurationSum: 9000, Output: 10}}, nil, nil, nil)
+	if buffered.Requests != 5 || buffered.AvgLatencyMs != nil || buffered.AvgTtftMs != nil || buffered.TokSec == nil {
+		t.Errorf("buffered-only fold = %+v, want requests and tok/s but null first-byte averages", buffered)
+	}
+
+	// Per-point: the sample count rides the point alongside the store's
+	// bucket averages so client-side folds can weight by it.
+	point := NewPoint(observestats.AnalyticsBucket{Requests: 3, LatencySum: 800, TTFTSum: 860, FirstByteCount: 2, AvgLatencyMs: 400, AvgTtftMs: 430}, nil, nil, nil)
+	if point.FirstByteCount != 2 || point.AvgLatencyMs != 400 || point.AvgTtftMs != 430 {
+		t.Errorf("point = samples %d lat %.1f ttft %.1f, want 2 / 400 / 430", point.FirstByteCount, point.AvgLatencyMs, point.AvgTtftMs)
+	}
+}
+
 func TestFoldTotalsNullsMeanNoData(t *testing.T) {
 	empty := FoldTotals(nil, nil, pricedCatalog, nil)
 	if empty.Tokens != 0 || empty.Requests != 0 {
@@ -63,7 +112,7 @@ func TestFoldTotalsNullsMeanNoData(t *testing.T) {
 		}
 	}
 	// Requests without call time: tok/s null but err%/averages present.
-	noDur := FoldTotals([]observestats.AnalyticsBucket{{Requests: 2, Failures: 1, LatencySum: 800, TTFTSum: 200}}, nil, pricedCatalog, nil)
+	noDur := FoldTotals([]observestats.AnalyticsBucket{{Requests: 2, Failures: 1, LatencySum: 800, TTFTSum: 200, FirstByteCount: 2}}, nil, pricedCatalog, nil)
 	if noDur.TokSec != nil {
 		t.Errorf("TokSec = %v, want nil without duration", *noDur.TokSec)
 	}

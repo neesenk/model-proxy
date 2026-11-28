@@ -159,7 +159,8 @@ func TestRebuildTokenLedgerSkipsCountMismatch(t *testing.T) {
 // no surviving per-request source (the real 2026-10-11 step-plan pocket —
 // 16 requests inflated into 116M output / 2.24B input, mirrored in
 // agent_buckets), so the token columns are zeroed while requests,
-// token_requests and the timing sums stay true. Boundary ledgers and sane
+// token_requests, the timing sums and their first-byte sample count stay
+// true. Boundary ledgers and sane
 // buckets are untouched, and the sweep runs even with no request-log index.
 func TestRepairImpossibleLedgers(t *testing.T) {
 	dir := t.TempDir()
@@ -175,7 +176,7 @@ func TestRepairImpossibleLedgers(t *testing.T) {
 		{Provider: "step-plan#d151c3f7a315314f", Model: "step-5-preview"}: {
 			Requests: 16, Input: 2243199733, Output: 116467934,
 			CacheCreation: 1048576, CacheRead: 2097152, TokenRequests: 16,
-			LatencySum: 160000, TTFTSum: 80000, DurationSum: 320000, GenSum: 240000,
+			LatencySum: 160000, TTFTSum: 80000, FirstByteCount: 16, DurationSum: 320000, GenSum: 240000,
 		},
 		// Boundary ledger: output exactly requests×128k — impossible is a
 		// STRICT bound; this stays untouched.
@@ -191,7 +192,7 @@ func TestRepairImpossibleLedgers(t *testing.T) {
 	}
 	if err := store.FlushAgents(minute, map[AgentKey]AgentCounters{
 		{Agent: "kimi-code-cli", Provider: "step-plan#d151c3f7a315314f", Model: "step-5-preview"}: {
-			Requests: 16, Input: 2243199733, Output: 116467934, LatencySum: 160000,
+			Requests: 16, Input: 2243199733, Output: 116467934, LatencySum: 160000, FirstByteCount: 16,
 		},
 		{Agent: "codex", Provider: "p", Model: "sane"}: {Requests: 5, Output: 9000},
 	}); err != nil {
@@ -216,7 +217,7 @@ func TestRepairImpossibleLedgers(t *testing.T) {
 	if corrupt.Input != 0 || corrupt.Output != 0 || corrupt.CacheCreation != 0 || corrupt.CacheRead != 0 {
 		t.Errorf("corrupt pocket tokens = %+v, want zeroed", corrupt)
 	}
-	if corrupt.Requests != 16 || corrupt.LatencySum != 160000 || corrupt.TTFTSum != 80000 || corrupt.DurationSum != 320000 {
+	if corrupt.Requests != 16 || corrupt.LatencySum != 160000 || corrupt.TTFTSum != 80000 || corrupt.FirstByteCount != 16 || corrupt.DurationSum != 320000 {
 		t.Errorf("corrupt pocket truth columns must survive = %+v", corrupt)
 	}
 	if b := byModel["boundary"]; b.Output != 16*maxOutputTokensPerRequest || b.Requests != 16 {
@@ -232,7 +233,7 @@ func TestRepairImpossibleLedgers(t *testing.T) {
 	}
 	for _, a := range agents {
 		if a.Agent == "kimi-code-cli" {
-			if a.Input != 0 || a.Output != 0 || a.Requests != 16 || a.LatencySum != 160000 {
+			if a.Input != 0 || a.Output != 0 || a.Requests != 16 || a.LatencySum != 160000 || a.FirstByteCount != 16 {
 				t.Errorf("corrupt agent pocket = %+v, want tokens zeroed, truth intact", a)
 			}
 		} else if a.Output != 9000 {

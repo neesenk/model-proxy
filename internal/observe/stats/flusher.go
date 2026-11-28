@@ -139,6 +139,7 @@ func (f *Flusher) collect() map[Key]Counters {
 			counters.LastRequestAt = metrics.LastRequestAt
 			counters.LatencySum = metrics.LatencySum
 			counters.TTFTSum = metrics.TTFTSum
+			counters.FirstByteCount = metrics.FirstByteCount
 			counters.DurationSum = metrics.DurationSum
 			counters.GenSum = metrics.GenerationSum
 			snapshot[statsKey] = counters
@@ -171,7 +172,7 @@ func (f *Flusher) collectAgents() map[AgentKey]AgentCounters {
 		}] = AgentCounters{
 			Requests: counters.Requests, Input: counters.Input, Output: counters.Output,
 			CacheCreation: counters.CacheCreation, CacheRead: counters.CacheRead,
-			LatencySum: counters.LatencySum, TTFTSum: counters.TTFTSum,
+			LatencySum: counters.LatencySum, TTFTSum: counters.TTFTSum, FirstByteCount: counters.FirstByteCount,
 			DurationSum: counters.DurationSum, GenSum: counters.GenerationSum,
 			Failures: counters.Failures,
 		}
@@ -214,6 +215,7 @@ func DiffCounters(
 			LastRequestAt:  currentCounters.LastRequestAt,
 			LatencySum:     SubtractCounter(currentCounters.LatencySum, previousCounters.LatencySum),
 			TTFTSum:        SubtractCounter(currentCounters.TTFTSum, previousCounters.TTFTSum),
+			FirstByteCount: SubtractCounter(currentCounters.FirstByteCount, previousCounters.FirstByteCount),
 			DurationSum:    SubtractCounter(currentCounters.DurationSum, previousCounters.DurationSum),
 			GenSum:         SubtractCounter(currentCounters.GenSum, previousCounters.GenSum),
 		}
@@ -222,7 +224,7 @@ func DiffCounters(
 			delta.Input == 0 && delta.Output == 0 &&
 			delta.CacheCreation == 0 && delta.CacheRead == 0 &&
 			delta.TokenRequests == 0 && delta.LatencySum == 0 &&
-			delta.TTFTSum == 0 && delta.DurationSum == 0 &&
+			delta.TTFTSum == 0 && delta.FirstByteCount == 0 && delta.DurationSum == 0 &&
 			delta.GenSum == 0 {
 			continue
 		}
@@ -238,20 +240,21 @@ func DiffAgent(
 	for key, currentCounters := range current {
 		previousCounters := previous[key]
 		delta := AgentCounters{
-			Requests:      SubtractCounter(currentCounters.Requests, previousCounters.Requests),
-			Input:         SubtractCounter(currentCounters.Input, previousCounters.Input),
-			Output:        SubtractCounter(currentCounters.Output, previousCounters.Output),
-			CacheCreation: SubtractCounter(currentCounters.CacheCreation, previousCounters.CacheCreation),
-			CacheRead:     SubtractCounter(currentCounters.CacheRead, previousCounters.CacheRead),
-			LatencySum:    SubtractCounter(currentCounters.LatencySum, previousCounters.LatencySum),
-			TTFTSum:       SubtractCounter(currentCounters.TTFTSum, previousCounters.TTFTSum),
-			DurationSum:   SubtractCounter(currentCounters.DurationSum, previousCounters.DurationSum),
-			GenSum:        SubtractCounter(currentCounters.GenSum, previousCounters.GenSum),
-			Failures:      SubtractCounter(currentCounters.Failures, previousCounters.Failures),
+			Requests:       SubtractCounter(currentCounters.Requests, previousCounters.Requests),
+			Input:          SubtractCounter(currentCounters.Input, previousCounters.Input),
+			Output:         SubtractCounter(currentCounters.Output, previousCounters.Output),
+			CacheCreation:  SubtractCounter(currentCounters.CacheCreation, previousCounters.CacheCreation),
+			CacheRead:      SubtractCounter(currentCounters.CacheRead, previousCounters.CacheRead),
+			LatencySum:     SubtractCounter(currentCounters.LatencySum, previousCounters.LatencySum),
+			TTFTSum:        SubtractCounter(currentCounters.TTFTSum, previousCounters.TTFTSum),
+			FirstByteCount: SubtractCounter(currentCounters.FirstByteCount, previousCounters.FirstByteCount),
+			DurationSum:    SubtractCounter(currentCounters.DurationSum, previousCounters.DurationSum),
+			GenSum:         SubtractCounter(currentCounters.GenSum, previousCounters.GenSum),
+			Failures:       SubtractCounter(currentCounters.Failures, previousCounters.Failures),
 		}
 		if delta.Requests == 0 && delta.Input == 0 && delta.Output == 0 &&
 			delta.CacheCreation == 0 && delta.CacheRead == 0 &&
-			delta.LatencySum == 0 && delta.TTFTSum == 0 &&
+			delta.LatencySum == 0 && delta.TTFTSum == 0 && delta.FirstByteCount == 0 &&
 			delta.DurationSum == 0 && delta.GenSum == 0 && delta.Failures == 0 {
 			continue
 		}
@@ -403,6 +406,7 @@ func MergeDeltas(
 		}
 		current.LatencySum += add.LatencySum
 		current.TTFTSum += add.TTFTSum
+		current.FirstByteCount += add.FirstByteCount
 		current.DurationSum += add.DurationSum
 		current.GenSum += add.GenSum
 		destination[key] = current
@@ -421,6 +425,7 @@ func MergeAgentDeltas(
 		current.CacheRead += add.CacheRead
 		current.LatencySum += add.LatencySum
 		current.TTFTSum += add.TTFTSum
+		current.FirstByteCount += add.FirstByteCount
 		current.DurationSum += add.DurationSum
 		current.GenSum += add.GenSum
 		current.Failures += add.Failures

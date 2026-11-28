@@ -204,7 +204,7 @@ func TestAPIStatsHandler(t *testing.T) {
 		Requests: 4, Failovers: 1, RateLimited429: 2, Failures: 3,
 		Input: 100, Output: 20, CacheCreation: 5, CacheRead: 6,
 		TokenRequests: 4, LastRequestAt: minute + 5,
-		LatencySum: 1000, TTFTSum: 200,
+		LatencySum: 1000, TTFTSum: 200, FirstByteCount: 4,
 	}
 	if err := p.stats.Flush(minute, map[observestats.Key]observestats.Counters{
 		{Provider: "zhipu", Model: "glm-5"}: counters,
@@ -255,6 +255,7 @@ func TestAPIStatsHandler(t *testing.T) {
 		got.CacheCreation != counters.CacheCreation || got.CacheRead != counters.CacheRead ||
 		got.TokenRequests != counters.TokenRequests || got.LastRequestAt != counters.LastRequestAt ||
 		got.LatencySum != counters.LatencySum || got.TTFTSum != counters.TTFTSum ||
+		got.FirstByteCount != counters.FirstByteCount ||
 		got.AvgLatencyMs != 250 || got.AvgTtftMs != 50 {
 		t.Errorf("bucket = %+v, want exact persisted fields and 250/50 averages", got)
 	}
@@ -333,7 +334,7 @@ func TestAPIAgentsHandlerFiltersAggregatesAndReportsStoreStates(t *testing.T) {
 	store := newTestStatsStore(t)
 	if err := store.FlushAgents(base, map[observestats.AgentKey]observestats.AgentCounters{
 		{Agent: "codex", Provider: "zhipu", Model: "glm-5"}: {
-			Requests: 2, Input: 10, Output: 5, LatencySum: 200, Failures: 1,
+			Requests: 2, Input: 10, Output: 5, LatencySum: 200, FirstByteCount: 2, Failures: 1,
 		},
 		{Agent: "other", Provider: "zhipu", Model: "glm-5"}: {
 			Requests: 99, Input: 999,
@@ -343,7 +344,7 @@ func TestAPIAgentsHandlerFiltersAggregatesAndReportsStoreStates(t *testing.T) {
 	}
 	if err := store.FlushAgents(base+60, map[observestats.AgentKey]observestats.AgentCounters{
 		{Agent: "codex", Provider: "zhipu", Model: "glm-5"}: {
-			Requests: 3, Input: 20, Output: 7, LatencySum: 400, Failures: 2,
+			Requests: 3, Input: 20, Output: 7, LatencySum: 400, FirstByteCount: 3, Failures: 2,
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -385,7 +386,7 @@ func TestAPIAgentsHandlerFiltersAggregatesAndReportsStoreStates(t *testing.T) {
 	got := response.Buckets[0]
 	want := observestats.AgentBucket{
 		Agent: "codex", Provider: "zhipu", Model: "glm-5", Minute: base,
-		Requests: 5, Input: 30, Output: 12, LatencySum: 600, Failures: 3,
+		Requests: 5, Input: 30, Output: 12, LatencySum: 600, FirstByteCount: 5, Failures: 3,
 	}
 	if got != want {
 		t.Errorf("agent aggregate = %+v, want %+v", got, want)
@@ -451,7 +452,7 @@ func TestAPIAnalyticsHandler(t *testing.T) {
 	minute := time.Now().Unix() / 60 * 60
 	if err := p.stats.Flush(minute, map[observestats.Key]observestats.Counters{
 		{Provider: "deepseek", Model: "deepseek-v4-pro"}: {
-			Requests: 3, Input: 1000, Output: 200, Failures: 1, LatencySum: 900, TTFTSum: 90,
+			Requests: 3, Input: 1000, Output: 200, Failures: 1, LatencySum: 900, TTFTSum: 90, FirstByteCount: 3,
 		},
 		{Provider: "other", Model: "other"}: {Requests: 99},
 		// Virtual counter namespaces share the (provider, model) key space but
@@ -471,7 +472,7 @@ func TestAPIAnalyticsHandler(t *testing.T) {
 	}
 	// The agent dimension aggregates agent_buckets the same way.
 	if err := p.stats.FlushAgents(minute, map[observestats.AgentKey]observestats.AgentCounters{
-		{Agent: "codex", Provider: "deepseek", Model: "deepseek-v4-pro"}: {Requests: 2, Input: 600, Output: 120, LatencySum: 400},
+		{Agent: "codex", Provider: "deepseek", Model: "deepseek-v4-pro"}: {Requests: 2, Input: 600, Output: 120, LatencySum: 400, FirstByteCount: 2},
 	}); err != nil {
 		t.Fatal(err)
 	}

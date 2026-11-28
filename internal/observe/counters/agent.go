@@ -130,16 +130,17 @@ type AgentKey struct {
 // (get-or-create and read-modify-write are one critical section, mirroring
 // TokenCounter so two concurrent scanners can't lose an increment).
 type AgentCount struct {
-	Requests      uint64
-	Input         uint64
-	Output        uint64
-	CacheCreation uint64
-	CacheRead     uint64
-	LatencySum    uint64 // cumulative upstream latency ms (commit-only)
-	TTFTSum       uint64 // cumulative upstream first-byte ms (commit-only; streaming responses)
-	DurationSum   uint64 // cumulative full call wall-clock ms, send → end of body (commit-only)
-	GenerationSum uint64 // cumulative per-call generation window ms (stats.GenerationWindowMs; commit-only)
-	Failures      uint64 // all-targets-failed 502 count
+	Requests       uint64
+	Input          uint64
+	Output         uint64
+	CacheCreation  uint64
+	CacheRead      uint64
+	LatencySum     uint64 // cumulative upstream-header latency ms over STREAMED answers (commit-only)
+	TTFTSum        uint64 // cumulative first-byte ms over the same streamed answers (commit-only)
+	FirstByteCount uint64 // streamed answers behind LatencySum/TTFTSum — their averages' denominator
+	DurationSum    uint64 // cumulative full call wall-clock ms, send → end of body (commit-only)
+	GenerationSum  uint64 // cumulative per-call generation window ms (stats.GenerationWindowMs; commit-only)
+	Failures       uint64 // all-targets-failed 502 count
 }
 
 type AgentCounter struct {
@@ -210,14 +211,15 @@ func (a *AgentCounter) Snapshot() map[AgentKey]AgentCount {
 	return out
 }
 
-// addLatency records the upstream response latency (ms) and time-to-first-
-// byte (ms) for one (agent, provider, model) — called on commit alongside
-// the metrics AddLatency (same commit-only semantics; ttft is 0 for
-// non-streaming responses).
+// AddLatency records one latency observation — upstream-header latency (ms)
+// and time-to-first-byte (ms) — for one (agent, provider, model) and counts
+// the sample both averages divide by; called on commit alongside the metrics
+// AddLatency (same commit-only semantics: streamed answers only).
 func (a *AgentCounter) AddLatency(agent, provider, model string, ms, ttftMs uint64) {
 	a.mutate(agent, provider, model, func(c *AgentCount) {
 		c.LatencySum += ms
 		c.TTFTSum += ttftMs
+		c.FirstByteCount++
 	})
 }
 
@@ -278,6 +280,7 @@ func (a *AgentCounter) AdoptProviderKey(from, to string) int {
 		dst.CacheRead += src.CacheRead
 		dst.LatencySum += src.LatencySum
 		dst.TTFTSum += src.TTFTSum
+		dst.FirstByteCount += src.FirstByteCount
 		dst.DurationSum += src.DurationSum
 		dst.GenerationSum += src.GenerationSum
 		dst.Failures += src.Failures

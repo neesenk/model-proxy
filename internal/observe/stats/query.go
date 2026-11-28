@@ -41,7 +41,7 @@ func (s *Store) queryCumulativeRange(key rangeKey) (map[Key]Counters, error) {
 	rows, err := s.db.Query(`SELECT provider, model,
 		SUM(requests), SUM(failovers), SUM(rate_limited_429), SUM(failures),
 		SUM(input), SUM(output), SUM(cache_creation), SUM(cache_read), SUM(token_requests),
-		MAX(last_request_at), SUM(latency_ms_sum), SUM(ttft_ms_sum), SUM(duration_ms_sum), SUM(gen_ms_sum)
+		MAX(last_request_at), SUM(latency_ms_sum), SUM(ttft_ms_sum), SUM(first_byte_count), SUM(duration_ms_sum), SUM(gen_ms_sum)
 		FROM minute_buckets WHERE minute >= ? AND minute <= ? GROUP BY provider, model`,
 		key.from, key.to)
 	if err != nil {
@@ -70,6 +70,7 @@ func (s *Store) queryCumulativeRange(key rangeKey) (map[Key]Counters, error) {
 			&counters.LastRequestAt,
 			&counters.LatencySum,
 			&counters.TTFTSum,
+			&counters.FirstByteCount,
 			&counters.DurationSum,
 			&counters.GenSum,
 		); err != nil {
@@ -110,7 +111,7 @@ func (s *Store) LoadCumulativeAgentsRange(from, to int64) (map[AgentKey]AgentCou
 func (s *Store) queryCumulativeAgentsRange(key rangeKey) (map[AgentKey]AgentCounters, error) {
 	rows, err := s.db.Query(`SELECT agent, provider, model,
 		SUM(requests), SUM(input), SUM(output), SUM(cache_creation), SUM(cache_read),
-		SUM(latency_ms_sum), SUM(ttft_ms_sum), SUM(duration_ms_sum), SUM(gen_ms_sum), SUM(failures)
+		SUM(latency_ms_sum), SUM(ttft_ms_sum), SUM(first_byte_count), SUM(duration_ms_sum), SUM(gen_ms_sum), SUM(failures)
 		FROM agent_buckets WHERE minute >= ? AND minute <= ? GROUP BY agent, provider, model`,
 		key.from, key.to)
 	if err != nil {
@@ -135,6 +136,7 @@ func (s *Store) queryCumulativeAgentsRange(key rangeKey) (map[AgentKey]AgentCoun
 			&counters.CacheRead,
 			&counters.LatencySum,
 			&counters.TTFTSum,
+			&counters.FirstByteCount,
 			&counters.DurationSum,
 			&counters.GenSum,
 			&counters.Failures,
@@ -153,7 +155,7 @@ func (s *Store) QueryRange(from, to int64, provider, model string, bucketSecs in
 	if bucketSecs <= 60 {
 		query := `SELECT provider, model, minute, requests, failovers, rate_limited_429, failures,
 			input, output, cache_creation, cache_read, token_requests, last_request_at,
-			latency_ms_sum, ttft_ms_sum, duration_ms_sum
+			latency_ms_sum, ttft_ms_sum, first_byte_count, duration_ms_sum
 			FROM minute_buckets WHERE minute >= ? AND minute <= ?`
 		args := []any{from, to}
 		if provider != "" {
@@ -172,7 +174,7 @@ func (s *Store) QueryRange(from, to int64, provider, model string, bucketSecs in
 		(minute / ?) * ? AS minute,
 		SUM(requests), SUM(failovers), SUM(rate_limited_429), SUM(failures),
 		SUM(input), SUM(output), SUM(cache_creation), SUM(cache_read), SUM(token_requests),
-		MAX(last_request_at), SUM(latency_ms_sum), SUM(ttft_ms_sum), SUM(duration_ms_sum)
+		MAX(last_request_at), SUM(latency_ms_sum), SUM(ttft_ms_sum), SUM(first_byte_count), SUM(duration_ms_sum)
 		FROM minute_buckets WHERE minute >= ? AND minute <= ?`
 	args := []any{bucketSecs, bucketSecs, from, to}
 	if provider != "" {
@@ -214,22 +216,27 @@ func (s *Store) queryBuckets(query string, args ...any) ([]Bucket, error) {
 			&bucket.LastRequestAt,
 			&bucket.LatencySum,
 			&bucket.TTFTSum,
+			&bucket.FirstByteCount,
 			&bucket.DurationSum,
 		); err != nil {
 			return nil, err
 		}
-		bucket.AvgLatencyMs = averageMilliseconds(bucket.LatencySum, bucket.Requests)
-		bucket.AvgTtftMs = averageMilliseconds(bucket.TTFTSum, bucket.Requests)
+		bucket.AvgLatencyMs = averageMilliseconds(bucket.LatencySum, bucket.FirstByteCount)
+		bucket.AvgTtftMs = averageMilliseconds(bucket.TTFTSum, bucket.FirstByteCount)
 		buckets = append(buckets, bucket)
 	}
 	return buckets, rows.Err()
 }
 
-func averageMilliseconds(sum, requests uint64) float64 {
-	if requests == 0 {
+// averageMilliseconds is sum/denominator rounded to 0.1ms. Latency and TTFT
+// divide by their sample count (FirstByteCount — on the forward path streamed
+// answers only, so a buffered answer never dilutes them); duration divides
+// by requests.
+func averageMilliseconds(sum, denominator uint64) float64 {
+	if denominator == 0 {
 		return 0
 	}
-	average := float64(sum) / float64(requests)
+	average := float64(sum) / float64(denominator)
 	return math.Round(average*10) / 10
 }
 
@@ -280,8 +287,8 @@ func analyticsBucketLabel(minute int64, granularity string, loc *time.Location) 
 
 // QueryAnalytics returns local calendar-hour/day/month aggregates over
 // minute_buckets, grouped by (provider, model). Every counter column is
-// additive across the folded minutes (latency/ttft sums included, so callers
-// derive averages with the same requests-weighted semantics as QueryRange).
+// additive across the folded minutes (latency/ttft sums and their first-byte
+// sample count included, so callers derive averages exactly like QueryRange).
 // SQL fetches raw per-minute PK rows (upserts already accumulated them) and
 // the local-calendar merge happens in Go (analyticsBucketLabel) — see
 // queryAnalyticsIn.
@@ -308,7 +315,7 @@ func (s *Store) queryAnalyticsIn(from, to int64, provider, model, granularity st
 	query := `SELECT provider, model, minute,
 		requests, failovers, rate_limited_429, failures,
 		input, output, cache_creation, cache_read,
-		last_request_at, latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum
+		last_request_at, latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, first_byte_count
 		FROM minute_buckets WHERE minute >= ? AND minute <= ?`
 	args := []any{from, to}
 	if provider != "" {
@@ -342,7 +349,7 @@ func (s *Store) queryAnalyticsIn(from, to int64, provider, model, granularity st
 			&bucket.Requests, &bucket.Failovers, &bucket.RateLimited429, &bucket.Failures,
 			&bucket.Input, &bucket.Output, &bucket.CacheCreation, &bucket.CacheRead,
 			&bucket.LastRequestAt, &bucket.LatencySum, &bucket.TTFTSum, &bucket.DurationSum,
-			&bucket.GenSum,
+			&bucket.GenSum, &bucket.FirstByteCount,
 		); err != nil {
 			_ = rows.Close()
 			return nil, err
@@ -378,8 +385,8 @@ func (s *Store) queryAnalyticsIn(from, to int64, provider, model, granularity st
 	for _, key := range ordered {
 		bucket := groups[key]
 		bucket.Bucket = localCalendarStart(key.label, layout, granularity)
-		bucket.AvgLatencyMs = averageMilliseconds(bucket.LatencySum, bucket.Requests)
-		bucket.AvgTtftMs = averageMilliseconds(bucket.TTFTSum, bucket.Requests)
+		bucket.AvgLatencyMs = averageMilliseconds(bucket.LatencySum, bucket.FirstByteCount)
+		bucket.AvgTtftMs = averageMilliseconds(bucket.TTFTSum, bucket.FirstByteCount)
 		bucket.AvgDurationMs = averageMilliseconds(bucket.DurationSum, bucket.Requests)
 		buckets = append(buckets, *bucket)
 	}
@@ -422,6 +429,7 @@ func mergeAnalyticsBucket(dst, src *AnalyticsBucket) {
 	}
 	dst.LatencySum += src.LatencySum
 	dst.TTFTSum += src.TTFTSum
+	dst.FirstByteCount += src.FirstByteCount
 	dst.DurationSum += src.DurationSum
 	dst.GenSum += src.GenSum
 }
@@ -438,7 +446,7 @@ func (s *Store) QueryAnalyticsAgents(from, to int64, agent, provider, model, gra
 	query := `SELECT agent, provider, model, minute,
 		requests, failures,
 		input, output, cache_creation, cache_read,
-		latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum
+		latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, first_byte_count
 		FROM agent_buckets WHERE minute >= ? AND minute <= ?`
 	args := []any{from, to}
 	if agent != "" {
@@ -475,7 +483,7 @@ func (s *Store) QueryAnalyticsAgents(from, to int64, agent, provider, model, gra
 			&bucket.Requests, &bucket.Failures,
 			&bucket.Input, &bucket.Output, &bucket.CacheCreation, &bucket.CacheRead,
 			&bucket.LatencySum, &bucket.TTFTSum, &bucket.DurationSum,
-			&bucket.GenSum,
+			&bucket.GenSum, &bucket.FirstByteCount,
 		); err != nil {
 			_ = rows.Close()
 			return nil, err
@@ -514,8 +522,8 @@ func (s *Store) QueryAnalyticsAgents(from, to int64, agent, provider, model, gra
 	for _, key := range ordered {
 		bucket := groups[key]
 		bucket.Bucket = localCalendarStart(key.label, layout, granularity)
-		bucket.AvgLatencyMs = averageMilliseconds(bucket.LatencySum, bucket.Requests)
-		bucket.AvgTtftMs = averageMilliseconds(bucket.TTFTSum, bucket.Requests)
+		bucket.AvgLatencyMs = averageMilliseconds(bucket.LatencySum, bucket.FirstByteCount)
+		bucket.AvgTtftMs = averageMilliseconds(bucket.TTFTSum, bucket.FirstByteCount)
 		bucket.AvgDurationMs = averageMilliseconds(bucket.DurationSum, bucket.Requests)
 		buckets = append(buckets, *bucket)
 	}
@@ -579,10 +587,10 @@ func localCalendarStart(label, layout, granularity string) int64 {
 // range. bucketSecs <= 60 preserves each raw minute row; wider buckets sum and
 // floor exactly like QueryRange.
 func (s *Store) QueryAgents(from, to int64, agent, provider, model string, bucketSecs int64) ([]AgentBucket, error) {
-	selectColumns := "agent, provider, model, minute, requests, input, output, cache_creation, cache_read, latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, failures"
+	selectColumns := "agent, provider, model, minute, requests, input, output, cache_creation, cache_read, latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, failures, first_byte_count"
 	groupClause := ""
 	if bucketSecs > 60 {
-		selectColumns = "agent, provider, model, (minute / ?) * ? AS minute, SUM(requests), SUM(input), SUM(output), SUM(cache_creation), SUM(cache_read), SUM(latency_ms_sum), SUM(ttft_ms_sum), SUM(duration_ms_sum), SUM(gen_ms_sum), SUM(failures)"
+		selectColumns = "agent, provider, model, (minute / ?) * ? AS minute, SUM(requests), SUM(input), SUM(output), SUM(cache_creation), SUM(cache_read), SUM(latency_ms_sum), SUM(ttft_ms_sum), SUM(duration_ms_sum), SUM(gen_ms_sum), SUM(failures), SUM(first_byte_count)"
 		groupClause = " GROUP BY agent, provider, model, (minute / ?) * ?"
 	}
 
@@ -633,6 +641,7 @@ func (s *Store) QueryAgents(from, to int64, agent, provider, model string, bucke
 			&bucket.DurationSum,
 			&bucket.GenSum,
 			&bucket.Failures,
+			&bucket.FirstByteCount,
 		); err != nil {
 			return nil, err
 		}

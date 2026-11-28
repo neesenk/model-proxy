@@ -36,9 +36,9 @@ const (
 	EvAttemptHard        MetricsEvent = "attempt_hard"
 	EvAttemptRateLimited MetricsEvent = "attempt_rate_limited"
 	// Routing-decision duration, observed under the virtual key ("routing",
-	// "decision") via AddLatency: latency_ms_sum / requests there is the mean
-	// scheduling+planning time per request — the proxy's own overhead, separate
-	// from upstream TTFT.
+	// "decision") via AddLatency: latency_ms_sum / first_byte_count there (one
+	// sample per observation, no first byte) is the mean scheduling+planning
+	// time — the proxy's own overhead, separate from upstream TTFT.
 	EvRoutingObserved MetricsEvent = "routing_observed"
 	// Routing selector observations, counted under the virtual key
 	// ("routing", "selector"): one per route-level decisions selector call.
@@ -72,18 +72,25 @@ type ProviderMetrics struct {
 	RateLimited429 atomic.Uint64
 	Failures       atomic.Uint64
 	LastRequestAt  atomic.Int64 // unix seconds
-	// LatencySum/TTFTSum/DurationSum/GenerationSum are cumulative millisecond
-	// sums over COMMITTED (served) responses; avg = sum/requests. Latency =
-	// upstream response-HEADER arrival (send → headers; excludes the streamed
-	// body and client slow-read); TTFT = send → first byte written to the
-	// client; Duration = full call wall-clock (send → end of streamed body);
-	// Generation = the per-call generation window (stats.GenerationWindowMs —
-	// duration minus TTFT, full call when the body arrived in bulk), the
-	// analytics tok/s denominator.
-	LatencySum    atomic.Uint64
-	TTFTSum       atomic.Uint64
-	DurationSum   atomic.Uint64
-	GenerationSum atomic.Uint64
+	// LatencySum/TTFTSum are cumulative millisecond sums over recorded latency
+	// observations, and FirstByteCount is how many there are: avg =
+	// sum/FirstByteCount. On the forward path an observation is a STREAMED
+	// answer; a buffered answer (non-stream upstream, a JSON answer expanded
+	// to SSE, a stream folded into JSON) writes its first byte only once the
+	// whole answer exists — that time is the generation — so it records
+	// neither sum. Latency = upstream response-HEADER arrival (send →
+	// headers; excludes the streamed body and client slow-read); TTFT = send
+	// → first byte written to the client.
+	// DurationSum/GenerationSum cover every committed response; avg =
+	// sum/requests. Duration = full call wall-clock (send → end of streamed
+	// body); Generation = the per-call generation window
+	// (stats.GenerationWindowMs — duration minus TTFT, full call when the body
+	// arrived in bulk), the analytics tok/s denominator.
+	LatencySum     atomic.Uint64
+	TTFTSum        atomic.Uint64
+	FirstByteCount atomic.Uint64
+	DurationSum    atomic.Uint64
+	GenerationSum  atomic.Uint64
 }
 
 // ProviderMetricsSnapshot is the JSON-friendly, lock-acquired copy.
@@ -95,6 +102,7 @@ type ProviderMetricsSnapshot struct {
 	LastRequestAt  int64  `json:"last_request_at"`
 	LatencySum     uint64 `json:"latency_ms_sum"`
 	TTFTSum        uint64 `json:"ttft_ms_sum"`
+	FirstByteCount uint64 `json:"first_byte_count"`
 	DurationSum    uint64 `json:"duration_ms_sum"`
 	GenerationSum  uint64 `json:"generation_ms_sum"`
 }
@@ -151,13 +159,18 @@ func (s *MetricsStore) Inc(provider, model string, ev MetricsEvent) {
 	}
 }
 
-// addLatency records one served response's wall-clock latency and time-to-first-
-// token (milliseconds) for a (provider, model), accumulating into the sums the
-// flusher diffs. Called once per committed target on the forward hot path.
+// AddLatency records one latency observation — the upstream-header latency
+// and the first byte (milliseconds) — for a (provider, model) and counts the
+// sample both averages divide by. On the forward hot path only a STREAMED
+// answer calls it (once per streamed committed target): a buffered answer
+// is a request and a duration but brings no first byte. Series without a
+// first byte pass ttft 0 (the routing observation, timed by the proxy
+// itself).
 func (s *MetricsStore) AddLatency(provider, model string, latencyMs, ttftMs uint64) {
 	pm := s.Entry(PMKey{Provider: provider, Model: model})
 	pm.LatencySum.Add(latencyMs)
 	pm.TTFTSum.Add(ttftMs)
+	pm.FirstByteCount.Add(1)
 }
 
 // addDuration records one served response's FULL call wall-clock (send → end
@@ -196,6 +209,7 @@ func (s *MetricsStore) Snapshot() map[PMKey]ProviderMetricsSnapshot {
 			LastRequestAt:  pm.LastRequestAt.Load(),
 			LatencySum:     pm.LatencySum.Load(),
 			TTFTSum:        pm.TTFTSum.Load(),
+			FirstByteCount: pm.FirstByteCount.Load(),
 			DurationSum:    pm.DurationSum.Load(),
 			GenerationSum:  pm.GenerationSum.Load(),
 		}
@@ -217,6 +231,7 @@ func (s *MetricsStore) AggregateByProvider() map[string]ProviderMetricsSnapshot 
 		cur.Failures += snap.Failures
 		cur.LatencySum += snap.LatencySum
 		cur.TTFTSum += snap.TTFTSum
+		cur.FirstByteCount += snap.FirstByteCount
 		cur.DurationSum += snap.DurationSum
 		cur.GenerationSum += snap.GenerationSum
 		if snap.LastRequestAt > cur.LastRequestAt {
@@ -239,6 +254,7 @@ func (s *MetricsStore) Seed(k PMKey, snap ProviderMetricsSnapshot) {
 	pm.LastRequestAt.Store(snap.LastRequestAt)
 	pm.LatencySum.Store(snap.LatencySum)
 	pm.TTFTSum.Store(snap.TTFTSum)
+	pm.FirstByteCount.Store(snap.FirstByteCount)
 	pm.DurationSum.Store(snap.DurationSum)
 	pm.GenerationSum.Store(snap.GenerationSum)
 }
@@ -296,6 +312,7 @@ func (s *MetricsStore) AdoptProviderKey(from, to string) int {
 		}
 		dst.LatencySum.Add(src.LatencySum.Load())
 		dst.TTFTSum.Add(src.TTFTSum.Load())
+		dst.FirstByteCount.Add(src.FirstByteCount.Load())
 		dst.DurationSum.Add(src.DurationSum.Load())
 		dst.GenerationSum.Add(src.GenerationSum.Load())
 		moved++

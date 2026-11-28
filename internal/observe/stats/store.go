@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -89,6 +90,7 @@ func (s *Store) migrate() error {
 		last_request_at INTEGER NOT NULL DEFAULT 0,
 		latency_ms_sum  INTEGER NOT NULL DEFAULT 0,
 		ttft_ms_sum     INTEGER NOT NULL DEFAULT 0,
+		first_byte_count INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (provider, model, minute)
 	);
 	CREATE INDEX IF NOT EXISTS idx_minute ON minute_buckets(minute);
@@ -136,7 +138,7 @@ func (s *Store) migrate() error {
 	if err != nil {
 		return fmt.Errorf("migrate stats schema: %w", err)
 	}
-	if err := s.ensureColumns("agent_buckets", [][2]string{
+	added, err := s.ensureColumns("agent_buckets", [][2]string{
 		{"latency_ms_sum", "INTEGER NOT NULL DEFAULT 0"},
 		{"failures", "INTEGER NOT NULL DEFAULT 0"},
 		{"cache_creation", "INTEGER NOT NULL DEFAULT 0"},
@@ -144,24 +146,57 @@ func (s *Store) migrate() error {
 		{"ttft_ms_sum", "INTEGER NOT NULL DEFAULT 0"},
 		{"duration_ms_sum", "INTEGER NOT NULL DEFAULT 0"},
 		{"gen_ms_sum", "INTEGER NOT NULL DEFAULT 0"},
-	}); err != nil {
+		{"first_byte_count", "INTEGER NOT NULL DEFAULT 0"},
+	})
+	if err != nil {
 		return fmt.Errorf("migrate stats schema: %w", err)
 	}
-	if err := s.ensureColumns("minute_buckets", [][2]string{
+	if err := s.backfillFirstByteCount("agent_buckets", added); err != nil {
+		return err
+	}
+	added, err = s.ensureColumns("minute_buckets", [][2]string{
 		{"latency_ms_sum", "INTEGER NOT NULL DEFAULT 0"},
 		{"ttft_ms_sum", "INTEGER NOT NULL DEFAULT 0"},
 		{"duration_ms_sum", "INTEGER NOT NULL DEFAULT 0"},
 		{"gen_ms_sum", "INTEGER NOT NULL DEFAULT 0"},
-	}); err != nil {
+		{"first_byte_count", "INTEGER NOT NULL DEFAULT 0"},
+	})
+	if err != nil {
 		return fmt.Errorf("migrate stats schema: %w", err)
+	}
+	return s.backfillFirstByteCount("minute_buckets", added)
+}
+
+// firstByteCountColumn is the sample count behind latency_ms_sum and
+// ttft_ms_sum — the denominator of the LAT/TTFT averages.
+const firstByteCountColumn = "first_byte_count"
+
+// backfillFirstByteCount gives rows written before first_byte_count existed
+// the sample count their sums already imply. Every committed request used to
+// record one latency observation, so a pre-column row's sample count IS its
+// request count. Without the backfill those rows would divide their sums by
+// zero, and — once merged with counted rows by a calendar fold, a
+// provider-key rename or the all-time boot seed — silently drop their
+// samples. Rows without first-byte sums keep no count. It runs only on the
+// Open that added the column (table is a package-internal constant).
+func (s *Store) backfillFirstByteCount(table string, added []string) error {
+	if !slices.Contains(added, firstByteCountColumn) {
+		return nil
+	}
+	if _, err := s.db.Exec(fmt.Sprintf(
+		"UPDATE %s SET %s = requests WHERE %s = 0 AND (latency_ms_sum <> 0 OR ttft_ms_sum <> 0)",
+		table, firstByteCountColumn, firstByteCountColumn,
+	)); err != nil {
+		return fmt.Errorf("backfill %s.%s: %w", table, firstByteCountColumn, err)
 	}
 	return nil
 }
 
-func (s *Store) ensureColumns(table string, columns [][2]string) error {
+// ensureColumns adds every missing column and reports the ones it added.
+func (s *Store) ensureColumns(table string, columns [][2]string) (added []string, err error) {
 	present, err := s.columnSet(table)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, column := range columns {
 		if present[column[0]] {
@@ -173,10 +208,11 @@ func (s *Store) ensureColumns(table string, columns [][2]string) error {
 			column[0],
 			column[1],
 		)); err != nil {
-			return fmt.Errorf("add %s.%s: %w", table, column[0], err)
+			return nil, fmt.Errorf("add %s.%s: %w", table, column[0], err)
 		}
+		added = append(added, column[0])
 	}
-	return nil
+	return added, nil
 }
 
 func (s *Store) columnSet(table string) (map[string]bool, error) {
@@ -236,8 +272,8 @@ func (s *Store) FlushContext(
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO minute_buckets
 		(provider, model, minute, requests, failovers, rate_limited_429, failures,
 		 input, output, cache_creation, cache_read, token_requests, last_request_at,
-		 latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		 latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, first_byte_count)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(provider, model, minute) DO UPDATE SET
 			requests = requests + excluded.requests,
 			failovers = failovers + excluded.failovers,
@@ -252,7 +288,8 @@ func (s *Store) FlushContext(
 			latency_ms_sum = latency_ms_sum + excluded.latency_ms_sum,
 			ttft_ms_sum = ttft_ms_sum + excluded.ttft_ms_sum,
 			duration_ms_sum = duration_ms_sum + excluded.duration_ms_sum,
-			gen_ms_sum = gen_ms_sum + excluded.gen_ms_sum`)
+			gen_ms_sum = gen_ms_sum + excluded.gen_ms_sum,
+			first_byte_count = first_byte_count + excluded.first_byte_count`)
 	if err != nil {
 		return err
 	}
@@ -278,6 +315,7 @@ func (s *Store) FlushContext(
 			delta.TTFTSum,
 			delta.DurationSum,
 			delta.GenSum,
+			delta.FirstByteCount,
 		); err != nil {
 			return err
 		}
@@ -307,8 +345,8 @@ func (s *Store) FlushAgentsContext(
 	defer func() { _ = tx.Rollback() }()
 
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO agent_buckets
-		(agent, provider, model, minute, requests, input, output, cache_creation, cache_read, latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, failures)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		(agent, provider, model, minute, requests, input, output, cache_creation, cache_read, latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, failures, first_byte_count)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(agent, provider, model, minute) DO UPDATE SET
 			requests = requests + excluded.requests,
 			input = input + excluded.input,
@@ -319,7 +357,8 @@ func (s *Store) FlushAgentsContext(
 			ttft_ms_sum = ttft_ms_sum + excluded.ttft_ms_sum,
 			duration_ms_sum = duration_ms_sum + excluded.duration_ms_sum,
 			gen_ms_sum = gen_ms_sum + excluded.gen_ms_sum,
-			failures = failures + excluded.failures`)
+			failures = failures + excluded.failures,
+			first_byte_count = first_byte_count + excluded.first_byte_count`)
 	if err != nil {
 		return err
 	}
@@ -342,6 +381,7 @@ func (s *Store) FlushAgentsContext(
 			delta.DurationSum,
 			delta.GenSum,
 			delta.Failures,
+			delta.FirstByteCount,
 		); err != nil {
 			return err
 		}

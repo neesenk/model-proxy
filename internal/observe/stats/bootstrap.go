@@ -81,7 +81,7 @@ func Bootstrap(
 			Requests: base.Requests, Failovers: base.Failovers,
 			RateLimited429: base.RateLimited429, Failures: base.Failures,
 			LastRequestAt: base.LastRequestAt, LatencySum: base.LatencySum,
-			TTFTSum: base.TTFTSum, DurationSum: base.DurationSum,
+			TTFTSum: base.TTFTSum, FirstByteCount: base.FirstByteCount, DurationSum: base.DurationSum,
 			GenerationSum: base.GenSum,
 		})
 		tokens.Seed(runtimeKey, obscounters.TokenUsage{
@@ -106,7 +106,7 @@ func Bootstrap(
 				// and a counter seeded without them restarts at zero — every
 				// post-restart agent delta would clamp to zero until the
 				// in-memory total catches up with the whole history.
-				TTFTSum: base.TTFTSum, DurationSum: base.DurationSum,
+				TTFTSum: base.TTFTSum, FirstByteCount: base.FirstByteCount, DurationSum: base.DurationSum,
 				GenerationSum: base.GenSum,
 			})
 	}

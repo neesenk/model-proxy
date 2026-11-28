@@ -563,10 +563,11 @@ func TestForward_AttemptOutcomeCounters(t *testing.T) {
 	}
 
 	// Routing-decision overhead: one observation per request under the virtual
-	// ("routing","decision") row, latency sum populated.
+	// ("routing","decision") row — timed by the proxy, so it counts as one
+	// latency sample (the LAT mean divides by it) and brings no first byte.
 	routing := snap[counters.PMKey{Provider: "routing", Model: "decision"}]
-	if routing.Requests != 1 {
-		t.Errorf("routing observations = %d, want exactly 1 (one decision per request)", routing.Requests)
+	if routing.Requests != 1 || routing.FirstByteCount != 1 || routing.TTFTSum != 0 {
+		t.Errorf("routing observations = %+v, want exactly 1 counted as one latency sample with no first byte", routing)
 	}
 }
 

@@ -800,6 +800,8 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 	}
 	if p.svc.Metrics != nil {
 		p.svc.Metrics.Inc("routing", "decision", counters.EvRoutingObserved)
+		// The routing observation is timed by the proxy, not an upstream: one
+		// latency sample with no first byte (ttft 0).
 		p.svc.Metrics.AddLatency("routing", "decision", uint64(time.Since(routeStart).Milliseconds()), 0)
 	}
 	var firstTried RouteTarget

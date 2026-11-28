@@ -218,8 +218,8 @@ func TestMetricsEmptyDashboard(t *testing.T) {
 		t.Errorf("content-type = %q, want Prometheus 0.0.4", ct)
 	}
 	body := rec.Body.String()
-	if strings.Count(body, "# HELP ") != 6 || strings.Count(body, "# TYPE ") != 6 {
-		t.Errorf("empty dashboard rendered %d/%d HELP/TYPE blocks, want 6/6:\n%s",
+	if strings.Count(body, "# HELP ") != 7 || strings.Count(body, "# TYPE ") != 7 {
+		t.Errorf("empty dashboard rendered %d/%d HELP/TYPE blocks, want 7/7:\n%s",
 			strings.Count(body, "# HELP "), strings.Count(body, "# TYPE "), body)
 	}
 	for _, line := range strings.Split(strings.TrimRight(body, "\n"), "\n") {

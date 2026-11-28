@@ -44,8 +44,8 @@ type LogsResp = appapi.LogsResp
 // terminal number rendering shared by stats/status).
 func compactNum(n uint64) string { return cliframework.CompactNum(n) }
 
-// renderAvgMs returns the average latency/ttft in ms (sum/requests) as a display
-// string, or "—" when no requests were served.
+// renderAvgMs returns an average in ms (sum/denominator) as a display string,
+// or "—" when the denominator is zero.
 func RenderAvgMs(sum, reqs uint64) string {
 	if reqs == 0 {
 		return "—"
@@ -88,8 +88,11 @@ func RenderProviders(st *StatusResp) string {
 			compactNum(c.Failovers),
 			compactNum(c.RateLimited),
 			compactNum(c.Failures),
-			RenderAvgMs(c.LatencySum, c.Requests),
-			RenderAvgMs(c.TTFTSum, c.Requests),
+			// LAT/TTFT average over the first-byte samples (streamed answers),
+			// not over requests: a buffered answer counts as a request but brings
+			// no first byte, so dividing by requests understated both columns.
+			RenderAvgMs(c.LatencySum, c.FirstByteCount),
+			RenderAvgMs(c.TTFTSum, c.FirstByteCount),
 			FormatClock(c.LastRequestAt))
 	}
 	return b.String()

@@ -444,17 +444,30 @@ func TestFormatAnalyticsTable(t *testing.T) {
 
 // TestConvertHelpers: finish↔stop maps (all branches), text extraction, backend
 // path, and the SSE reader selector.
-// TestFormatAgentsTable_Latency: the --by-agent table includes the new latency
-// + failure columns.
+// TestFormatAgentsTable_Latency: the --by-agent table includes the latency and
+// failure columns, and `lat` is the mean over the first-byte samples
+// (streamed answers) — not over requests: a buffered answer counts as a
+// request but brings no first byte.
 func TestFormatAgentsTable_Latency(t *testing.T) {
 	resp := stats.AgentResp{Bucket: 60, Buckets: []observestats.AgentBucket{
-		{Agent: "claude-code", Requests: 10, Input: 100, Output: 50, LatencySum: 2000, Failures: 1},
+		{Agent: "claude-code", Requests: 10, Input: 100, Output: 50, LatencySum: 2000, FirstByteCount: 4, Failures: 1},
+		{Agent: "batch", Requests: 7, Input: 30, Output: 20, Failures: 0},
 	}}
 	out := stats.FormatAgentsTable(resp)
-	for _, want := range []string{"claude-code", "lat", "fail", "10", "200", "1"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("formatAgentsTable missing %q:\n%s", want, out)
+	lines := strings.Split(out, "\n")
+	// Row layout: agent reqs input output cache_create cache_read total lat fail.
+	rows := map[string][]string{}
+	for _, line := range lines[1:] {
+		fields := strings.Fields(line)
+		if len(fields) >= 9 {
+			rows[fields[0]] = fields
 		}
+	}
+	if got := rows["claude-code"]; got == nil || got[1] != "10" || got[6] != "150" || got[7] != "500" || got[8] != "1" {
+		t.Errorf("claude-code row = %v, want 10 requests, total 150, lat 500 (2000ms over the 4 streamed answers, not 200 over 10 requests), 1 failure; output:\n%s", got, out)
+	}
+	if got := rows["batch"]; got == nil || got[1] != "7" || got[7] != "0" {
+		t.Errorf("batch row = %v, want 7 requests and no latency sample (0); output:\n%s", got, out)
 	}
 }
 

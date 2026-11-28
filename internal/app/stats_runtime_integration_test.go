@@ -87,7 +87,7 @@ func TestInitStatsRestoresAllRuntimeFieldsWithoutDuplicateFlush(t *testing.T) {
 		Requests: 11, Failovers: 2, RateLimited429: 3, Failures: 4,
 		Input: 101, Output: 202, CacheCreation: 303, CacheRead: 404,
 		TokenRequests: 5, LastRequestAt: 1_234,
-		LatencySum: 5_050, TTFTSum: 606,
+		LatencySum: 5_050, TTFTSum: 606, FirstByteCount: 11,
 	}
 	seed, err := observestats.Open(observestats.Options{Path: path})
 	if err != nil {
@@ -123,7 +123,7 @@ func TestInitStatsRestoresAllRuntimeFieldsWithoutDuplicateFlush(t *testing.T) {
 		Requests: persisted.Requests, Failovers: persisted.Failovers,
 		RateLimited429: persisted.RateLimited429, Failures: persisted.Failures,
 		LastRequestAt: persisted.LastRequestAt, LatencySum: persisted.LatencySum,
-		TTFTSum: persisted.TTFTSum,
+		TTFTSum: persisted.TTFTSum, FirstByteCount: persisted.FirstByteCount,
 	}
 	if got := proxy.metrics.Snapshot()[runtimeKey]; got != wantMetrics {
 		t.Errorf("restored metrics = %+v, want %+v", got, wantMetrics)

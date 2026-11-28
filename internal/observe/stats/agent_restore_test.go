@@ -57,8 +57,8 @@ func TestAgentRestoreOnBoot(t *testing.T) {
 		got.CacheCreation != 6 || got.CacheRead != 30 || got.Failures != 1 {
 		t.Fatalf("restored agent counter = %+v, want reqs=1 in=100 out=40 cc=6 cr=30 fail=1", got)
 	}
-	if got.LatencySum != 500 || got.TTFTSum != 120 || got.DurationSum != 900 {
-		t.Fatalf("restored agent latency fields = lat=%d ttft=%d dur=%d, want 500/120/900", got.LatencySum, got.TTFTSum, got.DurationSum)
+	if got.LatencySum != 500 || got.TTFTSum != 120 || got.FirstByteCount != 1 || got.DurationSum != 900 {
+		t.Fatalf("restored agent latency fields = lat=%d ttft=%d samples=%d dur=%d, want 500/120/1/900", got.LatencySum, got.TTFTSum, got.FirstByteCount, got.DurationSum)
 	}
 
 	// Seeding alone must not double-count: an idle flush (no new traffic)
@@ -87,8 +87,8 @@ func TestAgentRestoreOnBoot(t *testing.T) {
 	// clamp to zero against the un-seeded counter (the pre-fix symptom:
 	// agent ttft/tok-s metrics read zero after every restart).
 	snap2 := agents2.Snapshot()[obscounters.AgentKey{Agent: "pi", Provider: "zhipu", Model: "glm"}]
-	if snap2.TTFTSum != 120+200 || snap2.DurationSum != 900+1300 {
-		t.Fatalf("post-reboot agent counter ttft=%d dur=%d, want 320/2200 (baseline + new traffic)", snap2.TTFTSum, snap2.DurationSum)
+	if snap2.TTFTSum != 120+200 || snap2.FirstByteCount != 2 || snap2.DurationSum != 900+1300 {
+		t.Fatalf("post-reboot agent counter ttft=%d samples=%d dur=%d, want 320/2/2200 (baseline + new traffic)", snap2.TTFTSum, snap2.FirstByteCount, snap2.DurationSum)
 	}
 }
 

@@ -33,7 +33,7 @@ func TestRenderPrometheusEscapesProviderLabel(t *testing.T) {
 	name := "evil\t\"\\provider"
 	v := appapi.Dashboard{
 		Counters: map[string]appapi.Metrics{
-			name: {Requests: 7, LatencySum: 70, TTFTSum: 35},
+			name: {Requests: 7, LatencySum: 70, TTFTSum: 35, FirstByteCount: 7},
 		},
 	}
 	body := renderPrometheus(v)
@@ -51,6 +51,30 @@ func TestRenderPrometheusEscapesProviderLabel(t *testing.T) {
 	}
 }
 
+// The first-byte sample count is exposed beside the latency/ttft sums it
+// divides: rate(sum) / rate(samples) is the streamed-answer mean, and the
+// HELP text must name that denominator — "sum / requests_total" silently
+// understates it for any provider with buffered answers.
+func TestRenderPrometheusFirstByteSamples(t *testing.T) {
+	v := appapi.Dashboard{
+		Counters: map[string]appapi.Metrics{
+			"p": {Requests: 7, LatencySum: 70, TTFTSum: 35, FirstByteCount: 2},
+		},
+	}
+	body := renderPrometheus(v)
+	if want := "model_proxy_first_byte_samples_total{provider=\"p\"} 2\n"; !strings.Contains(body, want) {
+		t.Errorf("exposition missing the sample-count series %q;\nbody:\n%s", want, body)
+	}
+	for _, metric := range []string{"model_proxy_latency_milliseconds_sum", "model_proxy_ttft_milliseconds_sum"} {
+		if help := "# HELP " + metric + " Cumulative millisecond sum over committed responses; average = sum / requests_total."; strings.Contains(body, help) {
+			t.Errorf("%s still documents the requests denominator: %q", metric, help)
+		}
+	}
+	if !strings.Contains(body, "average = sum / first_byte_samples_total") {
+		t.Errorf("exposition does not name the first-byte sample denominator;\nbody:\n%s", body)
+	}
+}
+
 // A provider key containing a newline and non-ASCII (Chinese) characters must
 // also render a legal exposition: newline escaped as \n, multibyte UTF-8
 // passing through raw.
@@ -58,7 +82,7 @@ func TestRenderPrometheusEscapesNewlineAndUnicodeLabel(t *testing.T) {
 	name := "智谱\nAI"
 	v := appapi.Dashboard{
 		Counters: map[string]appapi.Metrics{
-			name: {Requests: 3, LatencySum: 30},
+			name: {Requests: 3, LatencySum: 30, FirstByteCount: 3},
 		},
 	}
 	body := renderPrometheus(v)

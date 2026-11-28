@@ -762,7 +762,7 @@ stats [--from TIME] [--to TIME] [--provider P] [--model M] [--bucket B] [--granu
 ```
 provider         model               <BUCKET>      reqs failover     429     fail     input    output   lat(ms)  ttft(ms)
 ```
-每行：`<PROVIDER(16)> <MODEL(18)> <MM-DD HH:MM(12)> <reqs(8)> <failover(8)> <429(8)> <fail(8)> <input(10)> <output(10)> <lat(ms)(8)> <ttft(ms)(8)>`（`compactNum`）。`lat(ms)`/`ttft(ms)` = 该桶内已交付响应的平均总时延 / 平均首字时延（毫秒，`SUM/requests` 四舍五入；0 表示无已交付请求）。
+每行：`<PROVIDER(16)> <MODEL(18)> <MM-DD HH:MM(12)> <reqs(8)> <failover(8)> <429(8)> <fail(8)> <input(10)> <output(10)> <lat(ms)(8)> <ttft(ms)(8)>`（`compactNum`）。`lat(ms)`/`ttft(ms)` = 该桶内**流式应答**的平均上游响应头时延 / 平均首字时延（毫秒，`latency_ms_sum`/`ttft_ms_sum` ÷ `first_byte_count` 四舍五入——非流式应答不计样本；0 表示无样本）。
 
 空结果 -> stdout `(no stats in range <FROM> .. <TO>, bucket <BUCKET>)` + 换行（`FROM`/`TO` = `MM-DD HH:MM`）。
 
@@ -786,7 +786,7 @@ provider         model               <day|month>     reqs      input    output  
 agent / model            reqs     input     output  cache_create  cache_read     total      lat     fail
 ```
 
-每行 = `<AGENT(24)> <reqs(8)> <input(10)> <output(10)> <cache_create(12)> <cache_read(11)> <total(10)> <lat(8)> <fail(8)>`（`compactNum`；`lat` 为平均延迟），每个 agent 行下按 token 降序缩进列出其 per-(provider, model) 分解行。`--from`/`--to`/`--bucket` 仍适用；`--provider`/`--model`/`--agent` 过滤在此模式同样生效（作为 query 参数传给 `/api/agents` 由服务端过滤）。`--json` -> stdout 原始 `/api/agents` 响应（`AgentResp`）。agent 识别见 `DetectAgent`（claude-cli/x-claude-code-session-id -> `claude-code`，`codex` -> `codex`，`opencode` -> `opencode`，`pi/` -> `pi`，无 UA -> `unknown`，其余 -> UA 派生标签（产品 token，如 `curl`），纯空白 UA 才是 `other`）。
+每行 = `<AGENT(24)> <reqs(8)> <input(10)> <output(10)> <cache_create(12)> <cache_read(11)> <total(10)> <lat(8)> <fail(8)>`（`compactNum`；`lat` 为流式应答的平均延迟，÷ `first_byte_count`），每个 agent 行下按 token 降序缩进列出其 per-(provider, model) 分解行。`--from`/`--to`/`--bucket` 仍适用；`--provider`/`--model`/`--agent` 过滤在此模式同样生效（作为 query 参数传给 `/api/agents` 由服务端过滤）。`--json` -> stdout 原始 `/api/agents` 响应（`AgentResp`）。agent 识别见 `DetectAgent`（claude-cli/x-claude-code-session-id -> `claude-code`，`codex` -> `codex`，`opencode` -> `opencode`，`pi/` -> `pi`，无 UA -> `unknown`，其余 -> UA 派生标签（产品 token，如 `curl`），纯空白 UA 才是 `other`）。
 
 > 解析失败时，analytics 路径的报错为 `parse analytics response: <ERR>`（与 `/api/stats` 路径的 `parse stats response: <ERR>` 对应，见下节）。
 
@@ -819,7 +819,7 @@ model-proxy  v<VERSION> · <UPTIME> · <LISTEN>
   PROVIDER          HEALTH        REQS  FAILOVERS   429  FAILURES    LAT   TTFT  LAST
   <NAME(16)>  <HEALTH(13)>  <reqs(8)>  <failover(9)>  <429(5)>  <fail(8)>  <lat(6)>  <ttft(6)>  <CLOCK>
 ```
-`HEALTH` ∈ `available`(绿) / `circuit open`(红) / `half-open`(红) / `rate-limited`(黄) / `rl:quota`(黄) / `rl:daily`(黄) / `unavailable`(dim)（`rl:*` 是 429 分类为配额耗尽/日配额的限频，含冷却倒计时语义同 `rate-limited`）。`LAT`/`TTFT` = 平均总时延/首字节时延（`renderAvgMs`，无样本显示 `—`）。`LAST` = `formatClock(LastRequestAt)`。
+`HEALTH` ∈ `available`(绿) / `circuit open`(红) / `half-open`(红) / `rate-limited`(黄) / `rl:quota`(黄) / `rl:daily`(黄) / `unavailable`(dim)（`rl:*` 是 429 分类为配额耗尽/日配额的限频，含冷却倒计时语义同 `rate-limited`）。`LAT`/`TTFT` = 流式应答的平均上游响应头时延/首字节时延（和 ÷ `first_byte_count`，`renderAvgMs`；非流式应答不计样本，无样本显示 `—`）。`LAST` = `formatClock(LastRequestAt)`。
 
 **Schedule (N route[s])**（`renderSchedule`，2 空格缩进的 `renderScheduleRoutes`）— 同 §9。
 

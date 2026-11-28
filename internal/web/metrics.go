@@ -87,16 +87,25 @@ func renderPrometheus(v appapi.Dashboard) string {
 			fmt.Fprintf(&b, "%s{provider=\"%s\"} %d\n", se.metric, escapeLabel(name), se.value(m))
 		}
 	}
-	sums := []series{
-		{"model_proxy_latency_milliseconds_sum", func(m appapi.Metrics) uint64 { return m.LatencySum }},
-		{"model_proxy_ttft_milliseconds_sum", func(m appapi.Metrics) uint64 { return m.TTFTSum }},
+	// First-byte series: the sums cover streamed answers only and divide by
+	// their own sample count — a buffered answer is a request but brings no
+	// first byte, so "sum / requests_total" would understate both means.
+	type firstByteSeries struct {
+		metric string
+		help   string
+		value  func(m appapi.Metrics) uint64
 	}
-	for _, se := range sums {
-		help(se.metric, "Cumulative millisecond sum over committed responses; average = sum / requests_total.")
+	firstByte := []firstByteSeries{
+		{"model_proxy_latency_milliseconds_sum", "Cumulative milliseconds from send to the upstream's response headers over committed streamed answers; average = sum / first_byte_samples_total.", func(m appapi.Metrics) uint64 { return m.LatencySum }},
+		{"model_proxy_ttft_milliseconds_sum", "Cumulative milliseconds from send to the first byte written to the client over committed streamed answers; average = sum / first_byte_samples_total.", func(m appapi.Metrics) uint64 { return m.TTFTSum }},
+		{"model_proxy_first_byte_samples_total", "Streamed answers behind the latency and ttft sums — their denominator. Buffered (non-stream) answers count as requests but bring no first byte.", func(m appapi.Metrics) uint64 { return m.FirstByteCount }},
+	}
+	for _, se := range firstByte {
+		help(se.metric, se.help)
 		for _, name := range names {
 			m := v.Counters[name]
-			if m.Requests == 0 {
-				continue
+			if m.FirstByteCount == 0 {
+				continue // no first-byte sample — nothing to average
 			}
 			fmt.Fprintf(&b, "%s{provider=\"%s\"} %d\n", se.metric, escapeLabel(name), se.value(m))
 		}

@@ -387,6 +387,7 @@ func FormatAgentsTable(resp AgentResp) string {
 		CacheCreation uint64
 		CacheRead     uint64
 		Latency       uint64
+		Samples       uint64 // first-byte samples behind Latency — the LAT mean's denominator
 		Failures      uint64
 	}
 	totalTokens := func(t *agentTotals) uint64 {
@@ -406,6 +407,7 @@ func FormatAgentsTable(resp AgentResp) string {
 		t.CacheCreation += b.CacheCreation
 		t.CacheRead += b.CacheRead
 		t.Latency += b.LatencySum
+		t.Samples += b.FirstByteCount
 		t.Failures += b.Failures
 		models := perModel[b.Agent]
 		if models == nil {
@@ -423,6 +425,7 @@ func FormatAgentsTable(resp AgentResp) string {
 		pm.CacheCreation += b.CacheCreation
 		pm.CacheRead += b.CacheRead
 		pm.Latency += b.LatencySum
+		pm.Samples += b.FirstByteCount
 		pm.Failures += b.Failures
 	}
 	agents := make([]string, 0, len(per))
@@ -439,9 +442,11 @@ func FormatAgentsTable(resp AgentResp) string {
 	out := fmt.Sprintf("%-24s %8s %10s %10s %12s %11s %10s %8s %8s\n",
 		"agent / model", "reqs", "input", "output", "cache_create", "cache_read", "total", "lat", "fail")
 	formatRow := func(label string, t *agentTotals) string {
+		// Mean over the first-byte samples (streamed answers), not requests:
+		// a buffered answer is a request but brings no first byte.
 		avgLat := uint64(0)
-		if t.Requests > 0 {
-			avgLat = t.Latency / t.Requests
+		if t.Samples > 0 {
+			avgLat = t.Latency / t.Samples
 		}
 		return fmt.Sprintf("%-24.24s %8s %10s %10s %12s %11s %10s %8s %8s\n",
 			label, cliframework.CompactNum(t.Requests), cliframework.CompactNum(t.Input),

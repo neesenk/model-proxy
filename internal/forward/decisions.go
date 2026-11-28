@@ -312,6 +312,11 @@ func (p pipeline) incProviderMetric(provider, model string, ev counters.MetricsE
 
 func (p pipeline) addProviderLatency(provider, model string, ms uint64) {
 	if p.svc.Metrics != nil {
+		// A decisions leg is one buffered call and the only latency this
+		// (provider, model) row ever gets — the decisions path records no
+		// duration — so it stays one latency observation (docs/web-api.md
+		// «延迟与失败口径»: the decisions legs are the one buffered shape
+		// that still counts).
 		p.svc.Metrics.AddLatency(provider, model, ms, ms)
 	}
 }

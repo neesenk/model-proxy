@@ -89,6 +89,49 @@ func TestMetricsStore(t *testing.T) {
 	}
 }
 
+// TestMetricsStoreFirstByteSamples: AddLatency folds one observation's
+// upstream-header latency and first byte into the sums AND counts the sample
+// — the latency/ttft averages divide by FirstByteCount, not requests, so a
+// buffered answer (which records nothing) cannot dilute them. The
+// routing-observation series passes ttft 0 and still counts its latency
+// sample. The count rides every projection the sums ride: snapshot,
+// per-provider aggregate, seed and the in-memory half of a provider-key
+// rename.
+func TestMetricsStoreFirstByteSamples(t *testing.T) {
+	s := NewMetricsStore()
+	s.Inc("p", "m", EvRequests)
+	s.Inc("p", "m", EvRequests)
+	s.Inc("p", "m", EvRequests) // the third request was a buffered answer
+	s.AddLatency("p", "m", 300, 320)
+	s.AddLatency("p", "m", 500, 540)
+	s.AddLatency("routing", "decision", 7, 0)
+
+	snap := s.Snapshot()[PMKey{Provider: "p", Model: "m"}]
+	if snap.LatencySum != 800 || snap.TTFTSum != 860 || snap.FirstByteCount != 2 {
+		t.Fatalf("snapshot = %+v, want latency 800 / ttft 860 over 2 samples", snap)
+	}
+	if agg := s.AggregateByProvider()["p"]; agg.FirstByteCount != 2 {
+		t.Errorf("aggregate = %+v, want 2 samples", agg)
+	}
+	routing := s.Snapshot()[PMKey{Provider: "routing", Model: "decision"}]
+	if routing.LatencySum != 7 || routing.TTFTSum != 0 || routing.FirstByteCount != 1 {
+		t.Errorf("routing observation = %+v, want one latency sample and no first byte", routing)
+	}
+
+	s.Seed(PMKey{Provider: "p", Model: "m"}, ProviderMetricsSnapshot{Requests: 10, LatencySum: 1000, FirstByteCount: 4})
+	if got := s.Snapshot()[PMKey{Provider: "p", Model: "m"}].FirstByteCount; got != 4 {
+		t.Errorf("after Seed FirstByteCount = %d, want 4", got)
+	}
+	s.AdoptProviderKey("p", "q")
+	if got := s.Snapshot()[PMKey{Provider: "q", Model: "m"}].FirstByteCount; got != 4 {
+		t.Errorf("after AdoptProviderKey FirstByteCount = %d, want the 4 moved samples", got)
+	}
+	s.Reset()
+	if len(s.Snapshot()) != 0 {
+		t.Error("Reset must clear all entries")
+	}
+}
+
 func TestMetricsStoreConcurrent(t *testing.T) {
 	s := NewMetricsStore()
 	var wg sync.WaitGroup
@@ -137,7 +180,7 @@ func TestAgentCounter(t *testing.T) {
 	got := a.Snapshot()[AgentKey{Agent: "codex", Provider: "p", Model: "m"}]
 	if got.Requests != 1 || got.Input != 3 || got.Output != 4 ||
 		got.CacheCreation != 1 || got.CacheRead != 6 ||
-		got.LatencySum != 25 || got.TTFTSum != 5 ||
+		got.LatencySum != 25 || got.TTFTSum != 5 || got.FirstByteCount != 1 ||
 		got.DurationSum != 1200 || got.Failures != 1 {
 		t.Fatalf("snapshot = %+v", got)
 	}

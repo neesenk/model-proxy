@@ -91,6 +91,48 @@ func TestRenderProviders(t *testing.T) {
 	}
 }
 
+// TestRenderProvidersFirstByteAverages: the LAT/TTFT columns divide by the
+// first-byte sample count, not requests — a buffered answer is a request
+// but brings no first byte. Counters seeded from pre-column stats rows carry
+// their request count (the migration backfills it), and a provider without
+// any sample shows an em dash.
+func TestRenderProvidersFirstByteAverages(t *testing.T) {
+	st := &status.StatusResp{
+		Health: map[string]status.StatusHealth{
+			"streamed": {CircuitState: "closed", Available: true},
+			"legacy":   {CircuitState: "closed", Available: true},
+			"buffered": {CircuitState: "closed", Available: true},
+		},
+		Counters: map[string]status.StatusCounters{
+			"streamed": {Requests: 5, LatencySum: 900, TTFTSum: 1000, FirstByteCount: 2},
+			"legacy":   {Requests: 4, LatencySum: 1000, TTFTSum: 2000, FirstByteCount: 4},
+			"buffered": {Requests: 9},
+		},
+	}
+	want := map[string][2]string{
+		"streamed": {"450", "500"}, // 900/2 and 1000/2, not over the 5 requests
+		"legacy":   {"250", "500"}, // backfilled: the 4 requests are the 4 samples
+		"buffered": {"—", "—"},
+	}
+	for _, line := range strings.Split(status.RenderProviders(st), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 8 {
+			continue
+		}
+		expected, ok := want[fields[0]]
+		if !ok {
+			continue
+		}
+		if fields[6] != expected[0] || fields[7] != expected[1] {
+			t.Errorf("%s LAT/TTFT = %s/%s, want %s/%s", fields[0], fields[6], fields[7], expected[0], expected[1])
+		}
+		delete(want, fields[0])
+	}
+	for name := range want {
+		t.Errorf("provider %q missing from the rendered table", name)
+	}
+}
+
 func TestRenderScheduleRoutes(t *testing.T) {
 	models := map[string]status.StatusRoute{
 		"claude-sonnet": {

@@ -11,11 +11,11 @@ import (
 
 func TestDiffCountersClampsAndOmits(t *testing.T) {
 	prev := map[Key]Counters{
-		{Provider: "a", Model: "x"}: {Requests: 5, Input: 10, LastRequestAt: 100},
+		{Provider: "a", Model: "x"}: {Requests: 5, Input: 10, LastRequestAt: 100, FirstByteCount: 1},
 	}
 	cur := map[Key]Counters{
-		{Provider: "a", Model: "x"}: {Requests: 8, Input: 10, LastRequestAt: 200}, // reqs +3, input unchanged, LRA advances
-		{Provider: "b", Model: "y"}: {Requests: 1, LastRequestAt: 300},            // new key
+		{Provider: "a", Model: "x"}: {Requests: 8, Input: 10, LastRequestAt: 200, FirstByteCount: 3}, // reqs +3, input unchanged, LRA advances, samples +2
+		{Provider: "b", Model: "y"}: {Requests: 1, LastRequestAt: 300},                               // new key
 	}
 	d := DiffCounters(cur, prev)
 	if len(d) != 2 {
@@ -30,6 +30,9 @@ func TestDiffCountersClampsAndOmits(t *testing.T) {
 	}
 	if ax.LastRequestAt != 200 {
 		t.Errorf("a/x last_request_at = %d, want 200 (carried as cumulative max)", ax.LastRequestAt)
+	}
+	if ax.FirstByteCount != 2 {
+		t.Errorf("a/x first-byte samples delta = %d, want 2", ax.FirstByteCount)
 	}
 	if d[Key{Provider: "b", Model: "y"}].Requests != 1 {
 		t.Errorf("b/y new-key delta = %+v, want reqs=1", d[Key{Provider: "b", Model: "y"}])
@@ -113,6 +116,7 @@ func TestStatsRestoreOnBoot(t *testing.T) {
 	m.Inc("a", "x", obscounters.EvRequests)
 	m.Inc("a", "x", obscounters.EvRequests)
 	m.Inc("a", "x", obscounters.EvFailures)
+	m.AddLatency("a", "x", 100, 120)
 	tc.Commit(obscounters.TokenKey{Provider: "a", Model: "x"}, obscounters.TokenUsage{Input: 100, Output: 50, CacheRead: 7})
 	f.Flush(time.Now())
 	if err := ss.Close(); err != nil {
@@ -132,6 +136,9 @@ func TestStatsRestoreOnBoot(t *testing.T) {
 	// commit() bumps Requests by 1 per commit (one commit here) -> TokenRequests=1.
 	if got.Requests != 2 || got.Failures != 1 || got.Input != 100 || got.Output != 50 || got.CacheRead != 7 || got.TokenRequests != 1 {
 		t.Errorf("restored cumulative = %+v, want reqs=2 fail=1 in=100 out=50 cr=7 treqs=1", got)
+	}
+	if got.LatencySum != 100 || got.TTFTSum != 120 || got.FirstByteCount != 1 {
+		t.Errorf("restored first-byte fields = lat=%d ttft=%d samples=%d, want 100/120/1", got.LatencySum, got.TTFTSum, got.FirstByteCount)
 	}
 }
 
@@ -746,17 +753,17 @@ func TestMergeStatsDeltasPreservesAllCounters(t *testing.T) {
 	destination := map[Key]Counters{key: {
 		Requests: 1, Failovers: 2, RateLimited429: 3, Failures: 4,
 		Input: 5, Output: 6, CacheCreation: 7, CacheRead: 8,
-		TokenRequests: 9, LastRequestAt: 200, LatencySum: 10, TTFTSum: 11, DurationSum: 40,
+		TokenRequests: 9, LastRequestAt: 200, LatencySum: 10, TTFTSum: 11, FirstByteCount: 1, DurationSum: 40,
 	}}
 	MergeDeltas(destination, map[Key]Counters{key: {
 		Requests: 11, Failovers: 12, RateLimited429: 13, Failures: 14,
 		Input: 15, Output: 16, CacheCreation: 17, CacheRead: 18,
-		TokenRequests: 19, LastRequestAt: 100, LatencySum: 20, TTFTSum: 21, DurationSum: 41,
+		TokenRequests: 19, LastRequestAt: 100, LatencySum: 20, TTFTSum: 21, FirstByteCount: 2, DurationSum: 41,
 	}})
 	want := Counters{
 		Requests: 12, Failovers: 14, RateLimited429: 16, Failures: 18,
 		Input: 20, Output: 22, CacheCreation: 24, CacheRead: 26,
-		TokenRequests: 28, LastRequestAt: 200, LatencySum: 30, TTFTSum: 32, DurationSum: 81,
+		TokenRequests: 28, LastRequestAt: 200, LatencySum: 30, TTFTSum: 32, FirstByteCount: 3, DurationSum: 81,
 	}
 	if got := destination[key]; got != want {
 		t.Errorf("merged counters = %+v, want %+v", got, want)
@@ -796,19 +803,19 @@ func sumRequests(t *testing.T, ss *Store) uint64 {
 // TestDiffAgent: per-key deltas clamp at 0 and omit unchanged keys.
 func TestDiffAgent(t *testing.T) {
 	cur := map[AgentKey]AgentCounters{
-		{Agent: "a", Provider: "z", Model: "m"}: {Requests: 5, Input: 10, Output: 2, CacheRead: 8},
+		{Agent: "a", Provider: "z", Model: "m"}: {Requests: 5, Input: 10, Output: 2, CacheRead: 8, FirstByteCount: 3},
 		{Agent: "b", Provider: "z", Model: "m"}: {Requests: 3, Input: 0, Output: 0},
 		// Cache-only movement (no requests/input/output delta) must still flush.
 		{Agent: "c", Provider: "z", Model: "m"}: {Requests: 1, CacheCreation: 4, CacheRead: 9},
 	}
 	prev := map[AgentKey]AgentCounters{
-		{Agent: "a", Provider: "z", Model: "m"}: {Requests: 2, Input: 10, Output: 0, CacheRead: 3}, // reqs +3, output +2, cache_read +5; input unchanged
+		{Agent: "a", Provider: "z", Model: "m"}: {Requests: 2, Input: 10, Output: 0, CacheRead: 3, FirstByteCount: 1}, // reqs +3, output +2, cache_read +5, samples +2; input unchanged
 		{Agent: "c", Provider: "z", Model: "m"}: {Requests: 1, CacheRead: 9},
 	}
 	d := DiffAgent(cur, prev)
 	ad, ok := d[AgentKey{Agent: "a", Provider: "z", Model: "m"}]
-	if !ok || ad.Requests != 3 || ad.Input != 0 || ad.Output != 2 || ad.CacheRead != 5 {
-		t.Errorf("a delta = %+v want reqs=3 in=0 out=2 cr=5", ad)
+	if !ok || ad.Requests != 3 || ad.Input != 0 || ad.Output != 2 || ad.CacheRead != 5 || ad.FirstByteCount != 2 {
+		t.Errorf("a delta = %+v want reqs=3 in=0 out=2 cr=5 samples=2", ad)
 	}
 	bd, ok := d[AgentKey{Agent: "b", Provider: "z", Model: "m"}]
 	if !ok || bd.Requests != 3 {
@@ -833,11 +840,11 @@ func TestDiffAgent(t *testing.T) {
 // batches coalesce.
 func TestMergeAgentDeltas(t *testing.T) {
 	key := AgentKey{Agent: "a", Provider: "z", Model: "m"}
-	dst := map[AgentKey]AgentCounters{key: {Requests: 1, Input: 2, Output: 3, CacheCreation: 4, CacheRead: 5, LatencySum: 6, TTFTSum: 8, DurationSum: 9, Failures: 7}}
-	MergeAgentDeltas(dst, map[AgentKey]AgentCounters{key: {Requests: 10, Input: 20, Output: 30, CacheCreation: 40, CacheRead: 50, LatencySum: 60, TTFTSum: 80, DurationSum: 90, Failures: 70}})
+	dst := map[AgentKey]AgentCounters{key: {Requests: 1, Input: 2, Output: 3, CacheCreation: 4, CacheRead: 5, LatencySum: 6, TTFTSum: 8, FirstByteCount: 1, DurationSum: 9, Failures: 7}}
+	MergeAgentDeltas(dst, map[AgentKey]AgentCounters{key: {Requests: 10, Input: 20, Output: 30, CacheCreation: 40, CacheRead: 50, LatencySum: 60, TTFTSum: 80, FirstByteCount: 10, DurationSum: 90, Failures: 70}})
 	if got := dst[key]; got.Requests != 11 || got.Input != 22 || got.Output != 33 ||
 		got.CacheCreation != 44 || got.CacheRead != 55 || got.LatencySum != 66 ||
-		got.TTFTSum != 88 || got.DurationSum != 99 || got.Failures != 77 {
+		got.TTFTSum != 88 || got.FirstByteCount != 11 || got.DurationSum != 99 || got.Failures != 77 {
 		t.Errorf("merged agent delta = %+v", got)
 	}
 }

@@ -41,10 +41,10 @@ func (s *Store) renameProviderKeyContext(ctx context.Context, from, to string) (
 	if _, err := tx.ExecContext(ctx, `INSERT INTO minute_buckets
 		(provider, model, minute, requests, failovers, rate_limited_429, failures,
 		 input, output, cache_creation, cache_read, token_requests, last_request_at,
-		 latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum)
+		 latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, first_byte_count)
 		SELECT ?2, model, minute, requests, failovers, rate_limited_429, failures,
 		 input, output, cache_creation, cache_read, token_requests, last_request_at,
-		 latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum
+		 latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, first_byte_count
 		FROM minute_buckets WHERE provider = ?1
 		ON CONFLICT(provider, model, minute) DO UPDATE SET
 			requests = requests + excluded.requests,
@@ -60,7 +60,8 @@ func (s *Store) renameProviderKeyContext(ctx context.Context, from, to string) (
 			latency_ms_sum = latency_ms_sum + excluded.latency_ms_sum,
 			ttft_ms_sum = ttft_ms_sum + excluded.ttft_ms_sum,
 			duration_ms_sum = duration_ms_sum + excluded.duration_ms_sum,
-			gen_ms_sum = gen_ms_sum + excluded.gen_ms_sum`,
+			gen_ms_sum = gen_ms_sum + excluded.gen_ms_sum,
+			first_byte_count = first_byte_count + excluded.first_byte_count`,
 		from, to); err != nil {
 		return 0, err
 	}
@@ -75,8 +76,8 @@ func (s *Store) renameProviderKeyContext(ctx context.Context, from, to string) (
 	}
 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO agent_buckets
-		(agent, provider, model, minute, requests, input, output, cache_creation, cache_read, latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, failures)
-		SELECT agent, ?2, model, minute, requests, input, output, cache_creation, cache_read, latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, failures
+		(agent, provider, model, minute, requests, input, output, cache_creation, cache_read, latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, failures, first_byte_count)
+		SELECT agent, ?2, model, minute, requests, input, output, cache_creation, cache_read, latency_ms_sum, ttft_ms_sum, duration_ms_sum, gen_ms_sum, failures, first_byte_count
 		FROM agent_buckets WHERE provider = ?1
 		ON CONFLICT(agent, provider, model, minute) DO UPDATE SET
 			requests = requests + excluded.requests,
@@ -88,7 +89,8 @@ func (s *Store) renameProviderKeyContext(ctx context.Context, from, to string) (
 			ttft_ms_sum = ttft_ms_sum + excluded.ttft_ms_sum,
 			duration_ms_sum = duration_ms_sum + excluded.duration_ms_sum,
 			gen_ms_sum = gen_ms_sum + excluded.gen_ms_sum,
-			failures = failures + excluded.failures`,
+			failures = failures + excluded.failures,
+			first_byte_count = first_byte_count + excluded.first_byte_count`,
 		from, to); err != nil {
 		return 0, err
 	}
@@ -164,6 +166,7 @@ func (f *Flusher) RenameProviderKeyLive(store *Store, from, to string) (int64, e
 		}
 		dst.LatencySum += v.LatencySum
 		dst.TTFTSum += v.TTFTSum
+		dst.FirstByteCount += v.FirstByteCount
 		dst.DurationSum += v.DurationSum
 		dst.GenSum += v.GenSum
 		f.prev[dstKey] = dst
@@ -185,6 +188,7 @@ func (f *Flusher) RenameProviderKeyLive(store *Store, from, to string) (int64, e
 		dst.CacheRead += v.CacheRead
 		dst.LatencySum += v.LatencySum
 		dst.TTFTSum += v.TTFTSum
+		dst.FirstByteCount += v.FirstByteCount
 		dst.DurationSum += v.DurationSum
 		dst.GenSum += v.GenSum
 		dst.Failures += v.Failures

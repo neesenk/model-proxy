@@ -193,6 +193,7 @@ func (s *Service) Dashboard(now time.Time) appapi.Dashboard {
 			LastRequestAt:  counter.LastRequestAt,
 			LatencySum:     counter.LatencySum,
 			TTFTSum:        counter.TTFTSum,
+			FirstByteCount: counter.FirstByteCount,
 		}
 	}
 

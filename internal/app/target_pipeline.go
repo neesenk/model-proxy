@@ -302,36 +302,43 @@ func (effects targetExecutionEffects) Committed(attempt targetexec.AttemptDTO) {
 		attempt.BodyReads,
 		attempt.Usage.Output,
 	)
-	if success {
-		// Successful (2xx) commit: fold TTFT into the scheduling quality EWMA
-		// — "committed 2xx only", matching manager_quality and
-		// runtime-state.md (a committed 3xx is not a generation result).
-		// (Error EWMA already moved via RecordSuccess/RecordFailure upstream.)
-		// Only a STREAMED answer is first-token evidence: a buffered one
-		// writes its first byte when the whole answer exists, so its TTFT is
-		// the generation time (2026-11-27: 118 non-stream calls of 55–100s
-		// each sampled the 10s reference cap — the maximum TTFT penalty for
-		// the account that merely drew a long completion).
-		if attempt.Streamed {
-			effects.proxy.recordAttemptQuality(
-				target.Provider,
-				time.Duration(attempt.TTFTMilliseconds)*time.Millisecond,
-				effects.generation,
-			)
-		}
+	// firstTokenObserved: the answer streamed end to end, so its upstream
+	// headers and first client byte ARE the wait for the first token. A
+	// buffered answer (non-stream upstream, JSON expanded to SSE, a stream
+	// folded into JSON) writes its first byte only once the whole answer
+	// exists — that time is the generation, and it is evidence of nothing
+	// about how fast the account answers (2026-11-27: 118 non-stream calls
+	// of 55–100s each sampled the quality EWMA's 10s reference cap and
+	// raised every account's LAT/TTFT mean by 34–55%). It gates every
+	// first-byte consumer below; requests and durations still count it.
+	firstTokenObserved := success && attempt.Streamed
+	if firstTokenObserved {
+		// Fold TTFT into the scheduling quality EWMA — "committed 2xx only",
+		// matching manager_quality and runtime-state.md (a committed 3xx is
+		// not a generation result). (Error EWMA already moved via
+		// RecordSuccess/RecordFailure upstream.)
+		effects.proxy.recordAttemptQuality(
+			target.Provider,
+			time.Duration(attempt.TTFTMilliseconds)*time.Millisecond,
+			effects.generation,
+		)
 	}
 	if effects.proxy.metrics != nil && success {
 		effects.proxy.metrics.Inc(target.Provider, target.Model, counters.EvRequests)
 		effects.proxy.metrics.Inc("attempts", "ok", counters.EvAttemptOK)
-		effects.proxy.metrics.AddLatency(
-			target.Provider,
-			target.Model,
-			uint64(attempt.UpstreamMilliseconds),
-			uint64(attempt.TTFTMilliseconds),
-		)
+		if firstTokenObserved {
+			// LAT (upstream response-HEADER arrival) and TTFT (first byte to
+			// the client), counted as one first-byte sample: the averages
+			// divide by the samples, never by requests.
+			effects.proxy.metrics.AddLatency(
+				target.Provider,
+				target.Model,
+				uint64(attempt.UpstreamMilliseconds),
+				uint64(attempt.TTFTMilliseconds),
+			)
+		}
 		// Full call wall-clock (send → end of streamed body) — the basis of
-		// the tok/s denominator; header-arrival latency above deliberately
-		// excludes the generation tail.
+		// the tok/s denominator; recorded for every committed answer.
 		effects.proxy.metrics.AddDuration(
 			target.Provider,
 			target.Model,
@@ -341,13 +348,15 @@ func (effects targetExecutionEffects) Committed(attempt targetexec.AttemptDTO) {
 	}
 	if effects.proxy.agents != nil && success && attempt.Scope.Agent != "" {
 		effects.proxy.agents.IncRequests(attempt.Scope.Agent, target.Provider, target.Model)
-		effects.proxy.agents.AddLatency(
-			attempt.Scope.Agent,
-			target.Provider,
-			target.Model,
-			uint64(attempt.UpstreamMilliseconds),
-			uint64(attempt.TTFTMilliseconds),
-		)
+		if firstTokenObserved {
+			effects.proxy.agents.AddLatency(
+				attempt.Scope.Agent,
+				target.Provider,
+				target.Model,
+				uint64(attempt.UpstreamMilliseconds),
+				uint64(attempt.TTFTMilliseconds),
+			)
+		}
 		effects.proxy.agents.AddDuration(
 			attempt.Scope.Agent,
 			target.Provider,

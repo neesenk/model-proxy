@@ -28,6 +28,9 @@ type Metrics struct {
 	LastRequestAt  int64  `json:"last_request_at"`
 	LatencySum     uint64 `json:"latency_ms_sum"`
 	TTFTSum        uint64 `json:"ttft_ms_sum"`
+	// FirstByteCount is the number of latency observations behind the two sums
+	// (streamed answers on the forward path): avg = sum / first_byte_count.
+	FirstByteCount uint64 `json:"first_byte_count"`
 }
 
 // CredentialAlert is one runtime provider key with a credential failure

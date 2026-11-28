@@ -45,6 +45,7 @@ func TestFlushUpsertAndLoadCumulative(t *testing.T) {
 		LastRequestAt:  200,
 		LatencySum:     1001,
 		TTFTSum:        201,
+		FirstByteCount: 2,
 	}
 	second := Counters{
 		Requests:       3,
@@ -59,6 +60,7 @@ func TestFlushUpsertAndLoadCumulative(t *testing.T) {
 		LastRequestAt:  100,
 		LatencySum:     1499,
 		TTFTSum:        299,
+		FirstByteCount: 3,
 	}
 	if err := store.Flush(60, map[Key]Counters{key: first}); err != nil {
 		t.Fatal(err)
@@ -87,7 +89,7 @@ func TestFlushUpsertAndLoadCumulative(t *testing.T) {
 	if got.Requests != 5 || got.Failovers != 3 || got.RateLimited429 != 3 ||
 		got.Failures != 3 || got.Input != 300 || got.Output != 50 ||
 		got.CacheCreation != 8 || got.CacheRead != 10 || got.TokenRequests != 5 ||
-		got.LastRequestAt != 200 || got.LatencySum != 2500 || got.TTFTSum != 500 {
+		got.LastRequestAt != 200 || got.LatencySum != 2500 || got.TTFTSum != 500 || got.FirstByteCount != 5 {
 		t.Errorf("upserted counters = %+v", got)
 	}
 	if got.AvgLatencyMs != 500 || got.AvgTtftMs != 100 {

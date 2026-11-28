@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -147,12 +148,24 @@ routes:
 
 // ---- metrics_latency_test.go ----
 
-// TestForward_RecordsLatency: a served request records a non-zero total latency
-// and TTFT against its (provider, model) in the metrics store on the hot path.
-// The upstream deliberately delays before responding so latency is measurable.
+// TestForward_RecordsLatency: a served request records its timings against
+// its (provider, model) in the metrics store on the hot path — and only a
+// STREAMED answer carries first-byte evidence. LAT (upstream response-HEADER
+// arrival) and TTFT (first byte written to the client) are sampled from the
+// streamed answer; a buffered answer is a request and a duration but brings
+// no first byte, so it records neither sum nor a sample (its first byte is
+// its whole generation time — docs/web-api.md «延迟与失败口径»). The upstream
+// deliberately delays before responding so a wrongly sampled buffered answer
+// would be measurable.
 func TestForward_RecordsLatency(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(8 * time.Millisecond) // ensure latency >= a few ms
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte(`"stream":true`)) {
+			w.Header().Set("content-type", "text/event-stream")
+			io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n")
+			return
+		}
 		w.Header().Set("content-type", "application/json")
 		w.Write([]byte(`{"ok":true}`))
 	}))
@@ -171,26 +184,47 @@ func TestForward_RecordsLatency(t *testing.T) {
 	px := httptest.NewServer(http.HandlerFunc(p.Handler))
 	defer px.Close()
 
-	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/responses", strings.NewReader(`{"model":"glm","input":[]}`))
-	req = req.WithContext(context.Background())
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+	key := counters.PMKey{Provider: "z", Model: "glm-rt"}
+	post := func(path, body string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, px.URL+path, strings.NewReader(body))
+		req = req.WithContext(context.Background())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
 	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
 
-	// Commit metrics (Requests/LatencySum/TTFTSum) land in the post-copy
-	// Committed effect — wait for it before asserting the snapshot.
-	snap := awaitCommitMetrics(t, p, counters.PMKey{Provider: "z", Model: "glm-rt"})[counters.PMKey{Provider: "z", Model: "glm-rt"}]
+	// Buffered JSON (one write, arrives in ≤3 reads).
+	post("/v1/responses", `{"model":"glm","input":[]}`)
+	// Commit metrics land in the post-copy Committed effect — wait for it
+	// before asserting the snapshot (a non-streaming client can finish
+	// reading before the handler goroutine gets there).
+	waitUntil(t, "commit metrics for z/glm-rt", func() bool { return p.metrics.Snapshot()[key].Requests >= 1 })
+	snap := p.metrics.Snapshot()[key]
 	if snap.Requests != 1 {
 		t.Errorf("requests=%d want 1", snap.Requests)
 	}
-	if snap.LatencySum == 0 {
-		t.Error("latency not recorded (LatencySum=0) for served request")
+	if snap.DurationSum == 0 {
+		t.Error("duration not recorded (DurationSum=0) for the served buffered request")
 	}
-	if snap.TTFTSum == 0 {
-		t.Error("TTFT not recorded (TTFTSum=0); first-byte stamp should fire on body write")
+	if snap.FirstByteCount != 0 || snap.LatencySum != 0 || snap.TTFTSum != 0 {
+		t.Errorf("buffered answer recorded first-byte evidence: samples=%d latency=%d ttft=%d, want none", snap.FirstByteCount, snap.LatencySum, snap.TTFTSum)
+	}
+	// Buffered JSON body: the generation window is unobservable, so it falls
+	// back to the FULL call duration.
+	if snap.GenerationSum != snap.DurationSum {
+		t.Errorf("buffered gen=%d want duration=%d (bulk arrival falls back to the full call)", snap.GenerationSum, snap.DurationSum)
+	}
+
+	// Streamed answer: its first byte is the first token.
+	post("/v1/chat/completions", `{"model":"glm","stream":true,"messages":[]}`)
+	waitUntil(t, "commit metrics for the streamed request", func() bool { return p.metrics.Snapshot()[key].Requests >= 2 })
+	snap = p.metrics.Snapshot()[key]
+	if snap.FirstByteCount != 1 || snap.LatencySum == 0 || snap.TTFTSum == 0 {
+		t.Errorf("streamed answer = samples=%d latency=%d ttft=%d, want one sample carrying both", snap.FirstByteCount, snap.LatencySum, snap.TTFTSum)
 	}
 	// Ordering: the recorded latency is the UPSTREAM response time (send →
 	// headers received, see proxy.go), while TTFT runs to the first byte
@@ -200,11 +234,6 @@ func TestForward_RecordsLatency(t *testing.T) {
 	// (ms truncation under load), not a bug.
 	if snap.TTFTSum < snap.LatencySum {
 		t.Errorf("ttft=%d < latency=%d (impossible: first client byte precedes upstream headers)", snap.TTFTSum, snap.LatencySum)
-	}
-	// Buffered JSON body (one write, arrives in ≤3 reads): the generation
-	// window is unobservable, so it falls back to the FULL call duration.
-	if snap.GenerationSum != snap.DurationSum {
-		t.Errorf("buffered gen=%d want duration=%d (bulk arrival falls back to the full call)", snap.GenerationSum, snap.DurationSum)
 	}
 }
 

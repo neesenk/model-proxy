@@ -98,6 +98,10 @@ var testSleepSnapshot = map[string]map[string]int{
 	// into the quality EWMA in spite of the fix must be measurable (the same
 	// clock input as TestForward_RecordsLatency below).
 	"internal/app/forward_quality_ttft_test.go": {"TestForward_QualityTTFTOnlyFromStreamedAnswers": 1},
+	// TestForward_FirstByteSamplesOnlyFromStreamedAnswers: the same clock input —
+	// the upstream's generation time; a buffered answer's first byte recorded
+	// as a sample in spite of the rule must be measurable.
+	"internal/app/forward_first_byte_test.go": {"TestForward_FirstByteSamplesOnlyFromStreamedAnswers": 1},
 	// The shared upstream delay is a measured behavior input, not a
 	// synchronization primitive.
 	"internal/app/upstream_test_support_test.go":          {"hitScript": 1},

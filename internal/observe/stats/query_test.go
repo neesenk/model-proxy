@@ -19,9 +19,9 @@ func TestQueryRangeAggregationFiltersAndLosslessStorage(t *testing.T) {
 		minute int64
 		value  Counters
 	}{
-		{base, Counters{Requests: 1, Failovers: 1, RateLimited429: 2, Failures: 3, Input: 10, Output: 20, CacheCreation: 1, CacheRead: 2, TokenRequests: 1, LastRequestAt: 1000, LatencySum: 100, TTFTSum: 10}},
-		{base + 60, Counters{Requests: 2, Failovers: 2, RateLimited429: 3, Failures: 4, Input: 20, Output: 30, CacheCreation: 2, CacheRead: 3, TokenRequests: 2, LastRequestAt: 3000, LatencySum: 250, TTFTSum: 35}},
-		{base + 120, Counters{Requests: 3, Failovers: 3, RateLimited429: 4, Failures: 5, Input: 30, Output: 40, CacheCreation: 3, CacheRead: 4, TokenRequests: 3, LastRequestAt: 2000, LatencySum: 550, TTFTSum: 75}},
+		{base, Counters{Requests: 1, Failovers: 1, RateLimited429: 2, Failures: 3, Input: 10, Output: 20, CacheCreation: 1, CacheRead: 2, TokenRequests: 1, LastRequestAt: 1000, LatencySum: 100, TTFTSum: 10, FirstByteCount: 1}},
+		{base + 60, Counters{Requests: 2, Failovers: 2, RateLimited429: 3, Failures: 4, Input: 20, Output: 30, CacheCreation: 2, CacheRead: 3, TokenRequests: 2, LastRequestAt: 3000, LatencySum: 250, TTFTSum: 35, FirstByteCount: 2}},
+		{base + 120, Counters{Requests: 3, Failovers: 3, RateLimited429: 4, Failures: 5, Input: 30, Output: 40, CacheCreation: 3, CacheRead: 4, TokenRequests: 3, LastRequestAt: 2000, LatencySum: 550, TTFTSum: 75, FirstByteCount: 3}},
 		{base + 600, Counters{Requests: 7, Input: 70, LastRequestAt: 7000}},
 	}
 	for _, row := range rows {
@@ -145,9 +145,9 @@ func TestQueryAnalyticsHourBucketsAndWidenedCounters(t *testing.T) {
 	nextHour := hourStart.Add(time.Hour).Add(5*time.Minute).Unix() / 60 * 60
 	key := Key{Provider: "p", Model: "m"}
 	for minute, counters := range map[int64]Counters{
-		first:    {Requests: 2, Failovers: 1, RateLimited429: 1, Failures: 1, Input: 10, Output: 20, LatencySum: 300, TTFTSum: 30, DurationSum: 1000, LastRequestAt: 100},
-		second:   {Requests: 2, Failovers: 2, RateLimited429: 0, Failures: 0, Input: 30, Output: 40, LatencySum: 500, TTFTSum: 50, DurationSum: 1400, LastRequestAt: 300},
-		nextHour: {Requests: 1, Input: 50, Output: 60, LatencySum: 800, TTFTSum: 80, LastRequestAt: 200},
+		first:    {Requests: 2, Failovers: 1, RateLimited429: 1, Failures: 1, Input: 10, Output: 20, LatencySum: 300, TTFTSum: 30, FirstByteCount: 2, DurationSum: 1000, LastRequestAt: 100},
+		second:   {Requests: 2, Failovers: 2, RateLimited429: 0, Failures: 0, Input: 30, Output: 40, LatencySum: 500, TTFTSum: 50, FirstByteCount: 2, DurationSum: 1400, LastRequestAt: 300},
+		nextHour: {Requests: 1, Input: 50, Output: 60, LatencySum: 800, TTFTSum: 80, FirstByteCount: 1, LastRequestAt: 200},
 	} {
 		if err := store.Flush(minute, map[Key]Counters{key: counters}); err != nil {
 			t.Fatal(err)
@@ -194,9 +194,9 @@ func TestQueryAnalyticsMinuteAndWeekBuckets(t *testing.T) {
 	min := func(ts time.Time) int64 { return ts.Unix() / 60 * 60 }
 	key := Key{Provider: "p", Model: "m"}
 	for minute, counters := range map[int64]Counters{
-		min(wed):     {Requests: 1, Input: 10, LatencySum: 100},
-		min(fri):     {Requests: 2, Input: 20, LatencySum: 200},
-		min(prevWed): {Requests: 4, Input: 40, LatencySum: 400},
+		min(wed):     {Requests: 1, Input: 10, LatencySum: 100, FirstByteCount: 1},
+		min(fri):     {Requests: 2, Input: 20, LatencySum: 200, FirstByteCount: 2},
+		min(prevWed): {Requests: 4, Input: 40, LatencySum: 400, FirstByteCount: 4},
 	} {
 		if err := store.Flush(minute, map[Key]Counters{key: counters}); err != nil {
 			t.Fatal(err)
@@ -241,13 +241,13 @@ func TestQueryAnalyticsAgents(t *testing.T) {
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
 	minute := dayStart.Add(3*time.Hour).Unix() / 60 * 60
 	if err := store.FlushAgents(minute, map[AgentKey]AgentCounters{
-		{Agent: "codex", Provider: "zhipu", Model: "glm-5"}:       {Requests: 3, Input: 100, Output: 200, CacheCreation: 5, CacheRead: 40, LatencySum: 1500, TTFTSum: 150, Failures: 1},
+		{Agent: "codex", Provider: "zhipu", Model: "glm-5"}:       {Requests: 3, Input: 100, Output: 200, CacheCreation: 5, CacheRead: 40, LatencySum: 1500, TTFTSum: 150, FirstByteCount: 3, Failures: 1},
 		{Agent: "claude-code", Provider: "zhipu", Model: "glm-5"}: {Requests: 7, Input: 10, Output: 20},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.FlushAgents(minute+60, map[AgentKey]AgentCounters{
-		{Agent: "codex", Provider: "zhipu", Model: "glm-5"}: {Requests: 1, Input: 50, Output: 60, LatencySum: 500, TTFTSum: 50},
+		{Agent: "codex", Provider: "zhipu", Model: "glm-5"}: {Requests: 1, Input: 50, Output: 60, LatencySum: 500, TTFTSum: 50, FirstByteCount: 1},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -302,12 +302,12 @@ func TestFlushAgentsAccumulatesDurationOnConflict(t *testing.T) {
 	store := newTestStore(t, 0)
 	key := AgentKey{Agent: "a", Provider: "p", Model: "m"}
 	if err := store.FlushAgents(60, map[AgentKey]AgentCounters{
-		key: {Requests: 1, Output: 10, LatencySum: 100, TTFTSum: 50, DurationSum: 900, GenSum: 800},
+		key: {Requests: 1, Output: 10, LatencySum: 100, TTFTSum: 50, FirstByteCount: 1, DurationSum: 900, GenSum: 800},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.FlushAgents(60, map[AgentKey]AgentCounters{
-		key: {Requests: 2, Output: 30, LatencySum: 200, TTFTSum: 70, DurationSum: 1100, GenSum: 900},
+		key: {Requests: 2, Output: 30, LatencySum: 200, TTFTSum: 70, FirstByteCount: 2, DurationSum: 1100, GenSum: 900},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -383,17 +383,17 @@ func TestFlushAndQueryAgentsRawWideAndFilters(t *testing.T) {
 	store := newTestStore(t, 0)
 	key := AgentKey{Agent: "codex", Provider: "zhipu", Model: "glm-5"}
 	if err := store.FlushAgents(0, map[AgentKey]AgentCounters{
-		key: {Requests: 3, Input: 100, Output: 200, CacheCreation: 5, CacheRead: 40, LatencySum: 1500, TTFTSum: 150, Failures: 0},
+		key: {Requests: 3, Input: 100, Output: 200, CacheCreation: 5, CacheRead: 40, LatencySum: 1500, TTFTSum: 150, FirstByteCount: 3, Failures: 0},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.FlushAgents(60, map[AgentKey]AgentCounters{
-		key: {Requests: 5, Input: 400, Output: 800, CacheCreation: 10, CacheRead: 60, LatencySum: 6000, TTFTSum: 600, Failures: 1},
+		key: {Requests: 5, Input: 400, Output: 800, CacheCreation: 10, CacheRead: 60, LatencySum: 6000, TTFTSum: 600, FirstByteCount: 5, Failures: 1},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.FlushAgents(60, map[AgentKey]AgentCounters{
-		key: {Requests: 2, Input: 10, Output: 20, CacheRead: 4, LatencySum: 500, TTFTSum: 50, Failures: 2},
+		key: {Requests: 2, Input: 10, Output: 20, CacheRead: 4, LatencySum: 500, TTFTSum: 50, FirstByteCount: 2, Failures: 2},
 		{Agent: "claude-code", Provider: "zhipu", Model: "glm-5"}: {Requests: 7},
 		{Agent: "codex", Provider: "other", Model: "other"}:       {Requests: 11},
 	}); err != nil {

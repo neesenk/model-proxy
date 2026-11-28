@@ -131,12 +131,19 @@ test('fmtCompactNum shortens large counts with K/M suffixes', () => {
   assert.equal(fmtCompactNum(2340000), '2.3M');
 });
 
-test('avgLatencyMs divides summed latency by request count, rounded', () => {
-  assert.equal(avgLatencyMs(null), 0);
-  assert.equal(avgLatencyMs({}), 0);
-  assert.equal(avgLatencyMs({ requests: 0, latency_ms_sum: 500 }), 0);
-  assert.equal(avgLatencyMs({ requests: 3, latency_ms_sum: 100 }), 33);
-  assert.equal(avgLatencyMs({ requests: 2, latency_ms_sum: 101 }), 51);
+test('avgLatencyMs divides summed latency by first-byte samples, null without one', () => {
+  // LAT averages the streamed answers only: a buffered answer counts as a
+  // request but brings no first byte, so the request count must not dilute it.
+  assert.equal(avgLatencyMs({ requests: 5, latency_ms_sum: 1000, first_byte_count: 2 }), 500);
+  assert.equal(avgLatencyMs({ requests: 4, latency_ms_sum: 1000, first_byte_count: 4 }), 250);
+  assert.equal(avgLatencyMs({ requests: 2, latency_ms_sum: 101, first_byte_count: 2 }), 51);
+  // No sample (idle provider, buffered-only traffic, missing field) is no
+  // data — never a fabricated 0ms.
+  assert.equal(avgLatencyMs(null), null);
+  assert.equal(avgLatencyMs({}), null);
+  assert.equal(avgLatencyMs({ requests: 0, latency_ms_sum: 500 }), null);
+  assert.equal(avgLatencyMs({ requests: 9, latency_ms_sum: 0, first_byte_count: 0 }), null);
+  assert.equal(avgLatencyMs({ requests: 5, latency_ms_sum: 1000, first_byte_count: 0 }), null);
 });
 
 test('hasReset treats Go zero time and garbage as "no reset"', () => {
@@ -1291,7 +1298,7 @@ test('analyticsChartSeries keeps null cost for unpriced and missing buckets', ()
 test('analyticsChartSeries spans the caller grid: zero-fill counts, gap rates', () => {
   const series = [
     { provider: 'aqp', model: 'glm', points: [
-      { bucket: 200, requests: 3, tokens: 15, avg_latency_ms: 0, err_pct: 0, failures: 2 },
+      { bucket: 200, requests: 3, tokens: 15, avg_latency_ms: 0, first_byte_count: 3, err_pct: 0, failures: 2 },
     ] },
   ];
   // Window grid covers 100..300 but only bucket 200 has traffic.
@@ -1299,7 +1306,7 @@ test('analyticsChartSeries spans the caller grid: zero-fill counts, gap rates', 
   assert.deepEqual(tok.x, [100, 200, 300]);
   assert.deepEqual(tok.ys, [[0, 15, 0]]); // count metric zero-fills
   const lat = analyticsChartSeries(series, 'latency', [100, 200, 300]);
-  // Bucket 200 carries avg_latency_ms 0 with requests → 0; empty buckets
+  // Bucket 200 carries avg_latency_ms 0 over 3 samples → 0; empty buckets
   // stay null ("no data", not 0ms).
   assert.deepEqual(lat.ys, [[null, 0, null]]);
   const errs = analyticsChartSeries(series, 'errors', [100, 200, 300]);
@@ -1345,13 +1352,14 @@ test('analyticsTickLabel anchors dates at midnight and month starts', () => {
 test('analyticsChartSeries derives the gap/count metrics and agent labels', () => {
   const series = [
     { agent: 'codex', provider: 'aqp', model: 'glm', points: [
-      // Server-derived fields: 50% err (1 of 2 failed), 300ms latency, 75% cache hit.
-      { bucket: 100, requests: 2, tokens: 24, err_pct: 50, failures: 1, avg_latency_ms: 300, avg_ttft_ms: 30, cache_hit_pct: 75 },
+      // Server-derived fields: 50% err (1 of 2 failed), 300ms latency over
+      // the 2 streamed answers, 75% cache hit.
+      { bucket: 100, requests: 2, tokens: 24, err_pct: 50, failures: 1, avg_latency_ms: 300, avg_ttft_ms: 30, first_byte_count: 2, cache_hit_pct: 75 },
       // No requests → rate/latency are null ("no data"), not zero.
       { bucket: 200, requests: 0, tokens: 0, err_pct: null, failures: 0, avg_latency_ms: 0, avg_ttft_ms: 0, cache_hit_pct: null },
     ] },
     { provider: 'zhipu', model: 'glm', points: [
-      { bucket: 100, requests: 4, tokens: 16, err_pct: 0, failures: 3, avg_latency_ms: 100, avg_ttft_ms: 10, cache_hit_pct: 0 },
+      { bucket: 100, requests: 4, tokens: 16, err_pct: 0, failures: 3, avg_latency_ms: 100, avg_ttft_ms: 10, first_byte_count: 4, cache_hit_pct: 0 },
     ] },
   ];
   const errs = analyticsChartSeries(series, 'errors');
@@ -1369,6 +1377,21 @@ test('analyticsChartSeries derives the gap/count metrics and agent labels', () =
   assert.deepEqual(cache.ys, [[75, null], [0, null]]);
   const reqs = analyticsChartSeries(series, 'requests');
   assert.deepEqual(reqs.ys, [[2, 0], [4, 0]]); // count metrics zero-fill
+});
+
+test('analytics latency/ttft need a first-byte sample: requests alone are no data', () => {
+  // A bucket of buffered (non-stream) answers has requests and durations but
+  // no first byte: its LAT/TTFT is undefined — a gap, never a 0ms dip.
+  const buffered = { bucket: 1, requests: 7, first_byte_count: 0, avg_latency_ms: 0, avg_ttft_ms: 0 };
+  assert.equal(analyticsPointValue(buffered, 'latency'), null);
+  assert.equal(analyticsPointValue(buffered, 'ttft'), null);
+  assert.equal(analyticsPointValue(buffered, 'requests'), 7);
+  // Mixed bucket: the average is over the streamed answers only.
+  const mixed = { bucket: 2, requests: 5, first_byte_count: 2, avg_latency_ms: 400, avg_ttft_ms: 430 };
+  assert.equal(analyticsPointValue(mixed, 'latency'), 400);
+  assert.equal(analyticsPointValue(mixed, 'ttft'), 430);
+  const series = [{ provider: 'p', model: 'm', points: [buffered, mixed] }];
+  assert.deepEqual(analyticsChartSeries(series, 'ttft', [1, 2]).ys, [[null, 430]]);
 });
 
 test('analyticsPointValue reads server fields and never fabricates', () => {
@@ -1518,20 +1541,20 @@ test('analyticsValueText formats per metric and null-safes', () => {
 });
 
 test('modelHealthFromSeries scores latency/ttft/tok-s, worst first', () => {
-  // /api/analytics series shape: requests-weighted per-bucket averages (avg
-  // × requests rebuilds each bucket's sums, same as the folding in
-  // analyticsTableRows) plus the series' own totals block — the tok/s
-  // authority, read as-is (server fold: output ÷ generation window).
+  // /api/analytics series shape: per-bucket averages (duration per request,
+  // latency/ttft per first-byte sample — avg × count rebuilds each bucket's
+  // sums) plus the series' own totals block — the tok/s authority, read as-is
+  // (server fold: output ÷ generation window).
   const series = [
     // Healthy: fast ttft, solid decode speed (long calls at ~68 out-tok/s
     // still fail the latency dim — same tradeoff the old Model Health card
     // showed).
     { provider: 'zhipu', model: 'glm-5.3', points: [
-      { bucket: 100, requests: 10, failures: 0, input: 40000, output: 20000, avg_ttft_ms: 800, avg_duration_ms: 30000 },
+      { bucket: 100, requests: 10, failures: 0, input: 40000, output: 20000, avg_ttft_ms: 800, first_byte_count: 10, avg_duration_ms: 30000 },
     ], totals: { tok_sec: 20000 / 292 } },
     // Degraded: 6s ttft, 9s calls, ~8 out-tok/s.
     { provider: 'aqp', model: 'slow-model', points: [
-      { bucket: 100, requests: 4, failures: 0, input: 100, output: 100, avg_ttft_ms: 6000, avg_duration_ms: 9000 },
+      { bucket: 100, requests: 4, failures: 0, input: 100, output: 100, avg_ttft_ms: 6000, first_byte_count: 4, avg_duration_ms: 9000 },
     ], totals: { tok_sec: 8 } },
   ];
   const rows = modelHealthFromSeries(series);
@@ -1552,13 +1575,43 @@ test('modelHealthFromSeries scores latency/ttft/tok-s, worst first', () => {
   assert.equal(good.dims.latency.grade, 'err'); // 30s calls fail latency even at 200 tok/s
 });
 
+test('modelHealthFromSeries weighs ttft by first-byte samples, not requests', () => {
+  // Two buckets of one series: 800ms over 4 streamed answers, then a bucket
+  // of buffered answers (requests and call time, no first byte). The TTFT
+  // stays 800 — requests-weighting would drag it to 533 — while call latency
+  // (full duration, per request) and requests still count every answer.
+  const bufferedBurst = { bucket: 100, requests: 2, failures: 0, input: 0, output: 0, avg_ttft_ms: 0, first_byte_count: 0, avg_duration_ms: 60000 };
+  const [row] = modelHealthFromSeries([
+    { provider: 'p', model: 'm', points: [
+      { bucket: 1, requests: 4, failures: 0, input: 0, output: 0, avg_ttft_ms: 800, first_byte_count: 4, avg_duration_ms: 4000 },
+      bufferedBurst,
+    ], totals: { tok_sec: 50 } },
+  ]);
+  assert.equal(row.requests, 6);
+  assert.equal(row.ttftMs, 800);
+  assert.equal(row.latencyMs, (4 * 4000 + 2 * 60000) / 6);
+  assert.equal(row.dims.ttft.grade, 'ok');
+  // A series with nothing but buffered answers has no TTFT evidence: the
+  // dimension drops out instead of grading a fabricated 0ms.
+  const [none] = modelHealthFromSeries([{ provider: 'p', model: 'm', points: [bufferedBurst], totals: { tok_sec: 50 } }]);
+  assert.equal(none.ttftMs, null);
+  assert.equal(none.dims.ttft.score, null);
+  assert.ok(none.dims.latency.grade);
+  // The header-time latency fallback (no duration recorded) is a mean over
+  // the same samples.
+  const [fallback] = modelHealthFromSeries([{ provider: 'p', model: 'm', points: [
+    { bucket: 1, requests: 4, failures: 0, avg_latency_ms: 300, first_byte_count: 2 },
+  ] }]);
+  assert.equal(fallback.latencyMs, 300);
+});
+
 test('modelHealthFromSeries reads tok/s from totals, never re-derives', () => {
   // No totals block (older server / empty window): tok/s stays null instead
   // of a client-side guess — the score drops the dimension rather than
   // grading a fabricated rate.
   const bare = modelHealthFromSeries([
     { provider: 'p', model: 'm', points: [
-      { bucket: 1, requests: 2, failures: 0, input: 300, output: 100, avg_latency_ms: 4000, avg_ttft_ms: 1000 },
+      { bucket: 1, requests: 2, failures: 0, input: 300, output: 100, avg_latency_ms: 4000, avg_ttft_ms: 1000, first_byte_count: 2 },
     ] },
   ]);
   assert.equal(bare.length, 1);
@@ -1569,7 +1622,7 @@ test('modelHealthFromSeries reads tok/s from totals, never re-derives', () => {
   assert.ok(bare[0].dims.latency.grade);
   const nullWindow = modelHealthFromSeries([
     { provider: 'p', model: 'm', points: [
-      { bucket: 1, requests: 2, failures: 0, input: 300, output: 100, avg_latency_ms: 4000, avg_ttft_ms: 1000 },
+      { bucket: 1, requests: 2, failures: 0, input: 300, output: 100, avg_latency_ms: 4000, avg_ttft_ms: 1000, first_byte_count: 2 },
     ], totals: { tok_sec: null } },
   ]);
   assert.equal(nullWindow[0].tokSec, null);
@@ -1579,7 +1632,7 @@ test('modelHealthFromSeries reads tok/s from totals, never re-derives', () => {
   // accumulated.
   const headerOnly = modelHealthFromSeries([
     { provider: 'p', model: 'm', points: [
-      { bucket: 1, requests: 2, failures: 1, input: 300, output: 100, avg_latency_ms: 4000, avg_ttft_ms: 1000 },
+      { bucket: 1, requests: 2, failures: 1, input: 300, output: 100, avg_latency_ms: 4000, avg_ttft_ms: 1000, first_byte_count: 2 },
     ], totals: { tok_sec: 12.5 } },
   ]);
   assert.equal(headerOnly[0].latencyMs, 4000);
@@ -1589,13 +1642,13 @@ test('modelHealthFromSeries reads tok/s from totals, never re-derives', () => {
   // Aggregates several points into one series row.
   const multi = modelHealthFromSeries([
     { provider: 'p', model: 'm', points: [
-      { bucket: 1, requests: 1, input: 10, output: 0, avg_latency_ms: 1000 },
-      { bucket: 2, requests: 3, input: 30, output: 0, avg_latency_ms: 3000 },
+      { bucket: 1, requests: 1, input: 10, output: 0, avg_latency_ms: 1000, first_byte_count: 1 },
+      { bucket: 2, requests: 3, input: 30, output: 0, avg_latency_ms: 3000, first_byte_count: 3 },
     ] },
   ]);
   assert.equal(multi.length, 1);
   assert.equal(multi[0].requests, 4);
-  assert.equal(multi[0].latencyMs, 2500); // (1s + 9s) / 4 requests
+  assert.equal(multi[0].latencyMs, 2500); // (1s + 9s) / 4 samples
   // Degenerate inputs.
   assert.deepEqual(modelHealthFromSeries(null), []);
   assert.deepEqual(modelHealthFromSeries([{ provider: 'p', model: 'm', points: [{ requests: 0 }] }]), []);

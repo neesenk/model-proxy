@@ -56,14 +56,17 @@ export function fmtCompactNum(n) {
   return String(Math.round(v / 100000) / 10) + 'M';
 }
 
-// avgLatencyMs derives the per-request average latency (ms) from the cumulative
-// counters a provider carries: latency_ms_sum / requests (0 when no requests).
-// Rounded — latencies are observability, not billing.
+// avgLatencyMs derives a provider's average LAT (ms) from the cumulative
+// counters it carries: latency_ms_sum / first_byte_count — the streamed
+// answers only. A buffered answer counts as a request but brings no first
+// byte, so the request count must not dilute the mean. null when there is no
+// sample (never a fabricated 0ms). Rounded — latency is observability, not
+// billing.
 export function avgLatencyMs(c) {
-  if (!c) return 0;
-  const req = Number(c.requests || 0);
-  if (!req) return 0;
-  return Math.round(Number(c.latency_ms_sum || 0) / req);
+  if (!c) return null;
+  const samples = Number(c.first_byte_count || 0);
+  if (!samples) return null;
+  return Math.round(Number(c.latency_ms_sum || 0) / samples);
 }
 
 // hasReset reports whether s is a real reset time. Go's zero time.Time
@@ -1657,8 +1660,9 @@ export function analyticsMetricAllowed(metricId, by, agent) {
 // - errpct: server err_pct, null = no data (gap metric draws a uPlot gap)
 // - cost: null for unpriced points (no configured price — never fabricated)
 // - toksec/cache: server tok_sec/cache_hit_pct, null = no data
-// - latency/ttft: bucket averages (requests-weighted server-side), null
-//   without requests
+// - latency/ttft: bucket averages over the first-byte samples (streamed
+//   answers; the server sends `first_byte_count` beside them), null without a
+//   sample — a bucket of buffered answers has requests but no first byte
 export function analyticsPointValue(p, kind) {
   if (!p) return null;
   switch (kind) {
@@ -1669,8 +1673,8 @@ export function analyticsPointValue(p, kind) {
     case 'rate429': return Number(p.rate_limited_429 || 0);
     case 'errors': return Number(p.failures || 0);
     case 'errpct': return p.err_pct == null ? null : Number(p.err_pct);
-    case 'latency': return p.requests ? Number(p.avg_latency_ms || 0) : null;
-    case 'ttft': return p.requests ? Number(p.avg_ttft_ms || 0) : null;
+    case 'latency': return Number(p.first_byte_count || 0) ? Number(p.avg_latency_ms || 0) : null;
+    case 'ttft': return Number(p.first_byte_count || 0) ? Number(p.avg_ttft_ms || 0) : null;
     case 'toksec': return p.tok_sec == null ? null : Number(p.tok_sec);
     case 'cache': return p.cache_hit_pct == null ? null : Number(p.cache_hit_pct);
     default: return null;
@@ -2131,7 +2135,9 @@ function healthDimScore(dim, v) {
 // modelHealthFromSeries scores each /api/analytics series (one provider/model
 // over the queried window — the Status→Dashboard's fixed last-1h · by-model
 // view) from three dimensions — call latency (full duration when recorded,
-// else the header-time latency as a fallback), TTFT, and tok/s (read straight
+// else the header-time latency as a fallback), TTFT (both header-time means
+// over the first-byte samples — streamed answers — never over requests: a
+// buffered answer has call time but no first byte), and tok/s (read straight
 // from the server's totals.tok_sec — output ÷ generation window with bulk
 // arrivals falling back to the full call) — plus the raw error rate
 // for display. Same thresholds and weighting as MODEL_HEALTH_DIMS. Returns
@@ -2144,17 +2150,20 @@ export function modelHealthFromSeries(series) {
   const agg = [];
   for (const s of (Array.isArray(series) ? series : [])) {
     if (!s || !s.provider || !s.model) continue;
-    const a = { provider: s.provider, model: s.model, label: `${s.provider}/${s.model}`, requests: 0, failures: 0, input: 0, output: 0, latencySum: 0, ttftSum: 0, durationSum: 0, tokSec: null };
+    const a = { provider: s.provider, model: s.model, label: `${s.provider}/${s.model}`, requests: 0, failures: 0, input: 0, output: 0, latencySum: 0, ttftSum: 0, firstByteSamples: 0, durationSum: 0, tokSec: null };
     for (const p of (s.points || [])) {
       const reqs = Number(p.requests || 0);
       a.requests += reqs;
       a.failures += Number(p.failures || 0);
       a.input += Number(p.input || 0);
       a.output += Number(p.output || 0);
-      // The analytics averages are requests-weighted server-side: avg ×
-      // requests rebuilds the bucket's summed latency/ttft/duration.
-      a.latencySum += Number(p.avg_latency_ms || 0) * reqs;
-      a.ttftSum += Number(p.avg_ttft_ms || 0) * reqs;
+      // Duration is per request; latency/ttft are per first-byte sample
+      // (streamed answers) — avg × its own count rebuilds each bucket's sums,
+      // and a point without a sample contributes none.
+      const samples = Number(p.first_byte_count || 0);
+      a.latencySum += Number(p.avg_latency_ms || 0) * samples;
+      a.ttftSum += Number(p.avg_ttft_ms || 0) * samples;
+      a.firstByteSamples += samples;
       a.durationSum += Number(p.avg_duration_ms || 0) * reqs;
     }
     // The series' own Totals block (same fold as the Analytics page) is the
@@ -2173,10 +2182,9 @@ export function modelHealthFromSeries(series) {
     // server's unified totals.tok_sec directly (output ÷ generation window,
     // bulk arrivals falling back to the full call — the one definition in
     // stats/generation.go) instead of a client-side re-derivation.
-    const durationSum = a.durationSum > 0 ? a.durationSum : a.latencySum;
     const values = {
-      latency: durationSum > 0 ? durationSum / a.requests : null,
-      ttft: a.ttftSum > 0 ? a.ttftSum / a.requests : null,
+      latency: a.durationSum > 0 ? a.durationSum / a.requests : (a.firstByteSamples > 0 ? a.latencySum / a.firstByteSamples : null),
+      ttft: a.firstByteSamples > 0 ? a.ttftSum / a.firstByteSamples : null,
       toksec: a.tokSec,
     };
     const dims = {};

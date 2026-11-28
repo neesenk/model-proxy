@@ -55,7 +55,7 @@ func TestDashboardProjection(t *testing.T) {
 		QuotaEnabled: true,
 		StartedAt:    now.Add(-90 * time.Second),
 		Counters: map[string]obscounters.ProviderMetricsSnapshot{
-			"up": {Requests: 7, Failovers: 1, RateLimited429: 2, Failures: 3, LastRequestAt: 99, LatencySum: 11, TTFTSum: 5},
+			"up": {Requests: 7, Failovers: 1, RateLimited429: 2, Failures: 3, LastRequestAt: 99, LatencySum: 11, TTFTSum: 5, FirstByteCount: 3},
 		},
 		Schedule: []byte(`{"models":{}}`),
 	}
@@ -123,8 +123,15 @@ func TestDashboardProjection(t *testing.T) {
 	}
 	counter := dashboard.Counters["up"]
 	if counter.Requests != 7 || counter.Failovers != 1 || counter.RateLimited429 != 2 ||
-		counter.Failures != 3 || counter.LastRequestAt != 99 || counter.LatencySum != 11 || counter.TTFTSum != 5 {
+		counter.Failures != 3 || counter.LastRequestAt != 99 || counter.LatencySum != 11 || counter.TTFTSum != 5 ||
+		counter.FirstByteCount != 3 {
 		t.Errorf("counters[up] = %+v", counter)
+	}
+	// The LAT/TTFT averages divide by the sample count, so the count is part
+	// of the /api/status contract every renderer (Web Providers card, CLI
+	// serve status) reads.
+	if encoded, err := json.Marshal(counter); err != nil || !strings.Contains(string(encoded), `"first_byte_count":3`) {
+		t.Errorf("counters[up] JSON = %s (err %v), want a first_byte_count field", encoded, err)
 	}
 	if string(dashboard.Schedule) != `{"models":{}}` {
 		t.Errorf("schedule = %s", dashboard.Schedule)
