@@ -255,3 +255,80 @@ func TestPlanConvertBodyThreadsEffortProfile(t *testing.T) {
 		t.Errorf("kimi-k2.6 thinking = %v, want enabled", m["thinking"])
 	}
 }
+
+// TestPlanConvertBodyMapsPassthroughEffortEnum pins the chat→chat passthrough
+// half of the step-plan effort profile. The endpoint's reasoning_effort field
+// is pass-through but accepts only low|medium|high and silently ignores every
+// other value (2026-11-28: 54 "none" requests reached it verbatim and came
+// back with default-effort reasoning), so the enum that already maps
+// Responses-origin efforts must also map a chat-native client's value before
+// the otherwise verbatim same-protocol forward. Only the value bytes change;
+// a value that already fits, is unknown to the enum, or belongs to a provider
+// without a pass-through enum keeps the body byte-identical.
+func TestPlanConvertBodyMapsPassthroughEffortEnum(t *testing.T) {
+	mkPlan := func(providerID string, client, backend protocol.Protocol) Plan {
+		return NewPlan(PlanInput{
+			Target:          configdomain.RouteTarget{Model: "step-5-preview"},
+			ProviderConfig:  configdomain.Provider{Provider: providerID, OpenAIBaseURL: "https://chat.example/v1"},
+			ClientProtocol:  client,
+			BackendProtocol: backend,
+			ClientPath:      "/v1/chat/completions",
+		})
+	}
+	const tail = `,"stream":true,"messages":[{"role":"user","content":"\"reasoning_effort\":\"none\" in prose"}]}`
+	cases := []struct {
+		name     string
+		provider string
+		in, want string
+	}{
+		{"none clamps to the vendor's lowest rung", "step-plan",
+			`{"model":"step-5-preview","reasoning_effort":"none"` + tail, `{"model":"step-5-preview","reasoning_effort":"low"` + tail},
+		{"minimal clamps to low", "step-plan",
+			`{"model":"step-5-preview","reasoning_effort":"minimal"` + tail, `{"model":"step-5-preview","reasoning_effort":"low"` + tail},
+		{"xhigh clamps to high", "step-plan",
+			`{"model":"step-5-preview","reasoning_effort":"xhigh"` + tail, `{"model":"step-5-preview","reasoning_effort":"high"` + tail},
+		{"max clamps to high", "step-plan",
+			`{"model":"step-5-preview","reasoning_effort":"max"` + tail, `{"model":"step-5-preview","reasoning_effort":"high"` + tail},
+		{"in-enum value stays byte-identical", "step-plan",
+			`{"model":"step-5-preview","reasoning_effort":"medium"` + tail, `{"model":"step-5-preview","reasoning_effort":"medium"` + tail},
+		{"unknown value stays verbatim", "step-plan",
+			`{"model":"step-5-preview","reasoning_effort":"banana"` + tail, `{"model":"step-5-preview","reasoning_effort":"banana"` + tail},
+		// xhigh IS in deepseek's enum (→ high): only the Passthrough flag keeps
+		// the chat-native value verbatim there.
+		{"deepseek's enum layers a thinking switch, not a pass-through field", "deepseek",
+			`{"model":"deepseek-chat","reasoning_effort":"xhigh"` + tail, `{"model":"deepseek-chat","reasoning_effort":"xhigh"` + tail},
+		{"zero-profile provider passes through", "openrouter",
+			`{"model":"x","reasoning_effort":"none"` + tail, `{"model":"x","reasoning_effort":"none"` + tail},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := mkPlan(tc.provider, protocol.OpenAI, protocol.OpenAI).ConvertBody([]byte(tc.in))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(out) != tc.want {
+				t.Errorf("ConvertBody = %s\nwant              %s", out, tc.want)
+			}
+		})
+	}
+
+	// The mapping is a chat-body rule: other same-protocol pairs never touch
+	// the bytes, even for the provider that declares the pass-through enum
+	// and a body that carries a top-level member of that name.
+	const anthropicBody = `{"model":"step-5-preview","max_tokens":16,"reasoning_effort":"none","output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`
+	out, err := mkPlan("step-plan", protocol.Anthropic, protocol.Anthropic).ConvertBody([]byte(anthropicBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != anthropicBody {
+		t.Errorf("anthropic→anthropic passthrough = %s, want byte-identical", out)
+	}
+	const responsesBody = `{"model":"step-5-preview","reasoning_effort":"none","reasoning":{"effort":"low"},"input":"hi"}`
+	out, err = mkPlan("step-plan", protocol.Responses, protocol.Responses).ConvertBody([]byte(responsesBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != responsesBody {
+		t.Errorf("responses→responses passthrough = %s, want byte-identical", out)
+	}
+}

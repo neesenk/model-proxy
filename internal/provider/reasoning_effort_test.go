@@ -97,6 +97,26 @@ func TestChatEffortProfile_StepPlan(t *testing.T) {
 	}
 }
 
+// TestChatEffortProfile_PassthroughFlag pins which profiles also govern the
+// same-protocol chat forward. step-plan's reasoning_effort IS the pass-through
+// field, restricted to low|medium|high; every other enum profile describes
+// levels the r→chat converter layers on a vendor thinking switch, so a
+// chat-native client's value there is none of the proxy's business.
+func TestChatEffortProfile_PassthroughFlag(t *testing.T) {
+	if p := ChatEffortProfile("step-plan", "step-5-preview"); !p.Passthrough || p.EnumOnly {
+		t.Errorf("step-plan profile = %+v, want Passthrough (EnumOnly false)", p)
+	}
+	for _, c := range [][2]string{
+		{"deepseek", "deepseek-chat"}, {"zhipu", "glm-5.3"}, {"zhipu", "glm-5.2"},
+		{"kimi-code", "kimi-k3"}, {"qwen-plan", "qwen3.8-max-preview"},
+		{"aqp", "deepseek-v4.1-flash-1017"}, {"openrouter", "x"},
+	} {
+		if p := ChatEffortProfile(c[0], c[1]); p.Passthrough {
+			t.Errorf("%s/%s profile = %+v, must not flag Passthrough", c[0], c[1], p)
+		}
+	}
+}
+
 func TestChatEffortProfile_ZeroProfileDefault(t *testing.T) {
 	for _, tc := range []struct{ providerID, model string }{
 		{"volcengine", "doubao-seed-2.0"}, // per-model subsets too fragmented

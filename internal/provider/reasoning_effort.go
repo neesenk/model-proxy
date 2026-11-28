@@ -25,17 +25,28 @@ type EffortProfile struct {
 	// EnumOnly: emit the enum INSTEAD of the thinking switch (kimi-k3
 	// rejects thinking+reasoning_effort together; the enum replaces it).
 	EnumOnly bool
+	// Passthrough: the chat endpoint's reasoning_effort field IS the
+	// pass-through shape but accepts only Enum's values (the vendor ignores
+	// every other value instead of mapping it), so a chat-native client's
+	// top-level value is mapped through Enum before the otherwise verbatim
+	// same-protocol forward too (targetexec.Plan.ConvertBody →
+	// protocol.MapChatReasoningEffort). false for every other profile: their
+	// enum is a level the r→chat converter layers on a vendor thinking
+	// switch, not a pass-through field to clamp.
+	Passthrough bool
 }
 
 // ChatEffortProfile returns the effort-level profile for this provider's CHAT
-// endpoint (r→chat conversion), layered on top of ChatReasoningMode's switch
+// endpoint (r→chat conversion, plus the same-protocol chat forward for
+// profiles flagged Passthrough), layered on top of ChatReasoningMode's switch
 // shape. The zero profile (nil Enum) means "switch only" — the default for
 // every provider whose chat endpoint either passes reasoning_effort through
 // natively (aqp/shopee OpenRouter dialect) or has too fragmented per-model
 // subsets to pin down (volcengine). Register a profile when the vendor's chat
 // endpoint accepts a NON-pass-through enum, REPLACES the switch (EnumOnly),
 // or restricts the pass-through reasoning_effort field to a narrower vendor
-// enum (step-plan low|medium|high).
+// enum (step-plan low|medium|high — flag Passthrough as well, since the
+// restriction binds chat-native clients exactly like Responses-origin ones).
 func ChatEffortProfile(providerID, model string) EffortProfile {
 	switch providerID {
 	case "deepseek":
@@ -90,11 +101,19 @@ func ChatEffortProfile(providerID, model string) EffortProfile {
 		// The field is the pass-through shape (ChatReasoningMode default), but
 		// the enum is restricted: canonical rungs above high clamp to high,
 		// and "off" maps to low — the step reasoning models have no off
-		// switch (step-3.5-flash only advertises a low mode).
-		return EffortProfile{Enum: map[string]string{
-			"none": "low", "minimal": "low", "low": "low", "medium": "medium",
-			"high": "high", "xhigh": "high", "max": "high",
-		}}
+		// switch (step-3.5-flash only advertises a low mode). The restriction
+		// binds chat-native clients too: the endpoint ignores an out-of-enum
+		// value outright (probed 2026-11-29 — "none"/"minimal"/"xhigh" behave
+		// like an absent field), so the same enum maps the pass-through
+		// member (Passthrough) instead of leaving the client's level to be
+		// dropped.
+		return EffortProfile{
+			Enum: map[string]string{
+				"none": "low", "minimal": "low", "low": "low", "medium": "medium",
+				"high": "high", "xhigh": "high", "max": "high",
+			},
+			Passthrough: true,
+		}
 	}
 	return EffortProfile{}
 }

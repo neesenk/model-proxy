@@ -204,10 +204,12 @@ func spliceModelValue(body []byte, targetModel string) (out []byte, ok bool) {
 func isJSONSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
 
 // ConvertBody converts only cross-protocol traffic. Same-protocol bytes,
-// including native Responses traffic to Codex, pass through unchanged.
+// including native Responses traffic to Codex, pass through unchanged — the
+// one exception is a chat-native reasoning_effort bound for an endpoint whose
+// pass-through field takes a narrower vendor enum (mapPassthroughEffort).
 func (plan Plan) ConvertBody(body []byte) ([]byte, error) {
 	if !protocol.NeedsConversion(plan.clientProtocol, plan.backendProtocol) {
-		return body, nil
+		return plan.mapPassthroughEffort(body), nil
 	}
 	providerID := plan.providerID
 	effortProfile := provider.ChatEffortProfile(providerID, plan.targetModel)
@@ -220,6 +222,25 @@ func (plan Plan) ConvertBody(body []byte) ([]byte, error) {
 		Diag:                plan.diag,
 		StrictLossy:         plan.strictLossy,
 	})
+}
+
+// mapPassthroughEffort maps a chat-native client's top-level reasoning_effort
+// through the vendor enum when the target's chat endpoint restricts the
+// pass-through field (provider.EffortProfile.Passthrough). Such an endpoint
+// ignores every out-of-enum value, so without the mapping a client asking for
+// "none" silently got the endpoint's default reasoning. Only that value
+// changes; every other body — and every other protocol pair — comes back
+// untouched (same slice).
+func (plan Plan) mapPassthroughEffort(body []byte) []byte {
+	if plan.clientProtocol != protocol.OpenAI || plan.backendProtocol != protocol.OpenAI {
+		return body
+	}
+	profile := provider.ChatEffortProfile(plan.providerID, plan.targetModel)
+	if !profile.Passthrough {
+		return body
+	}
+	out, _ := protocol.MapChatReasoningEffort(body, profile.Enum)
+	return out
 }
 
 // ResponseContext derives opaque reverse-conversion state from the original

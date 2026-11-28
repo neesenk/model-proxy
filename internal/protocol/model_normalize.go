@@ -282,15 +282,23 @@ func spliceTopLevelStringValue(body []byte, key, value string) (out []byte, ok b
 	if !ok {
 		return nil, false
 	}
+	out = spliceJSONStringValue(body, start, end, value)
+	return out, out != nil
+}
+
+// spliceJSONStringValue replaces the string token body[start:end] with the
+// JSON encoding of value, keeping every byte around the token. nil only when
+// the encoding fails (unreachable for a Go string).
+func spliceJSONStringValue(body []byte, start, end int, value string) (out []byte) {
 	encoded, err := json.Marshal(value)
 	if err != nil {
-		return nil, false
+		return nil
 	}
 	out = make([]byte, 0, len(body)-(end-start)+len(encoded))
 	out = append(out, body[:start]...)
 	out = append(out, encoded...)
 	out = append(out, body[end:]...)
-	return out, true
+	return out
 }
 
 // locateTopLevelStringValue returns the byte range of the string value of the
