@@ -229,8 +229,9 @@ HTTP listener、在途 handler、SIGHUP reload loop，以及 `internal/web` task
 
 1. transport gate 拒绝新的 handler/reload；Web owner 拒绝新任务并取消轮询；
 2. 显式 `http.Server.Shutdown` 停止接入并等待在途 handler，deadline 为 8 秒；
-3. deadline 超时时调用 `http.Server.Close` 强制断开连接、取消 request context，
-   并继续等待所有已接纳 handler 完成退栈；
+3. deadline 超时时先由 gate 以显式 cause 取消所有已接纳 handler 的 request
+   context（`TransportHandlerGate.CancelInFlight`），再调用 `http.Server.Close` 强制
+   断开连接，并继续等待所有已接纳 handler 完成退栈；
 4. 等待 SIGHUP 和 Web owner 返回；已进入凭据写入 commit 的登录任务必须完成
    save + reload，未进入 commit 的网络请求/轮询等待由 context 取消；
 5. 最后调用 `Proxy.Close`，执行 request logger、Responses state、stats 和 quota
@@ -243,10 +244,17 @@ HTTP listener、在途 handler、SIGHUP reload loop，以及 `internal/web` task
 deadline 超时的 Warn 带上 gate 的在途 handler 计数（`forcing active connections
 closed (in-flight handlers: N)`）：N 是 deadline 时刻仍未返回的已接纳 handler 数——
 以已提交的流式应答为主，非流式在途请求与 `/api/events` 订阅同样计入，所以它是重启
-影响面的上界，不等于被截断的流数；executor 看不到连接由谁关闭，被截断的流在它
-那里与 client 断开同形（11-22 21:14 重启强关 37 条流，当时只能靠扫 request log
-反推）。长生成的 drain 存活率取决于 8 秒预算，批任务在跑时重启必然截断在途流。
-锁定测试 `internal/cli/serve/shutdown_inflight_test.go`。
+影响面的上界，不等于被截断的流数。被截断的流各自落归因行，且必须指认服务端：gate 给
+每个已接纳请求派生 `context.WithCancelCause` 子 ctx，强关前先 `CancelInFlight` 以显式
+cause（`shutdown: HTTP drain deadline exceeded, connection force-closed`）取消在途
+request context——net/http 对「对端离开」和「服务端自己关闭连接」都只用裸
+`context.Canceled`，不先报名的话 executor 只能把被截断的流写成 client 断开（11-22 21:14
+重启强关 37 条流、11-29 02:50 强关 2 条，当时都只能靠这行 Warn 的计数对照归因行反推）。
+Serve 自身失败后的 teardown `Server.Close` 同样先以 `shutdown: server closed, connection
+force-closed` 报名。归因行的形态与判据见 `protocol-conversion.md`「提交后流中止的归因
+日志」。长生成的 drain 存活率取决于 8 秒预算，批任务在跑时重启必然截断在途流。
+锁定测试 `internal/cli/serve/shutdown_inflight_test.go`、
+`internal/targetexec/executor_server_close_test.go`。
 
 ## 锁顺序
 

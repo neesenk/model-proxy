@@ -68,7 +68,11 @@ detach 属性的平台差异位于 `internal/cli/serve/detach_unix.go` / `intern
   计数，attempt 腿以 502 + 原因文本落档）。流式应答中途终止另有归因行：client 断开
   （Info，两种形态：watcher 已合成终态但未送达、或对端先于上游终态消失而拷贝循环
   因写失败先行退出——两者都是"非上游故障"；上游已送达终态之后的写失败不算中途
-  终止、不打行）、对端停止读取（Warn `client stopped reading — a client write blocked
+  终止、不打行）、服务端自己强关连接（Warn `server closed the client connection
+  mid-stream … (<cause>)`：进程关停 drain 超时后的强关，或 Serve 自身失败后的 teardown
+  关闭，cause 以 `shutdown:` 开头；上游尚未应答时另有
+  `server closed the client connection before the upstream answered — attempt
+  abandoned without a verdict`。编排结果与 client 断开相同，只是归因措辞不同）、对端停止读取（Warn `client stopped reading — a client write blocked
   past the upstream timeout; stream abandoned; not an upstream fault`：连接未断但对端不再
   读取，客户端写阻塞跨过本请求 `upstream_timeout` 截止时刻加尾宽限，流被放弃、不计熔断；
   契约在 `docs/architecture/routing-and-failure.md`「客户端写入上限」）、调度超时（Warn：
@@ -190,12 +194,16 @@ reload 结果在 daemon 的 **log 文件**里（`[reload] config reloaded succes
 - 收到 SIGINT/SIGTERM：停止 SIGHUP reload，取消并等待 Web session GC/异步登录
   轮询，再停止接入并最多等待 8 秒让在途请求完成；已进入凭据落盘 commit 的登录
   会完成 save+reload。随后 final flush request log、Responses state、stats 和
-  quota，正常退出。8 秒内未 drain 时强制取消活动连接，并记录
+  quota，正常退出。8 秒内未 drain 时先以显式 cause 取消在途请求的 request context，
+  再强制关闭活动连接，并记录
   `[shutdown] HTTP drain exceeded 8s (...); forcing active connections closed (in-flight handlers: N)`
   （N = deadline 时刻仍未返回的已接纳 handler 数——以 LLM 流式应答为主，非流式在途
   请求、`/api/events` 订阅等同样计入，所以 N 不等于被截断的流数，是它的上界）；handler
-  完成退栈后继续 final flush。被强关的流在 executor 侧只体现为上述 client 断开归因行
-  （executor 看不到连接由谁关闭）——核对重启窗口内的 client 断开行时以本行的 N 为上界。
+  完成退栈后继续 final flush。被强关的流在 executor 侧落
+  `server closed the client connection mid-stream … (shutdown: HTTP drain deadline
+  exceeded, connection force-closed)` 归因行，不计入 client 断开——`client disconnected`
+  行因此可以单独当作客户端行为统计。只有走 LLM 转发管线的请求会落归因行（`/api/events`
+  订阅、中途被关的非流式应答不落），所以本行的 N 仍是上界。
   Web 页唯一的长连接是 Live 页的 `/api/events` 订阅：进程服务器开始 drain 时事件 hub 先
   收到通知（transport task），每条事件流以一帧 `retry: 1000` + 具名 `shutdown` 事件（`event: shutdown`，data `{"type":"shutdown"}`） 收尾后
   handler 立即返回——开着 Live 页重启时 daemon 只等自己的 final flush（实测 SIGTERM 后

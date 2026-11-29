@@ -268,6 +268,15 @@ func (executor Executor) Execute(attempt Attempt) Result {
 			if exchange.Request.Context().Err() != nil {
 				outcome = InflightNoVerdict // the caller left: the upstream said nothing
 				executor.release(target.Provider)
+				// A client that walked away is routine and stays unlogged. The
+				// server's own force-close (shutdown drain) is not: without this
+				// line a handler cut before its first byte leaves no trace at all
+				// (no request-log row either), and the drain warn's handler count
+				// cannot be reconciled with per-request lines.
+				if cause := serverCloseCause(exchange.Request.Context()); cause != nil {
+					logx.Warnf("[proto=%s provider=%s] server closed the client connection before the upstream answered — attempt abandoned without a verdict (%v)",
+						plan.ClientProtocol(), target.Provider, cause)
+				}
 				return Result{Outcome: OutcomeClientGone}
 			}
 			// Fast-fail connection error (EOF/reset/refused, returned in
@@ -801,6 +810,8 @@ func (executor Executor) commit(
 		logx.Warnf("[proto=%s provider=%s] client stopped reading — a client write blocked past the upstream timeout; stream abandoned; not an upstream fault",
 			plan.ClientProtocol(), dto.Target.Provider)
 	} else if terminalWatch != nil {
+		// Who ended the client connection: nil means the peer did (or nobody).
+		serverCause := serverCloseCause(exchange.Request.Context())
 		switch {
 		case terminalWatch.Synthesized():
 			// Attribution: the watcher only sees that the upstream body ended
@@ -811,7 +822,13 @@ func (executor Executor) commit(
 			// warns, most of them client-side subagent aborts, each claiming an
 			// upstream fault (and delivery to a client that was already gone) —
 			// misattributed evidence for every later incident investigation.
+			// The one cancel that is NOT the caller's is the server's own
+			// force-close, which announces itself through the context cause
+			// (serverCloseCause) and must not read as a client walk-away.
 			switch {
+			case serverCause != nil:
+				logx.Warnf("[proto=%s provider=%s] server closed the client connection mid-stream — synthesized terminal not delivered; not an upstream fault (%v)",
+					plan.ClientProtocol(), dto.Target.Provider, serverCause)
 			case end == streamClientGone || exchange.Request.Context().Err() != nil:
 				logx.Infof("[proto=%s provider=%s] client disconnected mid-stream — synthesized terminal not delivered; not an upstream fault",
 					plan.ClientProtocol(), dto.Target.Provider)
@@ -827,8 +844,12 @@ func (executor Executor) commit(
 			// failed, the upstream sent an error event, or the request context
 			// was canceled under the parked Read. Same three-way attribution as
 			// the synthesized case above — a client that walked away is not an
-			// upstream fault — which the converters cannot make themselves.
+			// upstream fault — which the converters cannot make themselves. A
+			// server force-close is attributed the same way as above.
 			switch {
+			case serverCause != nil:
+				logx.Warnf("[proto=%s provider=%s] server closed the client connection mid-stream — converted error terminal not delivered; not an upstream fault (%v)",
+					plan.ClientProtocol(), dto.Target.Provider, serverCause)
 			case end == streamClientGone || exchange.Request.Context().Err() != nil:
 				logx.Infof("[proto=%s provider=%s] client disconnected mid-stream — converted error terminal not delivered; not an upstream fault",
 					plan.ClientProtocol(), dto.Target.Provider)
@@ -859,8 +880,13 @@ func (executor Executor) commit(
 			// client disconnects) left no trace in serve.log. A terminal already
 			// seen means the upstream HAD finished and only trailing bytes were
 			// lost — not a mid-stream cut, and it stays unlogged.
-			logx.Infof("[proto=%s provider=%s] client disconnected mid-stream before its terminal — nothing synthesized; not an upstream fault",
-				plan.ClientProtocol(), dto.Target.Provider)
+			if serverCause != nil {
+				logx.Warnf("[proto=%s provider=%s] server closed the client connection mid-stream before its terminal — nothing synthesized; not an upstream fault (%v)",
+					plan.ClientProtocol(), dto.Target.Provider, serverCause)
+			} else {
+				logx.Infof("[proto=%s provider=%s] client disconnected mid-stream before its terminal — nothing synthesized; not an upstream fault",
+					plan.ClientProtocol(), dto.Target.Provider)
+			}
 		}
 	}
 	dto.TotalMilliseconds = time.Since(dto.Started).Milliseconds()
@@ -879,6 +905,29 @@ func (executor Executor) commit(
 		executor.Effects.Committed(dto)
 	}
 	return Result{Committed: true}
+}
+
+// serverCloseCause reports the explicit cause with which the SERVER side
+// ended the request context, or nil when the context is live or ended with
+// one of net/http's default causes. net/http cancels a request context with a
+// bare context.Canceled both when the peer walks away and when the server
+// itself closes the connection, so the default cannot tell them apart; the
+// HTTP drain gate cancels admitted request contexts with an explicit cause
+// BEFORE force-closing their connections (cli/serve
+// TransportHandlerGate.CancelInFlight) and context.Cause carries it down to
+// this exchange through every derived context. A deadline is a timeout, not a
+// closed connection, so DeadlineExceeded stays out. The value only selects
+// attribution wording: a closed client connection has the same orchestration
+// outcome whoever closed it.
+func serverCloseCause(ctx context.Context) error {
+	if ctx.Err() == nil {
+		return nil
+	}
+	cause := context.Cause(ctx)
+	if cause == nil || errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return nil
+	}
+	return cause
 }
 
 // maxConvertBufferBytes caps the buffered conversion read. A body strictly
