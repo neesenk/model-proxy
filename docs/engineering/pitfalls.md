@@ -25,9 +25,9 @@
 
 ## 配置
 
-12b. config.yaml 的全部写路径必须进入同一个 `configedit.WithConfigLock` 边界：
+12b. config.yaml 与 provider store 的全部写路径必须进入同一个 `configedit.WithConfigLock` 边界：
     load→mutate→write（web 配置编辑器 `editConfigNode`、`AddPreset`/CLI `add` 的
-    `MergeBlock`、`WriteProviderModels`）持锁覆盖**整个** RMW 区间，Web `/api/config`
+    `MergeBlock`、写 provider.json 的 `WriteProviderModels`）持锁覆盖**整个** RMW 区间，Web `/api/config`
     的 whole-document `SaveConfig` 也必须持锁到 reload/回滚结束，才能与 RMW writer
     串行。temp+rename 原子写只保证文件不损坏，不阻止后写者的 rename 静默丢弃先写者
     的变更（lost update；CLI 与 daemon 是不同进程，进程内互斥不够）。锁文件是

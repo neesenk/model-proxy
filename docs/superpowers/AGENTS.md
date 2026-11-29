@@ -4,4 +4,4 @@
 
 - 任何架构/契约问题以 `docs/architecture/`、`docs/decisions/`、`docs/engineering/`、`docs/backend-contracts.md`、`docs/web-api.md` 为准；冲突时专题胜出。
 - 不要把本目录内容复制进权威专题；引用时注明「历史档案」。
-- 新专题/新计划不要写入本目录——权威文档的归属规则见根 `AGENTS.md` 仓库级工作规则 5。
+- 新专题/新计划不要写入本目录——权威文档的归属规则见根 `AGENTS.md` 工作规则「一个事实只保留一个权威定义」。

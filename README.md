@@ -68,7 +68,8 @@ log_rotate_max_size: 134217728 # 运行日志(serve.log)轮转上限，copy+trun
 log_rotate_keep: 4             # 轮转归档保留份数（缺省 4）
 # proxy: http://127.0.0.1:7890   # 全局上游代理：http/https/socks5 URL 或 off（强制直连）。
                                # 留空 = 自动链：环境变量(HTTPS_PROXY/HTTP_PROXY/NO_PROXY) → 系统代理 → 直连。
-                               # providers.<name>.proxy_url 可逐 provider 覆盖（作用于转发流量）；
+                               # providers.<name>.proxy_url 可逐 provider 覆盖（转发流量与 usage/quota/mint/models
+                               #   等账号维护调用；仅交互式 login 走全局链）；
                                # 系统代理由 internal/upstreamproxy 每进程探测一次，自动来源(env/系统)对 loopback 恒绕过，
                                # 显式配置的代理 URL 对 loopback 同样生效；PAC/WPAD 不解析
 
@@ -255,7 +256,7 @@ model-proxy logout zhipu --all          # 清空整个池
 # 模型列表
 model-proxy models                 # 所有 provider 的模型（元数据从 models.dev 自动补；SRC 列标来源）
 model-proxy models aqp             # 单个 provider
-model-proxy models refresh zhipu   # 从服务端拉取模型，逐个探测校验后覆盖写回 config（无 /models 端点时回退探测路由模型）
+model-proxy models refresh zhipu   # 从服务端拉取模型，逐个探测校验后覆盖写回 provider.json（无 /models 端点时回退探测路由模型）
 model-proxy models pull            # 强制刷新 models.dev 元数据缓存
 
 # 端到端测活

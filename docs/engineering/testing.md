@@ -321,7 +321,8 @@ helper 在被触及时顺手替换。九个模式（每条带本仓真实范例�
   （modelcaps persist 自采纳、forward 窗口）。
 - **P8 对抗性慢轮**：窗口类测试用 `testsyn.SlowRound(≫窗口)` 再跑一遍，
   证明行为与轮次耗时无关。当前只有 `testsyn` 自身的用例演示这一注入；仓内还没有窗口类
-  用例接入它，首选对象是 selector CooldownRetries 的 300ms 验证。- **P9 不读取的对端**：测"客户端写阻塞"时对端用 `testsyn.SilentPeerListener`
+  用例接入它，首选对象是 selector CooldownRetries 的 300ms 验证。
+- **P9 不读取的对端**：测"客户端写阻塞"时对端用 `testsyn.SilentPeerListener`
   （无缓冲 `net.Pipe`，服务端的第一个应答字节就已阻塞），客户端发完请求后不读；
   返回时刻用 P5 下界断言钉住（≥ 预算 + 尾宽限）。不要用内核 socket 配小缓冲区：
   不读取的对端在 `Write` 阻塞前能吸收多少字节是平台状态（socket 缓冲、自动调优、
@@ -329,6 +330,7 @@ helper 在被触及时顺手替换。九个模式（每条带本仓真实范例�
   每个 32KiB 写隔几十毫秒仍能通过，短预算的用例约四成概率在写阻塞前就以别的原因
   结束。范例：`TestExecutorClientStopsReadingIsBoundedByUpstreamTimeout`、
   `TestForward_ClientStopsReadingIsBoundedByUpstreamTimeout`。
+
 **回归红规则**：并发类 bugfix 的回归用例必须先在未修复代码上演示过失败
 （提交信息注明"修复前 -cpu X / 注入 Y 可靠复现"），与时序契约的 REGEN
 一样是显式动作——没有红过的回归用例无法证明自己有牙齿。
@@ -601,7 +603,7 @@ reparent、不随测试退出（restartserve 按端口注册 cleanup，断言失
 修改 `AGENTS.md`（含目录级）或 `docs/` 下任何文档时，除 `git diff --check` 外逐项核对：
 
 - 引用的每个文件路径真实存在（相对链接逐个点开）；
-- 每个事实只有一个权威定义，其余位置是指针而非拷贝（根规则 5）；
+- 每个事实只有一个权威定义，其余位置是指针而非拷贝（根 `AGENTS.md` 工作规则「一个事实只保留一个权威定义」）；
 - 不引入 `file.go:123` 式行号引用——行号必然腐烂，引用符号名/配置键/命令名；
 - `docs/superpowers/` 的内容不得当作现状引用（历史档案，见其目录 AGENTS.md）；
-- 新增专题前，确认现有权威文档确实无法承载（根规则 6）。
+- 新增专题前，确认现有权威文档确实无法承载；目录级 `AGENTS.md` 只写本目录独有的约束。

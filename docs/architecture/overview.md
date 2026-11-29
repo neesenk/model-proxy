@@ -585,9 +585,11 @@ http/https/socks5 URL；自动来源（env NO_PROXY / 系统代理）对 loopbac
 代理 URL 对 loopback 同样生效；PAC/WPAD 不解析。系统代理
 每进程探测一次（`Resolver` 内 sync.Once，改动需重启）；macOS 读 `scutil --proxy`、
 Windows 读注册表 Internet Settings、Linux best-effort 读 gsettings。转发流量由 app 的 `Proxy.clientFor` 按请求快照解析、按生效代理身份池化
-transport（`internal/app/proxy_transport.go`）；usage/quota/login/pricing 等维护类
-调用走 `AutoTransport()`（config 全局值经 `SetDefaultProxy` 由组合根在启动/reload
-发布），不做 per-provider 区分。
+transport（`internal/app/proxy_transport.go`）；usage/quota/mint/models fetch 等按 provider 发起的
+账号维护调用走 `ProviderTransport(proxy_url)`（非空 `proxy_url` 与转发路径的 per-provider override
+同解析，为空落到自动链；离线 CLI 的 `test`/`models refresh`/`wire` 经 `cli/framework.ProviderClient`
+按同一顺序解析），login、pricing、models.dev 等不带 provider override 的调用走 `AutoTransport()`
+（config 全局值经 `SetDefaultProxy` 由组合根在启动/reload 发布）。
 
 `internal/archtest` 是架构契约测试的 owner：纯测试包、仓内零依赖，经 `repoRoot`
 （`runtime.Caller` 定位模块根）以模块根相对路径扫描全仓生产文件。其中的

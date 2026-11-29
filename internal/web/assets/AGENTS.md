@@ -1,6 +1,6 @@
 # AGENTS.md - Web UI 规则
 
-修改本目录前读取 `../../../../docs/web-api.md`。API shape、状态字段和 mutation 语义以该文档为准；页面/组件实现细节（tick 盘点、请求表、Security 数据面、explain、会话视图与时间线、chat 详情、URL hash、窄屏断点）以 `docs/frontend.md` 为权威定义，本文件不复制。
+修改本目录前读取 `../../../docs/web-api.md`。API shape、状态字段和 mutation 语义以该文档为准；页面/组件实现细节（tick 盘点、请求表、Security 数据面、explain、会话视图与时间线、chat 详情、URL hash、窄屏断点）以 `docs/frontend.md` 为权威定义，本文件不复制。
 
 ## 设计系统（v2）
 

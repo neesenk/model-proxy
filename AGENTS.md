@@ -8,7 +8,7 @@ model-proxy 是单进程模块化单体：根 `package main` 只负责进程入�
 
 ## 红线
 
-1. 每个请求只捕获一次 `runtimeSnapshot`；异步分支只能使用该快照，禁止重读 reload-owned 状态。
+1. 每个请求只捕获一次 `RuntimeSnapshot`；异步分支只能使用该快照，禁止重读 reload-owned 状态。
 2. 跨域取锁遵守 [运行态锁顺序](docs/architecture/runtime-state.md#锁顺序)。状态锁内只做内存操作，禁止反向取锁。后台任务必须有 owner、stop、wait 和 final flush。
 3. nil runtime impl、请求/响应转换失败必须 fail-closed；凭据不得进入 config、代码、日志、测试输出或文档示例。
 4. pin/force-provider 是硬选择，不得跨 route failover。

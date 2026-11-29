@@ -103,8 +103,10 @@ clientInfo 覆盖）。`session_id` 优先取 `request_log.session_headers` 允�
 ## CLI
 
 `model-proxy mcp list`（配置服务器表 + 路由表）与 `model-proxy mcp test <name>`（握手测活：
-initialize + tools/list，经 `internal/mcp.Probe`）为离线诊断，出站走全局代理链
-（与 `test` 相同的维护类调用语义）。`mcp test` 不接受路由名（路由是虚拟聚合面，
+initialize + tools/list，经 `internal/mcp.Probe`）为离线诊断，出站只走全局代理链
+（`upstreamproxy.AutoTransport`，不解析 server/provider 的 `proxy_url`）——与转发的
+`mcpClientFor` 及 `test` 的 per-provider 解析都不同；server 配了 `proxy_url` 时以经 daemon 的探测
+（Web `POST /api/mcp/test`，同用 `mcpClientFor`）为准。`mcp test` 不接受路由名（路由是虚拟聚合面，
 错误信息引导改测成员 server 或经 daemon 探测路由）；Web 的 `/api/mcp/test` 额外接受
 路由名，按同样规则逐个探测 enabled 成员并经 `MergeCanonicalTools` 合并出规范工具面
 （Routes 详情视图用），探测选号同样排除冻结/冷却账号——池全冻结时探测直接报
