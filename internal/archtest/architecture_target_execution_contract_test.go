@@ -1,7 +1,11 @@
 package archtest
 
 import (
+	"fmt"
 	"go/ast"
+	"go/parser"
+	"go/token"
+	"strings"
 	"testing"
 )
 
@@ -226,4 +230,147 @@ func TestTargetExecutionArchitecture(t *testing.T) {
 			t.Errorf("Decisions resolver call must bind runtime generation: calls=%d bound=%d", calls, bound)
 		}
 	})
+}
+
+// TestCommittedPublishesRequestCountLast pins the order in which the commit
+// effect writes its counters: every per-commit sample (first-byte
+// latency/TTFT, duration, generation — in the metrics store and in the agent
+// sink) is written before the request counts, and the target's Requests in
+// the metrics store is the last counter write. The counters are individually
+// atomic, not jointly, and a Content-Length answer reaches its client before
+// the post-copy effect runs — so this order is what makes "wait for Requests"
+// (awaitCommitMetrics) a sound readiness signal for the rest of the same
+// commit. With Requests published first, a reader scheduled between it and
+// AddDuration saw a request with no duration (CI 46311116241; pitfalls #34).
+func TestCommittedPublishesRequestCountLast(t *testing.T) {
+	// Synthetic positive/negative controls for the guard itself.
+	parse := func(src string) (*ast.File, *token.FileSet) {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "synthetic.go", "package main\n"+src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, fset
+	}
+	const samples = `effects.proxy.metrics.Inc("attempts", "ok", counters.EvAttemptOK)
+	effects.proxy.metrics.AddLatency(target.Provider, target.Model, up, ttft)
+	effects.proxy.metrics.AddDuration(target.Provider, target.Model, total)
+	effects.proxy.metrics.AddGeneration(target.Provider, target.Model, gen)`
+	const agentSamples = `effects.proxy.agents.AddLatency(agent, target.Provider, target.Model, up, ttft)
+	effects.proxy.agents.AddDuration(agent, target.Provider, target.Model, total)
+	effects.proxy.agents.AddGeneration(agent, target.Provider, target.Model, gen)`
+	const agentCount = `effects.proxy.agents.IncRequests(agent, target.Provider, target.Model)`
+	const targetCount = `effects.proxy.metrics.Inc(target.Provider, target.Model, counters.EvRequests)`
+	for _, tc := range []struct {
+		name string
+		body string
+		want []string
+	}{
+		{
+			name: "samples, agent count, target count last",
+			body: samples + "\n" + agentSamples + "\n" + agentCount + "\n" + targetCount,
+		},
+		{
+			name: "request counts published first",
+			body: targetCount + "\n" + agentCount + "\n" + samples + "\n" + agentSamples,
+			want: []string{"effects.proxy.agents.IncRequests", "effects.proxy.metrics.Inc(counters.EvRequests)"},
+		},
+		{
+			name: "target count before the agent sink's samples",
+			body: samples + "\n" + targetCount + "\n" + agentSamples + "\n" + agentCount,
+			want: []string{"effects.proxy.metrics.Inc(counters.EvRequests)"},
+		},
+		{
+			name: "a sample write is missing",
+			body: "effects.proxy.metrics.Inc(\"attempts\", \"ok\", counters.EvAttemptOK)\n" +
+				"effects.proxy.metrics.AddLatency(target.Provider, target.Model, up, ttft)\n" +
+				"effects.proxy.metrics.AddDuration(target.Provider, target.Model, total)\n" +
+				agentSamples + "\n" + agentCount + "\n" + targetCount,
+			want: []string{"effects.proxy.metrics.AddGeneration calls = 0, want exactly 1"},
+		},
+		{
+			name: "a count write is duplicated",
+			body: samples + "\n" + agentSamples + "\n" + agentCount + "\n" + agentCount + "\n" + targetCount,
+			want: []string{"effects.proxy.agents.IncRequests calls = 2, want exactly 1"},
+		},
+	} {
+		f, fset := parse("type effects struct{}\nfunc (effects) Committed() {\n" + tc.body + "\n}")
+		fn := namedMethod(t, f, "effects", "Committed")
+		got := committedCounterOrderViolations(fset, fn)
+		if len(got) != len(tc.want) {
+			t.Errorf("%s: violations = %v, want %v", tc.name, got, tc.want)
+			continue
+		}
+		for i := range got {
+			if !strings.Contains(got[i], tc.want[i]) {
+				t.Errorf("%s: violations[%d] = %q, want it to mention %q", tc.name, i, got[i], tc.want[i])
+			}
+		}
+	}
+
+	f, fset := parseGoFile(t, "internal/app/target_pipeline.go")
+	fn := namedMethod(t, f, "targetExecutionEffects", "Committed")
+	if got := committedCounterOrderViolations(fset, fn); len(got) != 0 {
+		t.Errorf("targetExecutionEffects.Committed must publish the request counts after every sample of the same commit (awaitCommitMetrics polls the target's Requests; pitfalls #34): %s", strings.Join(got, "; "))
+	}
+}
+
+// committedCounterOrderViolations reports how a Committed effect breaks the
+// publish order: the sample writes (any order among themselves) precede the
+// agent sink's request count, which precedes the target's Requests in the
+// metrics store. Each watched call must appear exactly once.
+func committedCounterOrderViolations(fset *token.FileSet, fn *ast.FuncDecl) []string {
+	const (
+		metricsRequests = "effects.proxy.metrics.Inc(counters.EvRequests)"
+		agentRequests   = "effects.proxy.agents.IncRequests"
+	)
+	positions := map[string][]token.Pos{}
+	ast.Inspect(fn.Body, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		path := expressionPath(call.Fun)
+		if path == "effects.proxy.metrics.Inc" && len(call.Args) == 3 && expressionPath(call.Args[2]) == "counters.EvRequests" {
+			path = metricsRequests
+		}
+		positions[path] = append(positions[path], call.Pos())
+		return true
+	})
+
+	var violations []string
+	latest := token.Pos(0)
+	for _, tier := range [][]string{
+		{
+			"effects.proxy.metrics.AddLatency",
+			"effects.proxy.metrics.AddDuration",
+			"effects.proxy.metrics.AddGeneration",
+			"effects.proxy.agents.AddLatency",
+			"effects.proxy.agents.AddDuration",
+			"effects.proxy.agents.AddGeneration",
+		},
+		{agentRequests},
+		{metricsRequests},
+	} {
+		// tierLatest carries the latest accepted write into the next tier; a
+		// violation never lowers it.
+		tierLatest := latest
+		for _, path := range tier {
+			switch len(positions[path]) {
+			case 0:
+				violations = append(violations, fmt.Sprintf("%s calls = 0, want exactly 1", path))
+			case 1:
+				at := positions[path][0]
+				if at < latest {
+					violations = append(violations, fmt.Sprintf("%s at %s precedes a write that must be published before it", path, fset.Position(at)))
+				} else if at > tierLatest {
+					tierLatest = at
+				}
+			default:
+				violations = append(violations, fmt.Sprintf("%s calls = %d, want exactly 1", path, len(positions[path])))
+			}
+		}
+		latest = tierLatest
+	}
+	return violations
 }

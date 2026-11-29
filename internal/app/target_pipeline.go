@@ -324,7 +324,6 @@ func (effects targetExecutionEffects) Committed(attempt targetexec.AttemptDTO) {
 		)
 	}
 	if effects.proxy.metrics != nil && success {
-		effects.proxy.metrics.Inc(target.Provider, target.Model, counters.EvRequests)
 		effects.proxy.metrics.Inc("attempts", "ok", counters.EvAttemptOK)
 		if firstTokenObserved {
 			// LAT (upstream response-HEADER arrival) and TTFT (first byte to
@@ -347,7 +346,6 @@ func (effects targetExecutionEffects) Committed(attempt targetexec.AttemptDTO) {
 		effects.proxy.metrics.AddGeneration(target.Provider, target.Model, genMs)
 	}
 	if effects.proxy.agents != nil && success && attempt.Scope.Agent != "" {
-		effects.proxy.agents.IncRequests(attempt.Scope.Agent, target.Provider, target.Model)
 		if firstTokenObserved {
 			effects.proxy.agents.AddLatency(
 				attempt.Scope.Agent,
@@ -364,6 +362,21 @@ func (effects targetExecutionEffects) Committed(attempt targetexec.AttemptDTO) {
 			uint64(attempt.TotalMilliseconds),
 		)
 		effects.proxy.agents.AddGeneration(attempt.Scope.Agent, target.Provider, target.Model, genMs)
+	}
+	// The request counts are published last, after every sample of this commit
+	// is written in both sinks. The counters are individually atomic, not
+	// jointly, and a Content-Length answer reaches its client before this
+	// effect runs: with the count first, a reader scheduled between it and
+	// AddDuration saw a request with no duration. A reader that finds the
+	// request (awaitCommitMetrics, a stats flush snapshot) now finds its
+	// samples too; the target's Requests is the final write, so that one flag
+	// covers both sinks (pitfalls #34; archtest
+	// TestCommittedPublishesRequestCountLast pins the order).
+	if effects.proxy.agents != nil && success && attempt.Scope.Agent != "" {
+		effects.proxy.agents.IncRequests(attempt.Scope.Agent, target.Provider, target.Model)
+	}
+	if effects.proxy.metrics != nil && success {
+		effects.proxy.metrics.Inc(target.Provider, target.Model, counters.EvRequests)
 	}
 	if effects.proxy.events != nil {
 		effects.proxy.events.Publish(observeevents.Event{

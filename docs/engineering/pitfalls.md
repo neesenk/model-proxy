@@ -162,6 +162,15 @@
     断言 commit 前效应（failures/failovers/guard 命中）或用
     `httptest.ResponseRecorder` 同步驱动 handler 的测试不受影响。注意 fake
     upstream 一次性 `Write` 的 "SSE" 同样带 Content-Length，不享流式豁免。
+    轮询的谓词必须是该次 commit **最后**写入的计数：各计数各自原子、合起来
+    不原子，2026-11-30 的 CI 46311116241 抓到读者落在 Requests 与 AddDuration
+    之间（`buffered answer duration = 0ms`；本机 5000 轮定向重复 0 复现，scratch
+    副本在两行之间注入 30ms 暂停 8/8 复现）。所以 `Effects.Committed` 把请求
+    计数放在最后发布——两个 sink（metrics、agent）的和都写完之后，先 agent 的
+    `IncRequests`、最后目标 `Requests`——等到 `Requests` 即等到同一次 commit 的
+    全部计数，agent 维度不必另等；顺序由 archtest
+    `TestCommittedPublishesRequestCountLast` 钉住，新增的计数写入必须排在
+    这两个请求计数之前。
 35. 覆盖率口径以 CI 工具链为准：CI 经 `go-version-file: go.mod` 用 go1.27.2，
     本机更高版本的语句计数不同（实测 `internal/cli/models` 本地 63.4% vs CI
     60.3%，足以跌破 floor）。floor/baseline 验证用

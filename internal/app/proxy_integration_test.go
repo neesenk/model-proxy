@@ -270,12 +270,18 @@ func waitUntil(t *testing.T, what string, condition func() bool) {
 }
 
 // awaitCommitMetrics waits until the server-side Committed effect for key
-// (target Requests, attempts/ok, latency/TTFT) has been recorded, then
-// returns the metrics snapshot. A client can finish reading a Content-Length
-// (non-streaming) body before the handler goroutine runs the post-copy
-// Committed effect, so snapshotting right after ReadAll races on loaded
-// machines. Streaming responses don't need this: their terminating chunk
-// only reaches the client after the handler returns.
+// has been recorded, then returns the metrics snapshot. A client can finish
+// reading a Content-Length (non-streaming) body before the handler goroutine
+// runs the post-copy Committed effect, so snapshotting right after ReadAll
+// races on loaded machines. Streaming responses don't need this: their
+// terminating chunk only reaches the client after the handler returns.
+//
+// Requests is the commit's publish flag: Committed writes every sample of the
+// commit (latency/TTFT, duration, generation — the agent sink too) before the
+// request counts, so a snapshot that finds the request also carries its
+// samples and nothing else of the commit needs a separate wait
+// (archtest TestCommittedPublishesRequestCountLast pins the order; pitfalls
+// #34).
 func awaitCommitMetrics(t *testing.T, p *Proxy, key counters.PMKey) map[counters.PMKey]counters.ProviderMetricsSnapshot {
 	t.Helper()
 	waitUntil(t, "commit metrics for "+key.Provider+"/"+key.Model, func() bool {
