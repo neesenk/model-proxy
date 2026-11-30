@@ -258,7 +258,8 @@
     10,753 条零 token 400 vs 3,484 条真实调用）是"服务了的响应"不是"成功请求"，
     控制台请求数=计费成功数；修复前 4xx 也无条件计入（与 attempts.ok 注释
     "committed 2xx" 相悖的存量 bug），requests 列历史由同一重建按索引 2xx 数
-    修复（防御区间 [n200, n]，幂等）。
+    修复（防御区间 [n200, n]，幂等；索引与 flusher 的归桶口径不同，差值不超过
+    边界秒上的 2xx 行数时视为归桶差异不改写——见 #48）。
 
 44. **多写者共享继承 fd 的日志文件只能 copy+truncate 轮转，不能 rename**：
     serve.log 由 supervisor/worker 经 exec 继承的同一个 O_APPEND fd 写入（前台镜像
@@ -304,6 +305,19 @@
     进程级调用（login、pricing、models.dev）。新增出站 client 先归类再选入口；回归用例让代理自己
     计数（`TestModelRefreshRuntimeClientHonorsProviderProxy`、`TestWireCap_ProbeProvidersHonorsProviderProxy`、
     `TestModelCaps_ProbePassHonorsProviderProxy`、`TestListArkAgentPlanModelIDs_HonorsProviderProxy`、`TestMCPTestHonorsProxyURL`）。
+48. **请求日志索引与 stats 分钟桶的归桶口径不同，别拿索引逐分钟去「修正」账本**：索引只有完成秒
+    （`ts`），按整分归桶；stats flusher 在每分钟边界后 200 ms 快照（`UntilNextMinute`），活桶 M 装的是
+    [M+0.2s, M+60.2s) 的提交。落在每分钟前 200 ms 的提交在索引里属于下一分钟、在账本里属于本分钟——
+    按 provider × 分钟配对核对时它表现为「+N 在这一分钟 / −N 在下一分钟」的成对残差，净额为零，要用
+    累计残差看持久阶跃而不是逐分钟比原始值。`RebuildTokenLedger` 的 requests repair 曾把它当漂移：
+    每次重启把边界桶的 `requests` 改写成索引口径，改完与同桶的 `token_requests`/`first_byte_count`
+    不一致（2026-12-01 日检：一次 rebuild 后 706/4182 个 provider 桶不等、偏差 ≤5，而从未 rebuild
+    的 2373 桶与 repair 不碰的 agent_buckets 4026 桶全等；旧规则在从未 rebuild 的窗口会误改 524 个，
+    新规则 0 个）。日总量不受影响，但分钟级 requests 与以其为分母的均值在每次重启后都会被扰动。
+    现以「本分钟与下一分钟首秒的 2xx 行数」为窗口，窗口内的差异不改写（`ledger_rebuild.go` 的
+    `ledgerMinute.firstSec2xx`，回归钉 `TestRebuildTokenLedgerKeepsFlusherBoundaryAttribution`）；
+    契约见 `docs/architecture/observe.md`「usage 投影与账本重建」。已被旧规则改写过的历史桶没有原始值
+    可回填，保持现状。
 
 ## 回归要求
 

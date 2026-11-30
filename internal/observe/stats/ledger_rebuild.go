@@ -40,6 +40,20 @@ type ledgerMinute struct {
 	ccTok, crTok    int64
 	n               int64 // all non-attempt-only records (≈ the legacy EvRequests count, 4xx storms included)
 	n200            int64 // 2xx records only (the console-aligned request count)
+	// firstSec2xx is the share of n200 whose completion second is the minute's
+	// first second (:00). The index has no sub-second time, so these are the
+	// records the live flusher may have counted in the PREVIOUS bucket: it
+	// attributes by commit time in [M+0.2s, M+60.2s) (UntilNextMinute's 200 ms
+	// margin), the index by completion second in [M, M+60s). The requests
+	// repair reads this minute's and the next minute's as the window inside
+	// which a committed count is attribution, not drift.
+	firstSec2xx int64
+}
+
+// ledgerMinuteKey identifies one aggregated minute for cross-minute lookups.
+type ledgerMinuteKey struct {
+	provider, model string
+	minute          int64
 }
 
 type ledgerAgentRow struct {
@@ -60,9 +74,12 @@ type ledgerAgentRow struct {
 // token_requests count by more than 10% is left untouched (a log gap must not
 // zero out real counters) and counted as skipped; the requests repair only
 // fires when the ALL-record count matches the committed requests within 10%
-// (the legacy counter included 4xx). The index is read over its own
-// connection; the rewrites run in one transaction on the stats store.
-// Returns (rebuiltBuckets, skippedMinuteBuckets).
+// (the legacy counter included 4xx) AND the committed count lies outside the
+// live flusher's attribution window for that minute — a correct bucket may
+// differ from the index count by the 2xx rows sharing its boundary seconds
+// (ledgerMinute.firstSec2xx), and that difference is not repaired. The index
+// is read over its own connection; the rewrites run in one transaction on the
+// stats store. Returns (rebuiltBuckets, skippedMinuteBuckets).
 //
 // The run is synchronous and happens before the listener comes up, so its
 // summary line reports how many groups the aggregation produced and how long
@@ -114,15 +131,28 @@ func (s *Store) RebuildTokenLedger(indexDBPath string) (rebuilt, skipped int64, 
 	if t, err := time.Parse(time.RFC3339, ledgerCutoffISO); err == nil {
 		cutoffEpoch = t.Unix()
 	}
+	// The boundary rows of each minute's SUCCESSOR: a live bucket also holds
+	// the next minute's first-200ms commits (see ledgerMinute.firstSec2xx).
+	nextFirstSec := make(map[ledgerMinuteKey]int64, len(minutes))
+	for _, m := range minutes {
+		nextFirstSec[ledgerMinuteKey{m.provider, m.model, m.minute}] = m.firstSec2xx
+	}
 	for _, m := range minutes {
 		if m.minute >= cutoffEpoch {
 			// Post-cutoff buckets already carry the corrected token ledger —
-			// only the requests repair applies to them.
+			// only the requests repair applies to them. A committed count the
+			// flusher's attribution window can produce ([n200 − this minute's
+			// boundary rows, n200 + the next minute's]) is already right:
+			// rewriting it to the index count is what left requests
+			// disagreeing with the same bucket's token_requests and
+			// first_byte_count after every restart (2026-12-01 audit).
 			resR, err := tx.Exec(`UPDATE minute_buckets SET requests = ?
 				WHERE provider = ? AND model = ? AND minute = ?
-				  AND requests != ?
+				  AND (requests < ? - ? OR requests > ? + ?)
 				  AND requests BETWEEN ? * 0.9 AND ? * 1.1`,
-				m.n200, m.provider, m.model, m.minute, m.n200, m.n200, m.n)
+				m.n200, m.provider, m.model, m.minute,
+				m.n200, m.firstSec2xx, m.n200, nextFirstSec[ledgerMinuteKey{m.provider, m.model, m.minute + 60}],
+				m.n200, m.n)
 			if err != nil {
 				return 0, 0, fmt.Errorf("repair minute requests: %w", err)
 			}
@@ -227,7 +257,8 @@ func readLedgerAggregates(idx *sql.DB) ([]ledgerMinute, []ledgerAgentRow, error)
 	rows, err := idx.Query(`SELECT provider, upstream_model AS model,
 			(CAST(strftime('%s', ts) AS INTEGER)/60)*60 AS minute,
 			SUM(input), SUM(output), SUM(cache_creation), SUM(cache_read), COUNT(*),
-			SUM(CASE WHEN status < 400 THEN 1 ELSE 0 END)
+			SUM(CASE WHEN status < 400 THEN 1 ELSE 0 END),
+			SUM(CASE WHEN status < 400 AND CAST(strftime('%s', ts) AS INTEGER) % 60 = 0 THEN 1 ELSE 0 END)
 		FROM records
 		WHERE attempt_only = 0 AND shadow = 0 AND kind = ''
 		GROUP BY 1, 2, 3`)
@@ -238,7 +269,7 @@ func readLedgerAggregates(idx *sql.DB) ([]ledgerMinute, []ledgerAgentRow, error)
 	var minutes []ledgerMinute
 	for rows.Next() {
 		var m ledgerMinute
-		if err := rows.Scan(&m.provider, &m.model, &m.minute, &m.inTok, &m.outTok, &m.ccTok, &m.crTok, &m.n, &m.n200); err != nil {
+		if err := rows.Scan(&m.provider, &m.model, &m.minute, &m.inTok, &m.outTok, &m.ccTok, &m.crTok, &m.n, &m.n200, &m.firstSec2xx); err != nil {
 			return nil, nil, err
 		}
 		minutes = append(minutes, m)

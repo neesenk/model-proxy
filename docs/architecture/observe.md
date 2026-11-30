@@ -160,7 +160,12 @@ Shutdown 在 log writer drain 之后跑一次 final reconcile（final flush）�
 **usage 投影与账本重建**：索引的 usage 投影是启动时 usage 账本重建的来源（`observestats.Store.RebuildTokenLedger`
 经 `internal/app/observe_adapters.go` 的 `initStats` 读取 `<RequestLog.ResolvedDir()>/index.db`——与 logger /
 indexer 同一解析点，`dir` 未配置时即默认目录——用索引读数覆盖 cutoff 前分钟桶，只聚合 LLM 的
-live 行），所以热路径
+live 行；cutoff 后的桶只修 `requests` 列——历史 4xx 曾计入请求数——且只在提交值落到
+flusher 的归桶窗口之外时才改写：flusher 在每分钟边界后 200 ms 快照（`UntilNextMinute`），
+活桶 M 装的是 [M+0.2s, M+60.2s) 的提交，而索引只有完成秒、按整分归桶，落在边界秒上的
+2xx 行正是两边的差——那是归桶差异不是漂移，按「本分钟与下一分钟首秒的 2xx 行数」为窗口放行
+（`ledgerMinute.firstSec2xx`，回归钉 `TestRebuildTokenLedgerKeepsFlusherBoundaryAttribution`；
+跨模块陷阱见 pitfalls #48），所以热路径
 `UsageScanner` 的形态内合并规则必须与 `extractSSEUsage` 同构（规则见
 `docs/architecture/protocol-conversion.md`），否则重建会静默改写历史；回归钉在
 `internal/app/r6_usage_ledger_matrix_test.go`。跨形态汇总两侧有意不同：本侧逐字段取最大，计数侧
