@@ -8,6 +8,7 @@ import {
   esc, linkifyEsc, fmtNum, fmtCompactNum, avgLatencyMs, hasReset, fmtDur, untilHuman,
   YAML_EDITOR_MIN_HEIGHT, visibleYamlEditorHeight,
   verdictBadge, modelCapMatrix, visibleModelRows, modelsRefreshResultHTML, providerCapsSummary, providerFrozen, providerCapped, providerNames,
+  providerBusy, concurrencyUsage, concurrencyNote, providerRowActions, routeDownState,
   accountProviderKey, splitProviderKey, providerDisplayName,
   catalogMatchHTML, catalogMatchSummary, catalogMatchEditorHTML, aliasRowHTML, providerModelsEditorHTML,
   ruleHitsLeaderboard,
@@ -190,10 +191,10 @@ test('mutationWarningMessage tells an applied-with-warning reload from a failed 
   assert.ok(failed.includes('fix config.yaml and reload'), failed);
 });
 
-test('providerCapped names the rows a learned concurrency cap keeps off scheduling', () => {
-  // A learned cap is operator-clearable state exactly like a cooldown: the
-  // Providers card offers Unfreeze on such a row although it is healthy —
-  // busy, not broken — so providerFrozen stays false for it.
+test('providerCapped names the rows that carry a learned concurrency cap', () => {
+  // A learned cap is operator-clearable state, so it is named separately
+  // from frozen — but it is the NORMAL state of an account with a
+  // concurrency limit, not a fault: providerFrozen stays false for it.
   assert.equal(providerCapped(null), false);
   assert.equal(providerCapped({}), false);
   assert.equal(providerCapped({ concurrency_cap: 0 }), false);
@@ -221,6 +222,94 @@ test('providerFrozen covers operator freeze, circuit, and rate-limit cooldown', 
   assert.equal(providerFrozen({ rate_limited_until: 'garbage' }, now), false);
   // A lapsed cooldown + closed circuit renders not frozen even with an entry.
   assert.equal(providerFrozen({ circuit_state: 'closed', rate_limited_until: '2026-08-28T00:00:00.000Z' }, now), false);
+});
+
+test('providerBusy is "at the learned limit", not "unhealthy"', () => {
+  // No entry / no cap: nothing to be busy against.
+  assert.equal(providerBusy(null), false);
+  assert.equal(providerBusy({}), false);
+  assert.equal(providerBusy({ inflight: 40 }), false);
+  assert.equal(providerBusy({ concurrency_cap: 0, inflight: 40 }), false);
+  // Below the limit: dispatchable, not busy.
+  assert.equal(providerBusy({ concurrency_cap: 8, inflight: 7 }), false);
+  assert.equal(providerBusy({ concurrency_cap: 8 }), false); // inflight absent = 0
+  // At the limit: every slot taken.
+  assert.equal(providerBusy({ concurrency_cap: 8, inflight: 8 }), true);
+  // Past it (a pinned dispatch overshoots the gate) is still busy.
+  assert.equal(providerBusy({ concurrency_cap: 8, inflight: 9 }), true);
+  // Health wording is irrelevant: `available` only means "not broken".
+  assert.equal(providerBusy({ concurrency_cap: 10, inflight: 10, available: true }), true);
+});
+
+test('concurrencyUsage renders "in flight/cap" for a capped account only', () => {
+  assert.equal(concurrencyUsage(null), '');
+  assert.equal(concurrencyUsage({ inflight: 3 }), '');
+  assert.equal(concurrencyUsage({ concurrency_cap: 8, inflight: 5 }), '5/8');
+  assert.equal(concurrencyUsage({ concurrency_cap: 10, inflight: 10 }), '10/10');
+  assert.equal(concurrencyUsage({ concurrency_cap: 8, inflight: 9 }), '9/8');
+  assert.equal(concurrencyUsage({ concurrency_cap: 8 }), '0/8'); // inflight absent = none running
+});
+
+test('concurrencyNote names the limit, where it came from, and the in-flight count', () => {
+  assert.equal(concurrencyNote(null), '');
+  assert.equal(concurrencyNote({ inflight: 3 }), '');
+  assert.equal(
+    concurrencyNote({ concurrency_cap: 8, inflight: 5, concurrency_cap_stated: true }),
+    'Concurrency limit 8 (stated by upstream) · 5 in flight');
+  assert.equal(
+    concurrencyNote({ concurrency_cap: 6, inflight: 6 }),
+    'Concurrency limit 6 (inferred from 429s) · 6 in flight');
+  assert.equal(
+    concurrencyNote({ concurrency_cap: 8 }),
+    'Concurrency limit 8 (inferred from 429s) · 0 in flight');
+});
+
+test('providerRowActions: a capped healthy row is not a frozen row', () => {
+  const now = Date.parse('2026-08-29T00:00:00.000Z');
+  const frozen = { unfreeze: true, clearCap: false, freeze: false };
+  const healthy = { unfreeze: false, clearCap: false, freeze: true };
+  const capped = { unfreeze: false, clearCap: true, freeze: true };
+  // No health entry: the plain healthy row.
+  assert.deepEqual(providerRowActions(null, now), healthy);
+  assert.deepEqual(providerRowActions({}, now), healthy);
+  // Operator freeze / open circuit / active cooldown: Unfreeze alone (it
+  // clears the cap too, so a second cap button would be the same action).
+  assert.deepEqual(providerRowActions({ frozen: true, available: false }, now), frozen);
+  assert.deepEqual(providerRowActions({ circuit_state: 'open' }, now), frozen);
+  assert.deepEqual(
+    providerRowActions({ rate_limited_until: '2026-08-29T01:00:00.000Z' }, now), frozen);
+  assert.deepEqual(
+    providerRowActions({ frozen: true, concurrency_cap: 8, inflight: 8 }, now), frozen);
+  // Healthy + learned cap (the normal state of a concurrency-limited
+  // account): the ordinary Freeze button plus a cap-clearing escape hatch —
+  // never the frozen-styled Unfreeze.
+  assert.deepEqual(providerRowActions({ concurrency_cap: 8, inflight: 8 }, now), capped);
+  assert.deepEqual(
+    providerRowActions({ concurrency_cap: 8, inflight: 3, available: true }, now), capped);
+  // A lapsed cooldown on a capped row is healthy again.
+  assert.deepEqual(
+    providerRowActions({ concurrency_cap: 8, inflight: 2, rate_limited_until: '2026-08-28T23:00:00.000Z' }, now),
+    capped);
+});
+
+test('routeDownState: concurrency saturation reads as busy, every other reason as down', () => {
+  // Saturated with the account's numbers at hand: the busy label carries them.
+  assert.deepEqual(
+    routeDownState('concurrency-saturated', { concurrency_cap: 8, inflight: 8 }),
+    { busy: true, text: 'busy 8/8' });
+  assert.deepEqual(
+    routeDownState('concurrency-saturated', { concurrency_cap: 10, inflight: 9 }),
+    { busy: true, text: 'busy 9/10' });
+  // No health entry to read numbers from: still busy, just unquantified —
+  // never struck through as unavailable.
+  assert.deepEqual(routeDownState('concurrency-saturated', undefined), { busy: true, text: 'busy' });
+  assert.deepEqual(routeDownState('concurrency-saturated', null), { busy: true, text: 'busy' });
+  assert.deepEqual(routeDownState('concurrency-saturated', {}), { busy: true, text: 'busy' });
+  // Every other reason is a genuine "down": passed through, not busy.
+  for (const reason of ['frozen', 'rate-limited', 'quota-exhausted', 'circuit', 'model-locked', 'unavailable']) {
+    assert.deepEqual(routeDownState(reason, { concurrency_cap: 8, inflight: 8 }), { busy: false, text: reason }, reason);
+  }
+  assert.deepEqual(routeDownState(undefined, undefined), { busy: false, text: undefined });
 });
 
 test('accountProviderKey: pooled providers key by virtual id regardless of pool size', () => {

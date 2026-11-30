@@ -816,6 +816,11 @@ dialog.live-detail-pop .modal-body { overflow: auto; }
 .route-node.sticky { border-style: dashed; }
 .route-node.pinned { border-color: var(--warn); color: var(--warn-fg); background: var(--warn-bg); }
 .route-node.unavailable { text-decoration: line-through; color: var(--muted); }
+/* A target skipped only because its concurrency slots are full (schedule
+   reason concurrency-saturated): busy, not down — the text stays unstruck.
+   The dashed, softened border is the "soft state" language of .sticky (a
+   condition the next request changes), read at normal text colour. */
+.route-node.busy { border-style: dashed; border-color: var(--muted); }
 /* Credential-class sync-failure badge inside a Schedule chain node (the node
    itself still ranks — the badge names the dead credential, not a down node). */
 .route-cred { color: var(--err); font-weight: 500; }

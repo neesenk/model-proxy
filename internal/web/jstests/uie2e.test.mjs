@@ -3226,3 +3226,157 @@ test('accounts 页 Delete Provider：零账号 provider 可删且从 Accounts/St
   assert.ok(!JSON.stringify(st.health || {}).includes('e2e-delprov'), '/api/status health must drop the provider');
   assert.deepEqual(await ctx.pageErrors(), [], 'delete provider 不得有 JS 错误');
 });
+
+// 并发饱和读作 busy，不是冻结。上游按同时 in-flight 请求数限量（step-plan
+// `concurrency reached … limit: 10`），账号学到上限后"带上限"是它的常态而非故障；
+// 此前 UI 把它画成坏掉：Schedule 卡的饱和节点与熔断/冻结同款删除线，Providers 卡
+// 只要带上限就常驻红色实心 Unfreeze——操作者看到的是"step-plan 冻结了"。
+// 与横幅族同一套 window.fetch 打桩手法：只替换 /api/status（注入三个带上限的
+// health 条目与 m1 路由的 skipped 尾巴）和 /api/health/reset（记录调用），真实
+// daemon fixture 不需要真的把一个账号打到并发上限。
+test('并发饱和读作 busy 而非冻结：Schedule 节点不划线、Providers 卡出 Freeze + Clear cap (并发门禁族)', async (t) => {
+  if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
+  await ctx.ev(`(() => {
+    window.__resetCalls = [];
+    window.__origFetchCap = window.fetch;
+    window.fetch = (url, ...rest) => {
+      const u = String(url);
+      if (u.endsWith('/api/health/reset')) {
+        window.__resetCalls.push(rest[0] && rest[0].body);
+        return Promise.resolve(new Response('{"cleared":["dummy#busy"],"model_locks_cleared":0}',
+          { status: 200, headers: { 'content-type': 'application/json' } }));
+      }
+      if (u.endsWith('/api/status')) {
+        return window.__origFetchCap('/api/status', ...rest).then((r) => r.json()).then((body) => {
+          body.health = Object.assign({}, body.health, {
+            // At its limit: every slot taken. Healthy — available stays true.
+            'dummy#busy': { circuit_state: 'closed', available: true, inflight: 8, concurrency_cap: 8, concurrency_cap_stated: true },
+            // Capped with free slots.
+            'dummy#idle': { circuit_state: 'closed', available: true, inflight: 3, concurrency_cap: 8 },
+            // Genuinely down (open circuit) AND capped: one Unfreeze covers both.
+            'dummy#down': { circuit_state: 'open', available: false, inflight: 8, concurrency_cap: 8, concurrency_cap_stated: true },
+          });
+          const m1 = body.schedule && body.schedule.models && body.schedule.models.m1;
+          if (m1) {
+            m1.skipped = [
+              { provider: 'dummy#busy', reason: 'concurrency-saturated' },
+              { provider: 'dummy#down', reason: 'circuit' },
+            ];
+          }
+          return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+        });
+      }
+      return window.__origFetchCap(url, ...rest);
+    };
+  })()`);
+  // One Providers-card row, read by its raw runtime key (the name cell's title).
+  const rowState = (name) => ctx.ev(`(() => {
+    const td = document.querySelector('#tab-status .prov-table td.mono[title="${name}"]');
+    if (!td) return null;
+    const tr = td.closest('tr');
+    const pill = tr.querySelector('.pill');
+    const cap = tr.querySelector('[data-clear-cap]');
+    return {
+      unfreeze: !!tr.querySelector('[data-unfreeze]'),
+      freeze: !!tr.querySelector('[data-freeze]'),
+      clearCap: cap ? cap.dataset.clearCap : null,
+      pillText: pill ? pill.textContent.trim() : '',
+      pillClass: pill ? pill.className : '',
+      pillTitle: pill ? pill.getAttribute('title') : '',
+    };
+  })()`);
+  try {
+    // Status is the boot tab: clicking it while active re-renders nothing, so
+    // leave and re-enter to force a /api/status fetch through the stub.
+    await ctx.ev(`document.querySelector('[data-tab="requests"]').click()`);
+    await ctx.waitFor('requests tab active', () => ctx.ev(
+      `document.getElementById('tab-requests').classList.contains('active')`));
+    await ctx.ev(`document.querySelector('[data-tab="status"]').click()`);
+    await ctx.waitFor('status tab active', () => ctx.ev(
+      `document.getElementById('tab-status').classList.contains('active')`));
+    // The Status tab is sectioned (sidebar .status-nav-item): the Providers
+    // card lives in its own section, rendered from the cached /api/status.
+    await ctx.ev(`document.querySelector('.status-nav-item[data-section="providers"]').click()`);
+    await ctx.waitFor('capped rows rendered', () => ctx.ev(
+      `!!document.querySelector('#tab-status .prov-table td.mono[title="dummy#busy"]')`));
+
+    // Busy + healthy: the ordinary Freeze button plus the cap escape hatch —
+    // never the frozen-styled Unfreeze. The pill says busy with the numbers.
+    const busy = await rowState('dummy#busy');
+    assert.equal(busy.unfreeze, false, 'a saturated account is not frozen — no Unfreeze');
+    assert.equal(busy.freeze, true, 'a saturated account is healthy — ordinary Freeze');
+    assert.equal(busy.clearCap, 'dummy#busy', 'Clear cap is offered and targets the row');
+    assert.equal(busy.pillText, 'Busy 8/8');
+    assert.ok(/\bpill ok\b/.test(busy.pillClass), `busy pill is the healthy colour, got "${busy.pillClass}"`);
+    assert.ok(busy.pillTitle.includes('Concurrency limit 8 (stated by upstream) · 8 in flight'),
+      `pill title names the limit and its source, got "${busy.pillTitle}"`);
+    assert.ok(busy.pillTitle.includes('busy, not broken'), `pill title says busy is not a fault, got "${busy.pillTitle}"`);
+
+    // Capped with free slots: Available, cap in the tooltip.
+    const idle = await rowState('dummy#idle');
+    assert.equal(idle.unfreeze, false);
+    assert.equal(idle.freeze, true);
+    assert.equal(idle.clearCap, 'dummy#idle');
+    assert.equal(idle.pillText, 'Available');
+    assert.equal(idle.pillTitle, 'Concurrency limit 8 (inferred from 429s) · 3 in flight');
+
+    // Genuinely down: Unfreeze alone (it clears the cap too).
+    const down = await rowState('dummy#down');
+    assert.equal(down.unfreeze, true, 'an open circuit still renders Unfreeze');
+    assert.equal(down.freeze, false);
+    assert.equal(down.clearCap, null, 'no second cap button under Unfreeze');
+
+    // Schedule card (its own Status section): the saturated target is a busy
+    // node — not struck through; the circuit-open one keeps the down styling.
+    await ctx.ev(`document.querySelector('.status-nav-item[data-section="schedule"]').click()`);
+    await ctx.waitFor('schedule card renders the skipped tail', () => ctx.ev(
+      `Array.from(document.querySelectorAll('#tab-status .route-node')).some((n) => (n.getAttribute('title') || '').startsWith('dummy#busy:'))`));
+    const nodes = await ctx.ev(`Array.from(document.querySelectorAll('#tab-status .route-node'))
+      .filter((n) => /^dummy#(busy|down):/.test(n.getAttribute('title') || ''))
+      .map((n) => ({ title: n.getAttribute('title'), cls: n.className, text: n.textContent.trim(),
+        deco: getComputedStyle(n).textDecorationLine }))`);
+    const busyNode = nodes.find((n) => n.title.startsWith('dummy#busy:'));
+    const downNode = nodes.find((n) => n.title.startsWith('dummy#down:'));
+    assert.ok(busyNode, `schedule lists the saturated target, got ${JSON.stringify(nodes)}`);
+    assert.ok(/\broute-node busy\b/.test(busyNode.cls) && !busyNode.cls.includes('unavailable'),
+      `saturated node carries the busy class only, got "${busyNode.cls}"`);
+    assert.equal(busyNode.deco, 'none', `a saturated target is not struck through (text-decoration: ${busyNode.deco})`);
+    assert.ok(busyNode.text.endsWith('busy 8/8'), `busy node shows the occupancy, got "${busyNode.text}"`);
+    assert.ok(busyNode.title.includes('busy, not broken'), `busy node tooltip explains itself, got "${busyNode.title}"`);
+    assert.ok(!busyNode.title.includes('recovers'), `busy has no recovery horizon, got "${busyNode.title}"`);
+    assert.ok(downNode && downNode.cls.includes('unavailable') && downNode.deco === 'line-through',
+      `a circuit-open target keeps the struck-through down styling, got ${JSON.stringify(downNode)}`);
+
+    // Clear cap (back in the Providers section): themed confirm → POST
+    // /api/health/reset for exactly this account.
+    await ctx.ev(`document.querySelector('.status-nav-item[data-section="providers"]').click()`);
+    await ctx.waitFor('providers card back', () => ctx.ev(
+      `!!document.querySelector('#tab-status .prov-table [data-clear-cap="dummy#busy"]')`));
+    await ctx.ev(`document.querySelector('#tab-status .prov-table [data-clear-cap="dummy#busy"]').click()`);
+    await ctx.waitFor('clear-cap confirm modal open', () => ctx.ev(`document.getElementById('confirm-modal').open === true`));
+    assert.equal(await ctx.ev(`document.getElementById('confirm-yes').textContent.trim()`), 'Clear cap');
+    const confirmText = await ctx.ev(`document.getElementById('confirm-modal').textContent`);
+    assert.ok(confirmText.includes('Clear concurrency cap'), `dialog is titled as a cap action, got "${confirmText}"`);
+    assert.ok(!/unfreez/i.test(confirmText), `a cap action never speaks of unfreezing, got "${confirmText}"`);
+    assert.ok(confirmText.includes('dummy#busy'), `dialog names the account, got "${confirmText}"`);
+    assert.ok(confirmText.includes('next concurrency 429'), `dialog says the limit is re-learned, got "${confirmText}"`);
+    await ctx.ev(`document.getElementById('confirm-yes').click()`);
+    await ctx.waitFor('reset posted', () => ctx.ev(`window.__resetCalls.length === 1`));
+    assert.deepEqual(await ctx.ev(`window.__resetCalls`), ['{"provider":"dummy#busy"}'],
+      'Clear cap posts the health reset for this account only');
+    await ctx.waitFor('modal closed and card re-rendered', () => ctx.ev(
+      `document.getElementById('confirm-modal').open === false
+        && document.querySelector('#tab-status .prov-table [data-clear-cap="dummy#busy"]') !== null`));
+    assert.deepEqual(await ctx.pageErrors(), [], '并发门禁路径不得有 JS 错误');
+  } finally {
+    await ctx.ev(`(() => { window.fetch = window.__origFetchCap; delete window.__origFetchCap; delete window.__resetCalls; })()`);
+    // 桩已卸：真实 /api/status 再刷一次 Status 页，把注入的条目清掉给后续用例，
+    // 并把 Status 区块复位到默认的 schedule。
+    await ctx.ev(`document.querySelector('[data-tab="requests"]').click()`);
+    await ctx.ev(`document.querySelector('[data-tab="status"]').click()`);
+    await ctx.ev(`document.querySelector('.status-nav-item[data-section="providers"]').click()`);
+    await ctx.waitFor('injected rows gone', () => ctx.ev(
+      `!document.querySelector('#tab-status .prov-table td.mono[title="dummy#busy"]')`));
+    await ctx.ev(`document.querySelector('.status-nav-item[data-section="schedule"]').click()`);
+  }
+});

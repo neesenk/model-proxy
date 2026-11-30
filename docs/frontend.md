@@ -62,6 +62,26 @@ Status 5s（整页重渲染，双门）、Analytics 30s（仅 live 窗口——1
 HTTP 状态 + reason + 延迟）渲染在该 route 块内 `.route-test-result`；**原地更新不重建
 Schedule 卡**（整卡重渲染会打断其他 route 进行中的测试态）。
 
+**并发饱和读作 busy**（Status→Providers 卡与 Schedule 卡）：上游按同时 in-flight 请求数限量
+（step-plan `concurrency reached … limit: 10`），账号学到上限后"带上限"是它的常态而非故障，
+UI 一律按容量呈现、不按故障呈现（此前饱和节点与熔断/冻结同款删除线、带上限的行常驻红色
+Unfreeze，操作者读到的是"账号冻结了"）。判定全在 pure.js：`providerBusy`
+（`inflight >= concurrency_cap > 0`）、`concurrencyUsage`（`8/8`）、`concurrencyNote`
+（tooltip：上限值、来源 `stated by upstream` / `inferred from 429s`、在途数）、
+`providerRowActions`（行的操作按钮分工）、`routeDownState`（skipped/blocked 原因分类）。
+① **Providers 卡**：带上限且饱和 → `pill ok` 的 `Busy 8/8`（title 为 cap note 加
+`busy, not broken; frees as requests complete`），未饱和 → `Available`（title 为 cap note）；
+无上限的行两者都不变。按钮：冻结/熔断/冷却的行只出 Unfreeze（它连上限一起清，不叠第二个
+按钮）；健康行出普通 Freeze，带学到的上限时另出中性小按钮 **Clear cap**（`clearCapProvider`，
+`POST /api/health/reset`，确认框如实说明账号在下一个并发 429 时重新学上限）——红色实心
+Unfreeze 不再出现在只是忙的行上。② **Schedule 卡**：`skipped` / `blocked` 里
+`reason === 'concurrency-saturated'` 的目标是 `route-node busy`（虚线、正常字色、**不划
+删除线**，文案 `busy 8/8`，没有 `until` 就不编造恢复时间，title 说明忙不是坏）；其余原因
+（frozen / rate-limited / quota-exhausted / circuit / model-locked）保持 `route-node
+unavailable` 删除线。`routeDownNodeHTML` 带 health map 才取得到在途数，缺条目时退化为不带
+数字的 `busy`。锁定：`jstests/pure.test.mjs`（五个纯函数）、`uie2e.test.mjs`「并发门禁族」
+（busy 节点 `text-decoration: none`、按钮分工、Clear cap 发出 `{provider}` 的 reset）。
+
 **Models 区 Model Catalog 卡**（`refreshModelsCatalog`，`models pull` 的 Web 版）：
 `POST /api/models/catalog/refresh` 强刷 models.dev 缓存，结果（数量/etag）行内展示，
 提示下一次 reload/takeover 才消费；失败保留旧缓存并显示后端 message。成功后立即重取

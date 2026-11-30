@@ -124,8 +124,68 @@ export function providerFrozen(h, nowMs = Date.now()) {
 // state exactly like a cooldown: the Providers card offers Unfreeze on the
 // row so a wrongly learned limit has a UI escape hatch (POST
 // /api/health/reset clears the cap and keeps the in-flight count).
+// providerCapped reports whether a /api/status health entry carries a learned
+// concurrency cap (h.concurrency_cap > 0). Such an account is busy, not
+// broken — providerFrozen stays false — and the cap is its NORMAL state, not
+// a fault: it is what every account with a concurrency limit carries once the
+// proxy has met the limit. The cap is still operator-clearable state (POST
+// /api/health/reset clears it and keeps the in-flight count), so the row
+// offers a cap-clearing action alongside the ordinary Freeze button.
 export function providerCapped(h) {
   return !!h && Number(h.concurrency_cap) > 0;
+}
+
+// providerBusy reports whether a capped account has every one of its slots
+// taken right now (inflight >= cap). Busy is a capacity fact, not a health
+// one: the backend keeps `available: true` for it, and the next request that
+// completes frees a slot. An inflight past the cap (a pinned dispatch
+// overshoots the gate) is busy too.
+export function providerBusy(h) {
+  if (!providerCapped(h)) return false;
+  return Number(h.inflight || 0) >= Number(h.concurrency_cap);
+}
+
+// concurrencyUsage renders a capped account's occupancy as "inflight/cap"
+// ("8/8", "5/8"); '' when the account has no learned cap.
+export function concurrencyUsage(h) {
+  if (!providerCapped(h)) return '';
+  return `${Number(h.inflight) || 0}/${Number(h.concurrency_cap)}`;
+}
+
+// concurrencyNote is the tooltip line naming a capped account's limit, where
+// the limit came from (the upstream stated it / inferred from 429s), and how
+// many requests are in flight; '' when the account has no learned cap.
+export function concurrencyNote(h) {
+  if (!providerCapped(h)) return '';
+  const source = h.concurrency_cap_stated ? 'stated by upstream' : 'inferred from 429s';
+  return `Concurrency limit ${Number(h.concurrency_cap)} (${source}) · ${Number(h.inflight) || 0} in flight`;
+}
+
+// providerRowActions says which operator buttons a Providers-card row offers.
+// A frozen row (operator freeze, open/half-open circuit, active cooldown) gets
+// Unfreeze alone — it clears the cap too, so a second cap button would be the
+// same action. A healthy row gets the ordinary Freeze button whether or not
+// it carries a learned cap; a capped one additionally gets the cap-clearing
+// escape hatch (a limit learned wrong) as its own quiet action, so the
+// frozen-styled Unfreeze never sits on a row that is merely at its limit.
+export function providerRowActions(h, nowMs = Date.now()) {
+  if (providerFrozen(h, nowMs)) return { unfreeze: true, clearCap: false, freeze: false };
+  return { unfreeze: false, clearCap: providerCapped(h), freeze: true };
+}
+
+// routeDownState says how an unschedulable route target (a schedule
+// `blocked` / `skipped` entry) reads. Concurrency saturation is the one
+// reason that is capacity, not failure: it is busy — rendered without the
+// struck-through "down" styling — and carries the account's occupancy
+// ("busy 8/8") when its health entry is at hand. Every other reason (frozen,
+// rate-limited, quota-exhausted, circuit, model-locked) is passed through as
+// a genuine down state. `text` is the reason label shown after the provider.
+export function routeDownState(reason, h) {
+  if (reason === 'concurrency-saturated') {
+    const usage = concurrencyUsage(h);
+    return { busy: true, text: usage ? `busy ${usage}` : 'busy' };
+  }
+  return { busy: false, text: reason };
 }
 
 // providerNames computes the row set of the Providers card: the union of the

@@ -559,7 +559,10 @@ playwright 缓存 → 系统安装）加载真实 `/ui/`。
   **mutation 族**（Takeover 页真实 takeover/restore 闭环〔沙箱 HOME 里的伪 claude 配置被
   改写并逐字节恢复〕、模板编辑器 preset 查看→覆盖→校验拒绝→删除恢复、Requests 详情
   replay 条一次性 force-provider 重答、Schedule 卡 route test 逐 target 探测、Models 区
-  catalog refresh 打进程内 stub 的 models.dev）、渲染族（各 tab 空态）。
+  catalog refresh 打进程内 stub 的 models.dev）、渲染族（各 tab 空态）、**并发门禁族**（对
+  `/api/status` 打桩注入带上限的 health 条目：饱和目标在 Schedule 卡是 `route-node busy` 且
+  `text-decoration: none`、熔断目标仍划删除线；Providers 卡饱和行出 Freeze + Clear cap 而非
+  Unfreeze、药丸为 `Busy 8/8`；Clear cap 经主题确认框后发出只含该账号的 `/api/health/reset`）。
 - `uivisual.test.mjs`（视觉检查，核心问题是「UI 是否正常渲染」）：逐 tab 断言核心内容
   **真实可见**（非零几何 + 非 visibility/display 隐藏，非仅 DOM 存在）+ 真实数据文本
   （dummy provider、m1 请求行、KPI 瓦片、YAML 内容、账号导航），无可见错误横幅

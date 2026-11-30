@@ -24,6 +24,7 @@ import {
   esc, linkifyEsc, fmtNum, avgLatencyMs, hasReset, fmtDur, untilHuman,
   YAML_EDITOR_MIN_HEIGHT, visibleYamlEditorHeight,
   verdictBadge, modelCapMatrix, visibleModelRows, providerCapsSummary, providerFrozen, providerCapped, providerNames,
+  providerBusy, concurrencyUsage, concurrencyNote, providerRowActions, routeDownState,
   accountProviderKey, splitProviderKey, providerDisplayName,
   credentialBannerHTML,
   catalogMatchHTML, catalogMatchEditorHTML, parseModelLines, mergeFetchedModels, providerDeleteSummary, mutationWarningMessage, aliasRowHTML, providerModelsEditorHTML,
@@ -6153,7 +6154,16 @@ function healthPill(h) {
     return `<span class="pill warn" title="Rate-limited (${esc(h.rate_limit_kind || 'transient')}) until ${esc(h.rate_limited_until)}">Rate-limited${esc(kind)}${esc(untilHuman(h.rate_limited_until, now))}</span>`;
   }
   if (h.available) {
-    return `<span class="pill ok">Available</span>`;
+    // At its learned concurrency limit: every slot is taken, so scheduling
+    // skips it right now — but that is capacity, not a fault, so it keeps the
+    // healthy colour. The tooltip names the limit and where it came from.
+    if (providerBusy(h)) {
+      return `<span class="pill ok" title="${esc(concurrencyNote(h))} — busy, not broken; frees as requests complete">Busy ${esc(concurrencyUsage(h))}</span>`;
+    }
+    const capNote = concurrencyNote(h);
+    return capNote
+      ? `<span class="pill ok" title="${esc(capNote)}">Available</span>`
+      : `<span class="pill ok">Available</span>`;
   }
   return `<span class="pill muted">Unavailable</span>`;
 }
@@ -6207,17 +6217,20 @@ function renderProvidersCard(target, st) {
   const nowMs = Date.now();
   for (const name of names) {
     const c = counters[name] || {};
-    // Per-row unfreeze only makes sense while the provider has frozen state
-    // to clear (operator freeze, circuit open/half-open, inside a rate-limit
-    // cooldown) or a learned concurrency cap (busy, not broken — but the cap
-    // is the operator's to clear when it was learned wrong); health entries
-    // are created lazily on failure/freeze, so a healthy provider has no
-    // entry and gets the freeze button instead.
     const h = health[name];
-    const unfreezable = providerFrozen(h, nowMs) || providerCapped(h);
-    const action = unfreezable
+    // Which operator buttons the row offers is pure.js providerRowActions:
+    // Unfreeze only while there is frozen state to clear (it clears the
+    // learned cap too); a healthy row gets the ordinary Freeze button, plus a
+    // quiet Clear cap when it carries a learned concurrency cap — the normal
+    // state of an account with a concurrency limit, not a fault. The
+    // frozen-styled Unfreeze never sits on a row that is merely busy.
+    const actions = providerRowActions(h, nowMs);
+    const action = actions.unfreeze
       ? ` <button class="btn small danger-solid" data-unfreeze="${esc(name)}" title="Clear circuit/rate-limit cooldowns + model locks + learned concurrency cap">Unfreeze</button>`
-      : ` <button class="btn small" data-freeze="${esc(name)}" title="Exclude from scheduling until unfreeze">Freeze</button>`;
+      : ` <button class="btn small" data-freeze="${esc(name)}" title="Exclude from scheduling until unfreeze">Freeze</button>`
+        + (actions.clearCap
+          ? ` <button class="btn small" data-clear-cap="${esc(name)}" title="Clear the learned concurrency limit — it is re-learned from the next concurrency 429">Clear cap</button>`
+          : '');
     // Pooled rows are virtual runtime keys; display folds them to
     // "parent · <account label>" (raw key kept on the title tooltip).
     rows += `<tr>
@@ -6274,8 +6287,34 @@ function renderProvidersCard(target, st) {
   for (const b of document.querySelectorAll('[data-unfreeze]')) {
     b.addEventListener('click', () => unfreezeProvider(b.dataset.unfreeze, b));
   }
+  for (const b of document.querySelectorAll('[data-clear-cap]')) {
+    b.addEventListener('click', () => clearCapProvider(b.dataset.clearCap, b));
+  }
   for (const b of document.querySelectorAll('[data-freeze]')) {
     b.addEventListener('click', () => freezeProvider(b.dataset.freeze, b));
+  }
+}
+
+// clearCapProvider clears one account's learned concurrency limit via POST
+// /api/health/reset — the escape hatch for a limit learned wrong, offered
+// beside Freeze on a healthy capped row (such a row is busy, not frozen, so
+// it never shows Unfreeze). The dialog is honest about what it buys: the
+// account runs without a limit only until the next concurrency 429 teaches
+// it again — on a busy account that is seconds — and the reset clears
+// circuit/cooldown/model-lock state as well. Confirmed via the themed modal
+// (same pattern as unfreezeProvider).
+async function clearCapProvider(name, btn) {
+  const ok = await confirmDialog('Clear concurrency cap',
+    `Clear the learned concurrency limit for ${name}? The account is dispatched without a limit until the next concurrency 429 teaches it again — on a busy account that is usually within seconds. Circuit-breaker, rate-limit cooldown and model-lock state are cleared as well.`,
+    'Clear cap');
+  if (!ok) return;
+  if (btn) { btn.disabled = true; btn.textContent = 'Clearing…'; }
+  try {
+    await apiPost('/api/health/reset', { provider: name });
+    await renderStatusTab();
+  } catch (e) {
+    if (btn) { btn.disabled = false; btn.textContent = 'Clear cap'; }
+    window.alert('clear cap failed: ' + e.message);
   }
 }
 
@@ -6283,8 +6322,8 @@ function renderProvidersCard(target, st) {
 // rate-limit cooldown, model locks) and its learned concurrency cap via POST
 // /api/health/reset so it is retried immediately — the operator escape hatch
 // for abnormal edge cases (account topped up, misclassified 429, window reset
-// early, concurrency limit learned wrong). Rendered only on frozen or capped
-// rows; confirmed via the themed modal (same pattern as unfreezeAll).
+// early). Rendered only on frozen rows (a healthy capped row offers Clear cap
+// instead — see clearCapProvider); confirmed via the themed modal.
 async function unfreezeProvider(name, btn) {
   const ok = await confirmDialog('Unfreeze provider',
     `Clear circuit-breaker, rate-limit cooldown, model-lock state and any learned concurrency cap for ${name}? The provider is retried immediately.`,
@@ -6839,13 +6878,20 @@ function protoVerdictPill(v) {
 }
 
 // routeDownNodeHTML renders one unschedulable route target — the single
-// implementation shared by the empty-chain `blocked` list and the
-// partial-chain `skipped` tail: provider · reason, recovery hint in text,
-// full timestamp in the tooltip.
-function routeDownNodeHTML(b) {
+// implementation shared by the empty-chain `blocked` list and the partial-chain
+// `skipped` tail: provider · reason, recovery hint in text, full timestamp in
+// the tooltip. `health` (the /api/status health map) supplies the occupancy of
+// an account skipped only for concurrency saturation: that target is busy, not
+// down (pure.js routeDownState), so it keeps its text unstruck and its tooltip
+// says so instead of naming a recovery horizon it does not have.
+function routeDownNodeHTML(b, health) {
   const hint = b.until ? untilHuman(b.until) : '';
   const shown = displayProvider(b.provider);
-  return `<span class="route-node unavailable" title="${esc(b.provider)}: ${esc(b.reason)}${hint ? ` — recovers ${esc(b.until)}` : ''}">${esc(shown)} · ${esc(b.reason)}${esc(hint)}</span>`;
+  const { busy, text } = routeDownState(b.reason, health ? health[b.provider] : null);
+  const recovery = busy
+    ? ' — busy, not broken; frees as requests complete'
+    : (hint ? ` — recovers ${esc(b.until)}` : '');
+  return `<span class="route-node ${busy ? 'busy' : 'unavailable'}" title="${esc(b.provider)}: ${esc(text)}${recovery}">${esc(shown)} · ${esc(text)}${esc(hint)}</span>`;
 }
 
 // renderScheduleCard builds the per-route schedule view: each route shows its
@@ -6857,6 +6903,7 @@ function routeDownNodeHTML(b) {
 // via /api/pin and re-render from the refreshed /api/status.
 function renderScheduleCard(target, st) {
   const models = (st.schedule && st.schedule.models) || {};
+  const health = st.health || {};
   const names = Object.keys(models).sort();
   if (names.length === 0) return;
   let blocks = '';
@@ -6908,19 +6955,21 @@ function renderScheduleCard(target, st) {
     // bare "no providers" — the most common case is a measurable cause
     // (quota exhausted / rate-limited / frozen) with a recovery hint, which
     // the operator can act on (wait, unfreeze, or check the vendor console).
+    // A target that is only at its concurrency limit reads as busy instead.
     if (!chain) {
       const blocked = info.blocked || [];
       chain = blocked.length
-        ? blocked.map(routeDownNodeHTML).join('<span class="route-sep">·</span>')
+        ? blocked.map((b) => routeDownNodeHTML(b, health)).join('<span class="route-sep">·</span>')
         : '<span class="route-meta">No providers available</span>';
     } else if (info.skipped && info.skipped.length) {
       // Partial chain: append the targets the scheduler left OUT (cooldown /
-      // quota exhausted) with their reasons — a silently skipped fallback
-      // must be distinguishable from a misconfigured route. Operator-
-      // disabled targets never arrive here (backend omits them from the
-      // schedule projection; their state lives in Status→Models).
+      // quota exhausted / concurrency-saturated) with their reasons — a
+      // silently skipped fallback must be distinguishable from a
+      // misconfigured route. Operator-disabled targets never arrive here
+      // (the backend omits them from the schedule projection; their state
+      // lives in Status→Models).
       chain += '<span class="route-sep">→</span>' +
-        info.skipped.map(routeDownNodeHTML).join('<span class="route-sep">·</span>');
+        info.skipped.map((b) => routeDownNodeHTML(b, health)).join('<span class="route-sep">·</span>');
     }
     let meta = '';
     if (info.pin) {
