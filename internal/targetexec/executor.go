@@ -273,7 +273,7 @@ func (executor Executor) Execute(attempt Attempt) Result {
 				// line a handler cut before its first byte leaves no trace at all
 				// (no request-log row either), and the drain warn's handler count
 				// cannot be reconciled with per-request lines.
-				if cause := serverCloseCause(exchange.Request.Context()); cause != nil {
+				if cause := ServerCloseCause(exchange.Request.Context()); cause != nil {
 					logx.Warnf("[proto=%s provider=%s] server closed the client connection before the upstream answered — attempt abandoned without a verdict (%v)",
 						plan.ClientProtocol(), target.Provider, cause)
 				}
@@ -811,7 +811,7 @@ func (executor Executor) commit(
 			plan.ClientProtocol(), dto.Target.Provider)
 	} else if terminalWatch != nil {
 		// Who ended the client connection: nil means the peer did (or nobody).
-		serverCause := serverCloseCause(exchange.Request.Context())
+		serverCause := ServerCloseCause(exchange.Request.Context())
 		switch {
 		case terminalWatch.Synthesized():
 			// Attribution: the watcher only sees that the upstream body ended
@@ -824,7 +824,7 @@ func (executor Executor) commit(
 			// misattributed evidence for every later incident investigation.
 			// The one cancel that is NOT the caller's is the server's own
 			// force-close, which announces itself through the context cause
-			// (serverCloseCause) and must not read as a client walk-away.
+			// (ServerCloseCause) and must not read as a client walk-away.
 			switch {
 			case serverCause != nil:
 				logx.Warnf("[proto=%s provider=%s] server closed the client connection mid-stream — synthesized terminal not delivered; not an upstream fault (%v)",
@@ -907,7 +907,7 @@ func (executor Executor) commit(
 	return Result{Committed: true}
 }
 
-// serverCloseCause reports the explicit cause with which the SERVER side
+// ServerCloseCause reports the explicit cause with which the SERVER side
 // ended the request context, or nil when the context is live or ended with
 // one of net/http's default causes. net/http cancels a request context with a
 // bare context.Canceled both when the peer walks away and when the server
@@ -918,8 +918,10 @@ func (executor Executor) commit(
 // this exchange through every derived context. A deadline is a timeout, not a
 // closed connection, so DeadlineExceeded stays out. The value only selects
 // attribution wording: a closed client connection has the same orchestration
-// outcome whoever closed it.
-func serverCloseCause(ctx context.Context) error {
+// outcome whoever closed it. Exported for the one attribution outside this
+// package — forward's closing line for a failover chain the caller's context
+// ended (noteAbandonedChain) — so the convention has a single definition.
+func ServerCloseCause(ctx context.Context) error {
 	if ctx.Err() == nil {
 		return nil
 	}

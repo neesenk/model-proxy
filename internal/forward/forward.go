@@ -1,6 +1,7 @@
 package forward
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -221,6 +222,10 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 	retryWait := cfg.Scheduling.RetryWaitDuration()
 	st := serveState{dispatchStarted: time.Now()}
 	var sawHard, sawCool bool
+	// Legs written by the passes so far (serveResult.legs): what tells a
+	// caller that leaves during a cooldown wait from one that leaves before
+	// anything was tried.
+	legsWritten := 0
 	// Count bytes written to the client so empty_ok can detect a 200 commit with
 	// a zero-byte final response body. The wrapper is request-scoped: only the
 	// committed pass writes meaningful body bytes, and terminal error bodies are
@@ -253,6 +258,9 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 	for round := 0; ; round++ {
 		res := p.serveOnce(execution, &st)
 		res.committedBodyBytes = cw.bytes
+		// Legs written so far across passes: the cooldown wait below is the
+		// other place a chain with written legs ends on the caller's context.
+		legsWritten += res.legs
 		if res.committed {
 			p.recordLatchOutcome(execution, res)
 			return
@@ -261,6 +269,7 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 			// Client went away before any commit — no terminal status is
 			// writable to a dead connection. Close the live event pair as 499
 			// (client closed request), same as the cooldown-wait cancel path.
+			// serveOnce already wrote the chain's closing line.
 			p.recordLatchOutcome(execution, res)
 			p.publishTerminalEvent(requestID, r, proto, exposed, statusClientGone)
 			return
@@ -322,6 +331,7 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 				logx.Infof("[proto=%s model=%s] every target is at its concurrency limit — waiting up to %s for a slot", proto, exposed, decision.Wait)
 				if p.waitInflightSlot(checkTargets, quotaMaxAge, decision.Wait, r.Context()) {
 					p.recordLatchOutcome(execution, res)
+					noteAbandonedChain(proto, exposed, legsWritten, r.Context(), false)
 					p.publishTerminalEvent(requestID, r, proto, exposed, statusClientGone)
 					return
 				}
@@ -335,6 +345,7 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 				// Client gave up waiting — close the live event pair (499 =
 				// client closed request) and write nothing.
 				p.recordLatchOutcome(execution, res)
+				noteAbandonedChain(proto, exposed, legsWritten, r.Context(), false)
 				p.publishTerminalEvent(requestID, r, proto, exposed, statusClientGone)
 				return
 			}
@@ -683,7 +694,12 @@ type serveResult struct {
 	// failover loop stops immediately — every remaining target would fail
 	// instantly on the dead request context and (pre-fix) each burned a
 	// circuit-breaker tick for a provider that never misbehaved.
-	clientGone    bool
+	clientGone bool
+	// legs is how many attempt rows this pass wrote (failed and skipped hops
+	// alike — each logged its "…; trying next" line). forward carries the sum
+	// across passes to the cooldown wait, where a departing caller may end the
+	// chain (noteAbandonedChain).
+	legs          int
 	conversionErr *protocol.UnsupportedError // first client feature no candidate conversion could safely represent
 	// planningErr marks a pass where at least one target was dropped BEFORE
 	// any upstream contact for planning-level reasons: PlanTarget failure
@@ -809,12 +825,18 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 		firstTried = ordered[0]
 	}
 	res := serveResult{firstTried: firstTried, tried: map[string]bool{}}
+	// failedHops counts the hops of THIS pass that wrote an attempt row (each
+	// one logged its "…; trying next" line): a chain the caller's context ends
+	// after at least one of them needs the closing line noteAbandonedChain
+	// writes, a chain ended before any did not open one.
+	failedHops := 0
 	for ti := 0; ti < len(ordered); ti++ {
 		t := ordered[ti]
 		// A cancelled request context means every remaining target would fail
 		// instantly in the executor — stop before doing per-target work.
 		if r.Context().Err() != nil {
 			res.clientGone = true
+			noteAbandonedChain(proto, exposed, failedHops, r.Context(), false)
 			break
 		}
 		plan, err := PlanTarget(PlanInput{
@@ -953,13 +975,15 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 			res.sawHard = true
 		case targetexec.OutcomeRateLimited:
 			res.sawCooldown = true
-		case targetexec.OutcomeClientGone:
-			res.clientGone = true
 		case targetexec.OutcomeSkipped:
 			// Pre-dispatch gate denial (model lock / open circuit): routing
 			// telemetry, not a provider verdict — no terminal flags.
 		}
-		if res.clientGone {
+		// Both dead-context exits of this loop share one shape — flag, closing
+		// line, break — pinned by archtest TestServeOnceClosesEveryAbandonedChain.
+		if result.Outcome == targetexec.OutcomeClientGone {
+			res.clientGone = true
+			noteAbandonedChain(proto, exposed, failedHops, r.Context(), true)
 			break
 		}
 		if result.Committed {
@@ -1024,12 +1048,47 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 				AttemptOnly:   true,
 			}, result.AttemptBody, int64(len(result.AttemptBody)), false)
 		}
+		failedHops++
 	}
+	res.legs = failedHops
 	// Record the target set actually considered this pass (post scheduling /
 	// request-aware narrowing / context retry) so forward's cooldown + TOCTOU
 	// decisions key on what was really in play, not the original route targets.
 	res.effectiveTargets = ordered
 	return res
+}
+
+// noteAbandonedChain closes, in serve.log, the narrative a
+// "… failed (status N); trying next" line opens when the caller's context
+// ends the chain before the next hop could answer: the request ends
+// client-gone — no terminal row, the last leg stays as an unanswered
+// request's row (routing-and-failure.md) — and without this line the chain
+// reads as lost, its last words "trying next" (2026-11-30: three such chains
+// behind a stalled compass path, 18:53:45 ×2 and 21:14:46). failedHops is the
+// number of legs written: a caller that leaves before any hop failed is
+// routine and stays unlogged — nothing was opened. Attribution follows the
+// non-stdlib cause convention (decision 63, targetexec.ServerCloseCause): a
+// bare context.Canceled is the peer walking away, an explicit cause is the
+// server's own close. hopExecuted says whether the abandoned hop ran in the
+// executor: when it did, a server close already has its per-hop line there
+// ("server closed the client connection before the upstream answered"), so
+// only the sites where no executor ran — the loop-top guard and the two
+// cooldown-wait aborts — speak for that cause; a peer walk-away has no line
+// anywhere else and always gets this one.
+func noteAbandonedChain(proto, exposed string, failedHops int, ctx context.Context, hopExecuted bool) {
+	if failedHops == 0 {
+		return
+	}
+	if cause := targetexec.ServerCloseCause(ctx); cause != nil {
+		if hopExecuted {
+			return
+		}
+		logx.Warnf("[proto=%s model=%s] failover abandoned after %d failed hop(s): server closed the client connection before the next attempt answered (%v)",
+			proto, exposed, failedHops, cause)
+		return
+	}
+	logx.Infof("[proto=%s model=%s] failover abandoned after %d failed hop(s): the client disconnected before the next attempt answered — the last leg stays as an unanswered request's row",
+		proto, exposed, failedHops)
 }
 
 // serveRequest is the stable input to one scheduling/failover pass. It groups

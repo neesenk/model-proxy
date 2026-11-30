@@ -374,3 +374,107 @@ func committedCounterOrderViolations(fset *token.FileSet, fn *ast.FuncDecl) []st
 	}
 	return violations
 }
+
+// TestServeOnceClosesEveryAbandonedChain pins that each exit by which
+// serveOnce stops a failover chain on a dead caller context hands the chain
+// to noteAbandonedChain — the loop-top guard (the context died between the
+// last leg and the next hop) and the executor's OutcomeClientGone. Both are
+// `res.clientGone = true` followed by a break; the closing line is what keeps
+// serve.log from ending an answered-nowhere chain at "trying next" (the
+// 2026-11-30 daily check found three). The behavior tests reach only the
+// executor exit — the loop-top window is microseconds wide and cannot be
+// driven from outside — so the two call sites are pinned here.
+func TestServeOnceClosesEveryAbandonedChain(t *testing.T) {
+	// clientGoneExitsWithoutClosingLine reports every `res.clientGone = true`
+	// statement that is not immediately followed by a noteAbandonedChain call.
+	clientGoneExitsWithoutClosingLine := func(fset *token.FileSet, fn *ast.FuncDecl) (violations []string, exits int) {
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			block, ok := n.(*ast.BlockStmt)
+			if !ok {
+				return true
+			}
+			for i, stmt := range block.List {
+				assign, ok := stmt.(*ast.AssignStmt)
+				if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+					continue
+				}
+				lhs, isSel := assign.Lhs[0].(*ast.SelectorExpr)
+				rhs, isTrue := assign.Rhs[0].(*ast.Ident)
+				if !isSel || lhs.Sel.Name != "clientGone" || !isTrue || rhs.Name != "true" {
+					continue
+				}
+				exits++
+				if i+1 < len(block.List) {
+					if expr, ok := block.List[i+1].(*ast.ExprStmt); ok {
+						if call, ok := expr.X.(*ast.CallExpr); ok {
+							if fun, ok := call.Fun.(*ast.Ident); ok && fun.Name == "noteAbandonedChain" {
+								continue
+							}
+						}
+					}
+				}
+				violations = append(violations, fmt.Sprintf("res.clientGone = true at %s is not followed by noteAbandonedChain", fset.Position(assign.Pos())))
+			}
+			return true
+		})
+		return violations, exits
+	}
+	parse := func(src string) (*ast.File, *token.FileSet) {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "synthetic.go", "package main\n"+src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, fset
+	}
+	const guardExit = `if r.Context().Err() != nil {
+			res.clientGone = true
+			noteAbandonedChain(proto, exposed, failedHops, r.Context(), false)
+			break
+		}`
+	const executorExit = `if result.Outcome == targetexec.OutcomeClientGone {
+			res.clientGone = true
+			noteAbandonedChain(proto, exposed, failedHops, r.Context(), true)
+			break
+		}`
+	for _, tc := range []struct {
+		name  string
+		body  string
+		want  []string
+		wantN int
+	}{
+		{name: "both exits close the chain", body: guardExit + "\n" + executorExit, wantN: 2},
+		{
+			name: "the loop-top guard exits silently",
+			body: `if r.Context().Err() != nil {
+			res.clientGone = true
+			break
+		}` + "\n" + executorExit,
+			want:  []string{"res.clientGone = true at synthetic.go:5:4 is not followed by noteAbandonedChain"},
+			wantN: 2,
+		},
+		{
+			name:  "the executor exit closes silently",
+			body:  guardExit + "\nif result.Outcome == targetexec.OutcomeClientGone {\n\t\t\tres.clientGone = true\n\t\t\tbreak\n\t\t}",
+			want:  []string{"res.clientGone = true at synthetic.go:10:4 is not followed by noteAbandonedChain"},
+			wantN: 2,
+		},
+	} {
+		f, fset := parse("type pipeline struct{}\nfunc (pipeline) serveOnce() {\n" + tc.body + "\n}")
+		fn := namedMethod(t, f, "pipeline", "serveOnce")
+		got, exits := clientGoneExitsWithoutClosingLine(fset, fn)
+		if strings.Join(got, "\n") != strings.Join(tc.want, "\n") || exits != tc.wantN {
+			t.Errorf("%s: violations/exits = %q/%d, want %q/%d", tc.name, got, exits, tc.want, tc.wantN)
+		}
+	}
+
+	f, fset := parseGoFile(t, "internal/forward/forward.go")
+	fn := namedMethod(t, f, "pipeline", "serveOnce")
+	got, exits := clientGoneExitsWithoutClosingLine(fset, fn)
+	if len(got) != 0 {
+		t.Errorf("serveOnce exits a dead-context chain without its closing line: %v", got)
+	}
+	if exits != 2 {
+		t.Errorf("serveOnce `res.clientGone = true` exits = %d, want exactly 2 (loop-top guard + executor outcome)", exits)
+	}
+}
