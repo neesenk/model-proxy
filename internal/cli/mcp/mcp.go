@@ -22,7 +22,6 @@ import (
 	mcpkg "model-proxy/internal/mcp"
 	"model-proxy/internal/provider"
 	"model-proxy/internal/providerbuild"
-	"model-proxy/internal/upstreamproxy"
 )
 
 // RunMCP is the process entry for `model-proxy mcp`.
@@ -121,7 +120,7 @@ func cmdTest(cfg *configdomain.Config, name string) {
 		fmt.Fprintf(os.Stderr, "%s %v\n", display.Red("✗"), err)
 		os.Exit(1)
 	}
-	client := &http.Client{Transport: upstreamproxy.AutoTransport(), CheckRedirect: mcpkg.CheckNoCrossOriginRedirect}
+	client := mcpProbeClient(cfg, srv)
 	ctx, cancel := context.WithTimeout(context.Background(), srv.MCPTimeoutDuration())
 	defer cancel()
 	start := time.Now()
@@ -235,6 +234,23 @@ func firstProviderAccount(cfg *configdomain.Config, srv configdomain.MCPServer) 
 		return nil, "", fmt.Errorf("provider %q account %q is not runnable", srv.Provider, ids[0])
 	}
 	return prov, ids[0], nil
+}
+
+// mcpProbeClient builds the handshake client with the daemon's resolution for
+// this server's traffic (mcpClientFor): the server's own proxy_url, else its
+// provider's, else the global chain — the diagnostic must leave through the
+// same path the daemon forwards on. The transport is the pooled per-proxy
+// one; the redirect guard belongs to the client, so it wraps a fresh
+// http.Client around the transport instead of mutating the shared client.
+func mcpProbeClient(cfg *configdomain.Config, srv configdomain.MCPServer) *http.Client {
+	proxyURL := srv.ProxyURL
+	if proxyURL == "" && srv.Provider != "" {
+		proxyURL = cfg.Providers[srv.Provider].ProxyURL
+	}
+	return &http.Client{
+		Transport:     cliframework.ProxyClient(cfg, proxyURL).Transport,
+		CheckRedirect: mcpkg.CheckNoCrossOriginRedirect,
+	}
 }
 
 // mcpStdioKeyFor resolves the account key for a provider-backed stdio server

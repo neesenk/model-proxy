@@ -20,7 +20,6 @@ import (
 	"model-proxy/internal/provider"
 	"model-proxy/internal/providerbuild"
 	runtimewire "model-proxy/internal/runtime/wirecap"
-	"model-proxy/internal/upstreamproxy"
 	webtransport "model-proxy/internal/web"
 	"model-proxy/internal/webauth"
 	"net/http"
@@ -554,13 +553,17 @@ func (p *Proxy) adminPorts(
 			// probe pass: the model list is per-upstream, not per-account.
 			p.mu.RLock()
 			cfg := p.cfg
+			parentOf := p.parentOf
 			impl := implOrFirstPooled(p.providers, p.poolIndex, name)
 			vids := p.poolIndex[name]
 			p.mu.RUnlock()
 			return admin.ModelRefreshRuntime{
 				Config: cfg, Provider: impl,
 				Fingerprint: providerbuild.ProtocolConfigFingerprint(cfg.Providers[name]),
-				Client:      &http.Client{Timeout: cfg.Scheduling.Timeout(), Transport: upstreamproxy.AutoTransport()},
+				// The probe legs resolve the provider's proxy_url like the forward
+				// path (same generation's cfg + parentOf); the process-global
+				// chain ignored it, unlike the fetch leg and the CLI twin.
+				Client: &http.Client{Timeout: cfg.Scheduling.Timeout(), Transport: p.transportFor(cfg, parentOf, name)},
 				// Operator disabled models (Manager-owned; read under the same
 				// p.mu → runtime.Manager lock order) are not probed by the
 				// refresh; their stored verdicts ride along via StoredModelCaps.

@@ -132,6 +132,32 @@ func TestModelCaps_ProbePass(t *testing.T) {
 	}
 }
 
+// TestModelCaps_ProbePassHonorsProviderProxy pins the boot/reload model probe
+// pass to providers.<name>.proxy_url, like the provider-level pass: a
+// provider's legs leave through its own proxy resolution (transportFor), never
+// a client shared across providers on the global chain.
+func TestModelCaps_ProbePassHonorsProviderProxy(t *testing.T) {
+	proxiedUp := newMatrixUpstream(t, map[string]int{"/responses": http.StatusNotFound})
+	plainUp := newMatrixUpstream(t, map[string]int{"/responses": http.StatusNotFound})
+	proxy := newRecordingHTTPProxy(t)
+
+	p := newTestProxy(t, proxiedProbeConfig(proxiedUp.srv.URL, plainUp.srv.URL, proxy.server.URL))
+	p.providers["proxied"] = &testProv{key: "k"}
+	p.providers["plain"] = &testProv{key: "k"}
+
+	p.probeAllModelCaps(context.Background())
+
+	if _, ok := p.modelCaps.Get("proxied", "m-probe"); !ok {
+		t.Fatal("model m-probe of provider proxied not probed")
+	}
+	if hits := proxy.hitsFor(proxiedUp.srv.URL); hits == 0 {
+		t.Fatalf("proxy relayed %d of the proxied provider's legs, want its model legs (the probe pass ignored providers.proxied.proxy_url)", hits)
+	}
+	if hits := proxy.hitsFor(plainUp.srv.URL); hits != 0 {
+		t.Fatalf("proxy relayed %d legs of the unproxied provider, want 0 (it stays on the global chain)", hits)
+	}
+}
+
 // TestModelCaps_FingerprintChangeReprobes: a protocol-relevant config change
 // (different base URL) invalidates the cached matrix and re-probes.
 func TestModelCaps_FingerprintChangeReprobes(t *testing.T) {

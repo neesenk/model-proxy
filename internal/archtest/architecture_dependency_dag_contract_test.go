@@ -47,7 +47,7 @@ func internalRepositoryImportPolicy() map[string]map[string]bool {
 		// ignore `proxy: off`). Same publish pattern, three leaf owners.
 		"model-proxy/internal/cli/framework": {"model-proxy/internal/accounts": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/providerstore": true, "model-proxy/internal/upstreamproxy": true},
 		"model-proxy/internal/cli/login":     {"model-proxy/internal/display": true, "model-proxy/internal/accounts": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/cli/serve": true, "model-proxy/internal/config": true, "model-proxy/internal/login": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerstore": true},
-		"model-proxy/internal/cli/mcp":       {"model-proxy/internal/accounts": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/display": true, "model-proxy/internal/mcp": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerbuild": true, "model-proxy/internal/upstreamproxy": true},
+		"model-proxy/internal/cli/mcp":       {"model-proxy/internal/accounts": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/display": true, "model-proxy/internal/mcp": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerbuild": true},
 		// mcpserver serves the bundled stdio MCP children (deepseek-search):
 		// JSON-RPC handling and tool specs reuse the mcp leaf package only.
 		"model-proxy/internal/cli/mcpserver": {"model-proxy/internal/mcp": true},

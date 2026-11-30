@@ -101,8 +101,9 @@ type BuildOptions struct {
 	CodexCacheVersion func() string
 	// ListArkAgentPlanModelIDs runs the signed model listing with the caller's
 	// own AK/SK (the pool virtual's bound pair; empty = the legacy
-	// single-account fallback inside the real implementation).
-	ListArkAgentPlanModelIDs func(ctx context.Context, provName, ak, sk string) ([]string, error)
+	// single-account fallback inside the real implementation). proxyURL is the
+	// provider's own providers.<name>.proxy_url (empty = the global chain).
+	ListArkAgentPlanModelIDs func(ctx context.Context, provName, ak, sk, proxyURL string) ([]string, error)
 }
 
 // BuildProviders creates provider.Provider instances from config, unrolling
@@ -454,7 +455,10 @@ func buildOne(opts BuildOptions, name string, prov configdomain.Provider, cred a
 				// instead of panicking if a model fetch is ever attempted.
 				return nil, fmt.Errorf("volcengine signed model listing not configured for %q", name)
 			}
-			return opts.ListArkAgentPlanModelIDs(ctx, name, ak, sk)
+			// The signed listing is this provider's account-maintenance call:
+			// it must travel through the provider's own proxy_url like its
+			// usage/quota calls, not the global chain.
+			return opts.ListArkAgentPlanModelIDs(ctx, name, ak, sk, pcfg.ProxyURL)
 		}
 		// GetAFPUsage is V4-signed with the virtual's own AK/SK (bound here so
 		// each pooled account queries its own Agent Plan quota); falls back to
@@ -534,8 +538,10 @@ func errVolcengineAKSKNeeded(provName string) error {
 // and returns the Agent Plan's supported model IDs. ak/sk are the caller's own
 // credentials (the pool virtual's bound pair); when empty, the legacy
 // single-account file is read via credstore (so keychain mode is covered) and
-// a missing/incomplete store yields the login-required error.
-func ListArkAgentPlanModelIDs(ctx context.Context, provName, ak, sk string) ([]string, error) {
+// a missing/incomplete store yields the login-required error. proxyURL is the
+// provider's own providers.<name>.proxy_url: the listing is one of its
+// account-maintenance calls and travels through it, empty = the global chain.
+func ListArkAgentPlanModelIDs(ctx context.Context, provName, ak, sk, proxyURL string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -550,7 +556,7 @@ func ListArkAgentPlanModelIDs(ctx context.Context, provName, ak, sk string) ([]s
 	if err != nil {
 		return nil, err
 	}
-	resp, err := (&http.Client{Timeout: 30 * time.Second, Transport: upstreamproxy.AutoTransport()}).Do(req.WithContext(ctx))
+	resp, err := (&http.Client{Timeout: 30 * time.Second, Transport: upstreamproxy.ProviderTransport(proxyURL)}).Do(req.WithContext(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("ListArkAgentPlanModel: %w", err)
 	}

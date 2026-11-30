@@ -24,7 +24,7 @@ func TestListArkAgentPlanModelIDs_DeadProxy(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://"+addr)
 	// Empty AK/SK: the legacy single-account file (on disk, with AK/SK) feeds
 	// the signed call, which then dies on the dead proxy.
-	_, err := providerbuild.ListArkAgentPlanModelIDs(context.Background(), "volcengine", "", "")
+	_, err := providerbuild.ListArkAgentPlanModelIDs(context.Background(), "volcengine", "", "", "")
 	if err == nil {
 		t.Error("listArkAgentPlanModelIDs (dead proxy): want error, got nil")
 	}

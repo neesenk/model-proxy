@@ -44,7 +44,6 @@ import (
 	"model-proxy/internal/probe"
 	"model-proxy/internal/provider"
 	runtimewire "model-proxy/internal/runtime/wirecap"
-	"model-proxy/internal/upstreamproxy"
 )
 
 // Compatibility aliases keep the application adapter readable while the
@@ -134,9 +133,9 @@ func (p *Proxy) probeAllWireCaps(ctx context.Context) {
 	provs := p.providers
 	poolIndex := p.poolIndex
 	derived := p.derivedRoutes
+	parentOf := p.parentOf
 	p.mu.RUnlock()
 
-	client := &http.Client{Timeout: wireCapProbeTimeout, Transport: upstreamproxy.AutoTransport()}
 	sem := make(chan struct{}, wireCapProbeConcurrency)
 	var wg sync.WaitGroup
 	probed := false
@@ -165,9 +164,13 @@ func (p *Proxy) probeAllWireCaps(ctx context.Context) {
 			continue // not logged in / not built — nothing to probe with
 		}
 		model := probe.PickModel(cfg, derived, name)
+		// The legs leave through this provider's own proxy resolution
+		// (proxy_url → global chain), like its forwarded traffic — never a
+		// client shared across providers on the global chain alone.
+		client := &http.Client{Timeout: wireCapProbeTimeout, Transport: p.transportFor(cfg, parentOf, name)}
 		probed = true
 		wg.Add(1)
-		go func(name string, provCfg configdomain.Provider, impl provider.Provider) {
+		go func(name string, provCfg configdomain.Provider, impl provider.Provider, client *http.Client) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -191,7 +194,7 @@ func (p *Proxy) probeAllWireCaps(ctx context.Context) {
 			}
 			p.setWireCaps(name, caps)
 			logx.Debugf("[wirecap] provider %s probed: chat=%s responses=%s", name, caps.Chat, caps.Responses)
-		}(name, provCfg, impl)
+		}(name, provCfg, impl, client)
 	}
 	wg.Wait()
 	if probed {

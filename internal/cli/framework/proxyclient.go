@@ -26,15 +26,26 @@ var (
 // global setting and silently ignore a provider-scoped proxy_url (codex via
 // mihomo under a global `proxy: off` was the observed miss).
 func ProviderClient(cfg *configdomain.Config, provCfg *configdomain.Provider) *http.Client {
-	global := ""
-	if cfg != nil {
-		global = cfg.Proxy
-	}
 	perProvider := ""
 	if provCfg != nil {
 		perProvider = provCfg.ProxyURL
 	}
-	key, proxyFunc, err := providerResolver.Resolve(global, perProvider)
+	return ProxyClient(cfg, perProvider)
+}
+
+// ProxyClient is ProviderClient for an outbound call that carries its own
+// proxy override instead of a provider config — an mcp server's
+// mcp.<name>.proxy_url, whose fallback to the provider's proxy_url is the
+// caller's (the daemon's mcpClientFor order). Chain: proxyURL → global proxy →
+// env → system proxy → direct. The client is pooled per effective proxy and
+// shared: a caller needing its own CheckRedirect wraps Transport in a fresh
+// http.Client instead of mutating the shared one.
+func ProxyClient(cfg *configdomain.Config, proxyURL string) *http.Client {
+	global := ""
+	if cfg != nil {
+		global = cfg.Proxy
+	}
+	key, proxyFunc, err := providerResolver.Resolve(global, proxyURL)
 	if err != nil {
 		// Load-time validation rejects bad values; keep the historical
 		// default rather than silently downgrading to direct.

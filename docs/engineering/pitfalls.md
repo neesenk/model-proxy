@@ -291,6 +291,19 @@
     任何没被 stub 的外部源（当时是定价源）在换过网络的机器上要么超时要么被拦，表现为一批互不相关
     的用例「等不到」而各自单跑又是绿的——凡守护进程会主动访问的外部源都要指到进程内 stub
     （`MP_MODELSDEV_URL`、`MP_PRICING_URL`），`uiboot.mjs` 现在两者都覆盖。
+47. **按 provider 发起的出站调用不得直接挂 `upstreamproxy.AutoTransport()`**：`providers.<name>.proxy_url`
+    的契约是「转发流量与该 provider 的账号维护调用同一覆盖」（`internal/config` 的 `ProxyURL` 注释）。
+    自动链只读全局 `proxy`，在全局 `proxy: off` 而某个 provider 单配 `proxy_url` 的部署里，漏掉的
+    那一条调用直连而其它调用正常——同一条 `models refresh` 里 fetch 腿走了代理、探测腿直连，
+    启动/reload 的协议探测整轮直连，volcengine 的签名模型列表（`ListArkAgentPlanModelIDs`）直连，
+    或离线 `mcp test` 的握手不走 `mcp.<name>.proxy_url`/所属 provider 的代理。
+    单元测试抓不到：测试机的自动链本来就能直连。三类调用各有既定入口：daemon 内按 provider 的调用用 `Proxy.transportFor`
+    （与转发同一解析与连接池）、provider 维护调用用 `upstreamproxy.ProviderTransport(proxy_url)`、
+    离线 CLI 用 `cli/framework.ProviderClient`（自带覆盖层的调用——如 MCP server 自己的 `proxy_url`——用
+    `cli/framework.ProxyClient`）；`AutoTransport()` 只给不带 provider override 的
+    进程级调用（login、pricing、models.dev）。新增出站 client 先归类再选入口；回归用例让代理自己
+    计数（`TestModelRefreshRuntimeClientHonorsProviderProxy`、`TestWireCap_ProbeProvidersHonorsProviderProxy`、
+    `TestModelCaps_ProbePassHonorsProviderProxy`、`TestListArkAgentPlanModelIDs_HonorsProviderProxy`、`TestMCPTestHonorsProxyURL`）。
 
 ## 回归要求
 

@@ -35,7 +35,6 @@ import (
 	"model-proxy/internal/provider"
 	"model-proxy/internal/providerbuild"
 	runtimewire "model-proxy/internal/runtime/wirecap"
-	"model-proxy/internal/upstreamproxy"
 )
 
 // protocolFingerprints computes every configured provider's protocol-relevant
@@ -108,6 +107,7 @@ func (p *Proxy) probeAllModelCaps(ctx context.Context) {
 	provs := p.providers
 	poolIndex := p.poolIndex
 	derived := p.derivedRoutes
+	parentOf := p.parentOf
 	p.mu.RUnlock()
 	// Operator disabled models (Manager-owned, persists across refreshes) are
 	// NOT probed: the override means the model is out of rotation, so probing
@@ -117,7 +117,6 @@ func (p *Proxy) probeAllModelCaps(ctx context.Context) {
 	// overwritten); re-enabling resumes probing on the next pass.
 	disabledByProvider := p.runtimeState.DisabledModels()
 
-	client := &http.Client{Timeout: wireCapProbeTimeout, Transport: upstreamproxy.AutoTransport()}
 	sem := make(chan struct{}, wireCapProbeConcurrency)
 	var wg sync.WaitGroup
 	dirty := false
@@ -216,6 +215,10 @@ func (p *Proxy) probeAllModelCaps(ctx context.Context) {
 		if len(probeModels) == 0 {
 			continue
 		}
+		// The legs leave through this provider's own proxy resolution
+		// (proxy_url → global chain), like its forwarded traffic — never a
+		// client shared across providers on the global chain alone.
+		client := &http.Client{Timeout: wireCapProbeTimeout, Transport: p.transportFor(cfg, parentOf, name)}
 		dirty = true
 		for _, model := range probeModels {
 			// Concluded models under the CURRENT fingerprint are skipped: yes is
@@ -231,7 +234,7 @@ func (p *Proxy) probeAllModelCaps(ctx context.Context) {
 				}
 			}
 			wg.Add(1)
-			go func(name string, provCfg configdomain.Provider, impl provider.Provider, fp, model string) {
+			go func(name string, provCfg configdomain.Provider, impl provider.Provider, client *http.Client, fp, model string) {
 				defer wg.Done()
 				select {
 				case sem <- struct{}{}:
@@ -266,7 +269,7 @@ func (p *Proxy) probeAllModelCaps(ctx context.Context) {
 				p.modelCaps.Put(name, fp, model, mp, now)
 				logx.Debugf("[modelcaps] %s/%s probed: chat=%s anthropic=%s responses=%s",
 					name, model, mp.Chat, mp.Anthropic, mp.Responses)
-			}(name, provCfg, impl, fp, model)
+			}(name, provCfg, impl, client, fp, model)
 		}
 	}
 	wg.Wait()

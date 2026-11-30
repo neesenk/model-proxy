@@ -120,6 +120,39 @@ func TestWireCap_ProbeProviders(t *testing.T) {
 	}
 }
 
+// TestWireCap_ProbeProvidersHonorsProviderProxy pins the boot/reload provider
+// probe pass to providers.<name>.proxy_url: a provider's legs must leave through
+// its own proxy resolution (transportFor, like its forwarded traffic). The pass
+// shared one AutoTransport client, so a provider reachable only through its
+// proxy_url failed both legs on every pass and never concluded.
+func TestWireCap_ProbeProvidersHonorsProviderProxy(t *testing.T) {
+	newOrigin := func() *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	proxiedUp, plainUp := newOrigin(), newOrigin()
+	proxy := newRecordingHTTPProxy(t)
+
+	p := newTestProxy(t, proxiedProbeConfig(proxiedUp.URL, plainUp.URL, proxy.server.URL))
+	p.providers["proxied"] = &testProv{key: "k"}
+	p.providers["plain"] = &testProv{key: "k"}
+
+	p.probeAllWireCaps(context.Background())
+
+	if _, ok := p.wireVerdict("proxied"); !ok {
+		t.Fatal("provider proxied not probed")
+	}
+	if hits := proxy.hitsFor(proxiedUp.URL); hits == 0 {
+		t.Fatalf("proxy relayed %d of the proxied provider's legs, want its chat + responses legs (the probe pass ignored providers.proxied.proxy_url)", hits)
+	}
+	if hits := proxy.hitsFor(plainUp.URL); hits != 0 {
+		t.Fatalf("proxy relayed %d legs of the unproxied provider, want 0 (it stays on the global chain)", hits)
+	}
+}
+
 // TestWireCap_ProbeNeverFabricatesAnthropicOnOpenAIBase: the anthropic
 // protocol is never probed on the openai base — even for a provider WITH
 // anthropic_base_url (anthropic support is config-declared; the model-level

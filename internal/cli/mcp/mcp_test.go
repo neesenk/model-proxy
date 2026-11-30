@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"model-proxy/internal/cli/clitest"
@@ -289,6 +291,90 @@ func TestMCPTestUpstreamError(t *testing.T) {
 	if code == 0 || !strings.Contains(stderr, "401") {
 		t.Fatalf("exit=%d stderr=%q", code, stderr)
 	}
+}
+
+// relayProxy is a minimal forward proxy for the offline `mcp test`: it counts
+// the requests relayed through it and forwards them to the origin directly.
+func newRelayProxy(t *testing.T) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	hits := &atomic.Int64{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		out := r.Clone(r.Context())
+		out.RequestURI = ""
+		resp, err := http.DefaultTransport.RoundTrip(out)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for key, values := range resp.Header {
+			for _, value := range values {
+				w.Header().Add(key, value)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, hits
+}
+
+// TestMCPTestHonorsProxyURL: the offline `mcp test` sends its handshake through
+// the same proxy the daemon forwards this server's traffic through
+// (mcpClientFor): the server's own proxy_url, else its provider's proxy_url,
+// else the global chain. On the global chain alone it tested a different path
+// than the daemon serves.
+func TestMCPTestHonorsProxyURL(t *testing.T) {
+	up := fakeHandshakeServer("Bearer pool-key-1")
+	defer up.Close()
+	serverProxy, serverProxyHits := newRelayProxy(t)
+	providerProxy, providerProxyHits := newRelayProxy(t)
+	clitest.SetPoolHome(t, t.TempDir())
+	clitest.WritePoolFile(t, "zhipu", "zhipu", "pool-key-1")
+
+	// test runs `mcp test` on one provider-backed server and reports how many
+	// handshake requests each proxy relayed.
+	test := func(t *testing.T, providerProxyURL, serverProxyURL string) (viaServer, viaProvider int64) {
+		t.Helper()
+		cfgPath := clitest.WriteTempConfig(t, fmt.Sprintf(`
+listen: 127.0.0.1:1
+providers:
+  zhipu: {provider_id: zhipu, openai_base_url: https://example.com/api/v1, proxy_url: %q}
+mcp:
+  srv:
+    provider: zhipu
+    url: %s
+    proxy_url: %q
+`, providerProxyURL, up.URL, serverProxyURL))
+		before := [2]int64{serverProxyHits.Load(), providerProxyHits.Load()}
+		out := clitest.GrabStdout(t, func() {
+			RunMCP([]string{"test", "srv", "--config", cfgPath})
+		})
+		if !strings.Contains(out, "fake-mcp") {
+			t.Fatalf("handshake failed:\n%s", out)
+		}
+		return serverProxyHits.Load() - before[0], providerProxyHits.Load() - before[1]
+	}
+
+	t.Run("server proxy_url wins over the provider's", func(t *testing.T) {
+		viaServer, viaProvider := test(t, providerProxy.URL, serverProxy.URL)
+		if viaServer == 0 || viaProvider != 0 {
+			t.Fatalf("handshake requests via server proxy=%d provider proxy=%d, want the server's own proxy_url to carry them all (mcp test ignored mcp.srv.proxy_url)", viaServer, viaProvider)
+		}
+	})
+	t.Run("provider proxy_url when the server has none", func(t *testing.T) {
+		viaServer, viaProvider := test(t, providerProxy.URL, "")
+		if viaProvider == 0 || viaServer != 0 {
+			t.Fatalf("handshake requests via server proxy=%d provider proxy=%d, want the provider's proxy_url to carry them (mcp test ignored providers.zhipu.proxy_url)", viaServer, viaProvider)
+		}
+	})
+	t.Run("global chain when neither is set", func(t *testing.T) {
+		viaServer, viaProvider := test(t, "", "")
+		if viaServer != 0 || viaProvider != 0 {
+			t.Fatalf("handshake requests via server proxy=%d provider proxy=%d, want 0 (no override: the global chain)", viaServer, viaProvider)
+		}
+	})
 }
 
 func TestMCPTestMissingUsageArg(t *testing.T) {

@@ -5,26 +5,35 @@ import (
 	configdomain "model-proxy/internal/config"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
 
 // recordingHTTPProxy is a minimal forward proxy: it counts absolute-form
-// requests and relays them to the origin with a direct transport.
+// requests (in total and per target host) and relays them to the origin with a
+// direct transport.
 type recordingHTTPProxy struct {
 	server *httptest.Server
 	hits   atomic.Int64
+
+	mu     sync.Mutex
+	byHost map[string]int64
 }
 
 func newRecordingHTTPProxy(t *testing.T) *recordingHTTPProxy {
 	t.Helper()
-	proxy := &recordingHTTPProxy{}
+	proxy := &recordingHTTPProxy{byHost: map[string]int64{}}
 	proxy.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		proxy.hits.Add(1)
 		if !r.URL.IsAbs() {
 			http.Error(w, "proxy received origin-form request", http.StatusBadRequest)
 			return
 		}
+		proxy.mu.Lock()
+		proxy.byHost[r.URL.Host]++
+		proxy.mu.Unlock()
 		out := r.Clone(r.Context())
 		out.RequestURI = ""
 		resp, err := http.DefaultTransport.RoundTrip(out)
@@ -43,6 +52,30 @@ func newRecordingHTTPProxy(t *testing.T) *recordingHTTPProxy {
 	}))
 	t.Cleanup(proxy.server.Close)
 	return proxy
+}
+
+// hitsFor counts the requests the proxy relayed to the given origin.
+func (proxy *recordingHTTPProxy) hitsFor(origin string) int64 {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return 0
+	}
+	proxy.mu.Lock()
+	defer proxy.mu.Unlock()
+	return proxy.byHost[u.Host]
+}
+
+// proxiedProbeConfig builds two probe-able providers, each serving one model
+// on its own origin: "proxied" leaves through proxyURL
+// (providers.proxied.proxy_url), "plain" carries no proxy_url.
+func proxiedProbeConfig(proxiedURL, plainURL, proxyURL string) *configdomain.Config {
+	return &configdomain.Config{
+		Providers: map[string]configdomain.Provider{
+			"proxied": {OpenAIBaseURL: proxiedURL, Provider: testProviderID, Models: []string{"m-probe"}, ProxyURL: proxyURL},
+			"plain":   {OpenAIBaseURL: plainURL, Provider: testProviderID, Models: []string{"m-probe"}},
+		},
+		Routes: map[string][]configdomain.RouteTarget{},
+	}
 }
 
 func proxyTestConfig(upstreamURL string) *configdomain.Config {
@@ -130,6 +163,49 @@ func TestClientForGlobalProxyAndOffOverride(t *testing.T) {
 	post("plain") // proxy_url: off forces direct
 	if proxy.hits.Load() != 1 {
 		t.Fatalf("proxy hits after off provider = %d, want still 1", proxy.hits.Load())
+	}
+}
+
+// TestModelRefreshRuntimeClientHonorsProviderProxy pins the probe half of the
+// daemon-side models refresh (POST /api/models/refresh) to
+// providers.<name>.proxy_url. The admin port hands RefreshModels one client per
+// provider; built on the process-global AutoTransport it ignored the provider's
+// own proxy while the fetch leg of the same refresh and the CLI twin both honor
+// it — a provider reachable only through its proxy_url had every probe leg fail
+// and its list written unvalidated. The client must resolve like the forward
+// path (clientFor): proxy_url → global chain.
+func TestModelRefreshRuntimeClientHonorsProviderProxy(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+	proxy := newRecordingHTTPProxy(t)
+
+	cfg := proxyTestConfig(upstream.URL)
+	cfg.Providers["proxied"] = configdomain.Provider{
+		Provider: "static", OpenAIBaseURL: upstream.URL, Models: []string{"m"},
+		ProxyURL: proxy.server.URL,
+	}
+	p := newTestProxy(t, cfg)
+	ports := p.adminPorts(func() string { return "" }, nil, nil, nil)
+
+	get := func(provider string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, upstream.URL+"/v1/models", nil)
+		resp, err := ports.ModelRefreshRuntime(provider).Client.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", provider, err)
+		}
+		resp.Body.Close()
+	}
+
+	get("proxied")
+	if proxy.hits.Load() != 1 {
+		t.Fatalf("proxy hits after proxied provider = %d, want 1 (the refresh probe client ignored providers.proxied.proxy_url)", proxy.hits.Load())
+	}
+	get("plain") // no proxy_url: stays on the global chain (direct here)
+	if proxy.hits.Load() != 1 {
+		t.Fatalf("proxy hits after unproxied provider = %d, want still 1", proxy.hits.Load())
 	}
 }
 

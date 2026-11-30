@@ -530,7 +530,7 @@ application → serveAssembly → applicationRuntime → Proxy
 - `cli/status → appapi, cli/clicommon, cli/framework, config, daemonctl, display, routing`（`serve status`/`schedule`/`routes`）；
 - `cli/serve → config, observe/logx`；
 - `cli/login → accounts, cli/framework, cli/serve, config, display, login, provider, providerstore`；
-- `cli/mcp → accounts, cli/framework, config, display, mcp, provider, providerbuild, upstreamproxy`（`mcp list`/`mcp test`）；
+- `cli/mcp → accounts, cli/framework, config, display, mcp, provider, providerbuild`（`mcp list`/`mcp test`；出站代理经 `cli/framework.ProxyClient` 解析）；
 - `cli/mcpserver → mcp`（`mcp-server` 内置 stdio MCP 工具服务器：deepseek-search，JSON-RPC 帧解析与响应构装复用 mcp 叶子包）；
 - `cli/models → cli/serve, cli/framework, accounts, catalog, config,
   display, probe, provider, providerbuild, providerstore, routing, runtime/wirecap`；
@@ -587,8 +587,9 @@ http/https/socks5 URL；自动来源（env NO_PROXY / 系统代理）对 loopbac
 Windows 读注册表 Internet Settings、Linux best-effort 读 gsettings。转发流量由 app 的 `Proxy.clientFor` 按请求快照解析、按生效代理身份池化
 transport（`internal/app/proxy_transport.go`）；usage/quota/mint/models fetch 等按 provider 发起的
 账号维护调用走 `ProviderTransport(proxy_url)`（非空 `proxy_url` 与转发路径的 per-provider override
-同解析，为空落到自动链；离线 CLI 的 `test`/`models refresh`/`wire` 经 `cli/framework.ProviderClient`
-按同一顺序解析），login、pricing、models.dev 等不带 provider override 的调用走 `AutoTransport()`
+同解析，为空落到自动链；离线 CLI 的 `test`/`models refresh`/`wire` 经 `cli/framework.ProviderClient`、
+`mcp test` 经 `cli/framework.ProxyClient`（多一层 `mcp.<name>.proxy_url` 覆盖）
+按同一顺序解析，daemon 侧按 provider 发起的探测——启动/reload 的 wire-capability 探测与 models refresh 的探测腿——经同一 `transportFor`），login、pricing、models.dev 等不带 provider override 的调用走 `AutoTransport()`
 （config 全局值经 `SetDefaultProxy` 由组合根在启动/reload 发布）。
 
 `internal/archtest` 是架构契约测试的 owner：纯测试包、仓内零依赖，经 `repoRoot`

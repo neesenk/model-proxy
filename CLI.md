@@ -988,9 +988,8 @@ mcp test <name> [--config PATH]
 管理 config `mcp:` 节声明的 MCP 网关服务器（daemon 经 `/mcp/<name>` 暴露，见
 `docs/research/design-mcp-gateway.md`）。实现：`internal/cli/mcp`；握手（initialize +
 notifications/initialized + tools/list，JSON 与 SSE 分帧响应都支持）归
-`internal/mcp.Probe`。出站只走全局代理链（`upstreamproxy.AutoTransport`，不解析 server/provider 的
-`proxy_url`）——与 `test` 的 per-provider 解析不同；server 配了 `proxy_url` 时以经 daemon 的探测
-（Web `POST /api/mcp/test`）为准，见 `docs/architecture/mcp.md`「CLI」。
+`internal/mcp.Probe`。出站代理与 daemon 转发同一解析顺序：`mcp.<name>.proxy_url` → 所属 provider 的
+`proxy_url` → 全局链（同 `/mcp/<name>` 的 `mcpClientFor`，规则见 `docs/architecture/mcp.md`「CLI」）。
 
 ### `mcp list` stdout
 

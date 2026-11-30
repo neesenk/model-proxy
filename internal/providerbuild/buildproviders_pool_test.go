@@ -357,27 +357,56 @@ func TestListArkAgentPlanModelIDs_Unreachable(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://"+addr)
 	// Empty AK/SK: the on-disk legacy creds feed the signed call, which dies on
 	// the unreachable upstream.
-	if _, err := ListArkAgentPlanModelIDs(context.Background(), "volcengine", "", ""); err == nil {
+	if _, err := ListArkAgentPlanModelIDs(context.Background(), "volcengine", "", "", ""); err == nil {
 		t.Error("unreachable upstream: want error, got nil")
 	}
 }
 
-// fakeListSeam records the (provider|AK|SK) of each signed model-list call made
-// through the BuildOptions seam. FetchModels runs synchronously, so no locking
-// is needed.
+// fakeListSeam records the (provider|AK|SK|proxy_url) of each signed model-list
+// call made through the BuildOptions seam. FetchModels runs synchronously, so no
+// locking is needed.
 type fakeListSeam struct {
-	calls int
-	last  string
+	calls    int
+	last     string
+	proxyURL string
 }
 
 func (f *fakeListSeam) opts(home string) BuildOptions {
 	return BuildOptions{
 		HomeDir: home,
-		ListArkAgentPlanModelIDs: func(ctx context.Context, provName, ak, sk string) ([]string, error) {
+		ListArkAgentPlanModelIDs: func(ctx context.Context, provName, ak, sk, proxyURL string) ([]string, error) {
 			f.calls++
 			f.last = provName + "|" + ak + "|" + sk
+			f.proxyURL = proxyURL
 			return []string{"model-a"}, nil
 		},
+	}
+}
+
+// TestBuildOne_Volcengine_FetchModels_PassesProviderProxyURL pins the wiring
+// half of providers.<name>.proxy_url for the signed Ark model listing: the
+// FetchModelsFn closure must hand the seam the provider's own proxy_url, so the
+// real ListArkAgentPlanModelIDs sends the signed call through it like the
+// provider's other account-maintenance calls (usage/quota/mint) — on the global
+// chain alone, a provider reachable only through its proxy_url could not list
+// its models.
+func TestBuildOne_Volcengine_FetchModels_PassesProviderProxyURL(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	seam := &fakeListSeam{}
+	cfg := poolConfig("volcengine")
+	prov := cfg.Providers["volcengine"]
+	prov.ProxyURL = "http://127.0.0.1:1"
+	cfg.Providers["volcengine"] = prov
+	p := BuildOne(seam.opts(accounts.HomeDir()), "volcengine", prov,
+		accounts.Credentials{APIKey: "ark-1", AccessKey: "AKV", SecretKey: "SKV"})
+	if p == nil {
+		t.Fatal("BuildOne volcengine returned nil")
+	}
+	if _, err := p.FetchModels(); err != nil {
+		t.Fatalf("FetchModels: %v", err)
+	}
+	if seam.calls != 1 || seam.proxyURL != prov.ProxyURL {
+		t.Fatalf("seam got proxy_url %q (%d calls), want the provider's %q", seam.proxyURL, seam.calls, prov.ProxyURL)
 	}
 }
 
