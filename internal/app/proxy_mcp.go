@@ -13,6 +13,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/observe/requestlog"
 	"model-proxy/internal/provider"
+	"model-proxy/internal/targetexec"
 	"model-proxy/internal/webauth"
 )
 
@@ -63,6 +65,21 @@ func (w *mcpLiveWriter) setProvider(provider string) {
 func mcpSetLiveProvider(w http.ResponseWriter, provider string) {
 	if lw, ok := w.(*mcpLiveWriter); ok {
 		lw.setProvider(provider)
+	}
+}
+
+// mcpStatusClientGone is the live-event status of an MCP exchange the caller
+// ended before the gateway answered — the same convention as the LLM surface
+// (forward's statusClientGone): the live view reads 499 as "they left", not
+// "we failed". No HTTP status of that value is ever written to a client.
+const mcpStatusClientGone = 499
+
+// mcpSetLiveStatus fixes the end event's status without writing anything to
+// the client — for an exchange whose connection is dead or about to be (no-op
+// for unwrapped writers — degenerate paths).
+func mcpSetLiveStatus(w http.ResponseWriter, status int) {
+	if lw, ok := w.(*mcpLiveWriter); ok {
+		lw.status = status
 	}
 }
 
@@ -135,7 +152,10 @@ func (p *Proxy) mcpAgentFor(ident *mcpIdentity, frame mcpkg.Frame, reqBody []byt
 // mcpFail with the exact client bytes. Never recorded: the HTTP-layer
 // precheck rejections (unknown name 404, method 405, body over the cap 413,
 // outbound guard 400) and the pre-protocol account gate 503 (no schedulable
-// account) — nothing was admitted into the protocol layer.
+// account) — nothing was admitted into the protocol layer. An exchange the
+// caller's context ended before its backend answered records nothing either
+// (mcpCallerGone, any face): no status reached the client, the live pair
+// closes as 499 and serve.log carries the attribution line.
 func (p *Proxy) serveMCP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	requestID := nextRequestID()
@@ -313,6 +333,9 @@ func (p *Proxy) serveMCP(w http.ResponseWriter, r *http.Request) {
 		mcpSetLiveProvider(w, account)
 	}
 	if err != nil {
+		if p.mcpCallerGone(w, r, name, frame, r.Method, err, mcpWaitedOnUpstream) {
+			return
+		}
 		p.mcpFail(w, name, account, frame, r.Method, started, requestID, body, ident,
 			http.StatusBadGateway, fmt.Sprintf("mcp %q: upstream: %v", name, err), err)
 		return
@@ -682,6 +705,56 @@ func mcpStreamResponse(w http.ResponseWriter, src io.Reader, capBytes int) ([]by
 			return captured, total, truncated
 		}
 	}
+}
+
+// mcpCallerGone reports whether an MCP exchange that failed did so because the
+// CALLER's request context was canceled under it — the peer walked away, or
+// the server's drain force-closed the connection — and, if so, leaves that
+// attribution instead of a gateway failure. err is the backend call's error
+// and waitedOn names the backend in the attribution line ("the stdio child",
+// "the upstream"): every backend call runs on a context derived from the
+// request's, so a canceled context in the error means the caller, not the
+// backend, ended the wait — the upstream request was aborted, StdioConn.Call
+// dropped its pending entry (a late answer is discarded) — and whatever was
+// being asked is still healthy. Nothing is answered or recorded then — the
+// socket is dead or about to be — the live pair closes as 499 like the LLM
+// surface, and serve.log names who left: a peer walking away is routine and
+// stays Info, the server's own close is a Warn (decision 63: the drain's
+// handler count is reconciled against per-request lines). Before the
+// 2026-12-01 audit this read as `initialize failed (status 502): … stdio:
+// call: context canceled` — a warn, a 502 request-log row and an error in the
+// MCP stats for a 502 no client received (pi canceled one of four /mcp/
+// initializes it opened at once) — and the stdio faces killed a live child
+// and dropped its session on top; a route carried the dead context through
+// every remaining backend to "all N backend(s) failed". A call the server's
+// timeout ended (DeadlineExceeded) and a dead child keep the failure path.
+func (p *Proxy) mcpCallerGone(w http.ResponseWriter, r *http.Request, name string, frame mcpkg.Frame, httpMethod string, err error, waitedOn string) bool {
+	if !errors.Is(err, context.Canceled) || r.Context().Err() == nil {
+		return false
+	}
+	mcpSetLiveStatus(w, mcpStatusClientGone)
+	method := mcpMethodLabel(frame, httpMethod)
+	if cause := targetexec.ServerCloseCause(r.Context()); cause != nil {
+		logx.Warnf("[mcp %s] %s abandoned without a verdict — server closed the client connection before %s answered (%v)",
+			name, method, waitedOn, cause)
+	} else {
+		logx.Infof("[mcp %s] %s abandoned — the client disconnected before %s answered; not an upstream fault",
+			name, method, waitedOn)
+	}
+	return true
+}
+
+const (
+	mcpWaitedOnStdio    = "the stdio child"
+	mcpWaitedOnUpstream = "the upstream"
+)
+
+// mcpWaitedOn names a server's backend for mcpCallerGone.
+func mcpWaitedOn(srv configdomain.MCPServer) string {
+	if srv.MCPStdio() {
+		return mcpWaitedOnStdio
+	}
+	return mcpWaitedOnUpstream
 }
 
 // mcpFail answers an exchange the gateway itself fails and leaves the same

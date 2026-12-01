@@ -306,6 +306,9 @@ func (p *Proxy) mcpRouteToolsCall(w http.ResponseWriter, r *http.Request, name s
 				p.mcpRouteAccountGone(w, ex)
 				return
 			}
+			if p.mcpCallerGone(w, r, name, frame, r.Method, err, mcpWaitedOn(c.srv)) {
+				return
+			}
 			lastErr = err
 			continue
 		}
@@ -324,6 +327,9 @@ func (p *Proxy) mcpRouteToolsCall(w http.ResponseWriter, r *http.Request, name s
 			payload, callErr := conn.Call(callCtx, out)
 			callCancel()
 			if callErr != nil {
+				if p.mcpCallerGone(w, r, name, frame, r.Method, callErr, mcpWaitedOnStdio) {
+					return // the caller left; the child is alive and keeps its sub-session
+				}
 				lastErr = callErr
 				p.mcpStdio.kill(mcpRouteStdioKey(sid, c.target.Server))
 				p.mcpSessions.RouteSubDrop(sid, c.target.Server)
@@ -346,6 +352,9 @@ func (p *Proxy) mcpRouteToolsCall(w http.ResponseWriter, r *http.Request, name s
 		}
 		resp, capBytes, err := p.mcpRoutePost(snap, c.srv, sub.Account, out, sub.UpstreamID, sub.Protocol, r)
 		if err != nil {
+			if p.mcpCallerGone(w, r, name, frame, r.Method, err, mcpWaitedOnUpstream) {
+				return
+			}
 			lastErr = err
 			continue
 		}

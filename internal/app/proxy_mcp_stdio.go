@@ -264,7 +264,10 @@ func (p *Proxy) serveMCPStdio(w http.ResponseWriter, r *http.Request, name strin
 		resp, err := conn.Call(initCtx, body)
 		initCancel()
 		if err != nil {
-			conn.Close()
+			conn.Close() // nobody owns this child yet, whatever ended the handshake
+			if p.mcpCallerGone(w, r, name, frame, r.Method, err, mcpWaitedOnStdio) {
+				return
+			}
 			p.mcpFail(w, name, account, frame, r.Method, started, requestID, body, ident,
 				http.StatusBadGateway, fmt.Sprintf("mcp %q: stdio initialize: %v", name, err), err)
 			return
@@ -352,8 +355,11 @@ func (p *Proxy) serveMCPStdio(w http.ResponseWriter, r *http.Request, name strin
 	resp, err := conn.Call(callCtx, body)
 	callCancel()
 	if err != nil {
-		// Dead child: drop the session so the client re-initializes instead
-		// of retrying a corpse.
+		if p.mcpCallerGone(w, r, name, frame, r.Method, err, mcpWaitedOnStdio) {
+			return // the caller left; the child is alive and keeps serving the session
+		}
+		// Dead child (or a call the server's timeout gave up on): drop the
+		// session so the client re-initializes instead of retrying a corpse.
 		p.mcpStdio.kill(localSID)
 		p.mcpSessions.Delete(localSID)
 		p.mcpFail(w, name, "", frame, r.Method, started, requestID, body, ident,

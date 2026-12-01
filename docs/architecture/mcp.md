@@ -289,7 +289,8 @@ http 专属旋钮（url/headers/auth_header/proxy_url）对 stdio 一律校验�
 
 MCP 交换不逐条写 serve.log（与 LLM 面每请求一行不同）；**网关自己应答的上游类失败**——下列
 几类——经 `mcpFail` 三面同源留证：pinned/SSE 的上游传输错误、stdio 的启动/握手/调用失败与每
-server 子进程上限、握手期会话过期、路由全部后端失败。
+server 子进程上限、握手期会话过期、路由全部后端失败。被**调用方**终止的交换不是失败，不在此列
+（见下文「调用方终止的交换」）。
 
 - 客户端：`http.Error` 的文案形态不变（`mcp "<name>": …`；例外是子进程死亡形态新增的退出状态）；
 - request log：该交换的 `kind="mcp"` 行以**客户端实际收到的字节**作 `response_body`
@@ -304,6 +305,24 @@ server 子进程上限、握手期会话过期、路由全部后端失败。
 无可派发账号的准入 503、会话账号已消失或被冻结的 410，以及 stdio tools/call 的 JSON-RPC 错误应答
 （HTTP 400/404）——原因只在 HTTP 应答里。例外是路由 tools/call 的 JSON-RPC 错误应答（HTTP 400/404）：
 落请求日志行（带应答体），不打 serve.log。
+
+**调用方终止的交换**（2026-12-02，12-01 日检；决策 65）：后端尚未应答时调用方的请求 ctx 被取消
+——对端断开，或服务端 drain 强关（决策 63 的 cause 约定）——四个面（pinned HTTP、聚合路由、stdio、
+legacy SSE 的 GET 建流）一律经 `mcpCallerGone` 归因，而不是 `mcpFail`：不向客户端应答、不落请求日志
+行、不计 MCP stats（没有状态到达客户端）；live 事件对以 499 收尾（与 LLM 面同义，前端
+`CLIENT_GONE_STATUS`）。serve.log：对端离开是一行 Info `[mcp <name>] <method> abandoned — the
+client disconnected before <the upstream|the stdio child> answered; not an upstream fault`（`log_level:
+warn` 下不出现），服务端强关是一行 Warn `[mcp <name>] <method> abandoned without a verdict — server
+closed the client connection before <…> answered (<cause>)`。后端与会话不受影响：stdio 的
+`StdioConn.Call` 自己丢弃 pending 项（迟到的应答被读循环丢弃），子进程与它的会话/路由子会话原样保留；
+路由的 failover 循环就地终止，不再带着已死的 ctx 把剩余后端各烧一遍再报 `all N backend(s) failed`；
+握手期尚未归属的子进程照旧回收。判据是「后端调用的错误本身是 ctx 取消，且请求 ctx 已结束」——
+服务端 `timeout` 到期（`context deadline exceeded`）与子进程死亡仍是失败，走 `mcpFail`。此前的形态
+是把调用方离开记成 502：Warn 行 `… failed (status 502): … context canceled`、502 请求日志行、stats
+记一次错误——2026-12-01 22:35 pi 并发初始化四个 MCP 端点后同秒拆除，`/mcp/vision` 的 stdio 握手被
+取消即如此留证，而那个 502 没有任何客户端收到过；`tools/call` 被取消时还会把活着的子进程当成死掉
+的 child 杀掉并删会话，客户端同一会话的下一次调用变成 404「re-initialize」。锁定测试：
+`internal/app/proxy_mcp_cancel_test.go`。
 
 2026-11-25 的三笔 `/mcp/vision` initialize 502 是反面案例：原因（`npx` 不在守护进程的
 PATH）只出现在发给客户端的 HTTP 应答里，serve.log 零行、请求日志行是空体，事后只能靠

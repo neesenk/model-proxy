@@ -31,6 +31,9 @@ func (p *Proxy) serveMCPLegacySSE(w http.ResponseWriter, r *http.Request, name s
 		clientHeaders: r.Header,
 	})
 	if err != nil {
+		if p.mcpCallerGone(w, r, name, mcpkg.Frame{}, r.Method, err, mcpWaitedOnUpstream) {
+			return
+		}
 		p.mcpFail(w, name, account, mcpkg.Frame{}, r.Method, started, requestID, nil, ident,
 			http.StatusBadGateway, fmt.Sprintf("mcp %q: upstream: %v", name, err), err)
 		return

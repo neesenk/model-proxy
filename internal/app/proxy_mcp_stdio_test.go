@@ -50,7 +50,8 @@ func runMCPStdioAppHelper() int {
 		switch v.Method {
 		case "initialize":
 			if os.Getenv("HANG_CHILD") == "1" {
-				continue // hung backend: accept the request, never answer
+				mcpHelperMarkReceived() // hung backend: take the request, never answer
+				continue
 			}
 			respond(`{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"fake-stdio-backend","version":"2.0"}}`)
 		case "notifications/initialized":
@@ -62,10 +63,23 @@ func runMCPStdioAppHelper() int {
 			if v.Params != nil {
 				name = v.Params.Name
 			}
+			if name == mcpHangTool {
+				mcpHelperMarkReceived() // slow backend: the same, for one named tool
+				continue
+			}
 			respond(fmt.Sprintf(`{"content":[{"type":"text","text":%q}]}`, "stdio:"+name+" key:"+os.Getenv("CHILD_KEY")))
 		}
 	}
 	return 0
+}
+
+// mcpHelperMarkReceived lets the parent observe the moment the child has taken
+// a request it is about to leave unanswered: the marker file's existence is
+// the sync point the cancel tests act on (MCP_HELPER_RECEIVED names it).
+func mcpHelperMarkReceived() {
+	if path := os.Getenv("MCP_HELPER_RECEIVED"); path != "" {
+		_ = os.WriteFile(path, []byte("1"), 0o600)
+	}
 }
 
 // stdioServerConfig builds a transport:stdio server entry running the test
