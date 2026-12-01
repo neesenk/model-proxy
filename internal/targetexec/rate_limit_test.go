@@ -36,6 +36,9 @@ func TestClassify429(t *testing.T) {
 		{`{"error":{"message":"Not enough credits: 0.05 required, but only 0.02 remaining on your key. Please add more credits and try again.","code":402,"metadata":{"limit_source":"openrouter_credits"}}}`, RateLimitQuota},
 		{`{"error":{"message":"Key spending limit reached: 1.0 USD. Limit resets in 3 hours.","code":402,"metadata":{"limit_source":"openrouter_key_limit"}}}`, RateLimitQuota},
 		{`{"error":{"message":"Not enough credits: 10 required, but only 1 remaining."}}`, RateLimitQuota},
+		// aqp (compass) 402: a retcode envelope naming the project's budget,
+		// none of the quota words (backend-contracts.md).
+		{`{"retcode":40200,"message":"Project: 0123456789abcdef0123456789abcdef, no available budget"}`, RateLimitQuota},
 		{``, RateLimitTransient},
 	}
 	for _, test := range cases {

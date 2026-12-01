@@ -306,6 +306,12 @@ func TestExecutor403QuotaBodyRateLimits(t *testing.T) {
 		state.rateLimitDecision.Until.Before(before) {
 		t.Fatalf("403 quota result=%+v state=%+v effects=%+v", result, state, effects)
 	}
+	// The leg keeps what the upstream answered — the observed status and the
+	// body that proved the quota — like every other failed hop (the Requests
+	// detail names the cause from it); without them the row is "502, 0 bytes".
+	if result.AttemptStatus != 403 || !bytes.Contains(result.AttemptBody, []byte("usage limit")) {
+		t.Errorf("403 quota leg evidence: status=%d body=%q", result.AttemptStatus, result.AttemptBody)
+	}
 }
 
 // step-plan answers the exhausted Credit 月池 with 402 "quota_exceeded" —
@@ -326,6 +332,9 @@ func TestExecutor402QuotaBodyRateLimits(t *testing.T) {
 		state.rateLimitDecision.Kind != RateLimitQuota ||
 		state.rateLimitDecision.Until.Before(before) {
 		t.Fatalf("402 quota result=%+v state=%+v effects=%+v", result, state, effects)
+	}
+	if result.AttemptStatus != 402 || !bytes.Contains(result.AttemptBody, []byte("quota_exceeded")) {
+		t.Errorf("402 quota leg evidence: status=%d body=%q", result.AttemptStatus, result.AttemptBody)
 	}
 }
 
@@ -349,6 +358,36 @@ func TestExecutor402OpenRouterLimitSourceRateLimits(t *testing.T) {
 		state.rateLimitDecision.Kind != RateLimitQuota ||
 		state.rateLimitDecision.Until.Before(before) {
 		t.Fatalf("openrouter 402 result=%+v state=%+v effects=%+v", result, state, effects)
+	}
+	if result.AttemptStatus != 402 || !bytes.Contains(result.AttemptBody, []byte("limit_source")) {
+		t.Errorf("openrouter quota leg evidence: status=%d body=%q", result.AttemptStatus, result.AttemptBody)
+	}
+}
+
+// aqp (compass) answers a project out of budget with 402 and a retcode
+// envelope that spells none of the quota markers — "Project: <id>, no
+// available budget" (2026-12-01 00:03:05, committed raw to a batch client
+// while the route's other accounts served it). The body-proven quota
+// rule must catch that shape too: reactive cooldown + failover, not the raw
+// denial.
+func TestExecutor402AqpBudgetBodyRateLimits(t *testing.T) {
+	provider := &executorTestProvider{}
+	attempt, _ := testAttempt(provider, `{}`, Policy{})
+	state := &executorState{}
+	effects := &executorEffects{}
+	body := `{"retcode":40200,"message":"Project: 0123456789abcdef0123456789abcdef, no available budget"}`
+	before := time.Now()
+	result := (Executor{
+		Client: &sequenceDoer{responses: []*http.Response{testResponse(402, body)}}, State: state, Effects: effects,
+	}).Execute(attempt)
+	if result.Committed || result.Outcome != OutcomeRateLimited || state.rateLimits != 1 ||
+		effects.rateLimits != 1 || effects.failovers != 1 || effects.failures != 0 ||
+		state.rateLimitDecision.Kind != RateLimitQuota ||
+		state.rateLimitDecision.Until.Before(before) {
+		t.Fatalf("aqp 402 result=%+v state=%+v effects=%+v", result, state, effects)
+	}
+	if result.AttemptStatus != 402 || !bytes.Contains(result.AttemptBody, []byte("no available budget")) {
+		t.Errorf("aqp quota leg evidence: status=%d body=%q", result.AttemptStatus, result.AttemptBody)
 	}
 }
 

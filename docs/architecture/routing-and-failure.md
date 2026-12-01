@@ -161,7 +161,7 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   `docs/web-api.md`。其它失败类别不记：模型拒绝、配额冷却、网关拒绝、5xx、派发前跳过，以及
   Auth 层失败（如 aqp mint 失败——由轮询路径报告）。
   熔断状态与请求 metric 是不同语义，普通执行器和 decisions selector leg 必须保持一致。
-- 429 进入 provider 限频冷却，不计熔断；**403 且 body 证明配额耗尽**（`targetexec.ParseQuotaDenied`，kimi-code 的 5 小时套餐窗口耗尽即此形态）同路：记限频冷却 + failover，终局按限频类分类。
+- 429 进入 provider 限频冷却，不计熔断；**402/403 且 body 证明配额耗尽**（`targetexec.ParseQuotaDenied`——kimi-code 的 403「5-hour usage limit」、step-plan / OpenRouter / deepseek / aqp 的 402，词表 `quotaExhaustedMarkers`，各上游形态见 `docs/backend-contracts.md`）同路：记限频冷却 + failover，终局按限频类分类；腿带观测到的状态码与上游错误体（与 429 同形——该分支此前不带证据，腿行读作「502, 0 bytes」）。
 - 404、model-denied、空 200 只锁 `(provider, model)`。
 - 半开状态使用 `halfOpenInFlight` 单飞。
 - 普通 4xx commit 必须释放半开槽，但不得清除失败历史。

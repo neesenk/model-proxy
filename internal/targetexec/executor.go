@@ -365,8 +365,9 @@ func (executor Executor) Execute(attempt Attempt) Result {
 				peek = peekResponseBody(response, contextOverflowPeek)
 			}
 			// kimi-code answers the exhausted 5-hour coding-plan window with
-			// 403 "You've reached your 5-hour usage limit", and step-plan
-			// answers the exhausted Credit 月池 with 402 "quota_exceeded" -
+			// 403 "You've reached your 5-hour usage limit", step-plan answers
+			// the exhausted Credit 月池 with 402 "quota_exceeded", and aqp
+			// answers a project out of budget with 402 "no available budget" -
 			// quota exhaustion proven by the body on a non-429 status must take
 			// the same reactive cooldown + failover path as 429, or the route
 			// keeps committing the raw upstream denial (no cooldown, no
@@ -381,7 +382,11 @@ func (executor Executor) Execute(attempt Attempt) Result {
 							plan.ClientProtocol(), target.Provider, response.StatusCode, decision.Kind, decision.Until.Format(time.RFC3339))
 					}
 					executor.rateLimited(target)
-					return Result{Outcome: OutcomeRateLimited}
+					// The leg carries the observed status and the body that
+					// proved the quota, like the 429 branch above: dropped
+					// here, the attempt row read "502, 0 bytes" and serve.log
+					// "failed (status 0)" for every body-proven quota hop.
+					return Result{Outcome: OutcomeRateLimited, AttemptStatus: response.StatusCode, AttemptBody: peek}
 				}
 			}
 			// A lapsed plan subscription denies the ACCOUNT — every model,
