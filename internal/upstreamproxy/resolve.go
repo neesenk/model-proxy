@@ -60,7 +60,7 @@ func (r *Resolver) Resolve(global, perProvider string) (string, ProxyFunc, error
 		if setting == "" {
 			continue
 		}
-		if isOff(setting) {
+		if IsOff(setting) {
 			return "direct", nil, nil
 		}
 		u, err := parseProxyURL(setting)
@@ -84,22 +84,24 @@ func (r *Resolver) Resolve(global, perProvider string) (string, ProxyFunc, error
 // direct, or an http/https/socks5 URL.
 func ValidateSetting(s string) error {
 	s = strings.TrimSpace(s)
-	if s == "" || isOff(s) {
+	if s == "" || IsOff(s) {
 		return nil
 	}
 	_, err := parseProxyURL(s)
 	return err
 }
 
-func isOff(s string) bool {
+// IsOff reports whether a proxy setting is the off/direct keyword: force a
+// direct connection and stop the resolution chain.
+func IsOff(s string) bool {
 	return strings.EqualFold(s, "off") || strings.EqualFold(s, "direct")
 }
 
-// redactSetting strips userinfo for error reporting: proxy URLs may embed
-// credentials ("socks5h://user:pass@host" is a legal setting), and the parse
-// errors here surface in config-validation output and proxy-side warn logs —
-// the credentials must not ride along.
-func redactSetting(s string) string {
+// Redact strips userinfo for display: proxy URLs may embed credentials
+// ("socks5h://user:pass@host" is a legal setting), and a configured proxy is
+// shown on every operator surface — config validation, the CLI, /api/config,
+// the Accounts page — so the credentials must not ride along.
+func Redact(s string) string {
 	if u, err := url.Parse(s); err == nil && u.User != nil {
 		u.User = nil
 		return u.String()
@@ -110,15 +112,15 @@ func redactSetting(s string) string {
 func parseProxyURL(s string) (*url.URL, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return nil, fmt.Errorf("invalid proxy URL %q: %w", redactSetting(s), err)
+		return nil, fmt.Errorf("invalid proxy URL %q: %w", Redact(s), err)
 	}
 	switch u.Scheme {
 	case "http", "https", "socks5":
 	default:
-		return nil, fmt.Errorf("invalid proxy URL %q: scheme must be http, https or socks5", redactSetting(s))
+		return nil, fmt.Errorf("invalid proxy URL %q: scheme must be http, https or socks5", Redact(s))
 	}
 	if u.Host == "" {
-		return nil, fmt.Errorf("invalid proxy URL %q: missing host", redactSetting(s))
+		return nil, fmt.Errorf("invalid proxy URL %q: missing host", Redact(s))
 	}
 	return u, nil
 }

@@ -63,7 +63,7 @@ func AutoTransport() *http.Transport {
 func autoProxyFunc(req *http.Request) (*url.URL, error) {
 	setting := configuredDefault()
 	if setting != "" {
-		if isOff(setting) {
+		if IsOff(setting) {
 			return nil, nil
 		}
 		u, err := parseProxyURL(setting)
@@ -111,7 +111,7 @@ func ProviderTransport(perProvider string) *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxIdleConnsPerHost = 16
 	switch {
-	case isOff(setting):
+	case IsOff(setting):
 		t.Proxy = nil
 	default:
 		u, err := parseProxyURL(setting)
