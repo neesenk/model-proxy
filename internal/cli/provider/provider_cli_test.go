@@ -192,8 +192,7 @@ func TestProviderSetProxyURL(t *testing.T) {
 		t.Errorf("store proxy_url = %q, want cleared", got)
 	}
 
-	stdout, stderr, code = run("set", "zhipu", "--proxy-url", "not a url")
-	if code != 1 || !strings.Contains(stderr, "--proxy-url") || storeFor(t, home)["zhipu"].ProxyURL != "" {
+	if stdout, stderr, code = run("set", "zhipu", "--proxy-url", "not a url"); code != 1 || !strings.Contains(stderr, "--proxy-url") || stdout != "" || storeFor(t, home)["zhipu"].ProxyURL != "" {
 		t.Errorf("junk: exit=%d stderr=%q (store must stay cleared)", code, stderr)
 	}
 
