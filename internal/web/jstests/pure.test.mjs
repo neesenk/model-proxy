@@ -52,6 +52,7 @@ takeoverRunSummary, takeoverRestoreSummary, takeoverVariantLabel,
   mcpToolsTableHTML, miniMarkdownHTML,
   VALID_MCP_SUB_TABS, mcpSubTabFromHash, mcpHash,
   credentialBannerHTML, legFailureSummary,
+  proxyUnreachable, proxySettingHost, proxyFailureHint, providerSettingsEditorHTML, providerSettingsDiff,
 } from '../assets/pure.js';
 
 test('esc escapes all five HTML-significant chars', () => {
@@ -4937,3 +4938,107 @@ test('providerDeleteSummary: names the provider and the rewritten routes', () =>
     'deleted zhipu; removed from routes: a, b; deleted empty routes: c');
   assert.equal(providerDeleteSummary('x', { routes_removed: ['only'] }), 'deleted x; deleted empty routes: only');
 });
+
+test('proxyUnreachable reads net/http proxy-dial text (twin of upstreamproxy.ParseUnreachable)', () => {
+  assert.deepEqual(proxyUnreachable('Get "https://x/": proxyconnect tcp: dial tcp 127.0.0.1:7897: connect: connection refused'),
+    { proxy: '127.0.0.1:7897', cause: 'connection refused' });
+  assert.deepEqual(proxyUnreachable('codex oauth refresh: Post "https://auth.openai.com/oauth/token": proxyconnect tcp: dial tcp: lookup proxy.internal: no such host'),
+    { proxy: 'proxy.internal', cause: 'no such host' });
+  assert.deepEqual(proxyUnreachable('Get "https://x/": proxyconnect tcp: dial tcp [::1]:7897: i/o timeout'),
+    { proxy: '[::1]:7897', cause: 'i/o timeout' });
+  assert.equal(proxyUnreachable('Get "https://x/": dial tcp 93.184.216.34:443: connect: connection refused'), null);
+  assert.equal(proxyUnreachable('HTTP 502: bad gateway'), null);
+  assert.equal(proxyUnreachable(''), null);
+  assert.equal(proxyUnreachable(null), null);
+});
+
+test('quotaErrKind files a proxy outage under proxy — never auth, whatever the URL says', () => {
+  const err = 'codex oauth refresh: Post "https://auth.openai.com/oauth/token": proxyconnect tcp: dial tcp 127.0.0.1:7897: connect: connection refused';
+  assert.equal(quotaErrKind({ Err: err }), 'proxy');
+  assert.equal(quotaErrKind({ SyncErr: err }), 'proxy');
+  assert.equal(syncErrLabel('proxy'), 'Proxy unreachable');
+  assert.equal(accountRemainingLabel({ SyncErr: err, Windows: [{ Ultimate: true, RemainingPct: 0.9 }] }), 'Proxy unreachable');
+  assert.equal(quotaErrKind({ Err: 'HTTP 401: unauthorized' }), 'auth', 'real auth failures keep their class');
+  assert.equal(quotaErrKind({ Err: 'Post "https://auth.openai.com/oauth/token": HTTP 401: unauthorized' }), 'auth',
+    'a 401 from the auth host is still a credential problem');
+});
+
+test('proxySettingHost is the host:port a configured proxy names', () => {
+  assert.equal(proxySettingHost('http://user:secret@127.0.0.1:7897'), '127.0.0.1:7897');
+  assert.equal(proxySettingHost('socks5://127.0.0.1:1080'), '127.0.0.1:1080');
+  assert.equal(proxySettingHost('https://proxy.internal:3128'), 'proxy.internal:3128');
+  assert.equal(proxySettingHost('off'), '');
+  assert.equal(proxySettingHost(''), '');
+  assert.equal(proxySettingHost(undefined), '');
+});
+
+test('proxyFailureHint names the proxy, the cause, whose setting it is and where to change it', () => {
+  const err = 'Get "https://x/": proxyconnect tcp: dial tcp 127.0.0.1:7897: connect: connection refused';
+  const own = "Proxy 127.0.0.1:7897 is unreachable (connection refused) — set by this provider's proxy_url. Start the proxy, or change it here: Accounts → ⚙ → Outbound proxy.";
+  assert.equal(proxyFailureHint(err, 'http://127.0.0.1:7897'), own);
+  assert.equal(proxyFailureHint(err, 'http://user:secret@127.0.0.1:7897'), own);
+  assert.equal(proxyFailureHint(err, ''),
+    "Proxy 127.0.0.1:7897 is unreachable (connection refused) — not set on this provider (it inherits the global proxy, environment or system proxy). Start the proxy, or change it here: Accounts → ⚙ → Outbound proxy.");
+  assert.equal(proxyFailureHint(err, 'off'), proxyFailureHint(err, ''));
+  assert.equal(proxyFailureHint(err, 'http://127.0.0.1:9999'), proxyFailureHint(err, ''));
+  assert.equal(proxyFailureHint('Get "https://x/": proxyconnect tcp: dial tcp: lookup proxy.internal: no such host', 'http://proxy.internal:3128'),
+    "Proxy proxy.internal is unreachable (no such host) — set by this provider's proxy_url. Start the proxy, or change it here: Accounts → ⚙ → Outbound proxy.");
+  assert.equal(proxyFailureHint('HTTP 502: bad gateway', ''), '');
+});
+
+test('legFailureSummary leads with the proxy line instead of truncating it away', () => {
+  const body = 'upstream error: Post "https://chatgpt.com/backend-api/codex/responses": proxyconnect tcp: dial tcp 127.0.0.1:7897: connect: connection refused';
+  assert.equal(legFailureSummary(body), 'Proxy unreachable (127.0.0.1:7897: connection refused)');
+  const untouched = 'upstream answered 502 with an HTML page: <title>502 Bad Gateway</title>';
+  assert.equal(legFailureSummary(untouched), untouched);
+});
+
+test('providerSettingsEditorHTML prefills the three proxy states and the endpoints', () => {
+  const inherit = providerSettingsEditorHTML('codex', { priority: 2, billing: 'plan', openai_base_url: 'https://chatgpt.com/backend-api/codex' });
+  assert.ok(inherit.includes('Provider settings — codex'));
+  assert.ok(/name="pps-proxy" value="inherit" checked/.test(inherit));
+  assert.ok(/<input[^>]*id="pps-proxy-url"[^>]*disabled/.test(inherit), 'the URL box is disabled unless custom is chosen');
+  assert.ok(/id="pps-openai"[^>]*value="https:\/\/chatgpt\.com\/backend-api\/codex"/.test(inherit));
+  const direct = providerSettingsEditorHTML('codex', { proxy_url: 'off' });
+  assert.ok(/name="pps-proxy" value="off" checked/.test(direct));
+  const custom = providerSettingsEditorHTML('codex', { proxy_url: 'http://127.0.0.1:7897' });
+  assert.ok(/name="pps-proxy" value="custom" checked/.test(custom));
+  assert.ok(/id="pps-proxy-url"[^>]*value="http:\/\/127\.0\.0\.1:7897"/.test(custom));
+  assert.ok(!/disabled/.test(custom.match(/<input[^>]*id="pps-proxy-url"[^>]*>/)[0]));
+  assert.ok(providerSettingsEditorHTML('a<b', {}).includes('Provider settings — a&lt;b'), 'the name is escaped');
+});
+
+test('providerSettingsDiff sends only changed keys; cleared text becomes null; proxy states map to the API contract', () => {
+  const modal = settingsModal({ proxy: 'custom', proxyUrl: 'http://127.0.0.1:7897', priority: '3', billing: 'plan', openai: 'https://a', anthropic: '', usage: 'https://u' });
+  assert.deepEqual(providerSettingsDiff(modal, { priority: 3, billing: 'plan', openai_base_url: 'https://a', usage_url: 'https://u', proxy_url: '' }),
+    { data: { proxy_url: 'http://127.0.0.1:7897' }, error: '' });
+  assert.deepEqual(providerSettingsDiff(modal, { priority: 3, billing: 'plan', openai_base_url: 'https://a', anthropic_base_url: 'https://b', usage_url: 'https://u', proxy_url: 'http://127.0.0.1:7897' }),
+    { data: { anthropic_base_url: null }, error: '' }, 'an untouched custom URL (even a redacted one) is not a change');
+  const inherit = settingsModal({ proxy: 'inherit', priority: '0', billing: '', openai: '', anthropic: '', usage: '' });
+  assert.deepEqual(providerSettingsDiff(inherit, { proxy_url: 'http://127.0.0.1:7897' }), { data: { proxy_url: null }, error: '' });
+  assert.deepEqual(providerSettingsDiff(settingsModal({ proxy: 'off', priority: '0', billing: '', openai: '', anthropic: '', usage: '' }), {}),
+    { data: { proxy_url: 'off' }, error: '' });
+  assert.deepEqual(providerSettingsDiff(inherit, {}), { data: {}, error: '' }, 'nothing changed');
+  assert.deepEqual(providerSettingsDiff(settingsModal({ proxy: 'custom', proxyUrl: '', priority: '0', billing: '', openai: '', anthropic: '', usage: '' }), {}),
+    { data: {}, error: 'proxy URL is required' });
+  assert.deepEqual(providerSettingsDiff(settingsModal({ proxy: 'inherit', priority: '-1', billing: '', openai: '', anthropic: '', usage: '' }), {}),
+    { data: {}, error: 'Priority must be a non-negative integer' });
+});
+
+// settingsModal is the smallest stand-in for the dialog's controls: the diff
+// reads the checked radio and the input values by selector.
+function settingsModal(v) {
+  const input = (sel, value) => ({ sel, value });
+  return {
+    querySelector(sel) {
+      if (sel === 'input[name="pps-proxy"]:checked') return { value: v.proxy };
+      if (sel === '#pps-proxy-url') return input(sel, v.proxyUrl);
+      if (sel === '#pps-priority') return input(sel, v.priority);
+      if (sel === '#pps-billing') return input(sel, v.billing);
+      if (sel === '#pps-openai') return input(sel, v.openai);
+      if (sel === '#pps-anthropic') return input(sel, v.anthropic);
+      if (sel === '#pps-usage') return input(sel, v.usage);
+      throw new Error('unexpected selector ' + sel);
+    },
+  };
+}

@@ -253,6 +253,10 @@ export function quotaErrKind(snap) {
   if (!snap) return '';
   const e = (snap.Err || snap.SyncErr || '').toLowerCase();
   if (!e) return '';
+  // A proxy that could not be dialed is neither a credential problem nor a
+  // generic sync error — and its text can contain "auth" in the URL it tried
+  // to reach (codex: https://auth.openai.com/…), so it is read first.
+  if (proxyUnreachable(e)) return 'proxy';
   // A gateway refusal is not a credential problem — read before the status
   // keywords below, which would file it under "auth".
   if (isGatewayRefusalText(e)) return 'error';
@@ -277,6 +281,68 @@ export function isGatewayRefusalText(e) {
   return /<center>(?:nginx|openresty|tengine)(?:\/[0-9.]+)?</.test(e);
 }
 
+// proxyUnreachable reads the text net/http produces when the dial to the
+// outbound proxy failed — "proxyconnect tcp: dial tcp <addr>: <cause>", or
+// "… dial tcp: lookup <host>: <cause>" when the proxy's name does not
+// resolve — wherever it sits inside an error string (a quota SyncErr, a
+// request-log leg). Returns { proxy, cause } (proxy is '' when only the
+// cause is known) or null. Twin of upstreamproxy.ParseUnreachable.
+export function proxyUnreachable(text) {
+  const s = String(text || '');
+  const i = s.indexOf('proxyconnect ');
+  if (i < 0) return null;
+  let rest = s.slice(i + 'proxyconnect '.length);
+  const d = rest.indexOf(': dial ');
+  if (d < 0) return null;
+  rest = rest.slice(d + ': dial '.length);
+  // The dial's network ("tcp") runs up to the next space; what follows is
+  // either "<addr>: <cause>" or "lookup <host>: <cause>".
+  const sp = rest.indexOf(' ');
+  if (sp < 0) return null;
+  rest = rest.slice(sp + 1).replace(/^ +/, '');
+  let proxy = '';
+  let cause = rest;
+  if (rest.startsWith('lookup ')) {
+    const hc = rest.slice('lookup '.length);
+    const k = hc.indexOf(': ');
+    proxy = k >= 0 ? hc.slice(0, k) : '';
+    cause = k >= 0 ? hc.slice(k + 2) : hc;
+  } else {
+    const k = rest.indexOf(': ');
+    proxy = k >= 0 ? rest.slice(0, k) : '';
+    cause = k >= 0 ? rest.slice(k + 2) : rest;
+  }
+  cause = cause.replace(/^connect: /, '').trim();
+  proxy = proxy.trim();
+  return (proxy || cause) ? { proxy, cause } : null;
+}
+
+// proxySettingHost is the host:port a configured proxy_url names ('' for
+// unset, off/direct or unparseable) — the address a dead proxy is compared
+// against to say whose setting it is.
+export function proxySettingHost(url) {
+  const s = String(url || '').trim();
+  if (!s || /^(off|direct)$/i.test(s)) return '';
+  try { return new URL(s).host; } catch { return ''; }
+}
+
+// proxyFailureHint is the one-line explanation under a "Proxy unreachable"
+// label: which proxy, why, whose setting it is and where to change it.
+// proxyUrl is the provider's own configured proxy_url ('' = none). '' when
+// the text is not a proxy-unreachable failure.
+export function proxyFailureHint(text, proxyUrl) {
+  const u = proxyUnreachable(text);
+  if (!u) return '';
+  const what = u.proxy ? `Proxy ${u.proxy} is unreachable` : 'The proxy is unreachable';
+  const why = u.cause ? ` (${u.cause})` : '';
+  const own = proxySettingHost(proxyUrl);
+  const hostOnly = own.replace(/:\d+$/, '');
+  const owner = own && u.proxy && (u.proxy === own || u.proxy === hostOnly)
+    ? " — set by this provider's proxy_url"
+    : ' — not set on this provider (it inherits the global proxy, environment or system proxy)';
+  return `${what}${why}${owner}. Start the proxy, or change it here: Accounts → ⚙ → Outbound proxy.`;
+}
+
 // syncErrLabel renders the user-facing label for one credential-class token:
 // a quotaErrKind of a failed sync, or the class of a forwarding-path denial
 // (snap.denial / credential_alerts[].class: "plan-inactive",
@@ -290,6 +356,7 @@ export function syncErrLabel(kind) {
     case 'auth': return 'Auth error';
     case 'plan-inactive': return 'No active plan';
     case 'account-disabled': return 'Account disabled';
+    case 'proxy': return 'Proxy unreachable';
     case 'error': return 'Sync error';
     default: return '';
   }
@@ -336,6 +403,10 @@ export function legFailureSummary(body) {
   const line = String(body).split('\n').map((s) => s.trim()).filter(Boolean)[0] || '';
   const flat = line.replace(/\s+/g, ' ');
   if (!flat) return '';
+  // A leg that died dialing the proxy leads with that: the raw string puts
+  // the address and cause at its end, where the cap below used to cut them.
+  const u = proxyUnreachable(flat);
+  if (u) return u.proxy ? `Proxy unreachable (${u.proxy}: ${u.cause})` : `Proxy unreachable (${u.cause})`;
   return flat.length > 160 ? flat.slice(0, 159) + '…' : flat;
 }
 
@@ -864,6 +935,88 @@ export function providerModelsEditorHTML(name, models, alias) {
       <div class="msg" id="pmm-msg"></div>
     </div>
   </form>`;
+}
+
+// providerSettingsEditorHTML renders the Accounts-page provider settings
+// dialog: outbound proxy (inherit / direct / URL), priority, billing and the
+// endpoint URLs, prefilled from /api/config provider_meta. meta.proxy_url is
+// the redacted configured value ('' = inherit, 'off' = direct); a stored URL
+// with userinfo therefore shows without it and is only sent back when the
+// user actually changes it (providerSettingsDiff).
+export function providerSettingsEditorHTML(name, meta) {
+  const m = meta || {};
+  const proxy = m.proxy_url || '';
+  const custom = !!proxy && !/^(off|direct)$/i.test(proxy);
+  const mode = custom ? 'custom' : (proxy ? 'off' : 'inherit');
+  const checked = (v) => (mode === v ? ' checked' : '');
+  const val = (s) => esc(s || '');
+  const priority = Number.isInteger(m.priority) ? m.priority : 0;
+  const billing = m.billing || '';
+  return `<form method="dialog">
+    <header class="modal-head">
+      <h2 id="pps-title">Provider settings — ${esc(name)}</h2>
+      <button type="button" class="link-btn" id="pps-cancel" aria-label="Close">Close</button>
+    </header>
+    <div class="modal-body">
+      <div class="field">
+        <label>Outbound proxy</label>
+        <label><input type="radio" name="pps-proxy" value="inherit"${checked('inherit')}> Inherit the global proxy setting</label>
+        <label><input type="radio" name="pps-proxy" value="off"${checked('off')}> Connect directly (off)</label>
+        <label><input type="radio" name="pps-proxy" value="custom"${checked('custom')}> Use proxy</label>
+        <input class="req-input" id="pps-proxy-url" type="text" spellcheck="false" placeholder="http://127.0.0.1:7890" value="${custom ? val(proxy) : ''}"${custom ? '' : ' disabled'}>
+        <span class="hint">http, https or socks5. Saves to this provider's proxy_url; the daemon hot-reloads.</span>
+      </div>
+      <div class="field">
+        <label for="pps-priority">Priority</label>
+        <input class="req-input" id="pps-priority" type="number" min="0" value="${priority}">
+        <span class="hint">Lower is tried first when several providers serve a model.</span>
+      </div>
+      <div class="field">
+        <label for="pps-billing">Billing</label>
+        <select class="req-input" id="pps-billing"><option value=""${billing ? '' : ' selected'}>(default)</option><option value="plan"${billing === 'plan' ? ' selected' : ''}>plan</option><option value="pay-as-you-go"${billing === 'pay-as-you-go' ? ' selected' : ''}>pay-as-you-go</option></select>
+      </div>
+      <div class="field"><label for="pps-openai">openai_base_url</label><input class="req-input" id="pps-openai" type="text" spellcheck="false" value="${val(m.openai_base_url)}"></div>
+      <div class="field"><label for="pps-anthropic">anthropic_base_url</label><input class="req-input" id="pps-anthropic" type="text" spellcheck="false" value="${val(m.anthropic_base_url)}"></div>
+      <div class="field"><label for="pps-usage">usage_url</label><input class="req-input" id="pps-usage" type="text" spellcheck="false" value="${val(m.usage_url)}"></div>
+      <div class="row-actions">
+        <span class="spacer"></span>
+        <button type="button" class="btn primary small" id="pps-save">Save & reload</button>
+      </div>
+      <div class="msg" id="pps-msg"></div>
+    </div>
+  </form>`;
+}
+
+// providerSettingsDiff reads the dialog's controls against the prefill meta
+// and returns the POST /api/config/edit payload with ONLY the changed keys
+// (a cleared text field is null = delete the key; proxy inherit is
+// proxy_url: null, direct is "off", custom is the URL). error is a
+// client-side refusal ('' when the payload is worth sending). An untouched
+// stored proxy URL — shown without its userinfo — never counts as a change.
+export function providerSettingsDiff(modal, meta) {
+  const m = meta || {};
+  const q = (sel) => modal.querySelector(sel);
+  const mode = q('input[name="pps-proxy"]:checked').value;
+  const url = (q('#pps-proxy-url').value || '').trim();
+  if (mode === 'custom' && !url) return { data: {}, error: 'proxy URL is required' };
+  const data = {};
+  const before = m.proxy_url || '';
+  const after = mode === 'inherit' ? '' : mode === 'off' ? 'off' : url;
+  if (after !== before) data.proxy_url = after === '' ? null : after;
+  const priority = (q('#pps-priority').value || '').trim();
+  const beforePriority = Number.isInteger(m.priority) ? m.priority : 0;
+  if (priority !== String(beforePriority)) {
+    const n = Number(priority);
+    if (!Number.isInteger(n) || n < 0) return { data: {}, error: 'Priority must be a non-negative integer' };
+    data.priority = n;
+  }
+  const billing = q('#pps-billing').value;
+  if (billing !== (m.billing || '')) data.billing = billing === '' ? null : billing;
+  for (const [id, key] of [['#pps-openai', 'openai_base_url'], ['#pps-anthropic', 'anthropic_base_url'], ['#pps-usage', 'usage_url']]) {
+    const v = (q(id).value || '').trim();
+    if (v !== (m[key] || '')) data[key] = v === '' ? null : v;
+  }
+  return { data, error: '' };
 }
 
 // providerCapsSummary folds one modelCapMatrix entry into the counts the
