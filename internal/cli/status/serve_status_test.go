@@ -454,3 +454,37 @@ func TestParseStatusFlags(t *testing.T) {
 		t.Errorf("--config swallowed --logs: %+v", o)
 	}
 }
+
+// TestRenderQuotaProxyOutage: a quota failure caused by an undialable proxy
+// is explained (which proxy, the fix) ahead of the raw text, and a kept
+// last-known-good snapshot whose latest sync failed says so instead of
+// passing its stale numbers off as fresh.
+func TestRenderQuotaProxyOutage(t *testing.T) {
+	const raw = `Get "https://chatgpt.com/backend-api/wham/usage": proxyconnect tcp: dial tcp 127.0.0.1:7897: connect: connection refused`
+	st := &status.StatusResp{
+		Quota: map[string]status.StatusQuota{
+			"codex": {Err: raw},
+			"aqp": {
+				Account: "work",
+				SyncErr: raw,
+				Windows: []status.StatusWindow{{Label: "Monthly", RemainingPct: 0.5, Ultimate: true}},
+			},
+		},
+	}
+	out := status.RenderQuota(st)
+	for _, want := range []string{
+		"Proxy 127.0.0.1:7897 is unreachable (connection refused)",
+		"model-proxy provider set codex --proxy-url <URL|off|inherit>",
+		raw,
+		"stale — latest sync failed",
+		"Monthly (ultimate)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	// The kept snapshot's fix names the parent provider, not the account key.
+	if !strings.Contains(out, "model-proxy provider set aqp --proxy-url") || strings.Contains(out, "provider set aqp#") {
+		t.Errorf("fix line must name the parent provider:\n%s", out)
+	}
+}

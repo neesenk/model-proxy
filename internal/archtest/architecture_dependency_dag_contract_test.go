@@ -75,9 +75,11 @@ func internalRepositoryImportPolicy() map[string]map[string]bool {
 		// stats hands the resolved window to admin read endpoints that parse
 		// unix seconds or RFC3339 only (forwarded raw, the relative forms used
 		// to buy the daemon's default window).
-		"model-proxy/internal/cli/stats":   {"model-proxy/internal/accounts": true, "model-proxy/internal/cli/clicommon": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/display": true, "model-proxy/internal/observe/stats": true, "model-proxy/internal/providerbuild": true},
-		"model-proxy/internal/cli/audit":   {"model-proxy/internal/cli/clicommon": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/observe/seclog": true},
-		"model-proxy/internal/cli/status":  {"model-proxy/internal/appapi": true, "model-proxy/internal/cli/clicommon": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/display": true, "model-proxy/internal/routing": true},
+		"model-proxy/internal/cli/stats": {"model-proxy/internal/accounts": true, "model-proxy/internal/cli/clicommon": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/display": true, "model-proxy/internal/observe/stats": true, "model-proxy/internal/providerbuild": true},
+		"model-proxy/internal/cli/audit": {"model-proxy/internal/cli/clicommon": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/observe/seclog": true},
+		// cli/status → upstreamproxy: RenderQuota explains a quota failure that
+		// died dialing the proxy (the text twin — snapshots keep only strings).
+		"model-proxy/internal/cli/status":  {"model-proxy/internal/appapi": true, "model-proxy/internal/cli/clicommon": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/display": true, "model-proxy/internal/routing": true, "model-proxy/internal/upstreamproxy": true},
 		"model-proxy/internal/cli/admin":   {"model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/display": true},
 		"model-proxy/internal/cli/guard":   {"model-proxy/internal/appapi": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/display": true},
 		"model-proxy/internal/cli/prune":   {"model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/display": true, "model-proxy/internal/observe/logfile": true, "model-proxy/internal/observe/requestlog": true},

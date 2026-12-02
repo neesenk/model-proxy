@@ -481,7 +481,7 @@ const usageDivider = "───────────────────�
 
 ### 单账号/非池化（aqp/codex）
 
-`p.Usage()` 失败 -> stdout `  (usage unavailable: <ERR>)`（黄）。
+`p.Usage()` 失败 -> stdout `  (usage unavailable: <ERR>)`（黄）。取数因**出站代理拨号失败**而失败时，先打一行黄色说明 `Proxy <ADDR> is unreachable (<CAUSE>) — fix: model-proxy provider set <NAME> --proxy-url <URL|off|inherit>`，再打原始错误行（证据保留）。
 
 ### 每个 provider 展示契约（首行固定）
 
@@ -836,7 +836,7 @@ model-proxy  v<VERSION> · <UPTIME> · <LISTEN>
   <NAME>[ · <ACCOUNT>][ · <PLAN>]
       <LABEL>[(ultimate)|(short)]  <PCT%|->  <BAR(16)>  resets <RESET_AT>
 ```
-`q.Err` 非空 -> `      no data (<ERR>)`(dim)。`<BAR>` = `progressBar(usedPct, 16)`。`<PCT>` 为已用百分比，保留小数点后一位（如 `40.0%`）。`resets` 仅当 `ResetsAt` 非零（`FormatResetAt`）。
+`q.Err` 非空 -> `      no data (<ERR>)`(dim)。`<BAR>` = `progressBar(usedPct, 16)`。`<PCT>` 为已用百分比，保留小数点后一位（如 `40.0%`）。`resets` 仅当 `ResetsAt` 非零（`FormatResetAt`）。两处代理相关的补充：①错误是**出站代理拨号失败**时括号内写作 `<ADDR> 不可达的说明> — fix: model-proxy provider set <PROVIDER> --proxy-url <URL|off|inherit>; raw: <ERR>`（`Proxy <ADDR> is unreachable (<CAUSE>)`，`<PROVIDER>` 取配额键的父 provider）；②`q.SyncErr` 非空而 `Err` 为空（留有旧快照、最近一次同步失败）时先打 `      stale — latest sync failed (<同①>)`(dim)，再照常列窗口——此前 CLI 不解码 `SyncErr`，旧数字被当成新鲜数据。
 
 **routing warnings**（仅当有 `st.Warnings`）：
 ```

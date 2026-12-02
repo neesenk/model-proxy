@@ -14,3 +14,14 @@ func ProxyUnreachableText(errStr string) bool {
 	_, ok := upstreamproxy.ParseUnreachable(errStr)
 	return ok
 }
+
+// unreachableProxyHint is the one-line fix for a fetch that died dialing the
+// proxy, "" for any other failure. name is the provider the `provider set`
+// command takes.
+func unreachableProxyHint(err error, name string) string {
+	u, ok := upstreamproxy.AsUnreachable(err)
+	if !ok {
+		return ""
+	}
+	return u.Describe() + " — fix: model-proxy provider set " + name + " --proxy-url <URL|off|inherit>"
+}

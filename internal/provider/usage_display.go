@@ -165,6 +165,9 @@ func (p *AqpProvider) Usage() error {
 	fmt.Printf("%s %s\n", display.Dim("Project ID: "), display.Gray(a.ProjectID))
 	mu, err := p.fetchMonthlyUsage()
 	if err != nil {
+		if hint := unreachableProxyHint(err, "aqp"); hint != "" {
+			fmt.Println(display.Yellow(hint))
+		}
 		fmt.Printf("%s %s\n", display.Dim("Usage:      "), display.Red("(unavailable: "+err.Error()+")"))
 	} else {
 		fmt.Printf("%s %s\n", display.Dim("Usage:      "), aqpUsageLine(mu))

@@ -41,6 +41,11 @@ type StatusQuota struct {
 	RemainingPct float64        `json:"RemainingPct"` // ultimate window remaining, 0..1; -1 if unknown
 	Windows      []StatusWindow `json:"Windows"`
 	Err          string         `json:"Err"`
+	// SyncErr is the tracker's record of the most recent FAILED sync while a
+	// last-known-good snapshot is kept (Err stays empty then); SyncErrAt is
+	// when it failed. Both empty when the latest sync succeeded.
+	SyncErr   string    `json:"SyncErr,omitempty"`
+	SyncErrAt time.Time `json:"SyncErrAt,omitempty"`
 }
 
 type StatusOrdered struct {

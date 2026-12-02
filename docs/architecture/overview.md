@@ -527,7 +527,7 @@ application → serveAssembly → applicationRuntime → Proxy
 - `cli/presets → cli/framework, cli/login, cli/serve, config, login, presets, providerstore`；
 - `cli/provider → cli/framework, cli/login, cli/serve, config, presets, providerstore, upstreamproxy`（`provider add/rm/set`：custom static provider 的 CLI 添加/删除/编辑，与 Web 同一 store mutation 管线；`--proxy-url` 的校验与回显脱敏用 upstreamproxy；Web Accounts 页的 Delete Provider 走 admin 的 `DeleteProvider`——零账号守卫 + 显式路由剪枝，与 CLI `rm` 的语义不同，见 `docs/web-api.md`）；
 - `cli/stats → accounts, cli/clicommon, cli/framework, config, daemonctl, display, observe/stats, providerbuild`（`stats`/`usage`）；
-- `cli/status → appapi, cli/clicommon, cli/framework, config, daemonctl, display, routing`（`serve status`/`schedule`/`routes`）；
+- `cli/status → appapi, cli/clicommon, cli/framework, config, daemonctl, display, routing, upstreamproxy`（`serve status`/`schedule`/`routes`；quota 段把「代理拨号失败」的同步错误解释成人话，用 upstreamproxy 的文本识别）；
 - `cli/serve → config, observe/logx`；
 - `cli/login → accounts, cli/framework, cli/serve, config, display, login, provider, providerstore`；
 - `cli/mcp → accounts, cli/framework, config, display, mcp, provider, providerbuild`（`mcp list`/`mcp test`；出站代理经 `cli/framework.ProxyClient` 解析）；

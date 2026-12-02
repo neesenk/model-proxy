@@ -10,6 +10,7 @@ import (
 	cliframework "model-proxy/internal/cli/framework"
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/display"
+	"model-proxy/internal/upstreamproxy"
 	"os"
 	"sort"
 	"strconv"
@@ -204,8 +205,14 @@ func RenderQuota(st *StatusResp) string {
 		}
 		fmt.Fprintf(&b, "  %s\n", display.Bold(header))
 		if q.Err != "" {
-			fmt.Fprintf(&b, "      %s\n", display.Dim("no data ("+q.Err+")"))
+			fmt.Fprintf(&b, "      %s\n", display.Dim("no data ("+quotaFailureText(name, q.Err)+")"))
 			continue
+		}
+		if q.SyncErr != "" {
+			// A kept last-known-good snapshot whose latest sync failed: the
+			// windows below are stale and this line says why. (The field was
+			// not decoded here before — the CLI showed old numbers as fresh.)
+			fmt.Fprintf(&b, "      %s\n", display.Dim("stale — latest sync failed ("+quotaFailureText(name, q.SyncErr)+")"))
 		}
 		for _, w := range q.Windows {
 			label := w.Label
@@ -231,6 +238,17 @@ func RenderQuota(st *StatusResp) string {
 		}
 	}
 	return b.String()
+}
+
+// quotaFailureText explains one quota failure for the terminal: a proxy that
+// could not be dialed gets the one-line explanation and the fix ahead of the
+// raw text; anything else is the raw error alone. key is the quota key
+// ("codex" or "aqp#<account>") — the fix names its parent provider.
+func quotaFailureText(key, raw string) string {
+	if u, ok := upstreamproxy.ParseUnreachable(raw); ok {
+		return u.Describe() + " — fix: model-proxy provider set " + strings.SplitN(key, "#", 2)[0] + " --proxy-url <URL|off|inherit>; raw: " + raw
+	}
+	return raw
 }
 
 // StatusGet fetches base+path via clicommon (shared daemon client).

@@ -90,6 +90,9 @@ func usageGetForDisplay(url, proxyURL, loginName string, auth func(*http.Request
 	}
 	resp, err := quotaHTTPClient(proxyURL).Do(req)
 	if err != nil {
+		if hint := unreachableProxyHint(err, loginName); hint != "" {
+			fmt.Println(display.Yellow(hint))
+		}
 		fmt.Println(display.Red("Error: usage request: " + err.Error()))
 		return nil, false
 	}
