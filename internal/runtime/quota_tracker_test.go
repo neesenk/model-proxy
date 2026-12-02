@@ -523,3 +523,22 @@ func TestCredentialAlertClassIgnoresGatewayRefusal(t *testing.T) {
 		t.Fatalf("CredentialAlertClass(rejected key) = %q, want the auth banner", got)
 	}
 }
+
+// TestCredentialErrClassIgnoresProxyOutage: a quota sync that died dialing
+// the proxy says nothing about the credential — even though the URL in the
+// error (codex: https://auth.openai.com/…) matches the "auth" keyword. Before
+// this, a stopped local proxy raised the re-login banner for a healthy
+// credential (2026-12-01: 40 hours of codex "Auth error").
+func TestCredentialErrClassIgnoresProxyOutage(t *testing.T) {
+	const err = `codex oauth refresh: Post "https://auth.openai.com/oauth/token": proxyconnect tcp: dial tcp 127.0.0.1:7897: connect: connection refused`
+	if class := CredentialErrClass(err); class != "" {
+		t.Errorf("CredentialErrClass(proxy outage) = %q, want \"\" (not a credential problem)", class)
+	}
+	if class := CredentialAlertClass(err); class != "" {
+		t.Errorf("CredentialAlertClass(proxy outage) = %q, want no banner", class)
+	}
+	// A real auth failure at the same host keeps its class.
+	if class := CredentialErrClass(`Post "https://auth.openai.com/oauth/token": HTTP 401: unauthorized`); class != "auth" {
+		t.Errorf("CredentialErrClass(401) = %q, want auth", class)
+	}
+}

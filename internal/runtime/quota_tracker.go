@@ -636,6 +636,15 @@ func CredentialErrClass(errStr string) string {
 	if provider.GatewayRefusalText(errStr) {
 		return ""
 	}
+	// A proxy that could not be dialed is the other non-credential failure
+	// that the keywords below misfile: its text names the URL it tried to
+	// reach, and codex's token endpoint is https://auth.openai.com/… — a
+	// stopped local proxy then read as "auth" and raised the re-login banner
+	// for a healthy credential (2026-12-01: 40 hours). Read before the
+	// keywords, like the gateway refusal.
+	if provider.ProxyUnreachableText(errStr) {
+		return ""
+	}
 	switch {
 	case strings.Contains(e, "session expired"):
 		return "session-expired"
