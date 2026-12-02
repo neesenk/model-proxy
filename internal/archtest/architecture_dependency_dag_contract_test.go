@@ -33,7 +33,10 @@ func internalRepositoryImportPolicy() map[string]map[string]bool {
 			"model-proxy/internal/probe": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerstore": true,
 			"model-proxy/internal/routing": true, "model-proxy/internal/runtime": true,
 			"model-proxy/internal/runtime/wirecap": true, "model-proxy/internal/takeover": true,
-			"model-proxy/internal/webauth": true,
+			// upstreamproxy: the /api/config and /api/accounts projections strip
+			// a configured proxy's userinfo (Redact) before it reaches the UI.
+			"model-proxy/internal/upstreamproxy": true,
+			"model-proxy/internal/webauth":       true,
 		},
 		"model-proxy/internal/archtest":   nil,
 		"model-proxy/internal/catalog":    {"model-proxy/internal/upstreamproxy": true},

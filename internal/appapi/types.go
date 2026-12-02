@@ -103,6 +103,10 @@ type ProviderAccounts struct {
 	// label.
 	Billing  string    `json:"billing"`
 	Accounts []Account `json:"accounts"`
+	// ProxyURL is the provider's configured proxy_url with any userinfo
+	// removed ("" = it inherits the global proxy chain) — what the Accounts
+	// page needs to explain a proxy-unreachable sync failure.
+	ProxyURL string `json:"proxy_url,omitempty"`
 }
 
 // TokenUsage is one flattened provider/model usage counter. Total is the
@@ -289,11 +293,20 @@ type ConfigSummary struct {
 }
 
 // ConfigProviderMeta is the per-provider routing metadata paired with the
-// model lists: the provider-level priority every derived target inherits and
-// the model → exposed-name alias map.
+// model lists: the provider-level priority every derived target inherits, the
+// model → exposed-name alias map, and the settings the Accounts-page provider
+// settings dialog edits.
 type ConfigProviderMeta struct {
 	Priority int               `json:"priority"`
 	Alias    map[string]string `json:"alias"`
+	// ProxyURL is the configured proxy_url with any userinfo removed (""
+	// = inherit, "off" = direct); the base URLs and billing are the raw store
+	// values ("" = unset).
+	ProxyURL         string `json:"proxy_url,omitempty"`
+	OpenAIBaseURL    string `json:"openai_base_url,omitempty"`
+	AnthropicBaseURL string `json:"anthropic_base_url,omitempty"`
+	UsageURL         string `json:"usage_url,omitempty"`
+	Billing          string `json:"billing,omitempty"`
 }
 
 // ConfigDocument is the complete transport projection for GET /api/config.

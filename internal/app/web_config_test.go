@@ -1020,3 +1020,84 @@ stats:
 		t.Errorf("reloaded stats = %+v", p.cfg.Stats)
 	}
 }
+
+// TestConfigEditProviderProxyAndPriority pins the provider-settings dialog's
+// backend: proxy_url set / off / null (= inherit) and priority go through the
+// store mutation, null on a provider scalar clears the key instead of
+// writing "<nil>", and the whole-config validation still rejects junk.
+func TestConfigEditProviderProxyAndPriority(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	cfgPath := dir + "/config.yaml"
+	os.WriteFile(cfgPath, []byte("providers:\n  deepseek:\n    provider_id: deepseek\n    openai_base_url: https://api.deepseek.com\n    usage_url: https://api.deepseek.com/user/balance\n"), 0o644)
+	w, _ := newTestWeb(t)
+	w.configFile = cfgPath
+	edit := func(data string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		serveWeb(w, rec, httptest.NewRequest("POST", "/api/config/edit",
+			strings.NewReader(`{"kind":"provider","name":"deepseek","data":`+data+`}`)))
+		return rec
+	}
+	load := func() configdomain.Provider {
+		t.Helper()
+		store, err := providerstore.Load(providerstore.Path())
+		if err != nil {
+			t.Fatalf("load store: %v", err)
+		}
+		return store["deepseek"]
+	}
+	if rec := edit(`{"proxy_url":"http://127.0.0.1:7897","priority":3,"usage_url":null}`); rec.Code != 200 {
+		t.Fatalf("set: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if e := load(); e.ProxyURL != "http://127.0.0.1:7897" || e.Priority != 3 || e.UsageURL != "" {
+		t.Errorf("after set = %+v", e)
+	}
+	if rec := edit(`{"proxy_url":"off"}`); rec.Code != 200 || load().ProxyURL != "off" {
+		t.Fatalf("off: status=%d proxy=%q", rec.Code, load().ProxyURL)
+	}
+	if rec := edit(`{"proxy_url":null}`); rec.Code != 200 || load().ProxyURL != "" {
+		t.Fatalf("inherit: status=%d proxy=%q", rec.Code, load().ProxyURL)
+	}
+	if rec := edit(`{"proxy_url":"not a url"}`); rec.Code == 200 || load().ProxyURL != "" {
+		t.Errorf("invalid URL: status=%d proxy=%q (store must be untouched)", rec.Code, load().ProxyURL)
+	}
+	if rec := edit(`{"priority":-1}`); rec.Code == 200 || load().Priority != 3 {
+		t.Errorf("negative priority: status=%d priority=%d", rec.Code, load().Priority)
+	}
+}
+
+// TestConfigGetProviderMetaExposesSettings: the dialog prefill reads
+// provider_meta — proxy_url without its userinfo.
+func TestConfigGetProviderMetaExposesSettings(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	cfgPath := dir + "/config.yaml"
+	os.WriteFile(cfgPath, []byte("providers:\n  deepseek:\n    provider_id: deepseek\n    openai_base_url: https://api.deepseek.com\n    proxy_url: http://user:secret@127.0.0.1:7897\n    billing: pay-as-you-go\n"), 0o644)
+	w, _ := newTestWeb(t)
+	w.configFile = cfgPath
+	rec := httptest.NewRecorder()
+	serveWeb(w, rec, httptest.NewRequest("GET", "/api/config", nil))
+	var doc struct {
+		ProviderMeta map[string]struct {
+			Priority         int               `json:"priority"`
+			ProxyURL         string            `json:"proxy_url"`
+			OpenAIBaseURL    string            `json:"openai_base_url"`
+			AnthropicBaseURL string            `json:"anthropic_base_url"`
+			UsageURL         string            `json:"usage_url"`
+			Billing          string            `json:"billing"`
+			Alias            map[string]string `json:"alias"`
+		} `json:"provider_meta"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("decode: %v (%s)", err, rec.Body.String())
+	}
+	meta := doc.ProviderMeta["deepseek"]
+	metaJSON, _ := json.Marshal(doc.ProviderMeta)
+	if meta.ProxyURL != "http://127.0.0.1:7897" || strings.Contains(string(metaJSON), "secret") {
+		t.Errorf("provider_meta proxy_url = %q, want the redacted URL (userinfo never reaches the UI)", meta.ProxyURL)
+	}
+	if meta.OpenAIBaseURL != "https://api.deepseek.com" || meta.Billing != "pay-as-you-go" || meta.UsageURL != "" {
+		t.Errorf("meta = %+v", meta)
+	}
+}

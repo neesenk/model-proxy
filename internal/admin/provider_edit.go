@@ -11,7 +11,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
 
@@ -148,8 +150,28 @@ func (s *Service) editProvider(name string, data map[string]any) error {
 		}
 		for _, key := range []string{"provider_id", "openai_base_url", "anthropic_base_url", "usage_url", "billing"} {
 			if value, present := data[key]; present {
-				applyProviderScalar(&entry, key, fmt.Sprint(value))
+				// null clears the key — the documented "null = delete" rule;
+				// fmt.Sprint(nil) would write "<nil>" into the store, which the
+				// whole-config validation then rejects as a URL.
+				text := ""
+				if value != nil {
+					text = fmt.Sprint(value)
+				}
+				applyProviderScalar(&entry, key, text)
 			}
+		}
+		// proxy_url: a proxy URL or "off" sets it, null clears it so the provider
+		// inherits the global chain again. Its syntax is checked with the whole
+		// effective config by providerstore.Save, like every other field.
+		if value, present := data["proxy_url"]; present {
+			entry.ProxyURL, _ = value.(string)
+		}
+		if value, present := data["priority"]; present {
+			priority, ok := providerPriority(value)
+			if !ok || priority < 0 {
+				return fmt.Errorf("priority must be a non-negative integer")
+			}
+			entry.Priority = priority
 		}
 		if models, present := data["models"]; present {
 			entry.Models = stringSlice(models)
@@ -168,6 +190,24 @@ func (s *Service) editProvider(name string, data map[string]any) error {
 		providers[name] = entry
 		return nil
 	})
+}
+
+// providerPriority reads a JSON-decoded priority (numbers arrive as
+// float64) or an integer string; ok is false for anything else.
+func providerPriority(value any) (int, bool) {
+	switch v := value.(type) {
+	case float64:
+		if v == math.Trunc(v) && v >= -float64(math.MaxInt32) && v <= float64(math.MaxInt32) {
+			return int(v), true
+		}
+	case int:
+		return v, true
+	case string:
+		if n, err := strconv.Atoi(v); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
 }
 
 // applyProviderScalar maps a whitelist key to its Provider field.

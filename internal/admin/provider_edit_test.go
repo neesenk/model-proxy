@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"model-proxy/internal/appapi"
+	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/configedit"
 )
 
@@ -47,5 +48,31 @@ func TestEditConfigProviderReloadRetainsConfigLock(t *testing.T) {
 	}
 	if editErr == nil || editErr.Error() != "reload failed" {
 		t.Errorf("edit error = %v, want reload failed", editErr)
+	}
+}
+
+// TestAccountsRedactsProxyURL: /api/accounts carries each provider's
+// configured proxy without its userinfo — the Accounts page reads it to say
+// whose setting a dead proxy is.
+func TestAccountsRedactsProxyURL(t *testing.T) {
+	service := New(Ports{
+		ConfigFile: func() string { return writeTestConfig(t) },
+		HomeDir:    func() string { return t.TempDir() },
+		ProviderConfigs: func() map[string]configdomain.Provider {
+			return map[string]configdomain.Provider{
+				"zhipu": {Provider: "zhipu", ProxyURL: "http://user:secret@127.0.0.1:7897"},
+				"codex": {Provider: "codex"},
+			}
+		},
+	})
+	got := map[string]appapi.ProviderAccounts{}
+	for _, p := range service.Accounts() {
+		got[p.Name] = p
+	}
+	if got["zhipu"].ProxyURL != "http://127.0.0.1:7897" {
+		t.Errorf("zhipu proxy_url = %q, want the redacted URL", got["zhipu"].ProxyURL)
+	}
+	if got["codex"].ProxyURL != "" {
+		t.Errorf("codex proxy_url = %q, want empty (inherits)", got["codex"].ProxyURL)
 	}
 }

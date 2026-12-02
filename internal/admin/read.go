@@ -25,6 +25,7 @@ import (
 	"model-proxy/internal/providerstore"
 	"model-proxy/internal/routing"
 	runtimestate "model-proxy/internal/runtime"
+	"model-proxy/internal/upstreamproxy"
 )
 
 // quotaSnapshotWithSyncErr serializes one quota entry whose most recent sync
@@ -498,6 +499,7 @@ func (s *Service) Accounts() []appapi.ProviderAccounts {
 			Billing:    config.Billing,
 			Pooled:     pooled,
 			Accounts:   list,
+			ProxyURL:   upstreamproxy.Redact(config.ProxyURL),
 		})
 	}
 	return out
@@ -1229,8 +1231,13 @@ func (s *Service) ConfigDocument() (appapi.ConfigDocument, error) {
 	for name, providerConfig := range config.Providers {
 		providerModels[name] = append([]string(nil), providerConfig.Models...)
 		providerMeta[name] = appapi.ConfigProviderMeta{
-			Priority: providerConfig.Priority,
-			Alias:    providerConfig.Alias,
+			Priority:         providerConfig.Priority,
+			Alias:            providerConfig.Alias,
+			ProxyURL:         upstreamproxy.Redact(providerConfig.ProxyURL),
+			OpenAIBaseURL:    providerConfig.OpenAIBaseURL,
+			AnthropicBaseURL: providerConfig.AnthropicBaseURL,
+			UsageURL:         providerConfig.UsageURL,
+			Billing:          providerConfig.Billing,
 		}
 	}
 	table := routing.RouteTable(config)

@@ -504,8 +504,8 @@ application → serveAssembly → applicationRuntime → Proxy
   targetexec, transport/bodycapture, upstreamproxy, web, webauth`；
 - `admin → accounts, appapi, catalog, config, configedit, credstore, login,
   observe/counters, observe/logx, observe/requestlog, observe/seclog, observe/stats, presets, pricing, probe,
-  provider, providerstore, routing, runtime, runtime/wirecap, takeover, webauth`（Web admin 应用服务；不得回依赖 app/web/cli；
-  takeover 边是 takeover/restore 与模板管理的 daemon 孪生）；
+  provider, providerstore, routing, runtime, runtime/wirecap, takeover, upstreamproxy, webauth`（Web admin 应用服务；不得回依赖 app/web/cli；
+  takeover 边是 takeover/restore 与模板管理的 daemon 孪生；upstreamproxy 只用 `Redact`——/api/config 与 /api/accounts 带出 provider 的 proxy_url 前去掉 userinfo）；
 - `appapi → adjudicate, observe/requestlog, observe/stats, presets, pricing`
   （adjudicate 仅为其 BlockEntry/Result 快照类型提供 DTO 别名，见 appapi/types.go）；
 - `cli → cli/account, cli/admin, cli/audit, cli/config, cli/diag, cli/doctor,
