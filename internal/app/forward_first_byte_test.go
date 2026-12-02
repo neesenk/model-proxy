@@ -118,10 +118,12 @@ func TestForward_FirstByteSamplesOnlyFromStreamedAnswers(t *testing.T) {
 // the client timed out before any body byte arrived). Such a response must log
 // client-disconnect attribution, still count the committed request/duration,
 // and record NO first_byte_count, TTFTSum, LatencySum, or quality-EWMA TTFT.
+// Ordering is a channel hand-off: the upstream signals once its 200 headers are
+// flushed, and the client cancels only after that signal, so no body byte can
+// precede the cancel and no sleep is involved.
 func TestForward_ZeroByteStreamDoesNotRecordFirstByteOrQualitySample(t *testing.T) {
 	headersSent := make(chan struct{})
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(8 * time.Millisecond)
 		w.Header().Set("content-type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		if f, ok := w.(http.Flusher); ok {
