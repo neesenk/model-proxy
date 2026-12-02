@@ -75,6 +75,14 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
   403 同步错误也不是——那是网关安全策略在拒绝网络路径，`provider.GatewayRefusalText` 先于状态码
   关键词判定，不归任何凭据类）后作为
   Schedule 链节点的 `credential` 徽标——**只解释不重排**，排名仍按 last-known-good。
+  **出站代理拨号失败**（文本形态 `proxyconnect tcp: dial tcp <addr>: <cause>`；
+  `provider.ProxyUnreachableText`，解析在 `upstreamproxy.ParseUnreachable`）同样不归凭据类，
+  且**先于** `auth` 关键词判定：错误串带着它想访问的 URL，codex 的 token 端点在 auth 主机上，
+  2026-12-01 停掉的本机代理因此被标成 `auth`、弹了 40 小时重登横幅。Web/CLI 展示层把它单独
+  归为 `proxy` 类——Web 药丸 `Proxy unreachable` + `proxyFailureHint` 说明行（哪个代理、原因、
+  是否该 provider 自己的 `proxy_url`、去 ⚙ 里改），CLI `status`/`usage` 给说明与
+  `provider set <name> --proxy-url <URL|off|inherit>` 修法；原始错误串一律保留为证据，
+  serve.log 的行与节奏不变（决策 67）。
 - **转发路径的凭据拒绝（Manager 侧 denials）**：轮询只看得到 `Quota()` 的成败，
   控制台型实现（step-plan / qwen-plan / mimo / static）零 HTTP、永远成功，所以订阅
   失效或 key 被吊销不会留下 syncErrs。executor 在账号归因处（刷新后仍 401、账号停用
