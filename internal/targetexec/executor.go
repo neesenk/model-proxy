@@ -883,16 +883,16 @@ func (executor Executor) commit(
 			// is a CONVERTED stream and lands in the branch above.)
 			logx.Warnf("[proto=%s provider=%s] upstream error terminal ended the stream — forwarded to the client as-is, nothing synthesized: %s",
 				plan.ClientProtocol(), dto.Target.Provider, terminalWatch.UpstreamErrorEvidence())
-		case end == streamClientGone && !terminalWatch.TerminalSeen():
-			// The client-side write failed while the upstream was still
-			// streaming. The watcher only reports an upstream end it observed
-			// (EOF/read error); here the copy loop returned before any arrived —
-			// buffered upstream data trips the sticky write error first — so
-			// Synthesized() stays false and the branch above never fires. 51 such
-			// aborts on 2026-11-22 (35 cut by a restart's drain deadline, 16
-			// client disconnects) left no trace in serve.log. A terminal already
-			// seen means the upstream HAD finished and only trailing bytes were
-			// lost — not a mid-stream cut, and it stays unlogged.
+		case (end == streamClientGone || exchange.Request.Context().Err() != nil) && !terminalWatch.TerminalSeen():
+			// The client connection ended before any terminal arrived: either
+			// a client-side write failed while the upstream was still streaming
+			// (buffered upstream data trips the sticky write error before the
+			// watcher sees an upstream end), OR the request context canceled
+			// before the upstream delivered a single body byte (sawData stays
+			// false so the watcher deliberately does not synthesize, and the
+			// canceled upstream Read returns streamUpstreamErr). A terminal
+			// already seen means the upstream HAD finished and only trailing
+			// bytes were lost — not a mid-stream cut, and it stays unlogged.
 			if serverCause != nil {
 				logx.Warnf("[proto=%s provider=%s] server closed the client connection mid-stream before its terminal — nothing synthesized; not an upstream fault (%v)",
 					plan.ClientProtocol(), dto.Target.Provider, serverCause)
@@ -900,20 +900,35 @@ func (executor Executor) commit(
 				logx.Infof("[proto=%s provider=%s] client disconnected mid-stream before its terminal — nothing synthesized; not an upstream fault",
 					plan.ClientProtocol(), dto.Target.Provider)
 			}
+		case end == streamUpstreamErr && !terminalWatch.TerminalSeen():
+			// The upstream body read failed without any terminal and without
+			// synthesis — typically after 200 headers arrived but before the
+			// first SSE data line (sawData == false; clean EOF already logged
+			// as "200 with zero-byte body" above), or after the watcher gave
+			// up on an oversized line.
+			if ctx.Err() != nil {
+				logx.Warnf("[proto=%s provider=%s] scheduling timeout ended the stream before its terminal — nothing synthesized",
+					plan.ClientProtocol(), dto.Target.Provider)
+			} else {
+				logx.Warnf("[proto=%s provider=%s] upstream stream read failed before its terminal — nothing synthesized",
+					plan.ClientProtocol(), dto.Target.Provider)
+			}
 		}
 	}
 	dto.TotalMilliseconds = time.Since(dto.Started).Milliseconds()
-	dto.TTFTMilliseconds = dto.TotalMilliseconds
 	if timedWriter.hasFirstByte {
 		dto.TTFTMilliseconds = timedWriter.firstByte.Sub(dto.Started).Milliseconds()
 	}
 	dto.BodyReads = counting.Reads
-	// TTFT is first-token evidence only when the answer streamed end to end:
-	// the upstream produced it incrementally and the client body is that
-	// stream. On a mode mismatch the proxy buffered one side (a stream folded
-	// into JSON, or JSON expanded into SSE), so the first client byte waited
-	// for the whole answer.
-	dto.Streamed = upstreamStream && clientStream
+	// TTFT is first-token evidence only when the answer streamed end to end AND
+	// at least one body byte reached the client: the upstream produced it
+	// incrementally and the client body is that stream. On a mode mismatch the
+	// proxy buffered one side (a stream folded into JSON, or JSON expanded into
+	// SSE), so the first client byte waited for the whole answer; on a
+	// zero-byte 200 stream (upstream empty 200 or client canceled before the
+	// first SSE chunk) no first byte was ever observed, so neither
+	// first_byte_count nor the scheduling quality EWMA should take a sample.
+	dto.Streamed = upstreamStream && clientStream && timedWriter.hasFirstByte
 	if executor.Effects != nil {
 		executor.Effects.Committed(dto)
 	}

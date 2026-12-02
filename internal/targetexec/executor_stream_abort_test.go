@@ -2,6 +2,7 @@ package targetexec
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/protocol"
@@ -235,6 +237,175 @@ func TestExecutorStreamCompletePassthroughLogsNoStreamEnd(t *testing.T) {
 	if logged := logs.String(); strings.Contains(logged, "stream ended") || strings.Contains(logged, "disconnected") || strings.Contains(logged, "error terminal") {
 		t.Fatalf("a complete upstream stream must not log a stream abort:\n%s", logged)
 	}
+}
+
+// zeroByteErrBody returns an error on its very first Read (zero bytes ever
+// delivered), optionally waiting for a context to cancel first.
+type zeroByteErrBody struct {
+	waitCtx context.Context
+	err     error
+}
+
+func (b *zeroByteErrBody) Read([]byte) (int, error) {
+	if b.waitCtx != nil {
+		<-b.waitCtx.Done()
+		return 0, b.waitCtx.Err()
+	}
+	return 0, b.err
+}
+
+func (*zeroByteErrBody) Close() error { return nil }
+
+type doerFunc func(*http.Request) (*http.Response, error)
+
+func (fn doerFunc) Do(req *http.Request) (*http.Response, error) { return fn(req) }
+
+// TestExecutorZeroByteStreamAbortedBeforeFirstByteLogsAttribution: regression
+// (2026-12-02: 15 zero-byte 200 SSE streams — including 11 client timeouts at
+// 17:38–17:44 after 180s — left zero attribution lines in serve.log and still
+// fabricated TTFT = TotalMilliseconds into first_byte_count / quality EWMA).
+// When the upstream sends 200 text/event-stream headers and the stream ends
+// before any body byte arrives, serve.log must attribute the abort and the
+// committed attempt must report TTFTMilliseconds=0 and Streamed=false.
+func TestExecutorZeroByteStreamAbortedBeforeFirstByteLogsAttribution(t *testing.T) {
+	t.Run("client disconnect before first byte", func(t *testing.T) {
+		logs := captureLogs(t)
+		reqCtx, cancel := context.WithCancel(context.Background())
+		request := httptest.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions", nil).WithContext(reqCtx)
+		doer := doerFunc(func(upstreamReq *http.Request) (*http.Response, error) {
+			// Cancel client context once upstream headers return, before any body byte.
+			time.AfterFunc(5*time.Millisecond, cancel)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       &zeroByteErrBody{waitCtx: upstreamReq.Context()},
+			}, nil
+		})
+		state := &executorState{}
+		effects := &executorEffects{}
+		result := (Executor{Client: doer, State: state, Effects: effects}).Execute(
+			streamingAttemptWithRuntime(t, Runtime{}, request, httptest.NewRecorder()))
+		if !result.Committed || effects.commits != 1 {
+			t.Fatalf("result=%+v commits=%d", result, effects.commits)
+		}
+		assertLoggedOnce(t, logs.String(),
+			"[proto=openai provider=upstream] client disconnected mid-stream before its terminal — nothing synthesized; not an upstream fault")
+		if state.modelFailures != 0 {
+			t.Fatalf("client disconnect must not lock model: modelFailures=%d", state.modelFailures)
+		}
+		if effects.lastCommit.Streamed || effects.lastCommit.TTFTMilliseconds != 0 {
+			t.Fatalf("zero-byte commit fabricated first-byte evidence: streamed=%v ttft=%d",
+				effects.lastCommit.Streamed, effects.lastCommit.TTFTMilliseconds)
+		}
+	})
+
+	t.Run("server force-close before first byte", func(t *testing.T) {
+		logs := captureLogs(t)
+		reqCtx, cancel := context.WithCancelCause(context.Background())
+		request := httptest.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions", nil).WithContext(reqCtx)
+		cause := errors.New("shutdown: HTTP drain deadline exceeded, connection force-closed")
+		doer := doerFunc(func(upstreamReq *http.Request) (*http.Response, error) {
+			time.AfterFunc(5*time.Millisecond, func() { cancel(cause) })
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       &zeroByteErrBody{waitCtx: upstreamReq.Context()},
+			}, nil
+		})
+		effects := &executorEffects{}
+		result := (Executor{Client: doer, State: &executorState{}, Effects: effects}).Execute(
+			streamingAttemptWithRuntime(t, Runtime{}, request, httptest.NewRecorder()))
+		if !result.Committed {
+			t.Fatalf("result=%+v", result)
+		}
+		assertLoggedOnce(t, logs.String(),
+			"[proto=openai provider=upstream] server closed the client connection mid-stream before its terminal — nothing synthesized; not an upstream fault ("+cause.Error()+")")
+		if effects.lastCommit.Streamed || effects.lastCommit.TTFTMilliseconds != 0 {
+			t.Fatalf("zero-byte commit fabricated first-byte evidence: streamed=%v ttft=%d",
+				effects.lastCommit.Streamed, effects.lastCommit.TTFTMilliseconds)
+		}
+	})
+
+	t.Run("scheduling timeout before first byte", func(t *testing.T) {
+		logs := captureLogs(t)
+		request := httptest.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions", nil)
+		doer := doerFunc(func(upstreamReq *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       &zeroByteErrBody{waitCtx: upstreamReq.Context()},
+			}, nil
+		})
+		runtime := Runtime{Scheduling: configdomain.Scheduling{UpstreamTimeout: "20ms"}}
+		effects := &executorEffects{}
+		result := (Executor{Client: doer, State: &executorState{}, Effects: effects}).Execute(
+			streamingAttemptWithRuntime(t, runtime, request, httptest.NewRecorder()))
+		if !result.Committed {
+			t.Fatalf("result=%+v", result)
+		}
+		assertLoggedOnce(t, logs.String(),
+			"[proto=openai provider=upstream] scheduling timeout ended the stream before its terminal — nothing synthesized")
+		if effects.lastCommit.Streamed || effects.lastCommit.TTFTMilliseconds != 0 {
+			t.Fatalf("zero-byte commit fabricated first-byte evidence: streamed=%v ttft=%d",
+				effects.lastCommit.Streamed, effects.lastCommit.TTFTMilliseconds)
+		}
+	})
+
+	t.Run("upstream read error before first byte", func(t *testing.T) {
+		logs := captureLogs(t)
+		request := httptest.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions", nil)
+		doer := &sequenceDoer{responses: []*http.Response{{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       &zeroByteErrBody{err: io.ErrUnexpectedEOF},
+		}}}
+		state := &executorState{}
+		effects := &executorEffects{}
+		result := (Executor{Client: doer, State: state, Effects: effects}).Execute(
+			streamingAttemptWithRuntime(t, Runtime{}, request, httptest.NewRecorder()))
+		if !result.Committed {
+			t.Fatalf("result=%+v", result)
+		}
+		assertLoggedOnce(t, logs.String(),
+			"[proto=openai provider=upstream] upstream stream read failed before its terminal — nothing synthesized")
+		if state.modelFailures != 0 {
+			t.Fatalf("upstream read error must not lock model: modelFailures=%d", state.modelFailures)
+		}
+		if effects.lastCommit.Streamed || effects.lastCommit.TTFTMilliseconds != 0 {
+			t.Fatalf("zero-byte commit fabricated first-byte evidence: streamed=%v ttft=%d",
+				effects.lastCommit.Streamed, effects.lastCommit.TTFTMilliseconds)
+		}
+	})
+
+	t.Run("clean empty 200 keeps zero-byte model lock without double logging", func(t *testing.T) {
+		logs := captureLogs(t)
+		request := httptest.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions", nil)
+		doer := &sequenceDoer{responses: []*http.Response{{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(bytes.NewReader(nil)),
+		}}}
+		state := &executorState{}
+		effects := &executorEffects{}
+		result := (Executor{Client: doer, State: state, Effects: effects}).Execute(
+			streamingAttemptWithRuntime(t, Runtime{}, request, httptest.NewRecorder()))
+		if !result.Committed {
+			t.Fatalf("result=%+v", result)
+		}
+		logged := logs.String()
+		assertLoggedOnce(t, logged,
+			"[proto=openai provider=upstream] 200 with zero-byte body — model locked post-commit; next request fails over")
+		if strings.Contains(logged, "nothing synthesized") {
+			t.Fatalf("clean empty 200 double-logged an abort line:\n%s", logged)
+		}
+		if state.modelFailures != 1 {
+			t.Fatalf("clean empty 200 modelFailures = %d, want 1", state.modelFailures)
+		}
+		if effects.lastCommit.Streamed || effects.lastCommit.TTFTMilliseconds != 0 {
+			t.Fatalf("zero-byte commit fabricated first-byte evidence: streamed=%v ttft=%d",
+				effects.lastCommit.Streamed, effects.lastCommit.TTFTMilliseconds)
+		}
+	})
 }
 
 func assertLoggedOnce(t *testing.T, logged, want string) {
