@@ -17,15 +17,16 @@ import (
 
 // aggregateLoggedStream is the request logger's stream aggregator when
 // request_log.aggregate_streams is on (nil keeps raw streams): the protocol
-// package's SSE fold, the same one that answers non-stream clients from
-// stream-only upstreams. The logger owns when it applies (see
-// requestlog.Logger.aggregateStream).
+// package's quiet SSE fold — same folding rules as the live stream→JSON
+// aggregator without emitting [convert] WARN or consuming the live converter's
+// dedup slots when a truncated stream fails to fold. The logger owns when it
+// applies (see requestlog.Logger.aggregateStream).
 func aggregateLoggedStream(enabled bool) func(string, []byte) ([]byte, error) {
 	if !enabled {
 		return nil
 	}
 	return func(clientProtocol string, body []byte) ([]byte, error) {
-		return protocol.AggregateSSE(body, protocol.Protocol(clientProtocol))
+		return protocol.AggregateSSEQuiet(body, protocol.Protocol(clientProtocol))
 	}
 }
 

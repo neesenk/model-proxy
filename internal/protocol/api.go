@@ -137,6 +137,14 @@ func AggregateSSE(raw []byte, proto Protocol) ([]byte, error) {
 	return aggregateSSEToResponse(raw, string(proto))
 }
 
+// AggregateSSEQuiet is AggregateSSE without emitting process-wide conversion
+// warnings, for best-effort offline callers (request_log.aggregate_streams)
+// that routinely encounter truncated streams and must neither log spurious
+// [convert] WARN lines nor consume the live converter's dedup slots.
+func AggregateSSEQuiet(raw []byte, proto Protocol) ([]byte, error) {
+	return aggregateSSEToResponseWithWarn(raw, string(proto), false)
+}
+
 // ResponseToSSE expands a non-streaming JSON response into its protocol's SSE
 // event sequence.
 func ResponseToSSE(body []byte, proto Protocol) ([]byte, error) {

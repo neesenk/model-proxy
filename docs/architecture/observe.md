@@ -146,8 +146,8 @@ waiting`，压缩或改名失败打 `[request_log] archive <文件> failed (kept
 chunk 信封（2026-11-12 峰值日 94.5GB 请求日志里约 80% 是响应流），开启后已完成的应答以聚合后的 JSON
 响应落盘、记录带 `response_aggregated:true`，`response_size`/`response_headers` 仍描述线上字节，客户端字节
 不受影响。聚合在 log writer goroutine 的 encode 闭包里做（`Logger.aggregateStream`，请求路径不付这份
-CPU），折叠器由组合根注入（`internal/app/observe_adapters.go aggregateLoggedStream` = `protocol.AggregateSSE`，
-与 stream-only 上游应答非流式客户端的是同一折叠；requestlog 不依赖 protocol 包）。只替换不是证据的字节：
+CPU），折叠器由组合根注入（`internal/app/observe_adapters.go aggregateLoggedStream` = `protocol.AggregateSSEQuiet`，
+与 stream-only 上游应答非流式客户端的 `protocol.AggregateSSE` 是同一折叠规则，但不触发全局去重的 `[convert] WARN`，避免被截断的流在落盘压缩时发出误报或占掉真实转换的去重槽位；requestlog 不依赖 protocol 包）。只替换不是证据的字节：
 2xx、未截断、LLM（非 MCP）、以 SSE 字段行开头的 body，折叠器干净折叠（无终止信号或流内报错的流它拒绝），
 且折叠结果的 `ExtractUsage` 与原流**逐值相等**（索引 usage 列与会话成本从 body 派生，不能因落盘形态改变）；
 其余一律保留原始 SSE。成本权衡：`AggregateSSE` 每流约 5ms/12MB 分配，与它省下的行编码 + 索引重解析大致

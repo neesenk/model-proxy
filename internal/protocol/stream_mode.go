@@ -40,6 +40,10 @@ func requestWantsStream(body []byte) bool {
 }
 
 func parseWireSSE(raw []byte) ([]wireSSEEvent, error) {
+	return parseWireSSEWithWarn(raw, true)
+}
+
+func parseWireSSEWithWarn(raw []byte, warn bool) ([]wireSSEEvent, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 64<<10), 64<<20)
 	var out []wireSSEEvent
@@ -48,7 +52,7 @@ func parseWireSSE(raw []byte) ([]wireSSEEvent, error) {
 	pendOpen := false       // a data: line opened the current frame (an empty one folds to "")
 	var pendEvents []string // event: value current when each folded data: line was read
 	dispatch := func() {
-		out = append(out, recoverWireSSEFrames(wireSSEEvent{event: event, data: pend}, pendEvents)...)
+		out = append(out, recoverWireSSEFrames(wireSSEEvent{event: event, data: pend}, pendEvents, warn)...)
 		pend, pendOpen, pendEvents = "", false, nil
 	}
 	for scanner.Scan() {
@@ -85,9 +89,12 @@ func parseWireSSE(raw []byte) ([]wireSSEEvent, error) {
 // untouched; a non-compliant gateway that omits the blank line between frames
 // folds several JSON payloads into one frame, which no longer parses — retry
 // each folded data line as its own frame (keeping the event: value current
-// when that line was read) and warn. A recovered literal "[DONE]" line is an
+// when that line was read) and, when warn is true (live protocol conversion),
+// log via convertWarn. Offline log compaction (AggregateSSEQuiet) passes
+// warn=false so truncated streams do not emit spurious [convert] WARN lines or
+// consume the process-wide dedup slot. A recovered literal "[DONE]" line is an
 // explicit terminator: later lines of the same folded frame are not processed.
-func recoverWireSSEFrames(frame wireSSEEvent, dataEvents []string) []wireSSEEvent {
+func recoverWireSSEFrames(frame wireSSEEvent, dataEvents []string, warn bool) []wireSSEEvent {
 	if frame.data == "[DONE]" {
 		return []wireSSEEvent{frame}
 	}
@@ -96,7 +103,9 @@ func recoverWireSSEFrames(frame wireSSEEvent, dataEvents []string) []wireSSEEven
 		return []wireSSEEvent{frame}
 	}
 	if !strings.Contains(frame.data, "\n") {
-		convertWarn("dropping unparseable SSE data payload")
+		if warn {
+			convertWarn("dropping unparseable SSE data payload")
+		}
 		return []wireSSEEvent{frame}
 	}
 	var out []wireSSEEvent
@@ -113,15 +122,23 @@ func recoverWireSSEFrames(frame wireSSEEvent, dataEvents []string) []wireSSEEven
 		out = append(out, wireSSEEvent{event: event, data: line})
 	}
 	if len(out) == 0 {
-		convertWarn("dropping unparseable SSE data payload")
+		if warn {
+			convertWarn("dropping unparseable SSE data payload")
+		}
 		return []wireSSEEvent{frame}
 	}
-	convertWarn(fmt.Sprintf("SSE frames merged by a non-spec gateway (missing blank line between frames); parsed %d frames individually", len(out)))
+	if warn {
+		convertWarn(fmt.Sprintf("SSE frames merged by a non-spec gateway (missing blank line between frames); parsed %d frames individually", len(out)))
+	}
 	return out
 }
 
 func aggregateSSEToResponse(raw []byte, proto string) ([]byte, error) {
-	events, err := parseWireSSE(raw)
+	return aggregateSSEToResponseWithWarn(raw, proto, true)
+}
+
+func aggregateSSEToResponseWithWarn(raw []byte, proto string, warn bool) ([]byte, error) {
+	events, err := parseWireSSEWithWarn(raw, warn)
 	if err != nil {
 		return nil, err
 	}

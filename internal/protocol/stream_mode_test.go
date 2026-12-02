@@ -168,3 +168,56 @@ func TestWantsStreamDoesNotCopyTheBody(t *testing.T) {
 		t.Errorf("WantsStream allocated %d bytes per call on a %d-byte body; want no body copy", perCall, len(body))
 	}
 }
+
+// TestAggregateSSEQuietDoesNotWarnOrPoisonConvertDedup: offline log compaction
+// (request_log.aggregate_streams) sees mid-JSON truncated streams whenever an
+// upstream severs a connection. AggregateSSEQuiet must neither emit [convert]
+// WARN nor occupy convertWarnSeen — a later real live conversion must still
+// emit its warning.
+func TestAggregateSSEQuietDoesNotWarnOrPoisonConvertDedup(t *testing.T) {
+	const truncated = "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n" +
+		"data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"in\n\n" +
+		"data: {\"error\":{\"message\":\"upstream stream ended without a terminal finish_reason\",\"type\":\"api_error\"}}\n\n"
+	const multiUnparseable = "data: {bad1\ndata: {bad2\n\n"
+	const merged = "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}\n" +
+		"data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}\n\n"
+
+	quietOut := captureConvertLog(t, func() {
+		if _, err := AggregateSSEQuiet([]byte(truncated), OpenAI); err == nil {
+			t.Errorf("AggregateSSEQuiet(truncated) succeeded, want error")
+		}
+		if _, err := AggregateSSEQuiet([]byte(multiUnparseable), OpenAI); err == nil {
+			t.Errorf("AggregateSSEQuiet(multiUnparseable) succeeded, want error")
+		}
+		got, err := AggregateSSEQuiet([]byte(merged), OpenAI)
+		if err != nil {
+			t.Fatalf("AggregateSSEQuiet(merged) error = %v", err)
+		}
+		if !strings.Contains(string(got), `"content":"ab"`) {
+			t.Fatalf("AggregateSSEQuiet(merged) = %s, want folded content", got)
+		}
+	})
+	if quietOut != "" {
+		t.Fatalf("AggregateSSEQuiet emitted conversion warning(s):\n%s", quietOut)
+	}
+
+	// Now verify the global dedup table was NOT poisoned: running the quiet
+	// path and then the live path inside the same dedup epoch must still warn
+	// on the live conversion.
+	liveOut := captureConvertLog(t, func() {
+		_, _ = AggregateSSEQuiet([]byte(truncated), OpenAI)
+		_, _ = AggregateSSEQuiet([]byte(merged), OpenAI)
+		if frames := parseFoldedSSEFrames[map[string]any](`{"id":"trunc`); len(frames) != 0 {
+			t.Fatalf("parseFoldedSSEFrames(truncated) = %v, want nil", frames)
+		}
+		if _, err := AggregateSSE([]byte(merged), OpenAI); err != nil {
+			t.Fatalf("AggregateSSE(merged) error = %v", err)
+		}
+	})
+	if !strings.Contains(liveOut, "[convert] WARN: dropping unparseable SSE data payload") {
+		t.Errorf("live unparseable warning was suppressed after AggregateSSEQuiet:\n%s", liveOut)
+	}
+	if !strings.Contains(liveOut, "SSE frames merged by a non-spec gateway") {
+		t.Errorf("live merged-frames warning was suppressed after AggregateSSEQuiet:\n%s", liveOut)
+	}
+}

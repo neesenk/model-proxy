@@ -826,6 +826,59 @@ func TestForward_RequestLog_AggregatesCompletedStreams(t *testing.T) {
 	}
 }
 
+// TestForward_RequestLog_TruncatedStreamAggregationDoesNotEmitConvertWarn:
+// regression (2026-12-02 12:04:24): compass severed 31 passthrough chat streams
+// mid-JSON line; request_log.aggregate_streams fed each captured stream into
+// protocol.AggregateSSE, which called the process-wide deduped convertWarn
+// ("dropping unparseable SSE data payload") — both mislabeling log compaction
+// as a protocol conversion warning and permanently occupying the global dedup
+// slot so real live conversions stay silent afterwards.
+func TestForward_RequestLog_TruncatedStreamAggregationDoesNotEmitConvertWarn(t *testing.T) {
+	const truncatedStream = "data: {\"id\":\"c1\",\"model\":\"backend-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\n" +
+		"data: {\"id\":\"c1\",\"model\":\"backend-model\",\"choices\":[{\"in"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("content-type", "text/event-stream")
+		_, _ = io.WriteString(w, truncatedStream)
+	}))
+	defer upstream.Close()
+	proxy := newTestProxy(t, &configdomain.Config{
+		Providers: map[string]configdomain.Provider{
+			"backend": {OpenAIBaseURL: upstream.URL, Provider: testProviderID},
+		},
+		Routes: map[string][]configdomain.RouteTarget{
+			"backend-model": {{Provider: "backend", Model: "backend-model", Protocol: "openai"}},
+		},
+	})
+	proxy.providers["backend"] = &testProv{key: "test-token"}
+	dir := t.TempDir()
+	proxy.initRequestLog(configdomain.RequestLogConfig{Enabled: true, Dir: dir, AggregateStreams: true})
+	proxy.reqLogStarted = proxy.lifecycle.Run(func(<-chan struct{}) { proxy.reqLog.Run() })
+	proxy.reqLogIndexStarted = proxy.lifecycle.Run(func(<-chan struct{}) { proxy.reqLogIndex.Run() })
+	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
+	defer server.Close()
+
+	logs := captureServeLog(t)
+	code, clientBody := post(t, server.URL+"/v1/chat/completions",
+		`{"model":"backend-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != http.StatusOK || !strings.Contains(clientBody, "upstream stream ended without a terminal finish_reason") {
+		t.Fatalf("client = (%d, %q), want synthesized terminal error", code, clientBody)
+	}
+	awaitCommitMetrics(t, proxy, counters.PMKey{Provider: "backend", Model: "backend-model"})
+	proxy.Close() // drains the request logger
+
+	records := allRecords(t, dir)
+	if len(records) != 1 || records[0].ResponseAggregated {
+		t.Fatalf("records = %+v, want 1 unaggregated raw stream record", records)
+	}
+	gotLogs := logs.text()
+	if !strings.Contains(gotLogs, "upstream stream ended before its terminal sequence") {
+		t.Fatalf("expected truncation attribution line in logs:\n%s", gotLogs)
+	}
+	if strings.Contains(gotLogs, "[convert] WARN:") {
+		t.Fatalf("log compaction emitted a [convert] WARN on a truncated passthrough stream:\n%s", gotLogs)
+	}
+}
+
 // TestInitRequestLogWiresHotRetention: request_log.hot_retention is resolved
 // once and shared by both streams — the default (unset → 168h) and an explicit
 // window must reach the LLM logger and, when mcp_split is on, the MCP logger,
