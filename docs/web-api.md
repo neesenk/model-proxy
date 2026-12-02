@@ -357,7 +357,13 @@ failover 4xx）；每个未 commit 的跳（含最后一跳）落同 request id 
 `shadow:true` + `request_id: shadow-<原id>`（见
 `docs/architecture/observe.md`）。记录的 `request_body` 保存原始
 客户端请求体（replay 保真用；改写/转换前的）。响应 header 只保存
-`content-type`、`x-request-id`、`retry-after`。配置入口为
+`content-type`、`x-request-id`、`retry-after`。**截断响应的 usage**：`response_body` 被
+`max_body_bytes` 截断的已提交行（正文以 `...[truncated by model-proxy request_log max_body_bytes]`
+收尾）额外携带顶层 `usage:{input,output,cache_read,cache_creation}`（零值字段省略）——热路径
+`UsageScanner` 在完整流上实测的 token 数；索引列与 `UsageOnly` 投影对这类行取该字段而不重解析
+截断前缀（2026-12-02 一笔 5.52 MiB 的 step-plan 流曾在索引侧丢掉尾帧的 9216 cache token、
+把 9216 input 误记到未命中缓存）。未截断的行没有该字段，usage 照旧从 `response_body` 派生。
+配置入口为
 `request_log.{enabled, dir, max_file_size, max_body_bytes, retention, hot_retention, mcp_split, mcp_dir}`。
 启用时进程还在 `dir` 下维护尾随索引 `index.db`（SQLite，元数据+usage 列+行坐标，
 体积约为日志的元数据级小头；logger 写入后的下一拍〔≤250ms〕reconcile、无写入时 5s 兜底；轮转改名按 head 指纹搬行不重解析；派生视图，删了重启即全量重建），
