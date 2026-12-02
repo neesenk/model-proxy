@@ -154,3 +154,57 @@ func TestProviderRmKeepsCredentialPool(t *testing.T) {
 		t.Fatalf("rm = (%d, %q)", code, stdout)
 	}
 }
+
+// TestProviderSetProxyURL pins the three proxy states and the validation:
+// a URL sets it, off forces direct, inherit clears the key, junk is refused
+// without touching the store, and the output names the result (userinfo
+// redacted).
+func TestProviderSetProxyURL(t *testing.T) {
+	cfgPath := newProviderFixture(t)
+	home := t.TempDir()
+
+	run := func(args ...string) (string, string, int) {
+		t.Helper()
+		return clitest.RunCLIWithHome(t, home, "provider", cfgPath, args...)
+	}
+	stdout, stderr, code := run("set", "zhipu", "--proxy-url", "http://user:secret@127.0.0.1:7897")
+	if code != 0 {
+		t.Fatalf("set url exit=%d stderr=%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "proxy_url = http://127.0.0.1:7897") || strings.Contains(stdout, "secret") {
+		t.Errorf("stdout = %q, want the redacted proxy_url", stdout)
+	}
+	if got := storeFor(t, home)["zhipu"].ProxyURL; got != "http://user:secret@127.0.0.1:7897" {
+		t.Errorf("store proxy_url = %q", got)
+	}
+
+	if stdout, stderr, code = run("set", "zhipu", "--proxy-url", "off"); code != 0 || !strings.Contains(stdout, "proxy_url = off (direct)") {
+		t.Fatalf("set off exit=%d stdout=%q stderr=%s", code, stdout, stderr)
+	}
+	if got := storeFor(t, home)["zhipu"].ProxyURL; got != "off" {
+		t.Errorf("store proxy_url = %q, want off", got)
+	}
+
+	if stdout, stderr, code = run("set", "zhipu", "--proxy-url", "inherit"); code != 0 || !strings.Contains(stdout, "proxy_url cleared — follows the global proxy setting") {
+		t.Fatalf("inherit exit=%d stdout=%q stderr=%s", code, stdout, stderr)
+	}
+	if got := storeFor(t, home)["zhipu"].ProxyURL; got != "" {
+		t.Errorf("store proxy_url = %q, want cleared", got)
+	}
+
+	stdout, stderr, code = run("set", "zhipu", "--proxy-url", "not a url")
+	if code != 1 || !strings.Contains(stderr, "--proxy-url") || storeFor(t, home)["zhipu"].ProxyURL != "" {
+		t.Errorf("junk: exit=%d stderr=%q (store must stay cleared)", code, stderr)
+	}
+
+	// add carries the flag too.
+	if _, stderr, code = run("add", "acme", "--base-url", "https://acme.example.com/v1", "--proxy-url", "socks5://127.0.0.1:1080", "--no-login"); code != 0 {
+		t.Fatalf("add exit=%d stderr=%s", code, stderr)
+	}
+	if got := storeFor(t, home)["acme"].ProxyURL; got != "socks5://127.0.0.1:1080" {
+		t.Errorf("added proxy_url = %q", got)
+	}
+	if _, stderr, code = run("add", "acme2", "--base-url", "https://acme2.example.com/v1", "--proxy-url", "inherit", "--no-login"); code != 1 || !strings.Contains(stderr, "inherits") {
+		t.Errorf("add --proxy-url inherit: exit=%d stderr=%q", code, stderr)
+	}
+}

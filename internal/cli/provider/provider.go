@@ -22,6 +22,7 @@ import (
 	configdomain "model-proxy/internal/config"
 	domainpresets "model-proxy/internal/presets"
 	"model-proxy/internal/providerstore"
+	"model-proxy/internal/upstreamproxy"
 )
 
 // valueFlags are the flags whose following token is a VALUE (not a
@@ -30,6 +31,7 @@ import (
 var valueFlags = map[string]bool{
 	"--config": true, "--base-url": true, "--anthropic-url": true, "--usage-url": true,
 	"--billing": true, "--priority": true, "--api-key-env": true, "--label": true, "--model": true,
+	"--proxy-url": true,
 }
 
 // positionals returns the non-flag tokens (subcommand, provider name).
@@ -65,6 +67,26 @@ func modelFlags(args []string) []string {
 	return out
 }
 
+// proxySetting reads --proxy-url for the provider family: a proxy URL or
+// "off" sets it; "inherit" (set only) clears it so the provider follows the
+// global chain again. value is what goes into the store ("" for inherit).
+func proxySetting(args []string, allowInherit bool) (value string, present bool, err error) {
+	raw := strings.TrimSpace(framework.FlagStringValue(args, "--proxy-url"))
+	if raw == "" {
+		return "", false, nil
+	}
+	if strings.EqualFold(raw, "inherit") {
+		if !allowInherit {
+			return "", true, fmt.Errorf("--proxy-url inherit: a new provider inherits by default — omit the flag")
+		}
+		return "", true, nil
+	}
+	if err := upstreamproxy.ValidateSetting(raw); err != nil {
+		return "", true, fmt.Errorf("--proxy-url %w", err)
+	}
+	return raw, true, nil
+}
+
 // CmdProvider dispatches `provider <add|rm|set> ...`. Exit codes: 0 success,
 // 1 usage/refusal/failure. Stream-parameterized so tests can drive the
 // interactive prompts; the process entry is RunProvider (run.go).
@@ -91,10 +113,10 @@ func usage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, `usage: model-proxy provider <add|rm|set> ...
   provider add <name> --base-url URL [--anthropic-url URL] [--usage-url URL]
                [--billing plan|pay-as-you-go] [--priority N] [--model M ...]
-               [--api-key-env VAR] [--no-login]
+               [--api-key-env VAR] [--proxy-url URL|off] [--no-login]
   provider rm <name> [--yes]
   provider set <name> [--base-url URL] [--anthropic-url URL] [--usage-url URL]
-               [--billing B] [--priority N] [--model M ...]
+               [--billing B] [--priority N] [--model M ...] [--proxy-url URL|off|inherit]
 Providers live in ~/.model-proxy/provider.json; every change validates the
 whole effective config (fail-closed) and hot-reloads a running daemon.`)
 }
@@ -165,6 +187,11 @@ func runAdd(args, pos []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		priority = n
 	}
+	proxyURL, _, err := proxySetting(args, false)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "✗ %v\n", err)
+		return 1
+	}
 	models := modelFlags(args)
 	entry := configdomain.Provider{
 		Provider:         "static",
@@ -174,6 +201,7 @@ func runAdd(args, pos []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Billing:          billing,
 		Priority:         priority,
 		Models:           append([]string(nil), models...),
+		ProxyURL:         proxyURL,
 	}
 
 	// Ambiguity gate BEFORE the write (the presets-add contract): models this
@@ -314,7 +342,7 @@ func runSet(args, pos []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if len(pos) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: provider set <name> [--base-url URL] [--anthropic-url URL] [--usage-url URL] [--billing B] [--priority N] [--model M ...]")
+		_, _ = fmt.Fprintln(stderr, "usage: provider set <name> [--base-url URL] [--anthropic-url URL] [--usage-url URL] [--billing B] [--priority N] [--model M ...] [--proxy-url URL|off|inherit]")
 		return 1
 	}
 	name := pos[0]
@@ -325,14 +353,22 @@ func runSet(args, pos []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	billing := framework.FlagStringValue(args, "--billing")
 	priorityRaw := framework.FlagStringValue(args, "--priority")
 	models := modelFlags(args)
+	proxyURL, proxyPresent, err := proxySetting(args, true)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "✗ %v\n", err)
+		return 1
+	}
 	for _, v := range []string{baseURL, anthropicURL, usageURL, billing, priorityRaw} {
 		if v != "" {
 			changed++
 		}
 	}
 	changed += len(models)
+	if proxyPresent {
+		changed++
+	}
 	if changed == 0 {
-		_, _ = fmt.Fprintln(stderr, "✗ nothing to set — pass at least one of --base-url/--anthropic-url/--usage-url/--billing/--priority/--model")
+		_, _ = fmt.Fprintln(stderr, "✗ nothing to set — pass at least one of --base-url/--anthropic-url/--usage-url/--billing/--priority/--model/--proxy-url")
 		return 1
 	}
 	if billing != "" && billing != "plan" && billing != "pay-as-you-go" {
@@ -371,6 +407,9 @@ func runSet(args, pos []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if len(models) > 0 {
 			entry.Models = append([]string(nil), models...)
 		}
+		if proxyPresent {
+			entry.ProxyURL = proxyURL
+		}
 		providers[name] = entry
 		return nil
 	}); err != nil {
@@ -378,6 +417,14 @@ func runSet(args, pos []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	_, _ = fmt.Fprintf(stdout, "✓ updated provider %s\n", name)
+	switch {
+	case proxyPresent && proxyURL == "":
+		_, _ = fmt.Fprintln(stdout, "  proxy_url cleared — follows the global proxy setting")
+	case proxyPresent && upstreamproxy.IsOff(proxyURL):
+		_, _ = fmt.Fprintln(stdout, "  proxy_url = off (direct)")
+	case proxyPresent:
+		_, _ = fmt.Fprintf(stdout, "  proxy_url = %s\n", upstreamproxy.Redact(proxyURL))
+	}
 	if cfg, err := providerstore.LoadEffectiveConfig(cfgPath, false); err == nil {
 		cliserve.MaybeReloadDaemon(args, cfg)
 	}

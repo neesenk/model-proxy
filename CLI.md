@@ -1266,10 +1266,11 @@ decision tokens: N (X.XX% of all tokens)
 ```
 provider add <name> --base-url URL [--anthropic-url URL] [--usage-url URL]
                [--billing plan|pay-as-you-go] [--priority N] [--model M ...]
-               [--api-key-env VAR] [--no-login] [--yes]
+               [--api-key-env VAR] [--proxy-url URL|off] [--no-login] [--yes]
 provider rm <name> [--yes]
 provider set <name> [--base-url URL] [--anthropic-url URL] [--usage-url URL]
                [--billing B] [--priority N] [--model M ...]
+               [--proxy-url URL|off|inherit]
 ```
 
 逻辑（`internal/cli/provider`）：custom OpenAI 兼容端点的一等添加面（provider_id 恒 `static`——厂商协议走 `presets add`/模板；与 Web Accounts 页 Add Provider 的 custom 模式同底座）。
@@ -1277,6 +1278,7 @@ provider set <name> [--base-url URL] [--anthropic-url URL] [--usage-url URL]
 - **add**：写 provider.json store（`providerstore.Mutate`：锁内 RMW + 整体 effective 校验 fail-closed + 吸收 config.yaml 残留 `providers:` 段）→ 凭据步骤（`--api-key-env VAR` 脚本式 / TTY 交互 prompt（复用 `login` 流程）/ 非 TTY 无凭据时提示后跳过，`--no-login` 显式跳过）→ `MaybeReloadDaemon` 热重载。歧义门与 `presets add` 同款：新模型与既有 provider 重叠且无显式 route 时，非 TTY 需 `--yes`、TTY 询问 y/N。重名报错并指向 `provider set`。`--model` 可重复。
 - **rm**：确认（TTY y/N / 非 TTY 需 `--yes`）后从 store 删除；有 route 仍引用该 provider 时整体校验拒绝（错误原文指出具体 route）。**凭据池保留**（`logout <name>` 才清凭据），退出提示说明。Web Accounts 页的 Delete Provider（`DELETE /api/providers/<name>`）是另一条路径：要求零账号（否则 409），并自动从显式路由剪掉该 provider 的 target（剪空的路由整条删除），见 `docs/web-api.md`。
 - **set**：只改显式给出的 flag；`--model M ...` 整体替换模型列表（`models refresh` 之外的程序化维护口）。
+- **`--proxy-url <URL|off|inherit>`**（`add`/`set`）：该 provider 出站代理的三态——`URL`（http/https/socks5）经该代理、`off` 显式直连、`inherit`（仅 `set`）清除该键、回到继承全局链（顶层 `proxy` → 环境变量 → 系统代理 → 直连）。`set` 对任意已存在的 provider 生效（含 aqp/codex 这类厂商 provider）；校验与落盘走同一条 `providerstore.Mutate` 管线，回显的 URL 去掉 userinfo，结果行形如 `proxy_url = http://127.0.0.1:7897` / `proxy_url = off (direct)` / `proxy_url cleared — follows the global proxy setting`。Web 端的对应入口是 Accounts 页 provider 行的 ⚙ 设置浮层（`docs/frontend.md`）。
 - 全部子命令落盘后 best-effort `serve reload`（daemon 未运行则下次启动生效）。
 
 stdout/stderr 归属：交互提示与结果走 stdout；✗ 错误走 stderr + exit 1。

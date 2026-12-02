@@ -525,7 +525,7 @@ application → serveAssembly → applicationRuntime → Proxy
   cli/models, config, credstore, display, protocol, providerstore, routing, takeover, observe/seclog, provider`；
 - `cli/framework → accounts, config, daemonctl, providerstore, upstreamproxy`（LoadCmdConfig 进程级接线：S2 凭据 + credentials 模式 + 全局 `proxy` 链头发布——不发则一次性 CLI 命令静默落到 env/系统代理、无视 `proxy: off`；per-provider 探测 client 也在此解析）；
 - `cli/presets → cli/framework, cli/login, cli/serve, config, login, presets, providerstore`；
-- `cli/provider → cli/framework, cli/login, cli/serve, config, presets, providerstore`（`provider add/rm/set`：custom static provider 的 CLI 添加/删除/编辑，与 Web 同一 store mutation 管线；Web Accounts 页的 Delete Provider 走 admin 的 `DeleteProvider`——零账号守卫 + 显式路由剪枝，与 CLI `rm` 的语义不同，见 `docs/web-api.md`）；
+- `cli/provider → cli/framework, cli/login, cli/serve, config, presets, providerstore, upstreamproxy`（`provider add/rm/set`：custom static provider 的 CLI 添加/删除/编辑，与 Web 同一 store mutation 管线；`--proxy-url` 的校验与回显脱敏用 upstreamproxy；Web Accounts 页的 Delete Provider 走 admin 的 `DeleteProvider`——零账号守卫 + 显式路由剪枝，与 CLI `rm` 的语义不同，见 `docs/web-api.md`）；
 - `cli/stats → accounts, cli/clicommon, cli/framework, config, daemonctl, display, observe/stats, providerbuild`（`stats`/`usage`）；
 - `cli/status → appapi, cli/clicommon, cli/framework, config, daemonctl, display, routing`（`serve status`/`schedule`/`routes`）；
 - `cli/serve → config, observe/logx`；
