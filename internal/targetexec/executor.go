@@ -125,7 +125,12 @@ type AttemptDTO struct {
 	// answering.
 	Streamed bool
 	Usage    Usage
-	Scope    Scope
+	// ObservedUsage, when set by the executor, returns the full-stream usage
+	// observed by CaptureUsage once the body finishes. Safe to read inside
+	// CaptureResponse's close callback because CaptureUsage wraps
+	// CaptureResponse and commits before closing it.
+	ObservedUsage func() Usage
+	Scope         Scope
 }
 
 // Usage is deliberately independent of root metrics/token types.
@@ -764,9 +769,12 @@ func (executor Executor) commit(
 	// non-stream ones (counters.UsageScanner) — gating on clientStream used to
 	// drop all non-stream token accounting (decisions is 100% non-stream).
 	if executor.Effects != nil {
+		var observedUsage Usage
+		dto.ObservedUsage = func() Usage { return observedUsage }
 		body = executor.Effects.CaptureResponse(body, dto)
 		body = executor.Effects.CaptureUsage(body, dto, func(usage Usage) {
 			dto.Usage = usage
+			observedUsage = usage
 		})
 	}
 	counting := &countingReadCloser{ReadCloser: body}

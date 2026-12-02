@@ -557,7 +557,7 @@ func rowFromLine(file string, line []byte, offset, length int64) (recordRow, boo
 	if err := json.Unmarshal(line, &record); err != nil {
 		return recordRow{}, false
 	}
-	usage := ExtractUsage(record.ResponseBody)
+	usage := record.EffectiveUsage()
 	record.RequestBody, record.ResponseBody = "", ""
 	row := recordRow{
 		record: record,

@@ -202,6 +202,16 @@ func (effects targetExecutionEffects) CaptureResponse(
 		body = bodycapture.New(body, logger.MaxBodyBytes(), func(captured []byte, total int64, truncated bool) {
 			in := input
 			in.TTFTMilliseconds = firstReadMs
+			if truncated && attempt.ObservedUsage != nil {
+				if u := attempt.ObservedUsage(); u != (targetexec.Usage{}) {
+					in.Usage = &requestlog.Usage{
+						Input:         u.Input,
+						Output:        u.Output,
+						CacheRead:     u.CacheRead,
+						CacheCreation: u.CacheCreation,
+					}
+				}
+			}
 			requestlog.Complete(logger, in, captured, total, truncated)
 		})
 	}

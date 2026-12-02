@@ -76,6 +76,11 @@ type Record struct {
 	// Profile is the request-derived routing profile (see RequestProfile).
 	// Omitted from the JSONL line when nil (attempt legs, pre-field records).
 	Profile *RequestProfile `json:"profile,omitempty"`
+	// Usage is the live-observed token tuple persisted ONLY when the captured
+	// response body was truncated at max_body_bytes (so ExtractUsage over the
+	// truncated prefix would drop or mis-split the terminal usage frame).
+	// Untruncated records leave Usage nil and derive usage from ResponseBody.
+	Usage *RecordUsage `json:"usage,omitempty"`
 	// ParsedUsage is a query-time projection of ResponseBody (ExtractUsage)
 	// for aggregate views that strip bodies as they read (Filter.UsageOnly).
 	// Never persisted: the JSONL encoder does not write it and json:"-"
@@ -96,6 +101,31 @@ type Record struct {
 type ConversionDiagnostic struct {
 	Code   string `json:"code"`
 	Detail string `json:"detail,omitempty"`
+}
+
+// RecordUsage is the persisted token tuple attached to a Record when its
+// captured response body was truncated at max_body_bytes. Uses snake_case JSON
+// tags matching the rest of Record (separate from Usage so SessionSummary's
+// existing JSON shape is untouched).
+type RecordUsage struct {
+	Input         uint64 `json:"input,omitempty"`
+	Output        uint64 `json:"output,omitempty"`
+	CacheRead     uint64 `json:"cache_read,omitempty"`
+	CacheCreation uint64 `json:"cache_creation,omitempty"`
+}
+
+// EffectiveUsage returns the record's persisted full-stream Usage when present
+// (truncated responses), falling back to ExtractUsage over ResponseBody.
+func (r Record) EffectiveUsage() Usage {
+	if r.Usage != nil {
+		return Usage{
+			Input:         r.Usage.Input,
+			Output:        r.Usage.Output,
+			CacheRead:     r.Usage.CacheRead,
+			CacheCreation: r.Usage.CacheCreation,
+		}
+	}
+	return ExtractUsage(r.ResponseBody)
 }
 
 // ScheduleDecision captures which scheduling engine produced a pass's try
@@ -170,6 +200,10 @@ type Input struct {
 	Routing           *configdomain.RoutingDecision
 	Schedule          *ScheduleDecision
 	Profile           *RequestProfile
+	// Usage, when non-nil and non-zero, is persisted onto Record.Usage ONLY
+	// when ResponseTruncated is true (live UsageScanner saw the full stream
+	// beyond max_body_bytes).
+	Usage *Usage
 }
 
 const truncationMarker = "\n...[truncated by model-proxy request_log max_body_bytes]"
@@ -230,6 +264,14 @@ func (l *Logger) BuildRecord(in Input) *Record {
 	if in.ResponseTruncated {
 		rec.ResponseBody += truncationMarker
 		rec.responseTruncated = true
+		if in.Usage != nil && *in.Usage != (Usage{}) {
+			rec.Usage = &RecordUsage{
+				Input:         in.Usage.Input,
+				Output:        in.Usage.Output,
+				CacheRead:     in.Usage.CacheRead,
+				CacheCreation: in.Usage.CacheCreation,
+			}
+		}
 	}
 	rec.TurnKey = ComputeTurnKey(in.RequestBody)
 	return rec
@@ -393,6 +435,28 @@ func appendRecordLine(dst []byte, rec *Record) []byte {
 		appendRole("assistant", rec.Profile.Roles.Assistant)
 		appendRole("tool", rec.Profile.Roles.Tool)
 		dst = append(dst, '}', '}')
+	}
+	if rec.Usage != nil {
+		dst = append(dst, `,"usage":{`...)
+		first := true
+		appendField := func(name string, v uint64) {
+			if v == 0 {
+				return
+			}
+			if !first {
+				dst = append(dst, ',')
+			}
+			first = false
+			dst = append(dst, '"')
+			dst = append(dst, name...)
+			dst = append(dst, `":`...)
+			dst = strconv.AppendUint(dst, v, 10)
+		}
+		appendField("input", rec.Usage.Input)
+		appendField("output", rec.Usage.Output)
+		appendField("cache_read", rec.Usage.CacheRead)
+		appendField("cache_creation", rec.Usage.CacheCreation)
+		dst = append(dst, '}')
 	}
 	return append(dst, '}')
 }

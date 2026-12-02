@@ -89,7 +89,7 @@ Close-once 回调，日志 schema、入队与 replay 判断不进入 transport �
 **尾随索引（`/api/requests`、`/api/sessions` 的默认读路径）**：
 `requestlog.Indexer`（`index.go`）把 `requests-*.log` 增量尾随进
 `<request_log.dir>/index.db`（SQLite，DSN/WAL/单连接与 stats store 同纪律）——
-每行记录的元数据、`ExtractUsage` 投影（索引时解析一次）与原始行的
+每行记录的元数据、`EffectiveUsage` 投影（索引时解析一次：仅在响应体被 `max_body_bytes` 截断时使用落盘的实时 `usage` 字段——由热路径 `UsageScanner` 在截断前从完整流观测得到，未截断记录省略该字段并照旧从 `response_body` 走 `ExtractUsage`，扫描回退路径同用 `EffectiveUsage`）与原始行的
 (file, offset, length) 坐标入库，body 仍只留在 JSONL 文件。索引是**派生视图**：
 `files` 表（`size_indexed` cursor + `head`）是权威，reconcile 循环只持有它的内存镜像
 （`index_files.go` 的 `fileTrack`）。**文件身份 = head 指纹**：首行前 ≤256 字节（记录行以

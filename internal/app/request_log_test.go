@@ -879,6 +879,133 @@ func TestForward_RequestLog_TruncatedStreamAggregationDoesNotEmitConvertWarn(t *
 	}
 }
 
+// TestForward_RequestLog_TruncatedResponsePreservesLiveUsageInIndexAndScan:
+// regression (2026-12-02 14:04:41 step-plan#d151, 5.52 MiB SSE stream exceeding
+// max_body_bytes): the live UsageScanner saw the full stream (in=243,
+// out=32768, cr=9216), while bodycapture truncated response_body before the
+// final usage chunk — index.db re-parsed the truncated prefix and got stale
+// numbers (in=9459, out=31170, cr=0), causing index/sessions/ledger rebuild to
+// drift from stats.db. Truncated records must persist the live-observed Usage
+// so index and scan fallback match stats.db, while untruncated records omit it.
+func TestForward_RequestLog_TruncatedResponsePreservesLiveUsageInIndexAndScan(t *testing.T) {
+	pad := strings.Repeat("a", 300)
+	longStream := "data: {\"id\":\"c1\",\"model\":\"step-5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + pad + "\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":9459,\"completion_tokens\":100,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n" +
+		"data: {\"id\":\"c1\",\"model\":\"step-5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + pad + "\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":9459,\"completion_tokens\":200,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n" +
+		"data: {\"id\":\"c1\",\"model\":\"step-5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9459,\"completion_tokens\":32768,\"prompt_tokens_details\":{\"cached_tokens\":9216}}}\n\n" +
+		"data: [DONE]\n\n"
+	shortStream := "data: {\"id\":\"c2\",\"model\":\"step-5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n" +
+		"data: [DONE]\n\n"
+
+	call := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		call++
+		w.Header().Set("content-type", "text/event-stream")
+		if call == 1 {
+			_, _ = io.WriteString(w, longStream)
+			return
+		}
+		_, _ = io.WriteString(w, shortStream)
+	}))
+	defer upstream.Close()
+
+	proxy := newTestProxy(t, &configdomain.Config{
+		Providers: map[string]configdomain.Provider{
+			"backend": {OpenAIBaseURL: upstream.URL, Provider: testProviderID},
+		},
+		Routes: map[string][]configdomain.RouteTarget{
+			"step-5": {{Provider: "backend", Model: "step-5", Protocol: "openai"}},
+		},
+	})
+	proxy.providers["backend"] = &testProv{key: "test-token"}
+	dir := t.TempDir()
+	proxy.initRequestLog(configdomain.RequestLogConfig{Enabled: true, Dir: dir, MaxBodyBytes: 512, AggregateStreams: true})
+	proxy.reqLogStarted = proxy.lifecycle.Run(func(<-chan struct{}) { proxy.reqLog.Run() })
+	proxy.reqLogIndexStarted = proxy.lifecycle.Run(func(<-chan struct{}) { proxy.reqLogIndex.Run() })
+	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
+	defer server.Close()
+
+	postWithSession := func(sess string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/chat/completions",
+			strings.NewReader(`{"model":"step-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-claude-code-session-id", sess)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	postWithSession("sess-trunc")
+	postWithSession("sess-short")
+	proxy.Close() // drains logger + final indexer reconcile
+
+	wantTrunc := requestlog.Usage{Input: 243, Output: 32768, CacheRead: 9216}
+	wantShort := requestlog.Usage{Input: 10, Output: 2}
+
+	// 1. Live TokenCounter saw both full streams.
+	tokSnap := proxy.tokens.Snapshot()[counters.TokenKey{Provider: "backend", Model: "step-5"}]
+	if tokSnap.Input != wantTrunc.Input+wantShort.Input ||
+		tokSnap.Output != wantTrunc.Output+wantShort.Output ||
+		tokSnap.CacheRead != wantTrunc.CacheRead {
+		t.Fatalf("live TokenCounter = %+v, want in=%d out=%d cr=%d",
+			tokSnap, wantTrunc.Input+wantShort.Input, wantTrunc.Output+wantShort.Output, wantTrunc.CacheRead)
+	}
+
+	// 2. Indexer (SQLite) must match live usage for the truncated stream.
+	// proxy.Close already ran the final reconcile into <dir>/index.db.
+	idx, err := requestlog.NewIndexer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go idx.Run()
+	defer idx.Shutdown()
+	sessions, err := idx.SessionSummaries(10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bySession := map[string]requestlog.SessionSummary{}
+	for _, s := range sessions {
+		bySession[s.SessionID] = s
+	}
+	gotIdx := bySession["sess-trunc"].Usage
+	if gotIdx != wantTrunc {
+		t.Errorf("index SessionSummary(sess-trunc) = %+v, want %+v", gotIdx, wantTrunc)
+	}
+
+	// 3. Directory scan fallback (UsageOnly) must match index for the truncated stream.
+	scanned, err := requestlog.QueryRecords(dir, requestlog.Filter{Session: "sess-trunc", UsageOnly: true, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scanned) != 1 || scanned[0].ParsedUsage != wantTrunc {
+		t.Errorf("scan QueryRecords(sess-trunc) ParsedUsage = %+v, want %+v", scanned, wantTrunc)
+	}
+
+	// 4. Untruncated record omits persisted usage from raw JSONL.
+	rawFiles, err := filepath.Glob(filepath.Join(dir, "requests-*.log"))
+	if err != nil || len(rawFiles) == 0 {
+		t.Fatalf("glob request logs: %v %v", rawFiles, err)
+	}
+	rawBytes, err := os.ReadFile(rawFiles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(rawBytes)), "\n") {
+		if strings.Contains(line, `"sess-short"`) && strings.Contains(line, `"usage":`) {
+			t.Errorf("untruncated record should not persist top-level usage field: %s", line)
+		}
+	}
+}
+
 // TestInitRequestLogWiresHotRetention: request_log.hot_retention is resolved
 // once and shared by both streams — the default (unset → 168h) and an explicit
 // window must reach the LLM logger and, when mcp_split is on, the MCP logger,

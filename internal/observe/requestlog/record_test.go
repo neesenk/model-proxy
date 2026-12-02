@@ -301,6 +301,75 @@ func TestRecordRoutingRoundTrip(t *testing.T) {
 	}
 }
 
+// TestRecordUsagePersistedOnlyWhenResponseTruncated pins the truncated-response
+// usage contract: BuildRecord persists Input.Usage ONLY when ResponseTruncated
+// is true and non-zero, appendRecordLine stays byte-identical to json.Marshal,
+// and EffectiveUsage prefers the persisted tuple over ExtractUsage on the
+// truncated body.
+func TestRecordUsagePersistedOnlyWhenResponseTruncated(t *testing.T) {
+	logger := New(Options{Directory: t.TempDir(), MaxBodyBytes: 64})
+	staleBody := []byte(`data: {"usage":{"prompt_tokens":9459,"completion_tokens":100}}` + "\n\n")
+	live := Usage{Input: 243, Output: 32768, CacheRead: 9216, CacheCreation: 12}
+
+	truncRec := logger.BuildRecord(Input{
+		Timestamp:         time.Date(2026, 12, 2, 6, 4, 41, 0, time.UTC),
+		RequestID:         "rid-trunc",
+		Protocol:          "openai",
+		Status:            200,
+		ResponseBody:      staleBody,
+		ResponseSize:      5522504,
+		ResponseTruncated: true,
+		Usage:             &live,
+	})
+	if truncRec.Usage == nil {
+		t.Fatal("truncated record dropped live Usage")
+	}
+	gotLine := appendRecordLine(nil, truncRec)
+	wantLine, err := json.Marshal(truncRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotLine, wantLine) {
+		t.Fatalf("appendRecordLine != json.Marshal:\n got %s\nwant %s", gotLine, wantLine)
+	}
+	var decoded Record
+	if err := json.Unmarshal(gotLine, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if got := decoded.EffectiveUsage(); got != live {
+		t.Fatalf("decoded.EffectiveUsage() = %+v, want %+v", got, live)
+	}
+
+	// Untruncated records must NOT persist Usage even if supplied.
+	untruncRec := logger.BuildRecord(Input{
+		Timestamp:         time.Date(2026, 12, 2, 6, 4, 41, 0, time.UTC),
+		RequestID:         "rid-full",
+		Protocol:          "openai",
+		Status:            200,
+		ResponseBody:      staleBody,
+		ResponseSize:      int64(len(staleBody)),
+		ResponseTruncated: false,
+		Usage:             &live,
+	})
+	if untruncRec.Usage != nil || bytes.Contains(appendRecordLine(nil, untruncRec), []byte(`"usage":`)) {
+		t.Fatalf("untruncated record persisted Usage: %+v", untruncRec.Usage)
+	}
+	if got, want := untruncRec.EffectiveUsage(), (Usage{Input: 9459, Output: 100}); got != want {
+		t.Fatalf("untruncated EffectiveUsage() = %+v, want %+v", got, want)
+	}
+
+	// Zero usage on a truncated record is also omitted.
+	zero := Usage{}
+	zeroRec := logger.BuildRecord(Input{
+		RequestID:         "rid-zero",
+		ResponseTruncated: true,
+		Usage:             &zero,
+	})
+	if zeroRec.Usage != nil {
+		t.Fatalf("zero usage on truncated record should be omitted, got %+v", zeroRec.Usage)
+	}
+}
+
 // Attempt rows (non-committed failover legs) must round-trip their marker so
 // consumers can exclude them from usage/session aggregates.
 func TestBuildRecordAttemptOnly(t *testing.T) {

@@ -476,7 +476,7 @@ func query(dir, prefix string, filter Filter, metadataOnly, foldLegs bool, facet
 						if filter.matches(record) {
 							if metadataOnly || filter.UsageOnly {
 								if filter.UsageOnly {
-									record.ParsedUsage = ExtractUsage(record.ResponseBody)
+									record.ParsedUsage = record.EffectiveUsage()
 								}
 								record.RequestBody = ""
 								record.ResponseBody = ""
