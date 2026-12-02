@@ -28,6 +28,7 @@ import {
   accountProviderKey, splitProviderKey, providerDisplayName,
   credentialBannerHTML,
   catalogMatchHTML, catalogMatchEditorHTML, parseModelLines, mergeFetchedModels, providerDeleteSummary, mutationWarningMessage, aliasRowHTML, providerModelsEditorHTML,
+  providerSettingsEditorHTML, providerSettingsDiff, proxyFailureHint,
   settingsDiff, settingsRestartKeys, configSummaryHTML, TOKEN_RANGES, tokensRangeQuery, tokenRangeLabel,
   tokenRangeTriggerLabel, parseLocalDate, tokenRangeBounds, tokenCustomBounds, tokenRangePickerHTML,
   quotaUsageFromSec, quotaWindowFromSec, quotaWindowForProvider,
@@ -6803,6 +6804,66 @@ function rebuildPmmModelList(modal) {
 // provider_models + provider_meta.alias, the same config truth the Config
 // page edits — never from the probe matrix, so disabled and never-probed
 // models are editable too. Saving is a full replacement through
+// openProviderSettings opens the Accounts-page provider settings dialog,
+// prefilled from /api/config provider_meta (the store's values; proxy_url
+// redacted). One POST /api/config/edit {kind:'provider'} saves it — the same
+// mutation the provider models editor uses (validate → save → hot-reload →
+// rollback), so a refused change shows the backend message and nothing is
+// written.
+async function openProviderSettings(name) {
+  const modal = document.getElementById('provider-settings-modal');
+  if (!modal) return;
+  let meta = {};
+  try {
+    const data = await apiGet('/api/config');
+    meta = ((data && data.provider_meta) || {})[name] || {};
+  } catch (e) {
+    window.alert('load provider config failed: ' + ((e && e.message) || String(e)));
+    return;
+  }
+  modal.setAttribute('aria-labelledby', 'pps-title');
+  modal.innerHTML = providerSettingsEditorHTML(name, meta);
+  modal.__ppsMeta = meta;
+  modal.showModal();
+  const syncProxyInput = () => {
+    const custom = modal.querySelector('input[name="pps-proxy"][value="custom"]').checked;
+    const input = modal.querySelector('#pps-proxy-url');
+    input.disabled = !custom;
+    if (custom) input.focus();
+  };
+  modal.querySelectorAll('input[name="pps-proxy"]').forEach((r) => r.addEventListener('change', syncProxyInput));
+  modal.querySelector('#pps-cancel').addEventListener('click', () => modal.close());
+  modal.querySelector('#pps-save').addEventListener('click', () => saveProviderSettings(name, modal));
+}
+
+// saveProviderSettings sends only what changed (providerSettingsDiff): an
+// empty diff just closes. On success the Accounts and Status tabs re-render
+// from fresh data; the backend's refusal renders in the dialog's msg box.
+async function saveProviderSettings(name, modal) {
+  const { data, error } = providerSettingsDiff(modal, modal.__ppsMeta || {});
+  const msg = modal.querySelector('#pps-msg');
+  if (error) {
+    showMsg(msg, 'err', error);
+    return;
+  }
+  if (Object.keys(data).length === 0) {
+    modal.close();
+    return;
+  }
+  const btn = modal.querySelector('#pps-save');
+  btn.disabled = true;
+  showMsg(msg, 'ok', 'saving…');
+  try {
+    await apiPost('/api/config/edit', { kind: 'provider', name, data });
+    modal.close();
+    await loadAccountsData(true);
+    await renderStatusTab();
+  } catch (e) {
+    btn.disabled = false;
+    showMsg(msg, 'err', (e && e.message) || String(e));
+  }
+}
+
 // /api/config/edit {kind:'provider'}; the daemon hot-reloads, and the card
 // re-renders from a fresh /api/models (newly added models appear as "not
 // probed" rows until the next probe pass records verdicts).
@@ -9082,10 +9143,16 @@ function renderAccountsNav(providers) {
     sorted.map((p) => {
       const n = (p.accounts || []).length;
       const active = p.name === accountsSelectedProvider ? ' active' : '';
-      return `<button class="acct-nav-item${active}" data-provider="${esc(p.name)}">
-        <span class="acct-nav-name">${esc(p.name)}</span>
-        <span class="badge ${n === 0 ? 'muted' : ''}">${n}</span>
-      </button>`;
+      // Each row = the select button + the ⚙ settings button (a button
+      // cannot nest a button, hence the row wrapper).
+      return `<div class="acct-nav-row">
+        <button class="acct-nav-item${active}" data-provider="${esc(p.name)}">
+          <span class="acct-nav-name">${esc(p.name)}</span>
+          <span class="badge ${n === 0 ? 'muted' : ''}">${n}</span>
+        </button>
+        <button type="button" class="btn small acct-nav-edit" data-edit-provider="${esc(p.name)}"
+                title="Provider settings: outbound proxy, priority, billing, endpoints" aria-label="Settings for ${esc(p.name)}">⚙</button>
+      </div>`;
     }).join('');
   nav.querySelectorAll('.acct-nav-item').forEach((b) => {
     b.addEventListener('click', () => selectProvider(b.dataset.provider));
@@ -9483,12 +9550,19 @@ function renderAccountUsage(p, snap) {
   if (snap.SyncErr && !snap.Err) {
     const k = quotaErrKind(snap);
     const label = syncErrLabel(k) || 'Sync error';
+    // A proxy that could not be dialed gets the one-line explanation (which
+    // proxy, why, whose setting, where to change it); the raw error rides the
+    // title. p.proxy_url is the provider's own setting, userinfo removed.
+    const hintLine = k === 'proxy'
+      ? ' — ' + esc(proxyFailureHint(snap.SyncErr, (p && p.proxy_url) || ''))
+      : '';
+    const rawTitle = ` title="${esc(snap.SyncErr)}"`;
     const canRelogin = p && (p.provider_id === 'aqp' || p.provider_id === 'codex');
     const relogin = canRelogin && (k === 'session-expired' || k === 'not-logged-in')
       ? ` - <button type="button" class="link-btn" data-relogin>${k === 'session-expired' ? 'Re-login' : 'Sign in'}</button>`
       : '';
     const asOf = snap.AsOf ? ` · numbers as of ${esc(fmtReset(snap.AsOf))}` : '';
-    syncBanner = `<div class="acct-empty acct-err">${esc(label)}${relogin}${asOf}</div>`;
+    syncBanner = `<div class="acct-empty acct-err"${rawTitle}>${esc(label)}${hintLine}${relogin}${asOf}</div>`;
   }
   // A forwarding-path credential denial (snap.denial — the account's key was
   // rejected, its plan subscription lapsed, or the upstream disabled it)
@@ -9737,6 +9811,9 @@ async function submitAdd(providerName) {
 function wireAccountsNavActions(nav) {
   const btn = nav.querySelector('#acct-add-provider');
   if (btn) btn.addEventListener('click', openProviderAddModal);
+  nav.querySelectorAll('[data-edit-provider]').forEach((b) => {
+    b.addEventListener('click', () => openProviderSettings(b.dataset.editProvider));
+  });
 }
 
 // paPresetCatalog caches the preset list for the prefill handler (keyed by

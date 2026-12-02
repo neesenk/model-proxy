@@ -3380,3 +3380,87 @@ test('并发饱和读作 busy 而非冻结：Schedule 节点不划线、Provider
     await ctx.ev(`document.querySelector('.status-nav-item[data-section="schedule"]').click()`);
   }
 });
+
+// Accounts 侧栏每行的 ⚙ 打开 provider 设置浮层：Outbound proxy 三选一（继承 /
+// 直连 / URL）、优先级、计费、三个 base URL，只提交改过的键，一次
+// /api/config/edit {kind:'provider'} 落盘并热重载。userinfo 不进界面
+// （/api/config 与 /api/accounts 都只给出去掉 userinfo 的地址）。
+test('accounts 页 ⚙ 打开 provider 设置浮层：设代理 → 热重载 → 清除回继承；空 URL 被拒 (mutation 族)', async (t) => {
+  if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
+  const modal = 'document.getElementById("provider-settings-modal")';
+  // Every open starts from a closed dialog (the callers close it first), so
+  // "open with its form in place" is this open's content: innerHTML is set
+  // right before showModal.
+  const openSettings = async () => {
+    await ctx.ev(`document.querySelector('[data-edit-provider="dummy"]').click()`);
+    await ctx.waitFor('settings dialog open', () => ctx.ev(
+      `!!(${modal}.open && ${modal}.querySelector('#pps-save'))`));
+  };
+  const closeWith = async (sel, label) => {
+    await ctx.ev(`${modal}.querySelector('${sel}').click()`);
+    await ctx.waitFor(label, () => ctx.ev(`!${modal}.open`));
+  };
+  const meta = async () => {
+    const cfg = await ctx.ev(`fetch('/api/config').then((r) => r.json())`);
+    return (cfg.provider_meta || {}).dummy || {};
+  };
+  await ctx.ev(`document.querySelector('[data-tab="accounts"]').click()`);
+  await ctx.waitFor('accounts active', () => ctx.ev(
+    `document.getElementById('tab-accounts').classList.contains('active')`));
+  await ctx.waitFor('⚙ on the dummy row', () => ctx.ev(
+    `!!document.querySelector('[data-edit-provider="dummy"]')`));
+  await openSettings();
+  await ctx.waitFor('inheriting by default, endpoints prefilled from /api/config', async () => {
+    const m = await meta();
+    return ctx.ev(`(() => { const r = ${modal}.querySelector('input[name="pps-proxy"][value="inherit"]'); const u = ${modal}.querySelector('#pps-openai'); return !!(r && r.checked && u && u.value === ${JSON.stringify(m.openai_base_url || '')}); })()`);
+  });
+  await closeWith('#pps-cancel', 'dialog closed on cancel');
+
+  // Selecting a provider still works with the gear beside it (the row is no
+  // longer a bare button).
+  await ctx.ev(`[...document.querySelectorAll('.acct-nav-item')].find((b) => b.dataset.provider === 'dummy').click()`);
+  await ctx.waitFor('dummy pane rendered', () => ctx.ev(
+    `(document.querySelector('.acct-main')?.innerText || '').includes('dummy')`));
+
+  // Custom proxy with credentials: the store keeps them, the UI never shows them.
+  await openSettings();
+  await ctx.ev(`${modal}.querySelector('input[name="pps-proxy"][value="custom"]').click()`);
+  await ctx.waitFor('proxy URL input enabled', () => ctx.ev(`!${modal}.querySelector('#pps-proxy-url').disabled`));
+  await ctx.ev(`(() => { ${modal}.querySelector('#pps-proxy-url').value = 'http://user:secret@127.0.0.1:7897'; return true; })()`);
+  await closeWith('#pps-save', 'dialog closed after save');
+  let m = await meta();
+  assert.equal(m.proxy_url, 'http://127.0.0.1:7897', `proxy_url after save = ${JSON.stringify(m)}`);
+  const accs = await ctx.ev(`fetch('/api/accounts').then((r) => r.json())`);
+  assert.equal(accs.providers.find((p) => p.name === 'dummy').proxy_url, 'http://127.0.0.1:7897',
+    '/api/accounts carries the redacted proxy_url');
+
+  // Reopened: custom checked with the redacted URL; saving untouched sends
+  // nothing for the proxy (the stored userinfo survives).
+  await openSettings();
+  await ctx.waitFor('reopened on the saved state', () => ctx.ev(
+    `(() => { const r = ${modal}.querySelector('input[name="pps-proxy"][value="custom"]'); return !!(r && r.checked && ${modal}.querySelector('#pps-proxy-url').value === 'http://127.0.0.1:7897'); })()`));
+  await closeWith('#pps-save', 'dialog closed after untouched save');
+  m = await meta();
+  assert.equal(m.proxy_url, 'http://127.0.0.1:7897', 'an untouched save keeps the proxy');
+
+  // An empty custom URL is refused in the dialog; nothing is written.
+  await openSettings();
+  await ctx.ev(`${modal}.querySelector('input[name="pps-proxy"][value="custom"]').click()`);
+  await ctx.waitFor('proxy URL input enabled (empty)', () => ctx.ev(
+    `!${modal}.querySelector('#pps-proxy-url').disabled && ${modal}.querySelector('#pps-proxy-url').value === 'http://127.0.0.1:7897'`));
+  await ctx.ev(`(() => { ${modal}.querySelector('#pps-proxy-url').value = ''; ${modal}.querySelector('#pps-save').click(); return true; })()`);
+  await ctx.waitFor('client-side refusal shown', () => ctx.ev(
+    `(${modal}.querySelector('#pps-msg')?.textContent || '').includes('proxy URL is required')`));
+  assert.ok(await ctx.ev(`${modal}.open`), 'the dialog stays open on a refusal');
+  await closeWith('#pps-cancel', 'dialog closed after refusal');
+
+  // Back to inherit: proxy_url: null clears the key.
+  await openSettings();
+  await ctx.waitFor('custom still selected from the saved state', () => ctx.ev(
+    `${modal}.querySelector('input[name="pps-proxy"][value="custom"]').checked`));
+  await ctx.ev(`(() => { ${modal}.querySelector('input[name="pps-proxy"][value="inherit"]').click(); ${modal}.querySelector('#pps-save').click(); return true; })()`);
+  await ctx.waitFor('dialog closed after inherit save', () => ctx.ev(`!${modal}.open`));
+  m = await meta();
+  assert.ok(!m.proxy_url, `inherit must clear proxy_url (got ${JSON.stringify(m)})`);
+  assert.deepEqual(await ctx.pageErrors(), [], 'provider settings flow must not raise JS errors');
+});

@@ -255,7 +255,8 @@ export function quotaErrKind(snap) {
   if (!e) return '';
   // A proxy that could not be dialed is neither a credential problem nor a
   // generic sync error — and its text can contain "auth" in the URL it tried
-  // to reach (codex: https://auth.openai.com/…), so it is read first.
+  // to reach (codex's token endpoint lives on an auth host), so it is read
+  // first.
   if (proxyUnreachable(e)) return 'proxy';
   // A gateway refusal is not a credential problem — read before the status
   // keywords below, which would file it under "auth".
@@ -960,10 +961,10 @@ export function providerSettingsEditorHTML(name, meta) {
     <div class="modal-body">
       <div class="field">
         <label>Outbound proxy</label>
-        <label><input type="radio" name="pps-proxy" value="inherit"${checked('inherit')}> Inherit the global proxy setting</label>
-        <label><input type="radio" name="pps-proxy" value="off"${checked('off')}> Connect directly (off)</label>
-        <label><input type="radio" name="pps-proxy" value="custom"${checked('custom')}> Use proxy</label>
-        <input class="req-input" id="pps-proxy-url" type="text" spellcheck="false" placeholder="http://127.0.0.1:7890" value="${custom ? val(proxy) : ''}"${custom ? '' : ' disabled'}>
+        <label class="pps-opt"><input type="radio" name="pps-proxy" value="inherit"${checked('inherit')}> Inherit the global proxy setting</label>
+        <label class="pps-opt"><input type="radio" name="pps-proxy" value="off"${checked('off')}> Connect directly (off)</label>
+        <label class="pps-opt"><input type="radio" name="pps-proxy" value="custom"${checked('custom')}> Use proxy</label>
+        <input class="req-input" id="pps-proxy-url" type="text" spellcheck="false" placeholder="127.0.0.1:7890" value="${custom ? val(proxy) : ''}"${custom ? '' : ' disabled'}>
         <span class="hint">http, https or socks5. Saves to this provider's proxy_url; the daemon hot-reloads.</span>
       </div>
       <div class="field">

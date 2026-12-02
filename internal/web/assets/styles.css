@@ -982,6 +982,12 @@ dialog.provider-add-wide .modal-body { overflow: auto; max-height: calc(100vh - 
    几何沿用 .route-target-row 的行内编辑约定 */
 dialog.provider-models-wide { max-width: min(640px, calc(100vw - 48px)); }
 dialog.provider-models-wide .modal-body { overflow: auto; max-height: calc(100vh - 160px); }
+dialog.provider-settings-wide { max-width: min(560px, calc(100vw - 48px)); }
+dialog.provider-settings-wide .modal-body { overflow: auto; max-height: calc(100vh - 160px); }
+/* provider 设置浮层的单选项：.field input 的 100% 宽输入框样式不适用于原生
+   radio（否则圆点被撑成整行、与文字分离）——回到「圆点在前、文字在后」的一行。 */
+.pps-opt { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 0.8125rem; }
+.field .pps-opt input[type="radio"] { width: auto; margin: 0; accent-color: var(--accent); }
 .alias-row {
   display: grid;
   grid-template-columns: 1fr 24px 1fr auto;
@@ -1518,6 +1524,11 @@ input[type="checkbox"] { accent-color: var(--accent); }
   background: var(--accent);
 }
 .acct-nav-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 0.75rem; }
+/* 每行 = 选择按钮 + ⚙ provider 设置（按钮不能嵌套按钮，所以包一层行）；窄屏下
+   与 .acct-nav-item 一起当换行芯片（见下方 media 块）。 */
+.acct-nav-row { display: flex; align-items: center; gap: 4px; }
+.acct-nav-row > .acct-nav-item { flex: 1 1 auto; width: auto; min-width: 0; }
+.acct-nav-edit { flex: 0 0 auto; padding: 2px 7px; line-height: 1.2; }
 
 .acct-main { min-width: 0; }
 .status-main, .req-main { min-width: 0; }
@@ -2147,6 +2158,7 @@ dialog.tk-fixed .modal-body { max-height: calc(100vh - 150px); }
   }
   .acct-nav-title { width: 100%; padding: 0 4px 4px; }
   .acct-nav-item { width: auto; flex: 0 1 auto; }
+  .acct-nav-row { flex: 0 1 auto; }
   .acct-nav-item.active::before { display: none; }
   /* Sticky table headers ride under the fixed topbar on desktop; on narrow
      viewports the topbar may wrap taller, so headers stop sticking instead of
