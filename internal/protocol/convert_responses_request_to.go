@@ -496,7 +496,7 @@ func chatMsgToResponsesItems(m map[string]any, d *Diagnostics) []map[string]any 
 		// earlier function_call by name (pairLegacyFunctionOutputs).
 		name := strOpt(m["name"])
 		if name == "" || m["content"] == nil {
-			convertWarn("dropping legacy role:function message without name/content in chat→r request")
+			warnDiag(d, "legacy_function_result_dropped", "dropping legacy role:function message without name/content in chat→r request")
 			return nil
 		}
 		return []map[string]any{{
@@ -610,7 +610,7 @@ func chatMsgToResponsesItems(m map[string]any, d *Diagnostics) []map[string]any 
 				name := strOpt(fc["name"])
 				args := strOpt(fc["arguments"])
 				if name == "" || args == "" {
-					convertWarn("dropping assistant legacy function_call without name/arguments in chat→r request: " + firstNonEmpty(name, "<unnamed>"))
+					warnDiagf(d, "legacy_function_call_dropped", "dropping assistant legacy function_call without name/arguments in chat→r request: %s", firstNonEmpty(name, "<unnamed>"))
 				} else {
 					items = append(items, map[string]any{
 						"type":      "function_call",
@@ -627,10 +627,11 @@ func chatMsgToResponsesItems(m map[string]any, d *Diagnostics) []map[string]any 
 
 // pairLegacyFunctionOutputs pairs legacy role:"function" results (converted
 // to function_call_output items carrying a name but no call_id) with the most
-// recent earlier function_call of the same name; unpairable ones drop + warn
-// (a function_call_output without call_id 400s upstream). The temporary
-// "name" pairing marker is always stripped.
-func pairLegacyFunctionOutputs(items []map[string]any) []map[string]any {
+// recent earlier function_call of the same name; unpairable ones drop and
+// report legacy_function_result_dropped (a function_call_output without
+// call_id 400s upstream). The temporary "name" pairing marker is always
+// stripped.
+func pairLegacyFunctionOutputs(items []map[string]any, d *Diagnostics) []map[string]any {
 	hasLegacy := false
 	for _, it := range items {
 		if it["type"] == "function_call_output" && strOpt(it["name"]) != "" {
@@ -655,7 +656,7 @@ func pairLegacyFunctionOutputs(items []map[string]any) []map[string]any {
 				if strOpt(it["call_id"]) == "" {
 					id := lastByName[name]
 					if id == "" {
-						convertWarn("dropping legacy role:function message with no matching function_call in chat→r request: " + name)
+						warnDiagf(d, "legacy_function_result_dropped", "dropping legacy role:function message with no matching function_call in chat→r request: %s", name)
 						continue
 					}
 					it["call_id"] = id
@@ -794,17 +795,17 @@ func convertOpenAIRequestToResponses(body []byte, d *Diagnostics) ([]byte, error
 	// (opencodex's chat inbound does the same).
 	backfillToolNames(d, input)
 	// Legacy role:"function" results pair with their function_call by name.
-	input = pairLegacyFunctionOutputs(input)
+	input = pairLegacyFunctionOutputs(input, d)
 	if len(input) > 0 {
 		out["input"] = input
 	}
 	// Legacy request-level params have no Responses equivalent (tools/
 	// tool_choice replaced them); never pass them through silently.
 	if _, ok := src["functions"]; ok {
-		convertWarn("dropping legacy `functions` parameter in chat→r request (declare `tools` instead)")
+		warnDiag(d, "legacy_functions_dropped", "dropping legacy `functions` parameter in chat→r request (declare `tools` instead)")
 	}
 	if _, ok := src["function_call"]; ok {
-		convertWarn("dropping legacy `function_call` parameter in chat→r request (use `tool_choice` instead)")
+		warnDiag(d, "legacy_functions_dropped", "dropping legacy `function_call` parameter in chat→r request (use `tool_choice` instead)")
 	}
 	if tools, ok := src["tools"].([]any); ok && len(tools) > 0 {
 		if rt := chatToolsToResponses(tools); len(rt) > 0 {

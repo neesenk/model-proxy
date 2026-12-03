@@ -146,3 +146,63 @@ func TestAnthropicServerToolDropReportsTheSameDiagnosticInEveryDirection(t *test
 		}
 	}
 }
+
+// TestChatToResponsesLegacyFunctionFormsReportDiagnostics: the chat→r request
+// converter's legacy function-calling forms are request-side losses and carry
+// a stable diagnostic code like every other one. They used to only log, so
+// the request log's diagnostics never showed them and strict mode let them
+// through.
+func TestChatToResponsesLegacyFunctionFormsReportDiagnostics(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		code string
+	}{
+		{
+			name: "request-level functions parameter",
+			body: `{"model":"m","functions":[{"name":"f","parameters":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`,
+			code: "legacy_functions_dropped",
+		},
+		{
+			name: "request-level function_call parameter",
+			body: `{"model":"m","function_call":{"name":"f"},"messages":[{"role":"user","content":"hi"}]}`,
+			code: "legacy_functions_dropped",
+		},
+		{
+			name: "assistant legacy function_call without arguments",
+			body: `{"model":"m","messages":[{"role":"assistant","function_call":{"name":"f"}}]}`,
+			code: "legacy_function_call_dropped",
+		},
+		{
+			name: "role:function result without a name",
+			body: `{"model":"m","messages":[{"role":"function","content":"42"}]}`,
+			code: "legacy_function_result_dropped",
+		},
+		{
+			name: "role:function result with no matching function_call",
+			body: `{"model":"m","messages":[{"role":"function","name":"f","content":"42"}]}`,
+			code: "legacy_function_result_dropped",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			diag := NewDiagnostics()
+			if _, err := ConvertRequestWithOptions([]byte(tc.body), Protocol("openai"), Protocol("responses"),
+				RequestOptions{ImageOK: true, Diag: diag}); err != nil {
+				t.Fatalf("conversion error: %v", err)
+			}
+			if !diag.HasCode(tc.code) {
+				t.Errorf("%s missing, diagnostics = %+v", tc.code, diag.Items())
+			}
+
+			// strict_lossy refuses the same form through the unsupported channel.
+			_, err := ConvertRequestWithOptions([]byte(tc.body), Protocol("openai"), Protocol("responses"),
+				RequestOptions{ImageOK: true, Diag: NewDiagnostics(), StrictLossy: true})
+			unsupported, ok := AsUnsupported(err)
+			if !ok || !strings.HasPrefix(unsupported.Feature, "strict_lossy:") ||
+				!strings.Contains(unsupported.Feature, tc.code) {
+				t.Fatalf("strict lossy error = %v, want the unsupported channel naming %s", err, tc.code)
+			}
+		})
+	}
+}
