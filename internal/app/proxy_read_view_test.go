@@ -174,18 +174,18 @@ func TestScheduleStatusAnnotatesRouteStrategy(t *testing.T) {
 	// request assigns + commits sticky; the second request of the SAME
 	// session keeps the parked provider (prompt cache), while the counter
 	// keeps advancing for other sessions.
-	sessionFirst, _ := p.schedule(cfg, parentOf, "m", "s1", false, targets, p.routeKeys, snapshot.Generation)
+	sessionFirst, _, _ := p.schedule(cfg, parentOf, "m", "s1", false, targets, p.routeKeys, snapshot.Generation)
 	if len(sessionFirst) == 0 || sessionFirst[0].Provider != first[0].Provider {
 		t.Fatalf("session first schedule = %v, want head %q (rotation continues)", sessionFirst, first[0].Provider)
 	}
 	if parked, ok := p.runtimeState.Sticky(runtimestate.StickyKey("s1", "m")); !ok || parked.Provider != sessionFirst[0].Provider {
 		t.Fatalf("sticky after session schedule = %+v (ok=%v), want %q", parked, ok, sessionFirst[0].Provider)
 	}
-	sessionSecond, _ := p.schedule(cfg, parentOf, "m", "s1", false, targets, p.routeKeys, snapshot.Generation)
+	sessionSecond, _, _ := p.schedule(cfg, parentOf, "m", "s1", false, targets, p.routeKeys, snapshot.Generation)
 	if len(sessionSecond) == 0 || sessionSecond[0].Provider != sessionFirst[0].Provider {
 		t.Fatalf("session second schedule = %v, want parked %q (affinity)", sessionSecond, sessionFirst[0].Provider)
 	}
-	other, _ := p.schedule(cfg, parentOf, "m", "s2", false, targets, p.routeKeys, snapshot.Generation)
+	other, _, _ := p.schedule(cfg, parentOf, "m", "s2", false, targets, p.routeKeys, snapshot.Generation)
 	if len(other) == 0 || other[0].Provider == sessionFirst[0].Provider {
 		t.Fatalf("new session schedule = %v, want a different slot than %q", other, sessionFirst[0].Provider)
 	}

@@ -221,8 +221,9 @@ OpenAI Chat/Responses 的 `prompt_cache_key`（Moonshot
 请求无需任何配置即获得请求日志/live 事件的会话归因；需要会话亲和头的
 上游（opencode-go 的 `x-opencode-session`）同样以
 「原生会话头 > body 字段 > 合成值」的优先级镜像同一 id，保持上游路由与
-prompt cache 命中率。该 id 仅限观测与镜像，不进路由粘性（仍
-`x-claude-code-session-id`）与 guard 安全决策。
+prompt cache 命中率。该 id 还可作为调度粘滞的会话键（排在 `x-claude-code-session-id`
+之后，取法见 `docs/architecture/routing-and-failure.md`「会话键的取法」），但只限
+观测、镜像与路由亲和——不进 guard 安全决策与 route_policy 的 latch。
 
 ## 能力元数据（models.dev → 客户端能力声明）
 

@@ -66,27 +66,33 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 	// Detect the calling agent once (UA / known headers); attributed to guard
 	// and terminal events here and to whichever target commits downstream.
 	agent := counters.DetectAgent(r)
+	// The body-carried session identity, parsed once: it feeds the
+	// observability session below and the routing affinity key further down.
+	bodySession := protocol.BodySessionIdentity(origBody)
 	// Resolve the client session id once: first the configured header
 	// allowlist, then — for agents implemented strictly against the OpenAI /
 	// Anthropic specs that send no session headers — the spec-defined BODY
 	// fields (OpenAI prompt_cache_key, Anthropic metadata.user_id, Codex's
 	// client_metadata.session_id; Kimi Code carries its session id in exactly
 	// these fields, see protocol.SessionIDFromBody). It rides every live
-	// event, the request log and the guard session dimension (never the
-	// routing sticky key, which stays x-claude-code-session-id).
+	// event, the request log and the guard session dimension.
 	clientSession := requestlog.SessionID(r, p.sessionHeaders)
 	if clientSession == "" {
-		clientSession = protocol.SessionIDFromBody(origBody)
+		clientSession = bodySession.First()
 	}
 	// The trusted session key used for security decisions (block table,
-	// repeat interception, session scan) and the routing sticky key.
+	// repeat interception, session scan) and for the route-policy latch.
 	// Body-carried session identity (prompt_cache_key / metadata.user_id /
 	// client_metadata.session_id) is intentionally NOT accepted for these
 	// decisions. HeaderSessionID enforces opaque-token hygiene: a blank,
-	// oversized, or control/non-ASCII value counts as NO session (sticky falls
-	// back to the route key) — a mangled identity must not silently pin a
-	// session to a wrong grouping.
-	sessionKey := protocol.HeaderSessionID(r.Header.Get("x-claude-code-session-id"))
+	// oversized, or control/non-ASCII value counts as NO session — a mangled
+	// identity must not silently pin a session to a wrong grouping.
+	sessionKey := protocol.HeaderSessionID(r.Header.Get(trustedSessionHeader))
+	// The routing-sticky (affinity) key: the trusted header, else the body's
+	// conversation-grade fields, else the other allowlisted session headers,
+	// else the body's end-user label (see affinityKey). Only scheduling uses
+	// it; everything security- or latch-related keeps sessionKey.
+	affinityKey := affinityKey(r, sessionKey, bodySession, p.sessionHeaders)
 
 	// The repeat_turn escalation signal fingerprints the conversational turn
 	// of the body AS RECEIVED (before any guard redaction). The fingerprint
@@ -238,11 +244,12 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 		upPath:      upPath,
 		exposed:     exposed,
 		calledModel: calledModel,
-		sessionKey:  sessionKey,
 		agent:       agent,
 		requestID:   requestID,
 		turnBody:    turnBody,
 
+		sessionKey:    sessionKey,
+		affinityKey:   affinityKey,
 		clientSession: clientSession,
 
 		targets:        targets,
@@ -258,6 +265,9 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 	for round := 0; ; round++ {
 		res := p.serveOnce(execution, &st)
 		res.committedBodyBytes = cw.bytes
+		// This round is over: the dwell of every binding the scheduler wrote
+		// now counts from the response's end, not its schedule time.
+		p.refreshBindings(execution, &st)
 		// Legs written so far across passes: the cooldown wait below is the
 		// other place a chain with written legs ends on the caller's context.
 		legsWritten += res.legs
@@ -555,6 +565,51 @@ func (p pipeline) logAllTargetsFailed(req *serveRequest, st *serveState, header 
 	}, body, int64(len(body)), false)
 }
 
+// trustedSessionHeader is the header the proxy trusts for security decisions
+// (block table, repeat interception, session scan) and the route-policy latch.
+// It is also the first candidate of the routing affinity key.
+const trustedSessionHeader = "x-claude-code-session-id"
+
+// AffinityKey derives the routing-sticky (affinity) key for one request from
+// its headers and body — the single definition shared by the forward path
+// and the /debug/route preview, so a preview binds exactly like the request
+// it previews.
+func AffinityKey(r *http.Request, body []byte, sessionHeaders []string) string {
+	return affinityKey(
+		r,
+		protocol.HeaderSessionID(r.Header.Get(trustedSessionHeader)),
+		protocol.BodySessionIdentity(body),
+		sessionHeaders,
+	)
+}
+
+// affinityKey is the precedence of the routing-sticky key, finest identity
+// first. An OpenAI/Anthropic SDK client sends no bespoke session header: its
+// conversation lives in the spec-defined body fields, and without them it was
+// sessionless — under load_balance that meant rotating on every request. The
+// conversation grade outranks the native session headers (x-session-id et
+// al.) because a header can carry a client-wide label rather than a
+// conversation (one value for a whole batch run); metadata.user_id comes last
+// for the same reason. Each header value passes the same opaque-token hygiene
+// as the trusted one: an invalid value is skipped, never clamped.
+func affinityKey(r *http.Request, trusted string, body protocol.BodySession, sessionHeaders []string) string {
+	if trusted != "" {
+		return trusted
+	}
+	if body.Conversation != "" {
+		return body.Conversation
+	}
+	for _, name := range sessionHeaders {
+		if strings.EqualFold(strings.TrimSpace(name), trustedSessionHeader) {
+			continue
+		}
+		if v := protocol.HeaderSessionID(r.Header.Get(name)); v != "" {
+			return v
+		}
+	}
+	return body.EndUser
+}
+
 // serveState carries the per-request pieces of state that must survive a
 // cooldown wait-retry round (serveOnce is otherwise re-entrant).
 type serveState struct {
@@ -593,6 +648,67 @@ type serveState struct {
 	// wait-retry round; copied into every attempt's LogCtx. Orthogonal to
 	// routing: the policy layer re-orders, the scheduler ordered.
 	scheduleSource string
+	// bindings are the (session, route) slots the scheduler wrote while
+	// serving this request — the route's own chain and any cross-route pool
+	// the planner scheduled — re-stamped when the request ends (see
+	// refreshBindings). At most one entry per (route, session).
+	bindings []stickyBinding
+}
+
+// stickyBinding is one (session, route) binding the scheduler wrote while
+// serving a request, with the time it was written: what RefreshSticky
+// re-stamps at the request's end.
+type stickyBinding struct {
+	route, sessionKey, provider string
+	scheduledAt                 time.Time
+}
+
+// recordBinding remembers the latest write per (route, session): a wait-retry
+// round re-schedules and may re-bind the same key to another provider.
+func (st *serveState) recordBinding(binding stickyBinding) {
+	for i := range st.bindings {
+		if st.bindings[i].route == binding.route && st.bindings[i].sessionKey == binding.sessionKey {
+			st.bindings[i] = binding
+			return
+		}
+	}
+	st.bindings = append(st.bindings, binding)
+}
+
+// recordingSchedule returns this pipeline with its scheduling port wrapped so
+// that every binding the scheduler writes is recorded on st: the wrap sits on
+// the port both the route's own schedule and the planner's cross-route pools
+// already go through, so the generation-frozen requestRoutingScheduler stays
+// exactly that.
+func (p pipeline) recordingSchedule(st *serveState) pipeline {
+	inner := p.svc.Schedule
+	if inner == nil {
+		return p
+	}
+	wrapped := p
+	wrapped.svc.Schedule = func(cfg *Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []RouteTarget, routeKeys map[string]bool, generation uint64) ([]RouteTarget, string, string) {
+		scheduledAt := time.Now()
+		ordered, source, stickyTo := inner(cfg, parentOf, exposed, sessionKey, stickyOff, targets, routeKeys, generation)
+		if stickyTo != "" {
+			st.recordBinding(stickyBinding{route: exposed, sessionKey: sessionKey, provider: stickyTo, scheduledAt: scheduledAt})
+		}
+		return ordered, source, stickyTo
+	}
+	return wrapped
+}
+
+// refreshBindings re-stamps every binding the scheduler wrote for this request
+// with the time the request ended (RouteState.RefreshSticky). A request that
+// wrote nothing — x-mp-sticky: off, force-provider, a sessionless
+// load_balance rotation — has nothing to refresh.
+func (p pipeline) refreshBindings(req serveRequest, st *serveState) {
+	if len(st.bindings) == 0 {
+		return
+	}
+	now := time.Now()
+	for _, binding := range st.bindings {
+		p.state.RefreshSticky(binding.route, binding.sessionKey, binding.provider, binding.scheduledAt, now, req.runtime.Generation)
+	}
 }
 
 // enqueueAdjudications is the pipeline convenience for the guard section: a
@@ -737,6 +853,7 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 	exposed := req.exposed
 	calledModel := req.calledModel
 	sessionKey := req.sessionKey
+	affinityKey := req.affinityKey
 	targets := req.targets
 	routeKeys := req.routeKeys
 	force := req.force
@@ -748,7 +865,11 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 	clientSession := req.clientSession
 	origBody := req.origBody
 
-	planner := requestRoutingPlanner(p, runtime, routeKeys, req.stickyOff)
+	// One seam records every binding this request writes — the route's own
+	// chain and the cross-route pools the planner schedules — so all of them
+	// are re-stamped when the request ends (refreshBindings).
+	pipe := p.recordingSchedule(st)
+	planner := requestRoutingPlanner(pipe, runtime, routeKeys, req.stickyOff)
 	// Routing-decision overhead (scheduling + request-aware planning), observed
 	// separately from upstream latency under the virtual ("routing","decision")
 	// row — sum/requests there is the mean decision time per request.
@@ -761,7 +882,7 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 	// for a full dwell (observed: force probes onto a pay-as-you-go official
 	// API pulled a whole analysis storm off the plan pool).
 	forcedAffinityOff := req.stickyOff || forcedProvider != ""
-	ordered, scheduleSource := p.schedule(cfg, parentOf, exposed, sessionKey, forcedAffinityOff, targets, routeKeys, generation)
+	ordered, scheduleSource, _ := pipe.schedule(cfg, parentOf, exposed, affinityKey, forcedAffinityOff, targets, routeKeys, generation)
 	// A force-provider override collapsed the chain BEFORE the scheduler ranked
 	// it — that narrowing, not any engine, is the decision of record.
 	if forcedProvider != "" {
@@ -778,7 +899,7 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 		// route fit, fall back to a cross-route capable+fitting pool ranked by the
 		// normal scheduling policy. No-op when everything already fits.
 		beforeFit := ordered
-		ordered = planner.ApplyWithProfile(exposed, sessionKey, ordered, p.requestProfile(st, cat, origBody))
+		ordered = planner.ApplyWithProfile(exposed, affinityKey, ordered, p.requestProfile(st, cat, origBody))
 		// Both projections of a reroute — the response header and the request
 		// log's schedule.note — describe THIS pass. The wait-retry rounds share
 		// one writer and one serveState, so a later round that no longer
@@ -929,7 +1050,7 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 			// context" threshold (they might be worth trying as the retry itself).
 			alreadyTried := ordered[:ti+1]
 			ctxRetry = func() []RouteTarget {
-				return planner.ContextOverflowRetryWithProfile(exposed, sessionKey, alreadyTried, p.requestProfile(st, cat, origBody))
+				return planner.ContextOverflowRetryWithProfile(exposed, affinityKey, alreadyTried, p.requestProfile(st, cat, origBody))
 			}
 		}
 		attempt := newTargetAttempt(
@@ -1101,15 +1222,22 @@ type serveRequest struct {
 	upPath      string
 	exposed     string
 	calledModel string
-	sessionKey  string
 	agent       string
 	requestID   string
+	// sessionKey is the TRUSTED session (x-claude-code-session-id alone): the
+	// key of the security decisions (block table, repeat interception, session
+	// scan) and of the route-policy latch.
+	sessionKey string
+	// affinityKey is the routing-sticky key (see affinityKey): what the
+	// scheduler binds on. Wider than sessionKey — it also accepts the body's
+	// spec-defined session fields and the other allowlisted session headers.
+	affinityKey string
 	// turnBody is the request body as received (pre-redaction): the input of
 	// the repeat_turn signal's turn fingerprint (requestlog.ComputeTurnKey),
 	// computed lazily at outcome time.
 	turnBody []byte
-	// clientSession is the observability session id (header allowlist), distinct
-	// from sessionKey (the routing sticky key).
+	// clientSession is the observability session id (header allowlist, else
+	// the body's spec fields).
 	clientSession string
 
 	targets   []RouteTarget

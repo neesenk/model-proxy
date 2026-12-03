@@ -138,3 +138,36 @@ func TestHeaderSessionID(t *testing.T) {
 		}
 	}
 }
+
+// TestBodySessionIdentity splits the body-carried candidates by granularity.
+// The routing sticky key prefers a conversation-grade identity over
+// metadata.user_id (the Anthropic spec calls it "a stable identifier for the
+// end user or session" — some clients send one constant per user), so the two
+// grades are reported separately while SessionIDFromBody keeps its
+// first-non-empty order.
+func TestBodySessionIdentity(t *testing.T) {
+	cases := []struct {
+		name                        string
+		body, conversation, endUser string
+	}{
+		{name: "codex session_id outranks prompt_cache_key", body: `{"client_metadata":{"session_id":"codex-s1"},"prompt_cache_key":"pck-1"}`, conversation: "codex-s1"},
+		{name: "prompt_cache_key alone", body: `{"model":"m","prompt_cache_key":"pck-1","messages":[]}`, conversation: "pck-1"},
+		{name: "metadata.user_id is the end-user grade", body: `{"metadata":{"user_id":"user-9"}}`, endUser: "user-9"},
+		{name: "conversation and end user are both reported", body: `{"prompt_cache_key":"pck-2","metadata":{"user_id":"user-9"}}`, conversation: "pck-2", endUser: "user-9"},
+		{name: "a non-token conversation candidate yields to the next field", body: `{"client_metadata":{"session_id":42},"prompt_cache_key":"pck-3"}`, conversation: "pck-3"},
+		{name: "no candidates", body: `{"model":"m","messages":[]}`},
+	}
+	for _, tc := range cases {
+		got := BodySessionIdentity([]byte(tc.body))
+		if got.Conversation != tc.conversation || got.EndUser != tc.endUser {
+			t.Errorf("%s: BodySessionIdentity = %+v, want conversation %q end user %q", tc.name, got, tc.conversation, tc.endUser)
+		}
+		want := tc.conversation
+		if want == "" {
+			want = tc.endUser
+		}
+		if got := SessionIDFromBody([]byte(tc.body)); got != want {
+			t.Errorf("%s: SessionIDFromBody = %q, want %q", tc.name, got, want)
+		}
+	}
+}

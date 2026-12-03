@@ -16,6 +16,34 @@ func (m *Manager) SetSticky(key string, sticky Sticky, generation uint64) bool {
 	return true
 }
 
+// RefreshSticky re-stamps the binding a scheduler wrote at scheduledAt with
+// the time the request ENDED (sticky.Since = now): the dwell is idle time
+// since the last response, so a response outlasting the dwell must not expire
+// its own conversation. Three cases, one critical section:
+//
+//   - no entry (the sweep evicted it mid-response): write it back — the
+//     session was never idle;
+//   - the entry still names the scheduled provider: refresh its stamp;
+//   - the entry names ANOTHER provider written after scheduledAt: a later
+//     request of the same session re-bound the key (the parked slot went
+//     unavailable) — leave that newer binding alone.
+//
+// Generation-gated like SetSticky: a request that outlives its config
+// generation (reload mid-response) writes nothing.
+func (m *Manager) RefreshSticky(key string, sticky Sticky, scheduledAt time.Time, generation uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ensureLocked()
+	if !m.generationMatchesLocked(generation) {
+		return false
+	}
+	if current, ok := m.sticky[key]; ok && current.Provider != sticky.Provider && current.Since.After(scheduledAt) {
+		return true
+	}
+	m.sticky[key] = sticky
+	return true
+}
+
 func (m *Manager) Sticky(key string) (Sticky, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

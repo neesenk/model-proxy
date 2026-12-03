@@ -62,11 +62,14 @@ proxy: off
 # targets): `strategy: quota` (the default, historical behavior) ranks targets
 # by tier → priority → quota surplus and keeps session sticky;
 # `strategy: load_balance` spreads load at SESSION granularity instead — each
-# new session (client session id) takes the next available target
-# round-robin and then parks on it (same sticky mechanics → prompt cache
-# stays warm within a conversation); sessionless requests rotate per request.
-# Availability gating is unchanged (circuit/rate-limit/quota-exhausted targets
-# are skipped; pin / disabled-model overrides still apply), e.g.:
+# new session takes the next available target round-robin and then parks on it
+# for load_balance_dwell of idle time (prompt cache stays warm within a
+# conversation). The session is taken from x-claude-code-session-id, else the
+# request body's client_metadata.session_id / prompt_cache_key (what OpenAI SDK
+# clients send), else another session header; requests carrying none of these
+# rotate per request. Availability gating is unchanged (circuit/rate-limit/
+# quota-exhausted targets are skipped; pin / disabled-model overrides still
+# apply), e.g.:
 # routes:
 #   glm-5.3:
 #     strategy: load_balance
@@ -141,7 +144,8 @@ routes: {deepseek-v4.1-flash: {strategy: load_balance, targets: [{model: deepsee
 #   retry_wait: 10s # (default 10s; "0" disables) all targets cooling down or at their concurrency limits: wait ≤ this for the earliest expiry / a freed request slot and retry (≤2×)
 #   upstream_timeout: 1800s # (default 1800s) per-upstream-request timeout; also bounds client writes: a peer that stops reading gets its stream abandoned at this deadline (+ up to 5s)
 #   stream_keepalive: 15s # (default 15s; "0" disables) SSE comment heartbeat into client streams after this much upstream silence
-#   sticky_dwell: 1m # (default 1m) min time on the chosen provider before re-evaluating
+#   sticky_dwell: 1m # (default 1m) idle time (since the last response ended) before a parked session is re-evaluated against the ranking
+#   load_balance_dwell: 30m # (default 30m) load_balance routes only: idle time a session keeps its rotation slot; expiry rotates it to the next slot
 #   quota_poll_interval: 5m # (default 5m) background quota poll cadence
 #   quota_switch_margin: 15 # (default 15) switch provider if another's effective remaining beats current by >= this many pct points
 #   quality_error_weight: 100 # (default 100 = 1.0) penalty per unit error-rate EWMA (2m half-life), subtracted from surplus; 0 disables

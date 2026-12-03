@@ -378,6 +378,7 @@ type ConfigScheduling struct {
 	RetryWait          string `json:"retry_wait"`
 	UpstreamTimeout    string `json:"upstream_timeout"`
 	StickyDwell        string `json:"sticky_dwell"`
+	LoadBalanceDwell   string `json:"load_balance_dwell"`
 	QuotaPollInterval  string `json:"quota_poll_interval"`
 	QuotaSwitchMargin  *int   `json:"quota_switch_margin"`
 	QualityErrorWeight *int   `json:"quality_error_weight"`

@@ -43,13 +43,45 @@ const maxBodySessionIDLen = 256
 //     and keep it constant for the whole session.
 //
 // The result feeds observation surfaces (live events, request log, guard
-// session dimension) and providers' upstream session-affinity headers. It is
-// CLIENT-CONTROLLED and must never feed trusted security decisions (block
-// table, repeat interception, session scan) or the routing sticky key, which
-// stays x-claude-code-session-id. Bodies carrying none of the fields return
-// "" — header-sending agents (Claude Code, pi, OpenCode) resolve theirs via
-// the request-log header allowlist instead.
+// session dimension) and providers' upstream session-affinity headers, in this
+// first-non-empty order. It is CLIENT-CONTROLLED and must never feed trusted
+// security decisions (block table, repeat interception, session scan), which
+// key on x-claude-code-session-id alone. The ROUTING sticky key does accept it
+// — after the trusted header, graded by BodySessionIdentity — because affinity
+// is the client steering its own requests, not a decision made about them.
+// Bodies carrying none of the fields return "" — header-sending agents (Claude
+// Code, pi, OpenCode) resolve theirs via the request-log header allowlist
+// instead.
 func SessionIDFromBody(body []byte) string {
+	return BodySessionIdentity(body).First()
+}
+
+// BodySession is the body-carried session identity split by granularity. The
+// two grades exist because consumers rank them differently: observability and
+// the upstream affinity mirrors take whichever is present (First), while the
+// routing sticky key prefers a conversation-grade identity and falls back to
+// the end-user label only when nothing finer exists — metadata.user_id is "a
+// stable identifier for the end user or session", and some clients send one
+// constant for every request (parking all of them on a single slot).
+type BodySession struct {
+	// Conversation is client_metadata.session_id (Codex Responses), else
+	// prompt_cache_key (OpenAI Chat/Responses).
+	Conversation string
+	// EndUser is metadata.user_id (Anthropic Messages).
+	EndUser string
+}
+
+// First returns the first non-empty grade — SessionIDFromBody's order.
+func (s BodySession) First() string {
+	if s.Conversation != "" {
+		return s.Conversation
+	}
+	return s.EndUser
+}
+
+// BodySessionIdentity extracts the two grades with the same token hygiene and
+// best-effort decoding as SessionIDFromBody (which is First over this).
+func BodySessionIdentity(body []byte) BodySession {
 	anyNeedle := false
 	for _, needle := range sessionIDNeedles {
 		if bytes.Contains(body, needle) {
@@ -58,7 +90,7 @@ func SessionIDFromBody(body []byte) string {
 		}
 	}
 	if !anyNeedle {
-		return ""
+		return BodySession{}
 	}
 	var doc struct {
 		ClientMetadata struct {
@@ -73,13 +105,13 @@ func SessionIDFromBody(body []byte) string {
 	// decode when another field's shape mismatches, so one malformed candidate
 	// (a numeric session_id, a string metadata) never masks the others.
 	_ = json.Unmarshal(body, &doc)
+	session := BodySession{EndUser: bodySessionToken(doc.Metadata.UserID)}
 	if sid := bodySessionToken(doc.ClientMetadata.SessionID); sid != "" {
-		return sid
+		session.Conversation = sid
+	} else if key := bodySessionToken(doc.PromptCacheKey); key != "" {
+		session.Conversation = key
 	}
-	if key := bodySessionToken(doc.PromptCacheKey); key != "" {
-		return key
-	}
-	return bodySessionToken(doc.Metadata.UserID)
+	return session
 }
 
 // bodySessionToken validates one candidate leaf: a string, trimmed, printable
@@ -105,13 +137,14 @@ func bodySessionToken(v any) string {
 }
 
 // HeaderSessionID applies the same opaque-token hygiene as bodySessionToken to
-// a session header's raw value — the routing sticky key's source
-// (x-claude-code-session-id). A value that is blank, oversized, or carries
-// control/non-ASCII bytes yields "": an invalid identity counts as NO session
-// rather than being clamped or truncated, because grouping requests under a
-// mangled id — or splitting one session across a truncated prefix — is worse
-// than not grouping at all. The caller then falls back to its sessionless
-// behavior (route-keyed sticky).
+// a session header's raw value — the source of the trusted session key
+// (x-claude-code-session-id) and of every header-grade candidate the routing
+// sticky key tries. A value that is blank, oversized, or carries control or
+// non-ASCII bytes yields "": an invalid identity counts as NO session rather
+// than being clamped or truncated, because grouping requests under a mangled
+// id — or splitting one session across a truncated prefix — is worse than not
+// grouping at all. The caller then moves on to its next candidate (the
+// routing sticky key's body grades, then the sessionless route key).
 func HeaderSessionID(raw string) string {
 	return bodySessionToken(raw)
 }

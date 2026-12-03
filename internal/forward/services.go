@@ -58,8 +58,11 @@ type Services struct {
 	// request's own snapshot generation. stickyOff (x-mp-sticky: off) opts
 	// this request out of session affinity; the second return names the
 	// engine that produced the first target (runtime.ScheduleSource*),
-	// threaded to the request log as schedule.source.
-	Schedule func(cfg *Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []RouteTarget, routeKeys map[string]bool, generation uint64) ([]RouteTarget, string)
+	// threaded to the request log as schedule.source. The third return names
+	// the provider the scheduler bound the (sessionKey, exposed) slot to, ""
+	// when it wrote no binding — what the pipeline re-stamps through
+	// RouteState.RefreshSticky when the request ends.
+	Schedule func(cfg *Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []RouteTarget, routeKeys map[string]bool, generation uint64) ([]RouteTarget, string, string)
 	// ResolverState is the pool health/spread view routing.NewResolver needs
 	// (app: Proxy). Used by decisions legs to pick a runnable virtual
 	// out of a pooled parent.
@@ -118,6 +121,14 @@ type RouteState interface {
 	// The method is generation-gated and bounded; it returns false on generation
 	// mismatch or missing keys.
 	CheckRepeatTurn(sessionKey, route, turnKey string, now time.Time, window time.Duration, generation uint64) bool
+	// RefreshSticky re-stamps the (sessionKey, route) binding the scheduler
+	// wrote at scheduledAt with now — the time the request ended — so a
+	// binding's dwell is idle time since the last response, not since the
+	// request that produced it was scheduled. Generation-gated; true when
+	// accepted. The runtime owns the three-way rule (a missing entry is
+	// written back, the same provider is refreshed, a newer rebinding is left
+	// alone).
+	RefreshSticky(exposed, sessionKey, provider string, scheduledAt, now time.Time, generation uint64) bool
 }
 
 // pipeline is the request-forwarding engine: one Services bundle plus one
@@ -131,7 +142,7 @@ type pipeline struct {
 }
 
 // schedule delegates to the injected scheduler port.
-func (p pipeline) schedule(cfg *Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []RouteTarget, routeKeys map[string]bool, generation uint64) ([]RouteTarget, string) {
+func (p pipeline) schedule(cfg *Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []RouteTarget, routeKeys map[string]bool, generation uint64) ([]RouteTarget, string, string) {
 	return p.svc.Schedule(cfg, parentOf, exposed, sessionKey, stickyOff, targets, routeKeys, generation)
 }
 

@@ -109,12 +109,16 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
 - `schedule` 跳过熔断、限频和模型锁定目标。
 - **调度策略（per-route `strategy:`，默认 `quota`）**：`quota` 按现有排序（tier →
   priority → surplus，含会话 sticky 与质量罚分）；`load_balance` 在同一可用
-  性门控之后改为轮转分配——**会话粒度**：新会话从 per-route round-robin
-  计数器取下一槽位并粘住（与 quota 同一套 sliding-dwell sticky 机制，保
-  prompt cache；空闲超 dwell 逐出后重轮转，provider 不可用时重分配），
-  无 session id 的请求逐请求轮转且不写 sticky；不排序、不追逐 surplus，
-  但会话粘滞优先于一切排序信号。计数器仅 committed assignment 递增，
-  reload 重置；preview 不消耗。
+  性门控之后改为轮转分配——**会话粒度**：新会话（按下面的「会话键」识别）
+  从 per-route round-robin 计数器取下一槽位并粘住（保 prompt cache；空闲超过
+  `load_balance_dwell`〔默认 30m〕逐出后重轮转，槽位不可用时重分配），
+  无会话键的请求逐请求轮转且不写 sticky；不排序、不追逐 surplus，
+  但会话粘滞优先于一切排序信号。**两种策略的 dwell 含义不同**：quota 到期只是
+  重新评估（差距不够不换），load_balance 到期直接换到下一槽位——所以
+  load_balance 用独立的 `load_balance_dwell`，`sticky_dwell` 只管 quota
+  （`config.Scheduling.DwellFor` 是两者唯一的解析点）。两个 dwell 都计**空闲时间**
+  （自会话上一个响应结束起算；口径与刷新机制的权威定义在 `runtime-state.md`
+  「Sticky」）。计数器仅 committed assignment 递增，reload 重置；preview 不消耗。
   disabled 过滤、pin 收窄、可用性门控、配额耗尽跳过对两种策略同等生效；
   词汇表与 YAML 形式由 `internal/config`（`RouteStrategy*` 常量 +
   `RouteStrategyFor`，含 `#req`/`#ctx` 跨路由 pool 键的后缀剥离）拥有，
@@ -169,7 +173,16 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
 
 ## 粘滞×可用性×配额 交互矩阵
 
-**绑定键 = `StickyKey(sessionKey, exposed)`**：会话粘滞以「(会话, 路由)」为粒度——同一会话在不同路由上的粘滞互相独立（会话粘滞键含路由名；同一会话访问不同模型各粘各的）。会话键异常（空/超长/含非法字符）时按无会话处理（`protocol.HeaderSessionID` 卫生化），粘滞落到路由键（等价于匿名请求的路由粘滞）。
+**绑定键 = `StickyKey(sessionKey, exposed)`**：会话粘滞以「(会话, 路由)」为粒度——同一会话在不同路由上的粘滞互相独立（会话粘滞键含路由名；同一会话访问不同模型各粘各的）。
+
+**会话键的取法**（`forward.AffinityKey`，forward 路径与 `/debug/route` 预览共用一个定义）——按序取第一个非空：
+
+1. `x-claude-code-session-id`（可信头）；
+2. 请求体的会话级 spec 字段：`client_metadata.session_id`（Codex Responses）→ `prompt_cache_key`（OpenAI Chat/Responses）。OpenAI SDK 客户端不带自定义会话头，会话就在这里；
+3. `request_log.session_headers` 允许列表里的其他会话头（`x-session-affinity`、`x-session-id`、`x-opencode-session`）；
+4. 请求体的 `metadata.user_id`（Anthropic Messages）。
+
+每个候选都过 `protocol.HeaderSessionID` / `bodySessionToken` 的 opaque-token 卫生（trim、≤256、可打印 ASCII），无效值跳过而不是截断；全部落空 = 无会话键（quota 落到路由键，等价于匿名请求的路由粘滞；load_balance 逐请求轮转）。会话级 body 字段排在原生会话头之前、`metadata.user_id` 排在最后：后两者可能是**整个客户端共用的标签**（有客户端的会话头等于它每笔请求都相同的 `user` 字段），按它粘滞会把整批流量压到单个槽位。**边界**：该键只供调度粘滞使用——guard 的安全决策（拉黑表、repeat 拦截、会话分片检测）与 route_policy 的 latch / repeat_turn 仍只认 `x-claude-code-session-id`（`serveRequest.sessionKey`）；亲和是客户端给自己的请求指路，不是对它做的判决。粗粒度键的取舍：一个按用户固定的 `metadata.user_id` 同样会把该用户的全部请求当成一个会话停在一个槽位——接受客户端可控键的固有代价，与 quota 下路由键把全部匿名流量停在同一个 provider 同形。
 
 **同 provider 内 retry 不换账号**：executor 的参数级重试（剥参/缩图/role 改写/thinking 自适应、连接快失败重派等 in-place retry）留在原 provider；粘滞在 dwell 内保持指向该 provider。跨 provider 的移动只发生在 fallback（沿 ordered 链）与 wait-retry 重排（整轮重调度）。
 
@@ -199,7 +212,11 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
 - **recover-and-return 是有意语义**：sticky 条目在目标失败时**不删除**（仅由
   committed 调用的 dwell 空闲清扫驱逐），目标在 dwell 内恢复则会话回到原账号——
   保上游 prompt cache。这与 Bifrost 的「失败绑定即丢弃」是有意差异：他们的多 key
-  轮询场景里绑定即失败源，我们的账号池场景里熔断是瞬态信号。
+  轮询场景里绑定即失败源，我们的账号池场景里熔断是瞬态信号。**适用范围**：
+  停用期间没有该会话的请求被调度。一旦停用期间有请求到达，粘滞目标不在
+  available 集，`schedule()` 把会话重新绑定到当时的槽位（两种策略相同），之后
+  不再回到原账号；`RefreshSticky` 的「更晚的重新绑定不动」保护的正是这一次
+  重绑。
 - **failover 复核配额**：ordered 链整体（而非仅首选）过同一 availability 过滤，
   配额已知耗尽的账号不会出现在链的任何位置——failover 不可能把请求打进已知
   耗尽的账号（LiteLLM「budgets re-checked on fallback targets」的等价语义在此
@@ -256,10 +273,11 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
 - **绑定粒度 (会话, 路由)**：sticky 键是 `runtime.StickyKey(sessionKey, exposed)`
   ——一个会话在每个路由上持有**独立绑定**（同会话换模型 = 新绑定，不把旧路由选中的
   账号拖带到新路由，与 latchKey/repeat_turn 同粒度；Bifrost「绑定按请求的 model
-  分记」同义）。各自独立 dwell、独立 recover-and-return。会话键本身经
-  `protocol.HeaderSessionID` 做 opaque-token 卫生（trim、≤256、可打印 ASCII）：
-  无效/超长/含控制字节的值视为**无会话**（sticky 落到裸路由键）——宁可不粘也不粘
-  错。出口侧同规则：`copyHeaderWhitelist` 跳过含控制字节的值，一个畸变 header
+  分记」同义）。各自独立 dwell（按路由策略取 `sticky_dwell` 或
+  `load_balance_dwell`）、独立 recover-and-return。会话键的每个候选都经
+  opaque-token 卫生（trim、≤256、可打印 ASCII；取法见上文「会话键的取法」）：
+  无效/超长/含控制字节的候选被跳过，全部落空才视为**无会话**（sticky 落到裸
+  路由键）——宁可不粘也不粘错。出口侧同规则：`copyHeaderWhitelist` 跳过含控制字节的值，一个畸变 header
   不得毒化整个上游请求（net/http 会拒绝发送它）。
 - **retry 与账号移动**：同一 target 的 in-request retry（401 refresh、413 图片
   缩压、400 剥参、developer-role 改写、thinking 自适应、连接快失败重派）在

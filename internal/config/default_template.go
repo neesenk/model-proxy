@@ -380,7 +380,10 @@ providers:
 #     with strategy + targets). quota (default) is the tier/priority/surplus
 #     ranking above; load_balance spreads load at session granularity: each
 #     new session takes the next available target round-robin and parks on it
-#     (prompt-cache friendly); sessionless requests rotate per request, e.g.:
+#     for load_balance_dwell of idle time (prompt-cache friendly). The session
+#     is x-claude-code-session-id, else the body's client_metadata.session_id /
+#     prompt_cache_key (OpenAI SDK clients), else another session header;
+#     requests carrying none rotate per request, e.g.:
 #     glm-5.3:
 #       strategy: load_balance
 #       targets: [zhipu/glm-5.3, aqp/glm-5.3]
@@ -449,7 +452,8 @@ providers:
 #   retry_wait: 10s             # (default 10s; "0" disables) all targets cooling down or at their concurrency limits: wait ≤ this for the earliest expiry / a freed request slot and retry (≤2×)
 #   upstream_timeout: 1800s     # (default 1800s) per-upstream-request timeout; also bounds client writes: a peer that stops reading gets its stream abandoned at this deadline (+ up to 5s)
 #   stream_keepalive: 15s       # (default 15s; "0" disables) SSE comment heartbeat into client streams after this much upstream silence
-#   sticky_dwell: 1m            # (default 1m) min time on the chosen provider before re-evaluating
+#   sticky_dwell: 1m            # (default 1m) idle time (since the last response ended) before a parked session is re-evaluated against the ranking
+#   load_balance_dwell: 30m     # (default 30m) load_balance routes only: idle time a session keeps its rotation slot; expiry rotates to the next slot
 #   quota_poll_interval: 5m     # (default 5m)  background quota poll cadence
 #   quota_switch_margin: 15     # (default 15)  switch provider if another's effective remaining beats current by >= this many pct points
 #   quality_error_weight: 100   # (default 100) penalty per unit error-rate EWMA (2m half-life), subtracted from surplus; 0 disables

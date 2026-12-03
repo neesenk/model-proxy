@@ -168,7 +168,7 @@ func decideOrder(input ScheduleInput, state scheduleState, commit bool) Schedule
 			if input.RouteKeys[key] {
 				continue
 			}
-			if input.Now.Sub(value.Since) > input.Dwell {
+			if input.Now.Sub(value.Since) > input.dwellForKey(key) {
 				delete(state.sticky, key)
 			}
 		}
@@ -354,21 +354,39 @@ func decideOrder(input ScheduleInput, state scheduleState, commit bool) Schedule
 	return result
 }
 
+// dwellForKey is the idle horizon of one sticky-map key: a (session, route)
+// binding follows its route's dwell (ScheduleInput.DwellForRoute), a bare
+// route key is never swept (its caller skips it). Without a resolver every
+// binding follows Dwell.
+func (input ScheduleInput) dwellForKey(key string) time.Duration {
+	if input.DwellForRoute == nil {
+		return input.Dwell
+	}
+	route := key
+	if i := strings.Index(key, stickySep); i >= 0 {
+		route = key[i+len(stickySep):]
+	}
+	return input.DwellForRoute(route)
+}
+
 // decideOrderLoadBalance is the load_balance ordering core. Distribution is
 // SESSION-granular, not request-granular: a request carrying a client session
 // key assigns the session to the next rotation slot (the per-route counter
-// advances once per ASSIGNMENT) and then keeps that provider — the SAME
-// sliding-dwell sticky mechanics as quota mode (the caller refreshes
-// Sticky.Since on every request; an idle session's entry is evicted after
-// Dwell and re-rotates on its return; a provider that leaves the available
-// set re-assigns to the next slot) — so upstream prompt caches stay warm
-// across a conversation while NEW sessions spread evenly over targets. The
-// binding is keyed by (session, route) — StickyKey — exactly like quota mode,
-// so a session's binding on one route never drags another. Sessionless
-// clients cannot be affinitized and rotate per request instead (the counter
-// then advances per commit and no sticky is written — quota mode's route-keyed
-// sticky fallback would park ALL anonymous traffic on one provider, defeating
-// the strategy). In both modes the failover chain is the remaining rotation,
+// advances once per ASSIGNMENT) and then keeps that provider — the same
+// sliding-dwell sticky mechanics as quota mode (the binding is written at
+// schedule time and re-stamped when the response ends, so the dwell is idle
+// time; an idle session's entry is evicted after its route's dwell —
+// ScheduleInput.DwellForRoute, load_balance_dwell by default — and re-rotates
+// on its return; a provider that leaves the available set re-assigns to the
+// next slot) — so upstream prompt caches stay warm across a conversation
+// while NEW sessions spread evenly over targets. The binding is keyed by
+// (session, route) — StickyKey — exactly like quota mode, so a session's
+// binding on one route never drags another. SessionKey here is forward's
+// affinity key (trusted header, else the body's spec session fields, else the
+// other session headers). Sessionless clients cannot be affinitized and
+// rotate per request instead (the counter then advances per commit and no
+// sticky is written — quota mode's route-keyed sticky fallback would park ALL
+// anonymous traffic on one provider, defeating the strategy). In both modes the failover chain is the remaining rotation,
 // and tier/priority/surplus ranking is deliberately absent: the strategy
 // exists to spread load, not to chase quota surplus. Previews (commit=false)
 // observe the next rotation without consuming it.

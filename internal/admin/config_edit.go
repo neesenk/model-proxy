@@ -68,6 +68,7 @@ func (s *Service) editScheduling(data map[string]any) error {
 			"retry_wait",
 			"upstream_timeout",
 			"sticky_dwell",
+			"load_balance_dwell",
 			"quota_poll_interval",
 			"quota_switch_margin",
 			"quality_error_weight",

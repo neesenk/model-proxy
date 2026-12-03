@@ -1287,6 +1287,7 @@ func configSettings(config *configdomain.Config) appapi.ConfigSettings {
 			RetryWait:          config.Scheduling.RetryWait,
 			UpstreamTimeout:    config.Scheduling.UpstreamTimeout,
 			StickyDwell:        config.Scheduling.StickyDwell,
+			LoadBalanceDwell:   config.Scheduling.LoadBalanceDwell,
 			QuotaPollInterval:  config.Scheduling.QuotaPollInterval,
 			QuotaSwitchMargin:  optionalInt(config.Scheduling.QuotaSwitchMargin),
 			QualityErrorWeight: copyIntPtr(config.Scheduling.QualityErrorWeight),

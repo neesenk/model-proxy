@@ -148,12 +148,12 @@ func TestEditConfigScheduling(t *testing.T) {
 	service := editService(t, path, spy)
 	if err := service.EditConfig(appapi.EditRequest{
 		Kind: "scheduling",
-		Data: map[string]any{"circuit_threshold": 5, "sticky_dwell": "2m"},
+		Data: map[string]any{"circuit_threshold": 5, "sticky_dwell": "2m", "load_balance_dwell": "45m"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	content := readConfig(t, path)
-	if !strings.Contains(content, "circuit_threshold: 5") || !strings.Contains(content, "sticky_dwell: 2m") {
+	if !strings.Contains(content, "circuit_threshold: 5") || !strings.Contains(content, "sticky_dwell: 2m") || !strings.Contains(content, "load_balance_dwell: 45m") {
 		t.Errorf("edited config:\n%s", content)
 	}
 }

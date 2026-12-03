@@ -108,7 +108,10 @@ func (scheduler requestRoutingScheduler) Schedule(
 	routeName, sessionKey string,
 	targets []RouteTarget,
 ) []RouteTarget {
-	ordered, _ := scheduler.pipe.schedule(
+	// The third return (the binding written) is consumed by the port wrapper
+	// pipeline.recordingSchedule installs, not here: this adapter stays a
+	// generation-frozen snapshot projection.
+	ordered, _, _ := scheduler.pipe.schedule(
 		scheduler.config,
 		scheduler.parentOf,
 		routeName,

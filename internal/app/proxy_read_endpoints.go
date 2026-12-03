@@ -313,8 +313,9 @@ func (p *Proxy) recordConcurrencyLimit(provider string, limit, inflight int, gen
 // with NO upstream call and NO scheduler mutation (the ordering comes from the
 // detached Manager preview, same as /debug/schedule). POST the body exactly as
 // the client would send it; ?proto= overrides the protocol (default anthropic)
-// and the x-mp-force-provider / x-claude-code-session-id headers participate
-// like in a real request.
+// and the x-mp-force-provider header participates like in a real request, as
+// does the routing affinity key (x-claude-code-session-id, else the body's
+// session fields, else the other allowlisted session headers).
 func (p *Proxy) serveRoutePreview(w http.ResponseWriter, r *http.Request) {
 	writeJSON := func(status int, v any) {
 		data, err := json.Marshal(v)
@@ -360,6 +361,11 @@ func (p *Proxy) serveRoutePreview(w http.ResponseWriter, r *http.Request) {
 		writeJSON(http.StatusRequestEntityTooLarge, map[string]any{"error": "request body exceeds max_request_body_bytes"})
 		return
 	}
+	// The same affinity key as the forward path (trusted header → body spec
+	// fields → other session headers), derived from the body AS RECEIVED —
+	// below the guard may hand back a redacted copy, and the live path reads
+	// the session before the guard runs.
+	affinityKey := forward.AffinityKey(r, body, cfg.RequestLog.ResolvedSessionHeaders())
 
 	out := map[string]any{
 		"protocol": proto,
@@ -466,18 +472,15 @@ func (p *Proxy) serveRoutePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Same opaque-token hygiene as the forward path: an invalid header value
-	// previews as sessionless (route-keyed sticky), never a mangled identity.
-	sessionKey := protocol.HeaderSessionID(r.Header.Get("x-claude-code-session-id"))
-	if sessionKey != "" {
-		out["session_key"] = sessionKey
+	if affinityKey != "" {
+		out["session_key"] = affinityKey
 	}
 	stickyOff := forward.StickyOverrideFromRequest(r)
 	if stickyOff {
 		out["sticky"] = "off"
 	}
 	input := scheduleInput(cfg, exposed, fullRuntimeTargets(cfg, parentOf, targets, now), routeKeys, now)
-	input.SessionKey = sessionKey
+	input.SessionKey = affinityKey
 	input.IgnoreSticky = stickyOff
 	input.QuotaMaxAge = 3 * cfg.Scheduling.PollInterval()
 	input.Generation = dash.Generation

@@ -564,7 +564,7 @@ model-proxy replay 3fa9c2-118 --to kimi-code
 - **400 自动剥参**：上游 400 报「Unsupported parameter: 'xxx'」时，自动把该顶层参数记入 per-provider blocklist，当次剥离重试一次、后续请求预防性剥离（`model`/`messages` 等关键字段永不剥）。
 - **冻结态持久化 + unfreeze/freeze**：限频/熔断冷却、模型锁、剥参 blocklist 随 `quota_state.json` 落盘，重启后按 config 指纹匹配恢复（防串配置）。异常边界（账号已充值、429 误分类、上游提前重置、并发上限学错）用 `model-proxy unfreeze [provider]` 或 Web UI Providers 卡的按钮立即解冻重试：**unfreeze** 按钮只在该行处于冻结/熔断/冷却时渲染；健康但带学到的并发上限的行（并发受限账号的常态，不是冻结）和其它健康行一样出 freeze 按钮，另加一个中性的 **Clear cap**——上限学错时的逃生口，账号在下一个并发 429 时重新学上限，繁忙账号上通常只有几秒；反向地，`model-proxy freeze <provider>` 或 Providers 卡的 freeze 按钮把 provider 显式冻结（调度排除、无到期、成功/失败记录不解冻，必须指定 provider——无 freeze-all，同样按指纹落盘恢复），直到 unfreeze。
 - **全冷却等待重试**（`retry_wait`，默认 10s，`"0"` 关闭）：当路由的**所有**目标都在冷却（限频/熔断）且最早到期 ≤ 预算时，代理静默等到期后整体重试，最多 2 次——代替立即报错让客户端走自己的重试循环；所有目标都在并发上限上时等的是空位（任一目标有请求完成即重试），耗尽后同样回 429（`Retry-After: 1`）；某目标在调度和终局之间恢复但本轮未被试，则**零等待立即重排**一次（仍在 2 次预算内）；客户端断开立即中止。重试耗尽或冷却超预算时按**跨轮失败类别**给出诚实终局：**纯限频 → 429 + `Retry-After`**，含硬失败/熔断成分 → 502（`x-mp-force-provider` 一次性覆盖不参与等待）。
-- **粘性驻留**（`sticky_dwell`，默认 1m）：每个路由「停」在一个 provider 上，在驻留窗口内优先用它（保 prompt cache，不为已恢复的高优先 provider 频繁回切）；只有它熔断/限频、并发占满或驻留到期才换。到期语义按绑定键分两类：**带 session 头**的客户端绑定在 (会话, 路由) 组合键上、每次请求刷新驻留（活跃会话持续粘住，闲置超过 dwell 才重估）；**无 session 头**的客户端（body 字段推导的会话 id 不进 sticky 键）绑定在路由键上、驻留自绑定写入起算且不随请求刷新——连续流量下 dwell 到期同样重估回首选。默认 1m：failover 抖动被挤到次优 provider 的流量最多一分钟即重估回归，而不是被钉住十分钟。
+- **粘性驻留**（`sticky_dwell`，默认 1m）：每个路由「停」在一个 provider 上，在驻留窗口内优先用它（保 prompt cache，不为已恢复的高优先 provider 频繁回切）；只有它熔断/限频、并发占满或驻留到期才换。驻留计的是**空闲时间**——绑定在该会话每个响应**结束**时刷新，长响应不会让会话自己掉出驻留。到期语义按绑定键分两类：**带会话键**的客户端绑定在 (会话, 路由) 组合键上（活跃会话持续粘住，闲置超过 dwell 才重估）；**无会话键**的客户端绑定在路由键上、驻留自绑定写入起算且不随请求刷新——连续流量下 dwell 到期同样重估回首选。会话键按序取第一个非空：`x-claude-code-session-id` → 请求体的 `client_metadata.session_id` / `prompt_cache_key`（OpenAI SDK 客户端）→ `session_headers` 允许列表里的其他会话头 → `metadata.user_id`。默认 1m：failover 抖动被挤到次优 provider 的流量最多一分钟即重估回归，而不是被钉住十分钟。
 - **上游超时**（`upstream_timeout`，默认 1800s）：每个上游请求带超时，挂起的上游在超时后失败进入熔断/failover，而不是无限拖住请求；默认 1800s 以容纳长 thinking 流与超长输出，需要更快 failover 可调小。同一截止时刻（加至多 5 秒的尾宽限）也是面向客户端的写的上限：对端保持连接却停止读取时，阻塞跨过该时刻的写失败、该流被放弃并记 `client stopped reading`，handler 与账号的并发位不会一直被占着。
 - **流式保活**（`stream_keepalive`，默认 15s，`"0"` 关闭）：客户端 SSE 流在上游静默（如大上下文 prefill 导致分钟级 TTFT）期间，每间隔向客户端写一帧 SSE 注释心跳（`: ping`，各官方 SDK 都会跳过），防止客户端/边缘 idle 超时掐断连接。心跳只在收到上游响应头之后才开始——之前的连接失败仍完整保留透明 failover；心跳帧不计入 TTFT、不进 request log/响应缓存。
 
@@ -580,6 +580,7 @@ scheduling:
   upstream_timeout: 1800s
   stream_keepalive: 15s       # SSE 静默心跳间隔（"0" 关闭）
   sticky_dwell: 1m
+  load_balance_dwell: 30m   # load_balance 路由：会话空闲多久后换到下一槽位
   quota_poll_interval: 5m   # 后台 Quota() 轮询周期
   quota_switch_margin: 15   # 切换 provider 的 quota 边际（百分点）
 ```
@@ -591,7 +592,7 @@ scheduling:
 - **调度分 = surplus**（provider 接口方法 `Provider.Surplus`）：`surplus = (最终窗口.remaining − 短窗口.remaining × (短窗口配额/最终窗口配额) × (peakMult−1)) − 时间剩余比例`。surplus>0 = 落后节奏（不用就浪费 → 优先用）；<0 = 超前（会提前耗尽 → 回避）。最终窗口（总预算）：zhipu=周、volcengine/codex/aqp=月、deepseek=按量（无窗口）。
 - **三层 tier**：`plan`（按 surplus 排）< `unknown`（按 priority 排）< `pay-as-you-go`（严格兜底，仅当所有 plan provider 都不可用）。设 `billing: pay-as-you-go` 即兜底（如 DeepSeek）。排序 `(tier, priority asc, surplus desc)` —— **priority 压过 surplus，surplus 只在同 priority 间决定**。
 - **peak 只烧短窗口**：`peak_hours` 的 multiplier 只折算 provider 的短 rate-cap 窗口（5h 等）；没有短窗口的 provider（codex/aqp、未轮询的）高峰不打折。`peak_hours` 支持多段、每段独立 multiplier；multiplier=1 关闭。
-- **粘性切换**：路由停在一个 provider 至少 `sticky_dwell`（保 prompt cache）；到期后仅当另一 provider 在 **tier / priority / surplus 边际（`quota_switch_margin`，默认 15 pts）** 任一更优时才换 —— 既能短暂抖动后回首选，也能在他人明显领先时切换。
+- **粘性切换**：路由停在一个 provider 至少 `sticky_dwell`（保 prompt cache；空闲时间自上一个响应结束起算）；到期后仅当另一 provider 在 **tier / priority / surplus 边际（`quota_switch_margin`，默认 15 pts）** 任一更优时才换 —— 既能短暂抖动后回首选，也能在他人明显领先时切换。
 - **质量打分**：每个 provider 的错误率与 TTFT（只取流式到达的应答）各维护一条 2m 半衰期 EWMA，折算成罚分从 surplus 中扣除（`quality_error_weight` 默认 100、`quality_ttft_weight` 默认 20，0 关闭）——持续报错/变慢的账号自动下沉，粘性账号恶化时经同一个 switch margin 逃逸；配额快照显示 ultimate 窗口已耗尽的 plan target 在粘性判定之前就被跳过（不再白挨一轮确定性 429）。
 
 ### 负载均衡策略（`strategy: load_balance`）
@@ -607,7 +608,7 @@ routes:
 
 行为差异（其余完全一致）：
 
-- **按会话均摊（保 prompt cache）**：均摊发生在**会话**粒度，不是请求粒度——新会话（客户端 session id）从轮转计数器取下一个可用目标（round-robin，计数器随 reload 重置），之后整个会话粘在该 provider 上（同一套 sliding-dwell `sticky` 机制：每请求刷新活跃时间，空闲超过 `sticky_dwell` 被逐出、回来重新轮转；provider 不可用时 failover 到下一槽位）。对话内上游 prompt cache 亲和与 quota 模式完全一致，新会话则均匀分摊到各目标。无 session id 的客户端退化为逐请求轮转（quota 模式会把全部匿名流量停在同一个 provider 上，那会完全破坏均摊）。
+- **按会话均摊（保 prompt cache）**：均摊发生在**会话**粒度，不是请求粒度——新会话从轮转计数器取下一个可用目标（round-robin，计数器随 reload 重置），之后整个会话粘在该 provider 上：绑定在每个响应结束时刷新，空闲超过 `load_balance_dwell`（默认 30m）被逐出、回来重新轮转；provider 不可用时 failover 到下一槽位。会话键与 quota 模式同一个取法：`x-claude-code-session-id` → 请求体的 `client_metadata.session_id` / `prompt_cache_key`（OpenAI SDK 客户端）→ 其他会话头 → `metadata.user_id`。对话内上游 prompt cache 亲和与 quota 模式完全一致，新会话则均匀分摊到各目标。无会话键的客户端退化为逐请求轮转（quota 模式会把全部匿名流量停在同一个 provider 上，那会完全破坏均摊）。**为什么是独立的 dwell**：quota 到期只是重新评估（差距不够不换），load_balance 到期直接换到下一槽位——共用一个 1 分钟的 `sticky_dwell` 会让会话每次停顿都换 provider，所以 load_balance 的驻留由 `load_balance_dwell` 单独配置。
 - **不排序**：忽略 tier/priority/surplus 排序（这正是声明 load_balance 的意义）；失败沿轮转链 failover。会话粘滞优先于配额择优：粘在配额最差的目标上也保持（除非它不可用）。
 - **可用性门控不变**：熔断/限频/模型锁/配额已耗尽/并发占满的目标照旧跳过；pin、`x-mp-force-provider`、禁用模型覆盖照先生效；请求感知改道（跨 route pool）沿用该 route 的 strategy。
 - 未声明的路由、以及 `strategy: quota`，行为与今天完全一致（零变化）。

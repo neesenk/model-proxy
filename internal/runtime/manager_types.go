@@ -293,14 +293,20 @@ type Target struct {
 }
 
 type ScheduleInput struct {
-	Exposed      string
-	SessionKey   string
-	Targets      []Target
-	RouteKeys    map[string]bool
-	Dwell        time.Duration
-	SwitchMargin float64
-	Now          time.Time
-	QuotaMaxAge  time.Duration
+	Exposed    string
+	SessionKey string
+	Targets    []Target
+	RouteKeys  map[string]bool
+	Dwell      time.Duration
+	// DwellForRoute resolves the idle horizon of one (session, route) binding
+	// from the route part of its key — the route's own strategy decides it
+	// (load_balance parks longer than quota's soft re-evaluation window). Nil
+	// means every binding follows Dwell. Only the idle sweep consults it: the
+	// sweep runs over ALL bindings, not just the scheduled route's.
+	DwellForRoute func(exposed string) time.Duration
+	SwitchMargin  float64
+	Now           time.Time
+	QuotaMaxAge   time.Duration
 	// Strategy selects the ordering policy (the route's inline `strategy:`,
 	// threaded by the app scheduling adapter): the empty string and
 	// configdomain.RouteStrategyQuota keep the quota ranking (tier →

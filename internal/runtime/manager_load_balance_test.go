@@ -312,3 +312,53 @@ func TestDecideOrderLoadBalanceResetsWithGeneration(t *testing.T) {
 		t.Fatalf("post-reload head = %q, want a (rotation resets per generation)", head)
 	}
 }
+
+// TestDecideOrderSweepsEachBindingByItsRouteDwell: the idle sweep evicts a
+// (session, route) binding by the dwell of ITS route's strategy. One sweep —
+// run by an unrelated committed decision — drops a quota session idle for 5m
+// (sticky_dwell 1m) and keeps a load_balance session idle for 5m
+// (load_balance_dwell 30m), which therefore still finds its slot parked.
+func TestDecideOrderSweepsEachBindingByItsRouteDwell(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+	m := newTestManager(1)
+	idleFiveMinutes := Sticky{Provider: "a", Since: now.Add(-5 * time.Minute)}
+	m.SetSticky(StickyKey("s-lb", "lb"), idleFiveMinutes, 1)
+	m.SetSticky(StickyKey("s-quota", "q"), idleFiveMinutes, 1)
+
+	// The app's resolver: load_balance routes park for 30m, everything else
+	// for the quota dwell (1m).
+	dwellForRoute := func(route string) time.Duration {
+		if route == "lb" || route == "lb#req" {
+			return 30 * time.Minute
+		}
+		return time.Minute
+	}
+	trigger := ScheduleInput{
+		Exposed: "other", Targets: []Target{{Provider: "z", Model: "m"}},
+		RouteKeys: map[string]bool{"lb": true, "q": true, "other": true},
+		Dwell:     time.Minute, DwellForRoute: dwellForRoute, Now: now, Commit: true, Generation: 1,
+	}
+	m.DecideOrder(trigger)
+	if _, ok := m.Sticky(StickyKey("s-quota", "q")); ok {
+		t.Fatal("quota session idle 5m must be evicted by sticky_dwell 1m")
+	}
+	if _, ok := m.Sticky(StickyKey("s-lb", "lb")); !ok {
+		t.Fatal("load_balance session idle 5m must survive load_balance_dwell 30m")
+	}
+
+	parked := loadBalanceInput("lb", now, "a", "b", "c")
+	parked.SessionKey = "s-lb"
+	parked.DwellForRoute = dwellForRoute
+	if result := m.DecideOrder(parked); result.Source != ScheduleSourceSticky || result.StickyProvider != "a" {
+		t.Fatalf("load_balance decision after 5m idle = source %q sticky %q, want the parked slot a (sticky)", result.Source, result.StickyProvider)
+	}
+
+	// Without a resolver the sweep keeps its historical single-dwell rule.
+	m.SetSticky(StickyKey("s-lb", "lb"), idleFiveMinutes, 1)
+	m.DecideOrder(ScheduleInput{Exposed: "other", Targets: []Target{{Provider: "z", Model: "m"}}, RouteKeys: map[string]bool{"lb": true, "other": true}, Dwell: time.Minute, Now: now, Commit: true, Generation: 1})
+	if _, ok := m.Sticky(StickyKey("s-lb", "lb")); ok {
+		t.Fatal("without DwellForRoute every binding must follow Dwell")
+	}
+}

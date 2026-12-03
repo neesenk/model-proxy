@@ -359,7 +359,8 @@ config generation 时取得的这一个 DashboardSnapshot 计算，不得再次�
 `POST /debug/route`（`internal/app/proxy_read_endpoints.go`，body = 客户端原样请求体，
 `?proto=` 覆盖协议，默认 anthropic）是**单请求版**的决策预览：复刻 forward 的早期
 步骤（model 提取、route 查找、pin/force 收窄、同一纯 guard 判定、
-cache 只读探测），
+cache 只读探测），粘滞键与真实请求同一个 `forward.AffinityKey`（按收到的原始
+body 派生，`session_key` 字段回显），
 排序同样走 `PreviewOrder`（`Commit=false`，不推进 spread、不落 sticky），并输出
 per-target 的 request-fit 判定（`routing.FitVerdict`，与 `Planner.Apply` 同语义，
 带 reason：能力缺失或 `estimated/context` 比例）。cache 探测把 `proto` 映射为真实
@@ -415,7 +416,7 @@ availability 过滤（发生在 sticky 判定之前）除了熔断/限频/模型
 
 **耗尽信号必须传导到失败分类**（`Manager.CooldownState`/`HasRecoveredUntried` 消费同一 quotaExhaustedUntil 判定）：skip 意味着耗尽 target 永远收不到那记教会 health 的上游 429，若分类只看 health，全耗尽 route 会读成"全部可用"→ 终局 502 无 `Retry-After`，且 `hasRecoveredUntried` 空转重排。正确语义：quota 耗尽在分类中是 **rate-limit 类 down 原因**，恢复时间取 ultimate 窗口 `ResetsAt` 与快照失鲜边界（`AsOf+maxAge`）的**较早者**（失鲜后 fail-open 回落反应式 429 冷却，客户端按短周期回来重探而不是对着陈旧数据等一个可能很远的 reset）；与 health 限频/熔断并存时取较晚者（两因皆清才可用）。全耗尽 route 因此终局 **429 + `Retry-After`**，与 skip 之前客户端拿到的退避信号一致。
 
-session sticky 使用 `x-claude-code-session-id`；没有 session id 才退回 route key。session-keyed sticky 不落盘，route-keyed sticky 可落盘。session sticky 的 dwell 自**最近一次使用**起算（活跃会话每次请求刷新 since），因此连续活跃的会话会一直停留在当前 provider，直到闲置超过 `sticky_dwell` 或其失败熔断——"会话中不得仅因 quota surplus 边际变化迁移账号"（见 provider-pools.md）。sticky 的写入只发生在 `schedule()` 提交引擎决策时；`x-mp-sticky: off` 与 forward 层的 force-provider 收窄（一次性意图，非引擎决策）都不写槽——后者若写入会把被 force 的提供方钉进共享槽，拖累全部共用该槽的客户端。sticky 与熔断/限频/模型锁/配额耗尽/并发饱和/operator 开关的完整交互矩阵（失败绑定不复活、recover-and-return、failover 复核配额）是路由正确性契约，权威定义在 `docs/architecture/routing-and-failure.md` 的「粘滞×可用性×配额 交互矩阵」一节。
+session sticky 的会话键按 `forward.AffinityKey` 取（`x-claude-code-session-id` → body 的 `client_metadata.session_id` / `prompt_cache_key` → 其他允许列表会话头 → `metadata.user_id`；取法与边界的权威定义在 `routing-and-failure.md`「会话键的取法」）；没有会话键才退回 route key。session-keyed sticky 不落盘，route-keyed sticky 可落盘。session sticky 的 dwell 计的是**空闲时间**：绑定在 `schedule()` 提交引擎决策时写入、在该请求的响应结束时由 `Manager.RefreshSticky` 重新盖章（`Schedule` 端口的第三个返回值报告调度器写了哪个绑定，forward 在每轮 serveOnce 返回后逐个刷新；中途被清扫掉的条目写回，同会话更晚的重新绑定不动，按 generation 门控），因此连续活跃的会话会一直停留在当前 provider，直到闲置超过 dwell（quota 路由 `sticky_dwell`、load_balance 路由 `load_balance_dwell`，由 `ScheduleInput.DwellForRoute` 按每条绑定自己的路由解析）或其失败熔断——"会话中不得仅因 quota surplus 边际变化迁移账号"（见 provider-pools.md）。`x-mp-sticky: off` 与 forward 层的 force-provider 收窄（一次性意图，非引擎决策）都不写槽也不刷新——后者若写入会把被 force 的提供方钉进共享槽，拖累全部共用该槽的客户端。`x-mp-sticky: off` 与 forward 层的 force-provider 收窄（一次性意图，非引擎决策）都不写槽——后者若写入会把被 force 的提供方钉进共享槽，拖累全部共用该槽的客户端。sticky 与熔断/限频/模型锁/配额耗尽/并发饱和/operator 开关的完整交互矩阵（失败绑定不复活、recover-and-return、failover 复核配额）是路由正确性契约，权威定义在 `docs/architecture/routing-and-failure.md` 的「粘滞×可用性×配额 交互矩阵」一节。
 
 ## Pin
 

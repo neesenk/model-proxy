@@ -198,6 +198,9 @@ func TestValidate_RejectsNonPositiveDurations(t *testing.T) {
 		{"scheduling.quota_cooldown", "0h"},
 		{"scheduling.model_lockout", "-5m"},
 		{"scheduling.sticky_dwell", "0s"},
+		{"scheduling.load_balance_dwell", "0s"},
+		{"scheduling.load_balance_dwell", "-5m"},
+		{"scheduling.load_balance_dwell", "not-a-duration"},
 		{"scheduling.quota_poll_interval", "0s"},
 		{"pricing.ttl", "-1h"},
 		{"stats.retention", "-720h"},
@@ -227,6 +230,8 @@ func TestValidate_RejectsNonPositiveDurations(t *testing.T) {
 				cfg.Scheduling.ModelLockout = field.value
 			case "sticky_dwell":
 				cfg.Scheduling.StickyDwell = field.value
+			case "load_balance_dwell":
+				cfg.Scheduling.LoadBalanceDwell = field.value
 			case "quota_poll_interval":
 				cfg.Scheduling.QuotaPollInterval = field.value
 			}
@@ -258,5 +263,28 @@ func TestValidate_RejectsNonPositiveDurations(t *testing.T) {
 		if err := cfg.validate(); err != nil {
 			t.Errorf("legal duration rejected: %v", err)
 		}
+	}
+}
+
+// TestLoadBalanceDwell: load_balance parks a session for a dwell of its own
+// (default 30m). Its expiry is a hard re-rotation to the next slot, unlike
+// quota's soft re-evaluation, so it must not share quota's short
+// sticky_dwell (1m); DwellFor is the single resolver of the per-strategy
+// horizon.
+func TestLoadBalanceDwell(t *testing.T) {
+	var defaults Scheduling
+	if defaults.LoadBalanceDwellDuration() != 30*time.Minute {
+		t.Errorf("default load_balance dwell = %v, want 30m", defaults.LoadBalanceDwellDuration())
+	}
+	if defaults.DwellFor(RouteStrategyLoadBalance) != 30*time.Minute || defaults.DwellFor(RouteStrategyQuota) != time.Minute || defaults.DwellFor("") != time.Minute {
+		t.Errorf("default DwellFor(load_balance/quota/unknown) = %v/%v/%v, want 30m/1m/1m",
+			defaults.DwellFor(RouteStrategyLoadBalance), defaults.DwellFor(RouteStrategyQuota), defaults.DwellFor(""))
+	}
+	explicit := Scheduling{StickyDwell: "2m", LoadBalanceDwell: "1h"}
+	if explicit.LoadBalanceDwellDuration() != time.Hour || explicit.DwellFor(RouteStrategyQuota) != 2*time.Minute || explicit.DwellFor(RouteStrategyLoadBalance) != time.Hour {
+		t.Errorf("explicit dwell = load_balance %v / quota %v, want 1h / 2m", explicit.LoadBalanceDwellDuration(), explicit.DwellFor(RouteStrategyQuota))
+	}
+	if bad := (Scheduling{LoadBalanceDwell: "not-a-duration"}).LoadBalanceDwellDuration(); bad != 30*time.Minute {
+		t.Errorf("invalid load_balance dwell fallback = %v, want 30m", bad)
 	}
 }

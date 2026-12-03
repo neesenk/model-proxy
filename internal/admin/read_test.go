@@ -1263,6 +1263,7 @@ scheduling:
   circuit_cooldown: 2m
   circuit_persist: 7s
   quality_error_weight: 0
+  load_balance_dwell: 45m
 request_log:
   enabled: true
   retention: 720h
@@ -1289,6 +1290,9 @@ stats:
 	}
 	if settings.Scheduling.CircuitPersist != "7s" {
 		t.Errorf("circuit_persist = %q", settings.Scheduling.CircuitPersist)
+	}
+	if settings.Scheduling.LoadBalanceDwell != "45m" {
+		t.Errorf("load_balance_dwell = %q, want \"45m\"", settings.Scheduling.LoadBalanceDwell)
 	}
 	// An explicit 0 must survive as a non-nil pointer (it disables the signal).
 	if settings.Scheduling.QualityErrorWeight == nil || *settings.Scheduling.QualityErrorWeight != 0 {

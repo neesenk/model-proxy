@@ -44,8 +44,10 @@ type pinEntry struct {
 // models starts an independent binding. The second return names the engine
 // that produced the first target (runtime.ScheduleSource*), threaded to the
 // request log; stickyOff (x-mp-sticky: off) suppresses affinity read/write
-// for this one request.
-func (p *Proxy) schedule(cfg *configdomain.Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []configdomain.RouteTarget, routeKeys map[string]bool, generations ...uint64) ([]configdomain.RouteTarget, string) {
+// for this one request. The third return names the provider the (session,
+// route) slot was bound to, "" when nothing was written — forward re-stamps
+// it at the request's end (proxyRouteState.RefreshSticky).
+func (p *Proxy) schedule(cfg *configdomain.Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []configdomain.RouteTarget, routeKeys map[string]bool, generations ...uint64) ([]configdomain.RouteTarget, string, string) {
 	now := time.Now()
 	ordered, stickyToSet, source := p.decideOrder(cfg, parentOf, exposed, sessionKey, targets, now, true, stickyOff, routeKeys, generations...)
 	if stickyToSet != "" {
@@ -58,7 +60,19 @@ func (p *Proxy) schedule(cfg *configdomain.Config, parentOf map[string]string, e
 			runtimestate.GenerationArg(generations),
 		)
 	}
-	return ordered, source
+	return ordered, source, stickyToSet
+}
+
+// refreshSticky re-stamps the binding schedule() wrote for (sessionKey,
+// exposed) at scheduledAt with now, the request's end — the binding's dwell
+// is idle time since the last response. Generation-gated by the runtime.
+func (p *Proxy) refreshSticky(exposed, sessionKey, provider string, scheduledAt, now time.Time, generation uint64) bool {
+	return p.runtimeState.RefreshSticky(
+		runtimestate.StickyKey(sessionKey, exposed),
+		runtimestate.Sticky{Provider: provider, Since: now},
+		scheduledAt,
+		generation,
+	)
 }
 
 // setPin installs a manual route→provider pin (hot-switch). ttl <= 0 means no
@@ -152,10 +166,15 @@ func scheduleInput(cfg *configdomain.Config, exposed string, targets []runtimest
 		// The route's scheduling strategy (inline `strategy:` in the routes
 		// block; quota unless declared). Synthetic cross-route keys
 		// ("<route>#req"/"<route>#ctx") resolve to the base route's strategy.
-		Strategy:          cfg.RouteStrategyFor(exposed),
-		Targets:           targets,
-		RouteKeys:         routeKeys,
-		Dwell:             cfg.Scheduling.Dwell(),
+		Strategy:  cfg.RouteStrategyFor(exposed),
+		Targets:   targets,
+		RouteKeys: routeKeys,
+		Dwell:     cfg.Scheduling.Dwell(),
+		// Each binding's idle horizon follows its OWN route's strategy (the
+		// sweep covers every route's bindings, not just this input's).
+		DwellForRoute: func(route string) time.Duration {
+			return cfg.Scheduling.DwellFor(cfg.RouteStrategyFor(route))
+		},
 		SwitchMargin:      cfg.Scheduling.SwitchMargin(),
 		Now:               now,
 		QualityErrWeight:  cfg.Scheduling.QualityErrorWeightValue(),
@@ -473,9 +492,12 @@ func scheduleStatusFromSnapshot(
 				})
 			}
 		}
+		// The route's own dwell: a load_balance route keeps sessions for
+		// load_balance_dwell, the rest for sticky_dwell.
+		dwell := cfg.Scheduling.DwellFor(cfg.RouteStrategyFor(exposed))
 		if cur := RuntimeSnapshot.Sticky[exposed]; cur.Provider != "" {
 			ri.Sticky = cur.Provider
-			if rem := cfg.Scheduling.Dwell() - now.Sub(cur.Since); rem > 0 && rem < cfg.Scheduling.Dwell() {
+			if rem := dwell - now.Sub(cur.Since); rem > 0 && rem < dwell {
 				ri.DwellRem = rem.Seconds()
 			}
 		}
@@ -483,7 +505,7 @@ func scheduleStatusFromSnapshot(
 		// surface how many live conversations are parked on this route so
 		// per-route granularity is visible in the Status view.
 		if sessions := runtimestate.CountRouteSessionSticky(
-			RuntimeSnapshot.Sticky, exposed, now, cfg.Scheduling.Dwell(),
+			RuntimeSnapshot.Sticky, exposed, now, dwell,
 		); sessions > 0 {
 			ri.StickySessions = sessions
 		}

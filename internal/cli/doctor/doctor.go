@@ -147,8 +147,8 @@ func DoctorWithCfg(cfg *configdomain.Config) int {
 
 	s := cfg.Scheduling
 	fmt.Printf("\n%s\n", display.Bold("Scheduling"))
-	fmt.Printf("  sticky_dwell=%s  quota_poll_interval=%s  quota_switch_margin=%d pts  circuit=(threshold %d, cooldown %s)\n",
-		s.Dwell(), s.PollInterval(), s.QuotaSwitchMargin, s.Threshold(), s.Cooldown())
+	fmt.Printf("  sticky_dwell=%s  load_balance_dwell=%s  quota_poll_interval=%s  quota_switch_margin=%d pts  circuit=(threshold %d, cooldown %s)\n",
+		s.Dwell(), s.LoadBalanceDwellDuration(), s.PollInterval(), s.QuotaSwitchMargin, s.Threshold(), s.Cooldown())
 	if warns > 0 {
 		fmt.Printf("\n%s %d warning(s)\n", display.Yellow("⚠"), warns)
 	} else {

@@ -276,8 +276,8 @@ func TestServeLegCarriesHopLatencyAndUpstreamModel(t *testing.T) {
 func TestServeAllTargetsFailedTerminalCarriesScheduleAndProfile(t *testing.T) {
 	up := newFakeUpstream(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
 	h, rows := newTerminalLogHarness(t)
-	h.svc.Schedule = func(_ *Config, _ map[string]string, _, _ string, _ bool, targets []RouteTarget, _ map[string]bool, _ uint64) ([]RouteTarget, string) {
-		return targets, "load_balance"
+	h.svc.Schedule = func(_ *Config, _ map[string]string, _, _ string, _ bool, targets []RouteTarget, _ map[string]bool, _ uint64) ([]RouteTarget, string, string) {
+		return targets, "load_balance", ""
 	}
 	cfg := terminalRowConfig(
 		map[string]Provider{"up": {OpenAIBaseURL: up.srv.URL, Provider: "test-static"}},

@@ -774,6 +774,7 @@ type Scheduling struct {
 	UpstreamTimeout   string `yaml:"upstream_timeout"`    // per-upstream-request timeout (default 1800s)
 	StreamKeepalive   string `yaml:"stream_keepalive"`    // SSE comment heartbeat into client-facing streams after this much upstream silence (default 15s; "0" disables)
 	StickyDwell       string `yaml:"sticky_dwell"`        // min time on the chosen provider before re-evaluating (default 1m)
+	LoadBalanceDwell  string `yaml:"load_balance_dwell"`  // load_balance routes: idle time a session keeps its rotation slot before re-rotating (default 30m)
 	QuotaPollInterval string `yaml:"quota_poll_interval"` // background poll cadence (default 5m)
 	QuotaSwitchMargin int    `yaml:"quota_switch_margin"` // switch if another plan provider's effective remaining beats current by ≥ this many pct points (default 15)
 	// Quality scoring: per-provider error-rate / TTFT EWMAs (2m half-life,
@@ -844,6 +845,30 @@ func (s Scheduling) Dwell() time.Duration {
 		return d
 	}
 	return time.Minute
+}
+
+// LoadBalanceDwellDuration is how long an idle session keeps its rotation
+// slot on a load_balance route. It is a dwell of its own because expiry means
+// something different there: quota only re-evaluates the ranking after
+// sticky_dwell (a sub-margin gain keeps the session parked), load_balance
+// rotates to the NEXT slot — a short window would bounce a conversation
+// across targets on every pause.
+func (s Scheduling) LoadBalanceDwellDuration() time.Duration {
+	if d, err := time.ParseDuration(s.LoadBalanceDwell); err == nil {
+		return d
+	}
+	return 30 * time.Minute
+}
+
+// DwellFor resolves the idle horizon of a (session, route) binding from its
+// route's strategy (configdomain.RouteStrategy*): the single place the two
+// dwells are told apart, used by the scheduler input, the idle sweep and the
+// schedule projections alike.
+func (s Scheduling) DwellFor(strategy string) time.Duration {
+	if strategy == RouteStrategyLoadBalance {
+		return s.LoadBalanceDwellDuration()
+	}
+	return s.Dwell()
 }
 func (s Scheduling) PollInterval() time.Duration {
 	if d, err := time.ParseDuration(s.QuotaPollInterval); err == nil {
@@ -1118,8 +1143,10 @@ func parseHHMM(value string) (int, bool) {
 // `strategy:` accepts (the map form of a routes: entry). The quota strategy
 // is the default and reproduces the historical quota-aware ranking
 // (tier → priority → surplus); load_balance rotates evenly over the route's
-// available targets instead of ranking them (no session sticky). The runtime
-// scheduling core keys off these same values.
+// available targets instead of ranking them, each session parking on the slot
+// it was assigned (for load_balance_dwell of idle time). The runtime
+// scheduling core keys off these same values; Scheduling.DwellFor resolves
+// each strategy's idle horizon.
 const (
 	RouteStrategyQuota       = "quota"
 	RouteStrategyLoadBalance = "load_balance"
@@ -1973,6 +2000,7 @@ func (c *Config) validateRouting() error {
 		{"scheduling.quota_cooldown", c.Scheduling.QuotaCooldown, false},
 		{"scheduling.model_lockout", c.Scheduling.ModelLockout, false},
 		{"scheduling.sticky_dwell", c.Scheduling.StickyDwell, false},
+		{"scheduling.load_balance_dwell", c.Scheduling.LoadBalanceDwell, false},
 		{"scheduling.quota_poll_interval", c.Scheduling.QuotaPollInterval, false},
 		{"scheduling.retry_wait", c.Scheduling.RetryWait, true},
 		{"scheduling.stream_keepalive", c.Scheduling.StreamKeepalive, true},

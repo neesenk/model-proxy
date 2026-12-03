@@ -296,6 +296,24 @@ type fakeRouteState struct {
 	// like production. Construction must go through newFakeRouteState so the
 	// generation gate matches the harness snapshots (Generation 1).
 	latch *runtimedomain.Manager
+	// refreshMu guards refreshes, the RefreshSticky calls the pipeline made.
+	refreshMu sync.Mutex
+	refreshes []stickyRefresh
+}
+
+// RefreshSticky delegates to the real Manager (the production three-way rule)
+// and records the call for assertions.
+func (s *fakeRouteState) RefreshSticky(exposed, sessionKey, provider string, scheduledAt, now time.Time, generation uint64) bool {
+	s.refreshMu.Lock()
+	s.refreshes = append(s.refreshes, stickyRefresh{exposed: exposed, sessionKey: sessionKey, provider: provider, scheduledAt: scheduledAt, now: now})
+	s.refreshMu.Unlock()
+	return s.latch.RefreshSticky(runtimedomain.StickyKey(sessionKey, exposed), runtimedomain.Sticky{Provider: provider, Since: now}, scheduledAt, generation)
+}
+
+func (s *fakeRouteState) refreshed() []stickyRefresh {
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	return append([]stickyRefresh(nil), s.refreshes...)
 }
 
 // newFakeRouteState builds a fakeRouteState whose real Manager sits at the
@@ -458,8 +476,8 @@ func newHarness() *harness {
 }
 
 // passthroughSchedule keeps the route order (no health/quota filtering).
-func passthroughSchedule(cfg *Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []RouteTarget, routeKeys map[string]bool, generation uint64) ([]RouteTarget, string) {
-	return targets, ""
+func passthroughSchedule(cfg *Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []RouteTarget, routeKeys map[string]bool, generation uint64) ([]RouteTarget, string, string) {
+	return targets, "", ""
 }
 
 // snapshot builds a single-generation Snapshot over the given config; every

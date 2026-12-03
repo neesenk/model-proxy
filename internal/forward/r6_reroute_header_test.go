@@ -61,12 +61,12 @@ func r6RerouteServe(
 		providers[name] = Provider{AnthropicBaseURL: upstreams[name].srv.URL, Provider: "test-static"}
 	}
 	rounds := 0
-	h.svc.Schedule = func(_ *Config, _ map[string]string, exposed, _ string, _ bool, targets []RouteTarget, _ map[string]bool, _ uint64) ([]RouteTarget, string) {
+	h.svc.Schedule = func(_ *Config, _ map[string]string, exposed, _ string, _ bool, targets []RouteTarget, _ map[string]bool, _ uint64) ([]RouteTarget, string, string) {
 		if exposed != "m#req" {
-			return targets, source
+			return targets, source, ""
 		}
 		rounds++
-		return schedulePool(rounds, targets), ""
+		return schedulePool(rounds, targets), "", ""
 	}
 	h.state.allDown = true
 	h.state.allRateLimited = true

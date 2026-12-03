@@ -46,7 +46,7 @@ func (p *Proxy) forwardServices() forward.Services {
 		NewEffects: func(generation uint64) targetexec.Effects {
 			return targetExecutionEffects{proxy: p, generation: generation}
 		},
-		Schedule: func(cfg *configdomain.Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []configdomain.RouteTarget, routeKeys map[string]bool, generation uint64) ([]configdomain.RouteTarget, string) {
+		Schedule: func(cfg *configdomain.Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []configdomain.RouteTarget, routeKeys map[string]bool, generation uint64) ([]configdomain.RouteTarget, string, string) {
 			return p.schedule(cfg, parentOf, exposed, sessionKey, stickyOff, targets, routeKeys, generation)
 		},
 		ResolverState: p,
@@ -95,6 +95,10 @@ func (s proxyRouteState) LatchValue(sessionKey, route string) (forward.Latch, bo
 
 func (s proxyRouteState) RecordLatchOutcome(outcome forward.LatchOutcome, generation uint64) bool {
 	return s.proxy.recordLatchOutcome(outcome, generation)
+}
+
+func (s proxyRouteState) RefreshSticky(exposed, sessionKey, provider string, scheduledAt, now time.Time, generation uint64) bool {
+	return s.proxy.refreshSticky(exposed, sessionKey, provider, scheduledAt, now, generation)
 }
 
 func (s proxyRouteState) CheckRepeatTurn(sessionKey, route, turnKey string, now time.Time, window time.Duration, generation uint64) bool {

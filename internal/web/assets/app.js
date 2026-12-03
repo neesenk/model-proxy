@@ -8300,8 +8300,12 @@ const SETTINGS_GROUPS = [
         help: 'Per-upstream-request timeout.',
       },
       {
-        key: 'sticky_dwell', label: 'sticky_dwell', type: 'text', def: '10m',
-        help: 'Minimum time on the chosen provider before re-evaluating (conversation stickiness).',
+        key: 'sticky_dwell', label: 'sticky_dwell', type: 'text', def: '1m',
+        help: 'Idle time (since the last response ended) before a parked session is re-evaluated against the quota ranking. Only a decisive tier / priority / surplus gain moves it.',
+      },
+      {
+        key: 'load_balance_dwell', label: 'load_balance_dwell', type: 'text', def: '30m',
+        help: 'load_balance routes only: idle time (since the last response ended) a session keeps its rotation slot. Expiry rotates it to the next slot.',
       },
       {
         key: 'quota_poll_interval', label: 'quota_poll_interval', type: 'text', def: '5m', restart: true,

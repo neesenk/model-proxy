@@ -893,7 +893,7 @@ Routes (dry-run: no live quota → priority order; tier is a runtime measurement
     ⚠ no plan provider — only pay-as-you-go                                                        # 该路由全部 target 的 billing=pay-as-you-go 时（计入 warning 数；billing 未设按 plan 默认）
 
 Scheduling
-  sticky_dwell=<D>  quota_poll_interval=<D>  quota_switch_margin=<N> pts  circuit=(threshold <T>, cooldown <D>)
+  sticky_dwell=<D>  load_balance_dwell=<D>  quota_poll_interval=<D>  quota_switch_margin=<N> pts  circuit=(threshold <T>, cooldown <D>)
 
 <⚠ N warning(s) | ✓ no warnings>
 ```

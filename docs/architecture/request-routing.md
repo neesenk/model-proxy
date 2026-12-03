@@ -137,7 +137,7 @@ provider config 的 `capabilities: {model: [image, tools]}` 优先。某 model �
 
 `route_policy.<route>.escalation` 是会话级的「坏运行计数器 → 临时升档」机制：
 
-- **状态**：`runtime.Latch{Target, Since, BadRuns}`，按 `(x-claude-code-session-id, route)` 索引
+- **状态**：`runtime.Latch{Target, Since, BadRuns}`，按 `(x-claude-code-session-id, route)` 索引（latch 只认可信头——比调度粘滞的会话键窄，见 `routing-and-failure.md`「会话键的取法」）
   （与 repeat_turn 滑窗同粒度：一条 route 的坏运行/升级不影响另一条），内存态、
   不持久化、随 config generation 清空——owner 是 `internal/runtime.Manager`（见
   `docs/architecture/runtime-state.md`）。

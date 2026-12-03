@@ -275,7 +275,7 @@ func firstProvider(p *Proxy, model string) string {
 	for k := range p.cfg.Routes {
 		routeKeys[k] = true
 	}
-	ordered, _ := p.schedule(p.cfg, p.parentOf, model, "", false, p.cfg.Routes[model], routeKeys)
+	ordered, _, _ := p.schedule(p.cfg, p.parentOf, model, "", false, p.cfg.Routes[model], routeKeys)
 	if len(ordered) == 0 {
 		return ""
 	}
