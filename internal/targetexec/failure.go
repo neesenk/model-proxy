@@ -430,10 +430,15 @@ func HTMLTitle(body []byte) string {
 	return title
 }
 
-// IsFastFailConnError reports whether err is a connection-level failure that
-// came back in milliseconds — the peer closed or reset an established
-// connection mid-exchange, refused the dial, or gracefully recycled an
-// HTTP/2 connection via GOAWAY past this stream. These are the signature of
+// IsFastFailConnError reports whether err is a connection-level failure —
+// the peer closed or reset an established connection mid-exchange, refused
+// the dial, or gracefully recycled an HTTP/2 connection via GOAWAY past this
+// stream. These usually come back in milliseconds, but the predicate is the
+// error kind alone, never the elapsed time: a connection the peer closes
+// after a long wait for the first byte is the same hiccup and is
+// redispatched too (2026-12-03: 169 redispatches, dozens of seconds in the
+// making; the wait itself stays on the hop's clock — AttemptDTO.Started).
+// These are the signature of
 // an external-path hiccup (proxy chain recycle, LB roll, node switch) rather
 // than a dead provider, and a redispatch on a fresh connection is cheap and
 // usually succeeds. Timeouts are deliberately excluded: their wall-time

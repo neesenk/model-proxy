@@ -303,8 +303,9 @@ func (executor Executor) Execute(attempt Attempt) Result {
 				}
 				return Result{Outcome: OutcomeClientGone}
 			}
-			// Fast-fail connection error (EOF/reset/refused, returned in
-			// milliseconds): one same-target redispatch on a fresh connection
+			// Fast-fail connection error (EOF/reset/refused — the error kind
+			// decides, however long the first byte was awaited): one
+			// same-target redispatch on a fresh connection
 			// before counting the failure. External-path hiccups (proxy chain
 			// recycle, LB roll) kill existing connections while new ones work —
 			// the redispatch absorbs the blip invisibly and, on success, the

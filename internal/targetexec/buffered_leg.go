@@ -122,8 +122,9 @@ func (leg BufferedLeg) Do(ctx context.Context, body []byte) (status int, respBod
 
 		resp, err = leg.Client.Do(req)
 		if err != nil {
-			// Fast-fail connection error (EOF/reset/refused/GOAWAY, returned in
-			// milliseconds): one same-target redispatch on a fresh connection
+			// Fast-fail connection error (EOF/reset/refused/GOAWAY — the error
+			// kind decides, however long the first byte was awaited): one
+			// same-target redispatch on a fresh connection
 			// before the caller counts the failure — Executor's rule
 			// (IsFastFailConnError). An external-path hiccup is not a dead
 			// provider, and no response bytes exist to duplicate. The redispatch
