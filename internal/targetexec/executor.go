@@ -102,12 +102,20 @@ const (
 
 // AttemptDTO is the stable, leaf-owned description passed to optional effects.
 type AttemptDTO struct {
-	Target               configdomain.RouteTarget
-	Protocol             protocol.Protocol
-	Request              *http.Request
-	Body                 []byte
-	Response             *http.Response
-	Started              time.Time
+	Target   configdomain.RouteTarget
+	Protocol protocol.Protocol
+	Request  *http.Request
+	Body     []byte
+	Response *http.Response
+	// Started is the hop's wall-clock origin: the FIRST dispatch to this
+	// target, never the last. A same-target in-place retry (fast-fail
+	// redispatch, 401 refresh, param strip) is not a new hop — the caller
+	// waited through every try — so the durations below (and the request
+	// log's latency_ms/ttft_ms and the LAT/TTFT samples derived from them)
+	// span the whole hop, the same origin a failed leg's wall time uses.
+	Started time.Time
+	// UpstreamMilliseconds runs from Started to the arrival of the committed
+	// response's headers, earlier tries included.
 	UpstreamMilliseconds int64
 	TotalMilliseconds    int64
 	TTFTMilliseconds     int64
@@ -212,6 +220,14 @@ func (executor Executor) Execute(attempt Attempt) Result {
 	body := exchange.Body
 	strippedParam, renamedRole, adaptedThinking, retriedImages, retriedConn := false, false, false, false, false
 	clientWantsStream := protocol.WantsStream(body)
+	// hopStarted is the first dispatch of this hop. Each loop iteration is one
+	// dispatch (a same-target in-place retry re-enters the loop), and the
+	// committed attempt's timing must span all of them: the caller waited
+	// through a redispatch's dead first try as much as through the answer.
+	// Restarting the clock at the last dispatch dropped that wait from the
+	// request log, the LAT/TTFT samples and the quality EWMA (2026-12-03: a
+	// 60s stall before an unexpected EOF committed as 51s, TTFT 30s).
+	var hopStarted time.Time
 	for authAttempt := 0; authAttempt < 2; authAttempt++ {
 		targetURL := strings.TrimRight(plan.BaseURL(), "/") + plan.UpstreamPath()
 		if exchange.Request.URL.RawQuery != "" {
@@ -259,10 +275,13 @@ func (executor Executor) Execute(attempt Attempt) Result {
 			return Result{Outcome: OutcomeFailedHard, AttemptBody: []byte(err.Error())}
 		}
 		providerImpl.ExtraHeaders(req, body, scope.Log.SessionID, plan.UpstreamPath())
-		started := time.Now()
+		dispatched := time.Now()
+		if hopStarted.IsZero() {
+			hopStarted = dispatched
+		}
 		outcome = InflightFailed
 		response, err := executor.Client.Do(req)
-		upstreamMS := time.Since(started).Milliseconds()
+		upstreamMS := time.Since(hopStarted).Milliseconds()
 		if err != nil {
 			// The caller walked away (client disconnect / caller deadline), not
 			// the upstream misbehaving: the request context is the caller-owned
@@ -311,7 +330,7 @@ func (executor Executor) Execute(attempt Attempt) Result {
 			Request:              exchange.Request,
 			Body:                 body,
 			Response:             response,
-			Started:              started,
+			Started:              hopStarted,
 			UpstreamMilliseconds: upstreamMS,
 			Scope:                scope,
 		}
@@ -566,7 +585,7 @@ func (executor Executor) Execute(attempt Attempt) Result {
 		} else {
 			executor.release(target.Provider)
 		}
-		return executor.commit(ctx, runtime.Scheduling.Keepalive(), plan, exchange, scope, dto, timedWriter, clientWantsStream)
+		return executor.commit(ctx, runtime.Scheduling.Keepalive(), plan, exchange, scope, dto, dispatched, timedWriter, clientWantsStream)
 	}
 	executor.release(target.Provider)
 	executor.failover(target)
@@ -580,6 +599,9 @@ func (executor Executor) commit(
 	exchange Exchange,
 	scope Scope,
 	dto AttemptDTO,
+	// lastDispatch is when the committed exchange was sent — the origin of
+	// the client-write budget, which the retries before it already spent.
+	lastDispatch time.Time,
 	timedWriter *timingResponseWriter,
 	clientWantsStream bool,
 ) Result {
@@ -786,7 +808,7 @@ func (executor Executor) commit(
 	// grace, on the connection — the handler cannot outlive the request's
 	// budget.
 	if deadline, ok := ctx.Deadline(); ok {
-		timedWriter.writeDeadline = clientWriteDeadline(deadline, deadline.Sub(dto.Started))
+		timedWriter.writeDeadline = clientWriteDeadline(deadline, deadline.Sub(lastDispatch))
 	}
 	// SSE keepalive: for client-facing event streams, write a comment
 	// heartbeat after `keepalive` of upstream silence so client/edge idle

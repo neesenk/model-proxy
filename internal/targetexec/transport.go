@@ -150,8 +150,9 @@ const streamWriteGrace = 5 * time.Second
 
 // clientWriteDeadline is the deadline of a response's client writes: the
 // request's upstream-timeout deadline plus the tail grace. budget is the
-// span from the attempt's dispatch to that deadline (the configured timeout,
-// less whatever a same-target retry spent).
+// span from the attempt's LAST dispatch to that deadline (the configured
+// timeout, less whatever a same-target retry spent) — deliberately not the
+// hop origin AttemptDTO.Started uses for its latency fields.
 func clientWriteDeadline(upstreamDeadline time.Time, budget time.Duration) time.Time {
 	grace := min(streamWriteGrace, budget)
 	if grace < 0 {
