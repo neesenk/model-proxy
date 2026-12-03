@@ -800,3 +800,89 @@ func TestMCPRoute_ToolsCallStatsCreditBackend(t *testing.T) {
 		t.Fatalf("unused backend 'exa' calls = %d, want 0", after["exa"].Calls)
 	}
 }
+
+// TestMCPRoute_DeleteRejectsForeignSession: a route's DELETE ends only the
+// route's own session. Sessions are bound to the /mcp/ name that minted them
+// — the pinned HTTP and stdio faces answer another name's id with 404 — but
+// the route face deleted whatever id it was handed: a pinned server's session
+// id sent to DELETE /mcp/<route> dropped that server's session and killed its
+// stdio child, and another route's id terminated that route's sub-sessions.
+// A foreign id is 404 and terminates nothing; an unknown id stays the
+// idempotent 200.
+func TestMCPRoute_DeleteRejectsForeignSession(t *testing.T) {
+	target := configdomain.MCPRouteTarget{Server: "vision", Tools: map[string]string{"analyze": "image_analysis"}}
+	p, srv := newMCPRouteTestProxyP(t, []string{"k-A"},
+		map[string]configdomain.MCPServer{"vision": stdioServerConfig(t)},
+		map[string]configdomain.MCPRoute{
+			"web":   {Targets: []configdomain.MCPRouteTarget{target}},
+			"web-b": {Targets: []configdomain.MCPRouteTarget{target}},
+		})
+
+	// A pinned server's session with its child...
+	resp := mcpPost(t, srv.URL+"/mcp/vision", "", mcpInitBody)
+	pinnedSID := resp.Header.Get("Mcp-Session-Id")
+	mustRead(resp)
+	if pinnedSID == "" {
+		t.Fatal("no pinned session minted")
+	}
+	if _, ok := p.mcpStdio.get(pinnedSID); !ok {
+		t.Fatal("pinned child not registered")
+	}
+	// ...and another route's session with a live sub-session child.
+	resp = mcpPost(t, srv.URL+"/mcp/web-b", "", routeInitBody)
+	otherSID := resp.Header.Get("Mcp-Session-Id")
+	mustRead(resp)
+	if otherSID == "" {
+		t.Fatal("no route session minted")
+	}
+	if r := mcpPost(t, srv.URL+"/mcp/web-b", otherSID, routeCallBody("analyze")); r.StatusCode != http.StatusOK {
+		t.Fatalf("route call = %d", r.StatusCode)
+	} else {
+		mustRead(r)
+	}
+	if _, ok := p.mcpStdio.get(mcpRouteStdioKey(otherSID, "vision")); !ok {
+		t.Fatal("route sub-session child not registered")
+	}
+
+	for _, sid := range []string{pinnedSID, otherSID} {
+		req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/mcp/web", nil)
+		req.Header.Set("Mcp-Session-Id", sid)
+		dresp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dresp.Body.Close()
+		if dresp.StatusCode != http.StatusNotFound {
+			t.Fatalf("DELETE /mcp/web carrying a foreign session = %d, want 404", dresp.StatusCode)
+		}
+	}
+	// Neither session was terminated: both children still serve.
+	if _, ok := p.mcpStdio.get(pinnedSID); !ok {
+		t.Fatal("the route's DELETE killed a pinned server's child")
+	}
+	if r := mcpPost(t, srv.URL+"/mcp/vision", pinnedSID, routeCallBody("image_analysis")); r.StatusCode != http.StatusOK {
+		t.Fatalf("pinned session after the foreign DELETE = %d, want 200", r.StatusCode)
+	} else {
+		mustRead(r)
+	}
+	if _, ok := p.mcpStdio.get(mcpRouteStdioKey(otherSID, "vision")); !ok {
+		t.Fatal("the route's DELETE killed another route's sub-session child")
+	}
+	if r := mcpPost(t, srv.URL+"/mcp/web-b", otherSID, routeCallBody("analyze")); r.StatusCode != http.StatusOK {
+		t.Fatalf("other route's session after the foreign DELETE = %d, want 200", r.StatusCode)
+	} else {
+		mustRead(r)
+	}
+
+	// An unknown id is not a foreign session: DELETE stays idempotent.
+	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/mcp/web", nil)
+	req.Header.Set("Mcp-Session-Id", "not-a-session")
+	dresp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dresp.Body.Close()
+	if dresp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE with an unknown session = %d, want the idempotent 200", dresp.StatusCode)
+	}
+}

@@ -66,6 +66,17 @@ func (p *Proxy) serveMCPRoute(w http.ResponseWriter, r *http.Request, name strin
 	// session. Best-effort per backend — the local session dies regardless.
 	if r.Method == http.MethodDelete {
 		if localSID != "" {
+			// A session belongs to the /mcp/ name that minted it (the pinned
+			// faces' rule): another name's id is unknown here. Terminating it
+			// would drop a pinned server's session and kill its stdio child,
+			// or end another route's whole set of sub-sessions. An unknown or
+			// expired id is not a foreign session — it stays the idempotent
+			// 200 below.
+			if s, ok := p.mcpSessions.Get(localSID); ok && s.Server != name {
+				http.Error(w, "mcp: unknown session", http.StatusNotFound)
+				p.mcpRouteRecord(ex, http.StatusNotFound, nil)
+				return
+			}
 			for _, sub := range p.mcpSessions.RouteSubs(localSID) {
 				if srv, ok := snap.Cfg.MCP[sub.Server]; ok {
 					p.mcpTerminateSub(snap, srv, sub, localSID, r)

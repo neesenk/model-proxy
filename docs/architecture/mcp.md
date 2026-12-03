@@ -57,7 +57,8 @@ MCP-Protocol-Version + 改写后的 Mcp-Session-Id），凭据与 hop-by-hop 永
   **同一账号**并还原上游 id。stateless 上游（实测 Firecrawl 无 session id）不铸造会话。
   已建会话上 re-initialize 且上游**轮换**了自己的 id 时，绑定刷新到新 id
   （`SessionTable.RefreshUpstream`），否则后续请求拿陈旧 id 必 404。
-- 会话绑定 server：拿着 A server 的会话访问 B server 按未知会话 404。
+- 会话绑定 server：拿着 A server 的会话访问 B server 按未知会话 404（pinned HTTP、stdio、聚合路由三面
+  同一归属规则，路由面的 `DELETE` 也校验——见「聚合路由」的 `DELETE` 条）。
 - 无会话请求：**可调度账号**（freeze/限速/熔断排除后）内 round-robin（进程级计数器）；
   **401 时一次**账号轮换重试（镜像 `BufferedLeg` 的一次 401 语义，轮换候选同样只取
   可调度账号），不写健康状态、不引入完整 failover。带会话的 401 不轮换（换账号上游
@@ -162,7 +163,10 @@ frozen/cooldown；离线 CLI `mcp test` 不经 daemon，看不到运行时 freez
   **410 Gone**（与 pinned 会话同文案、经 `mcpLog` 记录），不做 failover；下一次交换在
   仍存在的账号上重建子会话。notifications 广播跳过并清掉账号已不可用（被移除或被
   冻结）的子会话，客户端仍得 202。
-- `DELETE`：向所有已初始化子会话转发 DELETE 后清本地会话；notifications 向已初始化
+- `DELETE`：向所有已初始化子会话转发 DELETE 后清本地会话——**只认本路由铸造的会话**：别的 server
+  或别的路由的会话 id 答 404，不转发、不清条目、不碰它的 stdio 子进程（此前拿到什么 id 就删什么，
+  带着别的 server 的会话 id 删路由会连带杀掉那个 server 的子进程；锁定测试
+  `TestMCPRoute_DeleteRejectsForeignSession`），未知/过期 id 仍是幂等 200；notifications 向已初始化
   子会话广播（fire-and-forget，客户端恒 202）；`ping` 本地应答；其他方法 -32601。
   这些代理自答的终态都经 `mcpLog` 记录。
 - 会话表路由态（子会话/粘滞/工具缓存）只能经 `SessionTable.RouteXxx` 方法访问
@@ -320,7 +324,8 @@ server 子进程上限、握手期会话过期、路由全部后端失败。被*
 「统计、Live 事件与配额冷却」与 `serveMCP` 的注释）：
 
 - **进入协议层之后的终态落请求日志行并计入统计**（HTTP 状态取客户端实际收到的）：stdio/route 面
-  的无会话 400、未知/过期会话 404，pinned 面「会话 id 属于别的 server」的 404（不认识的 id 按无会话
+  的无会话 400、未知/过期会话 404，「会话 id 属于别的 /mcp/ 名」的 404（pinned HTTP 面、stdio 面与路由面的
+  DELETE；pinned 面不认识的 id 按无会话
   透传上游），三面的会话账号已消失或被冻结的 410（410 与串 server 的 404 应答体为空），以及 stdio
   与 route 面 tools/call 等的 JSON-RPC 错误应答（HTTP 400/404，带应答体）和 route 面自答的
   initialize/ping/notifications。
