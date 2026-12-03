@@ -202,13 +202,16 @@ func (p *Proxy) serveMCP(w http.ResponseWriter, r *http.Request) {
 		}()
 		w = lw
 	}
+	// The surface's method allowlist runs before either face dispatches, so an
+	// aggregate route rejects PUT/PATCH/... like a pinned server does, instead
+	// of reading the verb as a frameless protocol exchange.
+	if r.Method != http.MethodPost && r.Method != http.MethodGet && r.Method != http.MethodDelete {
+		http.Error(w, "mcp: method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if isRoute {
 		// Aggregated routes (mcp_routes:) share the /mcp/<name> namespace.
 		p.serveMCPRoute(w, r, name, route, snap, started, requestID, ident)
-		return
-	}
-	if r.Method != http.MethodPost && r.Method != http.MethodGet && r.Method != http.MethodDelete {
-		http.Error(w, "mcp: method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if r.Method == http.MethodGet && srv.Transport == "sse" {

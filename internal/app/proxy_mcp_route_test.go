@@ -476,6 +476,50 @@ func TestMCPRoute_SessionDiscipline(t *testing.T) {
 	r.Body.Close()
 }
 
+// TestMCPRoute_VerbsOutsidePostGetDeleteAre405: the surface-level method
+// allowlist (POST/GET/DELETE) runs before the route dispatch, exactly as on
+// the pinned face. A PUT used to reach the route's protocol layer with an
+// empty frame — 400 "session required" without a session, 200 -32601 with
+// one — and was recorded as an MCP terminal.
+func TestMCPRoute_VerbsOutsidePostGetDeleteAre405(t *testing.T) {
+	_, _, servers, routes := twoRouteBackends(t)
+	srv := newMCPRouteTestProxy(t, []string{"k-A"}, servers, routes)
+
+	// An established route session: before the allowlist moved ahead of the
+	// dispatch, a PUT carrying it was answered 200 -32601 "method "" not
+	// supported" instead of 405.
+	resp := mcpPost(t, srv.URL+"/mcp/web-search", "", routeInitBody)
+	sid := resp.Header.Get("Mcp-Session-Id")
+	resp.Body.Close()
+
+	for _, tc := range []struct {
+		name, method, session string
+	}{
+		{"PUT without a session", http.MethodPut, ""},
+		{"PUT with a session", http.MethodPut, sid},
+		{"PATCH without a session", http.MethodPatch, ""},
+	} {
+		req, err := http.NewRequest(tc.method, srv.URL+"/mcp/web-search", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.session != "" {
+			req.Header.Set("Mcp-Session-Id", tc.session)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := mustRead(res)
+		if res.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("%s: status = %d, want 405 (body %q)", tc.name, res.StatusCode, body)
+		}
+		if !strings.Contains(body, "method not allowed") {
+			t.Errorf("%s: body = %q, want the surface's method-not-allowed line", tc.name, body)
+		}
+	}
+}
+
 // TestMCPRoute_DiscoverProbeSignalsLegacyEra: clients speaking the 2026-07-28
 // revision (Claude Code 2.1.332 on the live gateway, 2026-11-26/27) open every
 // connection with a sessionless `server/discover` probe. The proxy-owned

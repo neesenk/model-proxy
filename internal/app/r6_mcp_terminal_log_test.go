@@ -320,6 +320,12 @@ func TestR6MCP_PrecheckRejectionsNotLogged(t *testing.T) {
 			return status
 		}
 	}
+	put := func(path string) func(*testing.T, string) int {
+		return func(t *testing.T, base string) int {
+			status, _, _ := r6Send(t, base+path, http.MethodPut, "", "")
+			return status
+		}
+	}
 	cases := []struct {
 		name    string
 		servers map[string]configdomain.MCPServer
@@ -329,6 +335,10 @@ func TestR6MCP_PrecheckRejectionsNotLogged(t *testing.T) {
 		want    int
 	}{
 		{"route: method not allowed", servers, nil, false, get("/mcp/web-search"), http.StatusMethodNotAllowed},
+		// PUT is outside POST/GET/DELETE: the route face rejects it at the
+		// surface method allowlist, before its dispatch — it used to enter the
+		// protocol layer as a session-required 400 and be recorded.
+		{"route: PUT not allowed", servers, nil, false, put("/mcp/web-search"), http.StatusMethodNotAllowed},
 		{"route: body over the cap", servers, tinyCap, false, postTo("/mcp/web-search", oversized), http.StatusRequestEntityTooLarge},
 		{"route: body blocked by the outbound guard", servers, guardBlock, false, postTo("/mcp/web-search", secret), http.StatusBadRequest},
 		{"stdio: method not allowed", stdio, nil, false, get("/mcp/vision"), http.StatusMethodNotAllowed},

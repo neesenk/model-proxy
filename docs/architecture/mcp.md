@@ -30,9 +30,8 @@ key（apikey provider 限定；aqp/codex 在 config 校验期即拒绝，`auth: 
 `/mcp/` 分支挂在 `Proxy.Handler` 的 `protocol.ForPath` 502 兜底之前，属 forward 面：
 走与 LLM 端点相同的 api-keys 门禁（非 admin endpoint），body 上限复用
 `max_request_body_bytes`。未知名称、disabled 服务器、嵌套路径答 **404**（不是 LLM 的
-502）；非 POST/GET/DELETE 答 405（pinned/sse/stdio 面；聚合路由面目前只对 GET 答 405——
-它在方法检查之前分派，其余动词带着空帧进入协议层：无会话 400 `-32600 session required`、
-带会话 HTTP 200 `-32601 method "" not supported`，照常记录）。
+502）；非 POST/GET/DELETE 答 405——同一道方法白名单先于 pinned/路由分派，三面一致
+（GET 的 405 文案各面自有），不落请求日志行。
 
 - `POST /mcp/<name>`：JSON-RPC 透传。请求 body 全量读入（上限见上）；响应无论
   `application/json` 还是 `text/event-stream` 都**边收边 flush**，不缓冲到 EOF。POST
