@@ -1024,7 +1024,8 @@ stats:
 // TestConfigEditProviderProxyAndPriority pins the provider-settings dialog's
 // backend: proxy_url set / off / null (= inherit) and priority go through the
 // store mutation, null on a provider scalar clears the key instead of
-// writing "<nil>", and the whole-config validation still rejects junk.
+// writing "<nil>", the whole-config validation still rejects junk, and a
+// proxy_url that is not a string is refused rather than read as "clear".
 func TestConfigEditProviderProxyAndPriority(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
@@ -1052,6 +1053,19 @@ func TestConfigEditProviderProxyAndPriority(t *testing.T) {
 	}
 	if e := load(); e.ProxyURL != "http://127.0.0.1:7897" || e.Priority != 3 || e.UsageURL != "" {
 		t.Errorf("after set = %+v", e)
+	}
+	// A proxy_url of the wrong JSON type is neither a URL nor null: it is
+	// refused and the setting stays. A failed type assertion used to read as
+	// "clear" and answer 200, so a client bug silently moved the provider onto
+	// the global chain.
+	for _, junk := range []string{`123`, `true`, `{"url":"http://127.0.0.1:7897"}`, `["off"]`} {
+		rec := edit(`{"proxy_url":` + junk + `}`)
+		if rec.Code != http.StatusBadRequest || load().ProxyURL != "http://127.0.0.1:7897" {
+			t.Errorf("proxy_url %s: status=%d proxy=%q, want 400 with the setting untouched (body %s)", junk, rec.Code, load().ProxyURL, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "proxy_url") {
+			t.Errorf("proxy_url %s: body = %s, want the refusal to name the key", junk, rec.Body.String())
+		}
 	}
 	if rec := edit(`{"proxy_url":"off"}`); rec.Code != 200 || load().ProxyURL != "off" {
 		t.Fatalf("off: status=%d proxy=%q", rec.Code, load().ProxyURL)

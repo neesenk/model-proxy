@@ -162,9 +162,18 @@ func (s *Service) editProvider(name string, data map[string]any) error {
 		}
 		// proxy_url: a proxy URL or "off" sets it, null clears it so the provider
 		// inherits the global chain again. Its syntax is checked with the whole
-		// effective config by providerstore.Save, like every other field.
+		// effective config by providerstore.Save, like every other field; a
+		// value that is not a string is refused here — a failed type assertion
+		// would read as "clear" and answer 200.
 		if value, present := data["proxy_url"]; present {
-			entry.ProxyURL, _ = value.(string)
+			switch v := value.(type) {
+			case nil:
+				entry.ProxyURL = ""
+			case string:
+				entry.ProxyURL = v
+			default:
+				return fmt.Errorf("proxy_url must be a string: a proxy URL, \"off\", or null to inherit")
+			}
 		}
 		if value, present := data["priority"]; present {
 			priority, ok := providerPriority(value)
