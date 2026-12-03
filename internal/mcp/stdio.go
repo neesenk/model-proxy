@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // maxStderrTail bounds how much of a dead child's stderr the failure
@@ -21,6 +22,18 @@ const maxStderrTail = 512
 // value is a flag or a mode ("1", "true"), and masking it would shred
 // ordinary words in the child's output.
 const minSecretLen = 8
+
+// stdioReapGrace bounds the reap. Close and the read loop's exit path wait
+// for cmd.Wait, which does not return until every holder of the child's
+// pipes closes them — and a wrapper command (npx -y <server>) runs the real
+// server as a grandchild that inherits all three. Once the child itself is
+// gone that grandchild may still be finishing a call, or never exit at all,
+// and an unbounded reap parks Close's caller: Proxy.Close's killAll comes
+// first, with every final flush queued behind it. Past the grace Wait closes
+// this process's ends of the pipes and returns. The grandchild is not killed
+// (it is not this process's child and there is no process group): it exits
+// on the stdin EOF Close already delivered, in its own time.
+const stdioReapGrace = 2 * time.Second
 
 // benignEnv names the environment variables a parent hands down that are not
 // credentials and routinely appear in diagnostics (search paths, the home
@@ -167,6 +180,11 @@ func StartStdio(command []string, env []string) (*StdioConn, error) {
 	}
 	stderr := newRingBuffer(8 * 1024)
 	cmd.Stderr = stderr
+	// Bound the reap: with no WaitDelay, Wait reads the pipes until EOF —
+	// "which might not occur until orphaned subprocesses of the command have
+	// also closed their descriptors for the pipes" (os/exec). See
+	// stdioReapGrace.
+	cmd.WaitDelay = stdioReapGrace
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("stdio: start %q: %w", command[0], err)
 	}
@@ -315,7 +333,9 @@ func (c *StdioConn) reapChild() {
 	c.waitOnce.Do(func() { _ = c.cmd.Wait() })
 }
 
-// Close kills and reaps the child. Idempotent.
+// Close kills and reaps the child. Idempotent. It returns once the child is
+// reaped — or, while a grandchild still holds the pipes, once stdioReapGrace
+// has passed.
 func (c *StdioConn) Close() {
 	if !c.closed.CompareAndSwap(false, true) {
 		return

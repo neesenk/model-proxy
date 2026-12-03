@@ -187,10 +187,11 @@ GET 流结束即删会话（相关性随流消亡）。路由 target 引用 sse 
 配置直接写 config；凭据形键名（KEY/TOKEN/SECRET/PASSWORD/AUTH/CREDENTIAL 分段匹配）
 的字面量在加载期拒绝，红线 3；基础环境最小化 PATH/HOME/TMPDIR/LANG，凭据注入走
 `config.ResolveMCPStdioEnv`，daemon 与 CLI 共用）。`internal/mcp.StdioConn` 拥有子进程：
-换行分隔 JSON-RPC、按 id 解复用、Close 杀进程并回收。进程模型是**每客户端会话一进程**
+换行分隔 JSON-RPC、按 id 解复用、Close 杀进程并回收（回收有界，见下文「回收有界」）。进程模型是**每客户端会话一进程**
 （MCP stdio 语义单客户端），pinned 挂本地会话 id、路由挂 (route session, server) 键；
 `mcpStdioRegistry`（processServices，每 server 8 个上限）是 owner：会话表 `OnEvict`
-（TTL/LRU/DELETE，锁外触发）联动 kill，`Proxy.Close` 开头 killAll（子进程不写日志）。
+（TTL/LRU/DELETE，锁外触发）联动 kill，`Proxy.Close` 开头 killAll（子进程不写日志；串行，
+排在它后面的全部 final flush 以此为上界）。
 stdio 会话无上游 session id 概念；子进程死亡 → 502 + 丢会话让客户端重连。子进程死亡时
 `StdioConn.Call` 返回 `*mcp.ExitError`：`Error()` 是裸失败加退出状态（`stdio: child
 exited (exit status 127)`；被信号杀死时是 `signal: <name>`），随客户端文案进 HTTP 应答；stderr
@@ -201,6 +202,20 @@ exited (exit status 127)`；被信号杀死时是 `signal: <name>`），随客�
 `<redacted:NAME>`）追加在 serve.log 的失败行与 `mcp test` 的 stderr 上（`CLI.md` §13b）。
 stdio 交换同样受 `timeout:` 约束：`StdioConn.Call(ctx, ...)` 监听 ctx，挂起的子进程
 不再永久阻塞调用方（pinned 转发/握手、路由子会话、probe、CLI 全接线）。
+
+**回收有界**：`Close` 与读循环的退出路径都要等 `cmd.Wait`，而它要到子进程管道的全部
+持有者关闭才返回（`WaitDelay` 为零时 `os/exec` 读管道到 EOF）。包装命令（`npx -y
+<server>`，本仓示例 `vision` 即是）的真实 server 是继承 stdio 的孙进程：子进程被 Kill 后
+它照样握着三个管道——忙于一次调用时要到调用结束才退，留着定时器或未完成 I/O 的则可能一直不退。`StdioConn` 以
+`WaitDelay`（`stdioReapGrace`，2s）封顶：宽限一到就关闭本进程端的管道并返回，孙进程不杀
+（它不是本进程的子进程，也没有进程组），靠 Close 先行送出的 stdin EOF 自行退出。会话驱逐、
+调用失败后的拆会话、握手失败与 `Proxy.Close` 的 `killAll` 因此都不会无限期阻塞——`killAll`
+排在 request log drain、stats final flush、quota final persist 之前，supervisor 等 10 秒即
+SIGKILL，无界等待等于跳过全部 final flush（红线 2）。已知限制：直接子进程自己退出而孙进程
+仍握着 stdout 时读循环看不到 EOF，该 conn 上的调用要等各自的 `timeout:` 才触发（现在有界的）
+回收。取舍见 `docs/decisions/intentional-behaviors.md` 条目 70；回归 `internal/mcp` 的
+`TestStdioConn_CloseIsBoundedWhenAGrandchildHoldsThePipes`、
+`TestStdioConn_DeadChildIsReportedWhileAGrandchildHoldsStderr`。
 **帧上界**：`internal/mcp.MaxFrameBytes`（16MiB）是父侧读循环的帧上界，可接受的最长帧为
 `MaxFrameBytes-1` 字节 JSON 加换行。超限行不会被截断：读循环以 `ErrTooLong` 失败、杀掉
 子进程，该 conn 上所有挂起与后续调用失败。stdio 子进程写出的每一行必须严格低于它；

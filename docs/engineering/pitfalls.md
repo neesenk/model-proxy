@@ -316,6 +316,14 @@
     `ledgerMinute.firstSec2xx`，回归钉 `TestRebuildTokenLedgerKeepsFlusherBoundaryAttribution`）；
     契约见 `docs/architecture/observe.md`「usage 投影与账本重建」。已被旧规则改写过的历史桶没有原始值
     可回填，保持现状。
+49. **子进程 owner 的 `cmd.Wait` 必须设 `WaitDelay`，否则 `Proxy.Close` 的 final flush 会被一个孙进程饿死**：
+    `os/exec` 的 `Wait` 在 `WaitDelay` 为零时要把 I/O 管道读到 EOF 才返回，而 EOF 可能要等「该命令的孤儿子进程也关闭了
+    管道的描述符」。包装命令（`npx -y <server>`）的真实后端是继承 stdio 的孙进程，子进程被 Kill 后它照样握着管道；
+    `StdioConn.Close` 与读循环的回收都卡在 `Wait` 上，`closeRuntimeServices` 第一步的 `killAll` 因此不返回，排在后面的
+    request log drain、`lifecycle.Wait`、stats final flush、quota final persist 全部不执行，supervisor 10 秒后 SIGKILL
+    （2026-12-04 架构巡检；修复前回归 `TestStdioConn_CloseIsBoundedWhenAGrandchildHoldsThePipes` 7 秒不返回）。新增任何
+    子进程 owner 时同样要给回收加上界；契约见 `docs/architecture/mcp.md`「stdio 后端」，取舍见
+    `docs/decisions/intentional-behaviors.md` 条目 70。
 
 ## 回归要求
 
