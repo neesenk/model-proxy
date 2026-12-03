@@ -198,8 +198,9 @@ func (p *Proxy) mcpStdioStart(snap RuntimeSnapshot, srv configdomain.MCPServer, 
 // /mcp/ surface (see serveMCP): every terminal that entered the MCP protocol
 // layer is recorded through mcpLog with the HTTP status the client got; the
 // HTTP-layer precheck rejections (GET 405, body over the cap 413, outbound
-// guard 400) and the admission failures answering 503 (no schedulable
-// account, the per-server child cap) are not.
+// guard 400) and the admission failure answering 503 before the protocol
+// layer (no schedulable account) are not. The per-server child cap 503 is a
+// gateway-synthesized 5xx: it records through mcpFail.
 func (p *Proxy) serveMCPStdio(w http.ResponseWriter, r *http.Request, name string, srv configdomain.MCPServer, snap RuntimeSnapshot, started time.Time, requestID string, ident *mcpIdentity) {
 	if r.Method == http.MethodGet {
 		http.Error(w, "mcp stdio: GET server-stream is not supported", http.StatusMethodNotAllowed)

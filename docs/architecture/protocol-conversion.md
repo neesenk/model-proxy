@@ -180,7 +180,7 @@ reasoner/thinking/MiMo 等需要 reasoning replay 的模型在 anthropic↔opena
 
 ## 结构化转换诊断（diagnostics.go）
 
-请求侧的 convertWarn 站点已迁移为 `warnDiag(d, code, msg)` 双写：日志行为不变，同时按稳定
+请求侧的丢弃/降级站点（下文两类例外除外）已迁移为 `warnDiag(d, code, msg)` 双写：日志行为不变，同时按稳定
 code 收集进 `RequestOptions.Diag`（`targetexec.Plan` 每次尝试携带一个收集器，经
 `Scope.Log.Diagnostics` 落入 request log 的 `diagnostics` 字段）。code 清单：`stop_dropped`、
 `response_format_dropped`、`empty_json_schema_dropped`、`unknown_role_dropped`、
@@ -192,6 +192,14 @@ code 收集进 `RequestOptions.Diag`（`targetexec.Plan` 每次尝试携带一�
 `unknown_effort`（未知非空 reasoning effort clamp 到 high——strict 模式同样拒绝）。
 `StrictLossy` 未配 `Diag` 时 `convertRequestFor` 自动补一个收集器（否则静默失效）。
 响应/流式路径与 responses_state 的孤儿修复仍走 convertWarn（Phase 2）。
+
+请求侧仍只打 convertWarn 的站点——没有稳定 code，不进 request log 的 `diagnostics`，strict 模式也不会因它们拒绝：
+
+- a→r 对 anthropic 专有 web_search 字段（`max_uses`/`blocked_domains`）的降级：工具本身保留
+  （`allowed_domains` 映射为 `filters.allowed_domains`），属可安全降级的部分损失，有意不列入清单。
+- chat→r 对遗留 function 形态的丢弃（尚未迁移）：请求级 `functions`/`function_call` 参数
+  （Responses 只有 `tools`/`tool_choice`）、没有 name/content 的 `role:function` 消息、没有
+  name/arguments 的遗留 assistant `function_call`、找不到配对 `function_call` 的 `role:function` 结果。
 
 **strict 模式**（config `conversion.strict_lossy`，默认关）：任一诊断触发即以
 `unsupportedConversionError`（`Feature: strict_lossy:<codes>`）拒绝该次转换——完全复用

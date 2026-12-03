@@ -836,7 +836,7 @@ model-proxy  v<VERSION> · <UPTIME> · <LISTEN>
   <NAME>[ · <ACCOUNT>][ · <PLAN>]
       <LABEL>[(ultimate)|(short)]  <PCT%|->  <BAR(16)>  resets <RESET_AT>
 ```
-`q.Err` 非空 -> `      no data (<ERR>)`(dim)。`<BAR>` = `progressBar(usedPct, 16)`。`<PCT>` 为已用百分比，保留小数点后一位（如 `40.0%`）。`resets` 仅当 `ResetsAt` 非零（`FormatResetAt`）。两处代理相关的补充：①错误是**出站代理拨号失败**时括号内写作 `<ADDR> 不可达的说明> — fix: model-proxy provider set <PROVIDER> --proxy-url <URL|off|inherit>; raw: <ERR>`（`Proxy <ADDR> is unreachable (<CAUSE>)`，`<PROVIDER>` 取配额键的父 provider）；②`q.SyncErr` 非空而 `Err` 为空（留有旧快照、最近一次同步失败）时先打 `      stale — latest sync failed (<同①>)`(dim)，再照常列窗口——此前 CLI 不解码 `SyncErr`，旧数字被当成新鲜数据。
+`q.Err` 非空 -> `      no data (<ERR>)`(dim)。`<BAR>` = `progressBar(usedPct, 16)`。`<PCT>` 为已用百分比，保留小数点后一位（如 `40.0%`）。`resets` 仅当 `ResetsAt` 非零（`FormatResetAt`）。两处代理相关的补充：①错误是**出站代理拨号失败**时写作 `Proxy <ADDR> is unreachable (<CAUSE>) — fix: model-proxy provider set <PROVIDER> --proxy-url <URL|off|inherit>; raw: <ERR>`（拿不到代理地址时开头为 `The proxy is unreachable`；`<PROVIDER>` 取配额键的父 provider）；②`q.SyncErr` 非空而 `Err` 为空（留有旧快照、最近一次同步失败）时先打 `      stale — latest sync failed (<同①>)`(dim)，再照常列窗口——此前 CLI 不解码 `SyncErr`，旧数字被当成新鲜数据。
 
 **routing warnings**（仅当有 `st.Warnings`）：
 ```
@@ -898,7 +898,7 @@ Scheduling
 <⚠ N warning(s) | ✓ no warnings>
 ```
 - `<TIER>` = `plan` / `pay-as-you-go`。路由行**没有** tier 列：离线没有测量，config billing 标签不得冒充测量（tier 看 `doctor --live`）。
-- `<SOURCE>` = `quotaSourceLabel(provider_id)`：aqp=`monthly_usage`、codex=`wham/usage`、zhipu=`quota/limit`、volcengine=`GetAFPUsage (AK/SK)`、deepseek=`user/balance`、kimi-code=`usages`、其他=`(none -> unknown at runtime)`。
+- `<SOURCE>` = `quotaSourceLabel(provider_id)`：aqp=`monthly_usage`、codex=`wham/usage`、zhipu=`quota/limit`、volcengine=`GetAFPUsage (AK/SK)`、deepseek=`user/balance`、kimi-code=`usages`、openrouter=`api/v1/key`、其他=`(none → unknown at runtime)`。
 - `<PEAK>` = `peakSummary`：`09:00-12:00(×2), 14:00-18:00(×2)` 或 `-`。
 - 末行：`⚠ <N> warning(s)`（黄）或 `✓ no warnings`（绿）。返回值 = warning 数。
 
@@ -1000,7 +1000,7 @@ notifications/initialized + tools/list，JSON 与 SSE 分帧响应都支持）�
 
 ### `mcp test <name>` stdout
 
-成功：`✓ <name> → <serverInfo.name> <version> (<protocol>, sessionful|stateless|stdio)[ via <account>] — N tools (<latency>)`（绿）+ 缩进工具名列表（超过 12 个折叠为 `… and N more`；带 description 的工具另起一行缩进显示描述）。provider 型服务器用池内第一个可用账号注入凭据（`auth_header` 自定义头经 `provider.KeyReporter` 取原始 key）；`auth: none` 不注入、不显示 `via`。`transport: stdio` 服务器在**本地拉起子进程**探测（env 解析与 daemon 相同：
+成功：`✓ <name> → <serverInfo.name> <version> (<protocol>, sessionful|stateless|stdio)[ via <account>] — N tools (<latency>)`（绿）+ 缩进工具名列表（超过 12 个折叠为 `… and N more`；HTTP/SSE 探测带 description 的工具另起一行缩进显示描述——`transport: stdio` 的探测只列工具名，不显示描述行）。provider 型服务器用池内第一个可用账号注入凭据（`auth_header` 自定义头经 `provider.KeyReporter` 取原始 key）；`auth: none` 不注入、不显示 `via`。`transport: stdio` 服务器在**本地拉起子进程**探测（env 解析与 daemon 相同：
 `${account.api_key}`/`env:VAR`），结果显示 `stdio` 标记。
 <name> 为路由名时不执行：stderr 提示路由是聚合面，引导改测成员 server 或经 daemon 的 `/mcp/<route>` 探测（exit 1）。
 
@@ -1278,7 +1278,7 @@ provider set <name> [--base-url URL] [--anthropic-url URL] [--usage-url URL]
 - **add**：写 provider.json store（`providerstore.Mutate`：锁内 RMW + 整体 effective 校验 fail-closed + 吸收 config.yaml 残留 `providers:` 段）→ 凭据步骤（`--api-key-env VAR` 脚本式 / TTY 交互 prompt（复用 `login` 流程）/ 非 TTY 无凭据时提示后跳过，`--no-login` 显式跳过）→ `MaybeReloadDaemon` 热重载。歧义门与 `presets add` 同款：新模型与既有 provider 重叠且无显式 route 时，非 TTY 需 `--yes`、TTY 询问 y/N。重名报错并指向 `provider set`。`--model` 可重复。
 - **rm**：确认（TTY y/N / 非 TTY 需 `--yes`）后从 store 删除；有 route 仍引用该 provider 时整体校验拒绝（错误原文指出具体 route）。**凭据池保留**（`logout <name>` 才清凭据），退出提示说明。Web Accounts 页的 Delete Provider（`DELETE /api/providers/<name>`）是另一条路径：要求零账号（否则 409），并自动从显式路由剪掉该 provider 的 target（剪空的路由整条删除），见 `docs/web-api.md`。
 - **set**：只改显式给出的 flag；`--model M ...` 整体替换模型列表（`models refresh` 之外的程序化维护口）。
-- **`--proxy-url <URL|off|inherit>`**（`add`/`set`）：该 provider 出站代理的三态——`URL`（http/https/socks5）经该代理、`off` 显式直连、`inherit`（仅 `set`）清除该键、回到继承全局链（顶层 `proxy` → 环境变量 → 系统代理 → 直连）。`set` 对任意已存在的 provider 生效（含 aqp/codex 这类厂商 provider）；校验与落盘走同一条 `providerstore.Mutate` 管线，回显的 URL 去掉 userinfo，结果行形如 `proxy_url = http://127.0.0.1:7897` / `proxy_url = off (direct)` / `proxy_url cleared — follows the global proxy setting`。Web 端的对应入口是 Accounts 页 provider 行的 ⚙ 设置浮层（`docs/frontend.md`）。
+- **`--proxy-url <URL|off|inherit>`**（`add`/`set`）：该 provider 出站代理的三态——`URL`（http/https/socks5）经该代理、`off` 显式直连、`inherit`（仅 `set`）清除该键、回到继承全局链（顶层 `proxy` → 环境变量 → 系统代理 → 直连）。`set` 对任意已存在的 provider 生效（含 aqp/codex 这类厂商 provider）；校验与落盘走同一条 `providerstore.Mutate` 管线。`set` 成功后在 `✓ updated provider` 下另打一行结果（URL 去掉 userinfo），形如 `proxy_url = http://127.0.0.1:7897` / `proxy_url = off (direct)` / `proxy_url cleared — follows the global proxy setting`；`add` 落盘后不回显 proxy_url。Web 端的对应入口是 Accounts 页 provider 行的 ⚙ 设置浮层（`docs/frontend.md`）。
 - 全部子命令落盘后 best-effort `serve reload`（daemon 未运行则下次启动生效）。
 
 stdout/stderr 归属：交互提示与结果走 stdout；✗ 错误走 stderr + exit 1。

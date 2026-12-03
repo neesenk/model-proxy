@@ -120,12 +120,6 @@ export function providerFrozen(h, nowMs = Date.now()) {
 
 // providerCapped reports whether a /api/status health entry carries a learned
 // concurrency cap (h.concurrency_cap > 0). Such an account is busy, not
-// broken — providerFrozen stays false — but the cap is operator-clearable
-// state exactly like a cooldown: the Providers card offers Unfreeze on the
-// row so a wrongly learned limit has a UI escape hatch (POST
-// /api/health/reset clears the cap and keeps the in-flight count).
-// providerCapped reports whether a /api/status health entry carries a learned
-// concurrency cap (h.concurrency_cap > 0). Such an account is busy, not
 // broken — providerFrozen stays false — and the cap is its NORMAL state, not
 // a fault: it is what every account with a concurrency limit carries once the
 // proxy has met the limit. The cap is still operator-clearable state (POST

@@ -162,7 +162,7 @@ See also: presets list`,
 Subcommands:
   provider add <name> --base-url URL [--anthropic-url URL] [--usage-url URL]
                [--billing plan|pay-as-you-go] [--priority N] [--model M ...]
-               [--api-key-env VAR] [--no-login]
+               [--api-key-env VAR] [--proxy-url URL|off] [--no-login]
       Add a custom OpenAI-compatible endpoint (provider_id static). The
       token is optional: --api-key-env for scripts, an interactive prompt on
       a terminal, or skip and ` + "`model-proxy login <name>`" + ` later.
@@ -171,8 +171,13 @@ Subcommands:
       the credential pool is kept (` + "`logout`" + ` owns credentials).
   provider set <name> [--base-url URL] [--anthropic-url URL] [--usage-url URL]
                [--billing B] [--priority N] [--model M ...]
+               [--proxy-url URL|off|inherit]
       Edit an existing provider: only the flags you pass change the entry;
       --model replaces the whole model list.
+
+  --proxy-url selects this provider's outbound proxy: a URL (http/https/socks5)
+  routes through that proxy, off forces a direct connection, inherit (set
+  only) clears the setting and follows the global proxy chain again.
 
 Every change validates the whole effective config and hot-reloads a running
 daemon (same pipeline as the Web UI).`,
@@ -365,15 +370,22 @@ Servers:
   must be running.
 
 Flags:
-  --from TIME    range start (unix seconds or RFC3339; default: 60 min ago)
-  --to TIME      range end (default: now)
+  --from TIME    range start: a duration ago (1h, 30m, 7d), now, unix seconds,
+                 or RFC3339 (default: 60 min ago)
+  --to TIME      range end (same forms; default: now)
   --provider P   filter to one provider
   --model M      filter to one model
   --bucket DUR   display granularity (1m/5m/10m/1h/1d; default 1m = raw rows;
                  storage is always 1-minute, so this only widens the view)
+  --granularity G  day|month: calendar buckets from /api/analytics instead of
+                 raw /api/stats rows (day when only --cost is given)
+  --cost         with --granularity: add the equivalent pay-as-you-go cost
+                 column (unknown price = n/a)
   --by-agent    switch to the agent view: per-agent (claude-code/codex/...)
                  request + token totals over the range, from /api/agents
-  --json         raw /api/stats JSON for jq`,
+  --agent A      with --by-agent: filter to one agent
+  --json         raw response JSON for jq (/api/stats, or /api/agents /
+                 /api/analytics for the views above)`,
 
 	"unfreeze": `unfreeze [provider] [--config PATH]
 

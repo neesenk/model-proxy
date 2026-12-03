@@ -30,7 +30,9 @@ key（apikey provider 限定；aqp/codex 在 config 校验期即拒绝，`auth: 
 `/mcp/` 分支挂在 `Proxy.Handler` 的 `protocol.ForPath` 502 兜底之前，属 forward 面：
 走与 LLM 端点相同的 api-keys 门禁（非 admin endpoint），body 上限复用
 `max_request_body_bytes`。未知名称、disabled 服务器、嵌套路径答 **404**（不是 LLM 的
-502）；非 POST/GET/DELETE 答 405。
+502）；非 POST/GET/DELETE 答 405（pinned/sse/stdio 面；聚合路由面目前只对 GET 答 405——
+它在方法检查之前分派，其余动词带着空帧进入协议层：无会话 400 `-32600 session required`、
+带会话 HTTP 200 `-32601 method "" not supported`，照常记录）。
 
 - `POST /mcp/<name>`：JSON-RPC 透传。请求 body 全量读入（上限见上）；响应无论
   `application/json` 还是 `text/event-stream` 都**边收边 flush**，不缓冲到 EOF。POST
@@ -300,11 +302,17 @@ server 子进程上限、握手期会话过期、路由全部后端失败。被*
   SSE 的 GET 失败行是 `GET failed (status 502)`），多行文案压成单行；子进程
   死亡时在行尾追加 ` — <脱敏诊断>`。
 
-不在此列的网关自答不产生 serve.log 行，多数也不落请求日志行：请求尚未成为交换就被拒的 405（方法
-不支持）、413（请求体过大或不可读）、outbound guard 400、未知 server / 未知会话的 404、无可用账号或
-无可派发账号的准入 503、会话账号已消失或被冻结的 410，以及 stdio tools/call 的 JSON-RPC 错误应答
-（HTTP 400/404）——原因只在 HTTP 应答里。例外是路由 tools/call 的 JSON-RPC 错误应答（HTTP 400/404）：
-落请求日志行（带应答体），不打 serve.log。
+不在此列的网关自答不产生 serve.log 行；是否落请求日志行以记录契约为准（三面同一契约，见
+「统计、Live 事件与配额冷却」与 `serveMCP` 的注释）：
+
+- **进入协议层之后的终态落请求日志行并计入统计**（HTTP 状态取客户端实际收到的）：stdio/route 面
+  的无会话 400、未知/过期会话 404，pinned 面「会话 id 属于别的 server」的 404（不认识的 id 按无会话
+  透传上游），三面的会话账号已消失或被冻结的 410（410 与串 server 的 404 应答体为空），以及 stdio
+  与 route 面 tools/call 等的 JSON-RPC 错误应答（HTTP 400/404，带应答体）和 route 面自答的
+  initialize/ping/notifications。
+- **HTTP 层预检拒绝与进入协议层之前的准入失败不落**：405（方法不支持）、413（请求体过大或不可读）、
+  outbound guard 400、未知 server 名称的 404、无可用账号或无可派发账号的准入 503——原因只在
+  HTTP 应答里。
 
 **调用方终止的交换**（2026-12-02，12-01 日检；决策 65）：后端尚未应答时调用方的请求 ctx 被取消
 ——对端断开，或服务端 drain 强关（决策 63 的 cause 约定）——四个面（pinned HTTP、聚合路由、stdio、
@@ -336,8 +344,9 @@ JSON-RPC 应答，响应体原样落 request log）仍不写 serve.log。锁定�
 
 - `GET /api/mcp`（servers+routes+活会话 gauge）与 `POST /api/mcp/test`（握手探测，daemon
   版 `mcp test`）经 `ReadAPI.MCPSurface` / `CommandAPI.ProbeMCP`；admin 不 import
-  internal/mcp，探测由组合根全权实现。Web MCP tab 复用 card/table/badge 既有模式，
-  全部渲染为用户触发（无自动刷新 tick）。
+  internal/mcp，探测由组合根全权实现。Web MCP tab 复用 card/table/badge 既有模式：
+  Servers/Routes 卡片与 Test 按钮为用户触发；Analytics 子标签对 live 窗口（1h/today 预设）
+  有 30s 自动刷新 tick（切出子标签停止，tick 盘点见 `docs/frontend.md`）。
 - takeover `mcp:` 模板块（`json_path`+`json_entry` / `toml_section`+`toml_body`）把网关面
   写成客户端 MCP 配置：**默认面 = 全部 route + 未被聚合的 server**（被聚合成员不重复
   投影，`include_routed_members: true` 恢复全量；禁用面不投影）；合并语义——指向本代理

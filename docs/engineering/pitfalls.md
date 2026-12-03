@@ -178,13 +178,11 @@
     本地压测与复跑一律 `-count=1`。cover.sh 在本地工具链与 go.mod 不一致时
     会打印漂移警告（不 fail，CI 口径仍是权威）。go 指令升级（如 1.27.1→1.27.2
     修 stdlib 漏洞让 govulncheck 回绿）时同步改本条版本号。
-36. `post()` 返回 ≠ post-commit dispatch 已执行：shadow 的
-    `dispatchShadowAfterCommit`（`internal/forward/forward.go`）在响应写给
-    客户端之后才在请求 goroutine 里同步跑，客户端返回时它可能还没执行。对
-    「dispatch 恰好发生在某窗口内」（如并发 gate 饱和期）的断言，用计数
-    seam/barrier（如 `shadow.Runtime.Dropped()` + `waitUntil`）而不是赌
-    时序——慢机器 + race 下 dispatch 可能晚到窗口结束之后，产生合法但意外
-    的结果。
+36. 条目保留：shadow 的 post-commit dispatch（`dispatchShadowAfterCommit`）已随影子转发
+    一并移除。本条的教训仍适用于任何「响应写给客户端之后才执行」的效应：`post()`
+    返回 ≠ 该效应已执行——对「效应恰好落在某窗口内」（如并发 gate 饱和期）的断言，
+    用计数 seam/barrier 而不是赌时序；慢机器 + race 下效应可能晚到窗口结束之后，
+    产生合法但意外的结果。
 37. Go http transport 对**带 body 的请求** cancel 后不关闭上游连接：客户端 ctx
     取消时，服务端 handler 的 `r.Context().Done()` 不一定触发（连接被保留复用）。
     测试「客户端取消 → 上游快速感知」时，fake 上游不能靠 `r.Context().Done()` 断言，

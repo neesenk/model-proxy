@@ -10,11 +10,11 @@ import (
 
 // timearg.go is the CLI's single definition of the --from/--to flag forms.
 // `audit` resolves them through ParseTimeArg (it reads the log files itself),
-// and the commands that hand a window to an admin read endpoint — `stats`
-// and `shadow report` — through SetTimeWindow. Before this existed the
-// relative forms were `audit`-only: the other commands forwarded them raw and
-// the daemon, which parses unix seconds or RFC3339 only, fell back to its
-// default window.
+// and the command that hands a window to an admin read endpoint — `stats` —
+// through SetTimeWindow. Before this existed the relative forms were
+// `audit`-only: other commands forwarded them raw and the daemon, which
+// parses unix seconds or RFC3339 only, fell back to its default window (it
+// now answers 400 for an unparseable bound).
 
 // ParseTimeArg resolves one non-empty --from/--to value into the instant it
 // names. Accepted forms: "now", a Go duration meaning "that long ago" (1h,
