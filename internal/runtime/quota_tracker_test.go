@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -476,6 +478,135 @@ func TestSyncErrorsRecordedClearedPruned(t *testing.T) {
 	if errs := disabled.SyncErrors(); errs != nil {
 		t.Fatalf("nil tracker SyncErrors = %v, want nil", errs)
 	}
+}
+
+// TestSyncErrorsStaleGenerationPollDoesNotRepopulate pins the concurrent reload
+// race: a poll (PollAllGeneration / PollOne / RefreshOne) already in flight
+// when an account is removed and the generation advances must not re-insert
+// that removed account's failed-sync record after the reload pruned it.
+func TestSyncErrorsStaleGenerationPollDoesNotRepopulate(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(tr *QuotaTracker, now time.Time)
+	}{
+		{
+			name: "PollAllGeneration",
+			run:  func(tr *QuotaTracker, now time.Time) { tr.PollAllGeneration(now, 1) },
+		},
+		{
+			name: "PollOne",
+			run:  func(tr *QuotaTracker, _ time.Time) { tr.PollOne("codex#removed") },
+		},
+		{
+			name: "RefreshOne",
+			run:  func(tr *QuotaTracker, _ time.Time) { tr.RefreshOne("codex#removed", 1) },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var startedOnce sync.Once
+			removedFake := &quotaFake{quota: func() (*provider.QuotaSnapshot, error) {
+				startedOnce.Do(func() { close(started) })
+				<-release
+				return &provider.QuotaSnapshot{Billing: provider.BillingUnknown, Err: "HTTP 401"}, nil
+			}}
+
+			var mu sync.RWMutex
+			live := map[string]provider.Provider{"codex#removed": removedFake}
+			var gen atomic.Uint64
+			gen.Store(1)
+			m := newTestManager(1)
+			cfg := &configdomain.Config{}
+			tr := NewQuotaTracker("", func() *configdomain.Config { return cfg }, func() map[string]provider.Provider {
+				mu.RLock()
+				defer mu.RUnlock()
+				cp := make(map[string]provider.Provider, len(live))
+				for k, v := range live {
+					cp[k] = v
+				}
+				return cp
+			}, m)
+			tr.Generation = gen.Load
+			tr.SetRetryBackoff(0)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tc.run(tr, time.Now())
+			}()
+
+			<-started
+			// Simulate reload removing the account and advancing generation.
+			mu.Lock()
+			delete(live, "codex#removed")
+			mu.Unlock()
+			gen.Store(2)
+			m.ReplaceGeneration(2, nil)
+			tr.ClearForGeneration(2)
+
+			close(release)
+			<-done
+
+			if errs := tr.SyncErrors(); len(errs) != 0 {
+				t.Fatalf("stale generation %s repopulated syncErrs after reload: %+v", tc.name, errs)
+			}
+		})
+	}
+}
+
+// TestPruneSyncErrors pins the reload-side prune seam: removed keys drop from
+// syncErrs while surviving keys keep both their syncErrs and their cached quota
+// snapshots; a stale-generation call is rejected so a late reload cannot prune
+// a newer generation's entries; nil receiver is a no-op.
+func TestPruneSyncErrors(t *testing.T) {
+	errSnap := func(msg string) func() (*provider.QuotaSnapshot, error) {
+		return func() (*provider.QuotaSnapshot, error) {
+			return &provider.QuotaSnapshot{Billing: provider.BillingUnknown, Err: msg}, nil
+		}
+	}
+	live := map[string]provider.Provider{
+		"codex#keep":   &quotaFake{quota: errSnap("HTTP 401")},
+		"codex#remove": &quotaFake{quota: errSnap("HTTP 401")},
+	}
+	var gen atomic.Uint64
+	gen.Store(3)
+	m := newTestManager(3)
+	tr := NewQuotaTracker("", nil, func() map[string]provider.Provider { return live }, m)
+	tr.Generation = gen.Load
+	tr.SetRetryBackoff(0)
+
+	// Seed a last-known-good snapshot on the surviving account: PruneSyncErrors
+	// must never wipe quota snapshots (unlike ClearForGeneration).
+	tr.SetSnapshot("codex#keep", &provider.QuotaSnapshot{
+		Billing: provider.BillingPlan, RemainingPct: 0.6, AsOf: time.Now(),
+	})
+	tr.PollOne("codex#keep")
+	tr.PollOne("codex#remove")
+
+	// Stale generation prune must be ignored.
+	tr.PruneSyncErrors(2, nil)
+	if errs := tr.SyncErrors(); len(errs) != 2 {
+		t.Fatalf("stale-generation PruneSyncErrors mutated syncErrs: %+v", errs)
+	}
+
+	// Current generation prune drops only removed keys and preserves snapshots.
+	tr.PruneSyncErrors(3, map[string]bool{"codex#keep": true})
+	errs := tr.SyncErrors()
+	if _, leaked := errs["codex#remove"]; leaked {
+		t.Fatalf("PruneSyncErrors kept removed key: %+v", errs)
+	}
+	if errs["codex#keep"].Err != "HTTP 401" {
+		t.Fatalf("PruneSyncErrors dropped surviving key: %+v", errs)
+	}
+	if snap := tr.Snapshot("codex#keep"); snap == nil || snap.RemainingPct != 0.6 {
+		t.Fatalf("PruneSyncErrors wiped surviving quota snapshot: %+v", snap)
+	}
+
+	var disabled *QuotaTracker
+	disabled.PruneSyncErrors(3, nil)
 }
 
 // TestCredentialErrClass pins the credential classification shared by the

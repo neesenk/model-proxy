@@ -132,7 +132,8 @@ func (p *Proxy) Reload(configPath string) error {
 	p.applyAuthSources(cfg)
 	p.guardPoolSecrets = built.PoolSecrets
 	p.guardOAuthSecrets = built.OAuthSecrets
-	p.runtimeState.ReplaceGeneration(generation, providerKeySet(p.providers))
+	liveKeys := providerKeySet(p.providers)
+	p.runtimeState.ReplaceGeneration(generation, liveKeys)
 	// Quota snapshots are backend-synced observations, not config-derived
 	// state: they survived the generation swap above as the last-known-good
 	// cache (switch happens only when the post-reload PollAsync SUCCEEDS).
@@ -153,6 +154,11 @@ func (p *Proxy) Reload(configPath string) error {
 	p.wireCaps.Reconfigure(bases)
 	p.modelCaps.Restore(modelCapsOnDisk, fingerprints)
 	p.mu.Unlock()
+	// Prune tracker-side failed-sync records (SyncErrors / credential_alerts)
+	// outside p.mu (no lock order with Proxy.mu): ReplaceGeneration pruned
+	// Manager.quotas and Manager.denials, while syncErrs lives on QuotaTracker
+	// and would otherwise keep advertising a deleted account/provider forever.
+	p.quota.PruneSyncErrors(generation, liveKeys)
 	// Stats-side of the reload key migration (see the renames comment above):
 	// durable buckets, cumulative counters, diff baselines, and pending
 	// batches move together so /api/tokens and range queries agree on the new

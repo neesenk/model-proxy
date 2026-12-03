@@ -179,6 +179,21 @@ test('the header 5s tick keeps the brand-meta live off the Status tab (gate-exem
     'a text-only header update rebuilds no panel DOM — the gate does not apply');
 });
 
+test('Accounts loadAccountsData updates the credential banner from its /api/status payload', () => {
+  // Removing an account (or deleting a provider) on the Accounts tab calls
+  // loadAccountsData(), which already fetches /api/status right after the
+  // reload. Feeding that payload into renderCredBanner clears the deleted
+  // account's banner immediately instead of waiting up to 5s for the header
+  // tick; the write must follow accountsReqSeq.isLatest so a superseded load
+  // cannot paint stale alerts.
+  const body = fnBody(appJs, 'loadAccountsData');
+  const seqPos = body.indexOf('accountsReqSeq.isLatest(seq)');
+  const bannerPos = body.indexOf('renderCredBanner(');
+  assert.ok(seqPos > 0, 'loadAccountsData must keep its seq guard');
+  assert.ok(bannerPos > seqPos,
+    'loadAccountsData must feed its /api/status response into renderCredBanner after the seq guard');
+});
+
 test('the Status→Dashboard 30s analytics refresh gates at fetch and commit', () => {
   const body = fnBody(appJs, 'refreshDashboardData');
   // Fetch-time skip: no new fetch while a popup is open in the section.

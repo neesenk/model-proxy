@@ -67,7 +67,10 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
   完全抹掉（存量快照无 Err，Accounts 药丸继续显示老数字），因此 tracker 在
   `recordSyncOutcome`（pollAll/PollOne/RefreshOne 的共同咽喉，兼打上文的 warn 日志）
   里记录每 key 最近一次失败同步 `{Err, At}`（`SyncErrors()` 脱离式副本，nil-tracker
-  安全），成功即清除，`ClearForGeneration` 随 reload 剪枝到新 provider 集。内存态、
+  安全），成功即清除；`recordSyncOutcome` 在 `t.mu` 内按 generation 门控（防止旧代在途
+  轮询在 reload 剪枝后把已移除账号重新写回），`PruneSyncErrors(generation, liveKeys)`
+  在 reload 释放 `p.mu` 后按新 provider 集剪枝（不清空保留的 quota 快照；`ClearForGeneration`
+  用于启动 fingerprint 不匹配，同样经它剪枝）。内存态、
   不持久化（观测元数据，重启后首轮 poll 重建）。消费面：admin Dashboard 把它附到
   `/api/status` 的 `quota[name].SyncErr/SyncErrAt`（Accounts 药丸/Usage 横幅 + SSO
   Re-login 按钮）；组合根把它经 `runtime.CredentialErrClass` 分类
@@ -538,8 +541,11 @@ Disable/Enable）是 (provider, model) 粒度的 operator 覆盖，状态归
   过期 latch 删除后读取/升级语义不变。
 - quotaTracker 的并发 poll/manual refresh/429 refresh 去重、停止接纳和文件单写
   正确性；不得通过 tracker 内部 quota map 断言。
-- 失败同步可见性：syncErrs 记录/成功清除/ClearForGeneration 剪枝/nil-tracker
-  安全（`TestSyncErrorsRecordedClearedPruned`）、`CredentialErrClass` 分类
+- 失败同步可见性：syncErrs 记录/成功清除/reload `PruneSyncErrors` 与
+  `ClearForGeneration` 剪枝/旧代在途轮询不回填/nil-tracker 安全
+  （`TestSyncErrorsRecordedClearedPruned`、`TestPruneSyncErrors`、
+  `TestSyncErrorsStaleGenerationPollDoesNotRepopulate`、
+  `TestRemoveAccountClearsCredentialAlertBanner`）、`CredentialErrClass` 分类
   （`TestCredentialErrClass`）、Schedule `credential` 徽标只解释不重排
   （`TestScheduleStatus_CredentialBadge`）。
 - 转发路径的凭据拒绝：记录与首观测时间、证据有界、重复上报不移动 Since、成功清除、

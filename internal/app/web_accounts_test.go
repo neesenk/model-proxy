@@ -323,6 +323,100 @@ func TestAccountsRouting(t *testing.T) {
 	}
 }
 
+// TestRemoveAccountClearsCredentialAlertBanner is the regression test for a
+// removed account staying in /api/status credential_alerts forever: quota sync
+// failures live in QuotaTracker.syncErrs, and DELETE /api/accounts/<p>/<id>
+// hot-reloads the Proxy. Reload must prune syncErrs to the new live provider
+// set (keeping surviving accounts' alerts intact while dropping the deleted
+// account's alert immediately).
+func TestRemoveAccountClearsCredentialAlertBanner(t *testing.T) {
+	setPoolHome(t, t.TempDir())
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"invalid api key"}`))
+	}))
+	defer up.Close()
+
+	idRemove := accounts.AccountID("zhipu", accounts.Credentials{APIKey: "sk-remove-me-123456"})
+	idKeep := accounts.AccountID("zhipu", accounts.Credentials{APIKey: "sk-keep-me-654321"})
+	if err := accounts.NewStore(accounts.HomeDir()).Save("zhipu", "zhipu", accounts.Pool{
+		Version: 1,
+		Accounts: []accounts.Account{
+			{ID: idRemove, Label: "dead", APIKey: "sk-remove-me-123456"},
+			{ID: idKeep, Label: "also-dead", APIKey: "sk-keep-me-654321"},
+		},
+	}); err != nil {
+		t.Fatalf("seed pool: %v", err)
+	}
+
+	cfgPath := writeConfigFile(t, fmt.Sprintf(
+		"listen: 127.0.0.1:0\nproviders:\n  zhipu: {provider_id: zhipu, openai_base_url: %q, usage_url: %q}\n",
+		up.URL, up.URL,
+	))
+	p := newTestProxy(t, mustLoadConfigFile(t, cfgPath))
+	p.quota.Stop()
+	p.quota.SetRetryBackoff(0)
+	w := NewWebServer(p, cfgPath)
+
+	keyRemove := "zhipu#" + idRemove
+	keyKeep := "zhipu#" + idKeep
+	p.quota.PollOne(keyRemove)
+	p.quota.PollOne(keyKeep)
+
+	readAlerts := func() map[string]string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		serveWeb(w, rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/status status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var body struct {
+			CredentialAlerts []struct {
+				Key   string `json:"key"`
+				Class string `json:"class"`
+			} `json:"credential_alerts"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode /api/status: %v", err)
+		}
+		got := make(map[string]string, len(body.CredentialAlerts))
+		for _, a := range body.CredentialAlerts {
+			got[a.Key] = a.Class
+		}
+		return got
+	}
+
+	before := readAlerts()
+	if before[keyRemove] != "auth" || before[keyKeep] != "auth" {
+		t.Fatalf("before remove credential_alerts = %+v, want both %q and %q as auth", before, keyRemove, keyKeep)
+	}
+
+	recDel := httptest.NewRecorder()
+	serveWeb(w, recDel, httptest.NewRequest(http.MethodDelete, "/api/accounts/zhipu/"+idRemove, nil))
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("DELETE account status=%d body=%s", recDel.Code, recDel.Body.String())
+	}
+
+	after := readAlerts()
+	if _, leaked := after[keyRemove]; leaked {
+		t.Fatalf("removed account %q still present in credential_alerts after delete: %+v", keyRemove, after)
+	}
+	if after[keyKeep] != "auth" {
+		t.Fatalf("surviving account %q lost its credential alert across reload: %+v", keyKeep, after)
+	}
+
+	// Deleting the last remaining account clears its alert too (provider drops
+	// back to an unauthenticated bare entry — not-logged-in never banners).
+	recDelLast := httptest.NewRecorder()
+	serveWeb(w, recDelLast, httptest.NewRequest(http.MethodDelete, "/api/accounts/zhipu/"+idKeep, nil))
+	if recDelLast.Code != http.StatusOK {
+		t.Fatalf("DELETE last account status=%d body=%s", recDelLast.Code, recDelLast.Body.String())
+	}
+	if final := readAlerts(); len(final) != 0 {
+		t.Fatalf("credential_alerts after removing last account = %+v, want empty", final)
+	}
+}
+
 // ---- web_login_test.go ----
 
 // TestAqpLoginFlow exercises the full async aqp SSO login: start bootstraps a

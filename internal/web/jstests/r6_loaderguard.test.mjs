@@ -771,10 +771,11 @@ function accountsWorld() {
   const calls = [];
   const navs = []; // renderAccountsNav(providers)
   const banners = []; // setRefreshError(panel, text|null)
+  const credBanners = []; // renderCredBanner(st)
   const conns = []; // setConn(state)
   const msgs = []; // showMsg(host, kind, text)
   const spawner = guardSpawner();
-  const w = { doc, msgHost, calls, navs, banners, conns, msgs, parked: [], gatePlan: [], gate: { asks: 0 } };
+  const w = { doc, msgHost, calls, navs, banners, credBanners, conns, msgs, parked: [], gatePlan: [], gate: { asks: 0 } };
   const panel = {
     rendered: false, // .acct-nav-title exists once renderAccountsNav ran
     querySelector(selector) {
@@ -794,6 +795,7 @@ function accountsWorld() {
       accountProviderKey, quotaUsageFromSec, tokensRangeQuery, // the real window derivation
       deferAutoRefresh: interactionGate(w),
       renderAccountsNav: (providers) => { navs.push(providers); panel.rendered = true; },
+      renderCredBanner: (st) => credBanners.push(st),
       setRefreshError: (p, text) => banners.push(text),
       setConn: (state) => conns.push(state),
       staleDataText,
@@ -879,6 +881,7 @@ test('F14 accounts: a load superseded during its /api/status stage stops there',
   w.calls[0].resolve({ quota: { stale: true } }); // the older status lands last
   await flush();
   assert.deepEqual(w.app.accountsQuota, { fresh: true }, 'a superseded load must not overwrite the quota snapshot');
+  assert.deepEqual(w.credBanners, [{ quota: { fresh: true } }], 'only the latest load feeds the credential banner');
   assert.equal(w.calls.length, 4, 'a superseded load must not go on to fetch accounts/tokens');
   await tick;
   assert.equal(w.gate.asks, 0, 'a superseded background load never reaches the commit gate');

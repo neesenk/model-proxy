@@ -8823,6 +8823,7 @@ async function loadAccountsData(background = false) {
     // own (newer) quota snapshot and derives the token query for the range
     // the user is looking at now.
     if (!accountsReqSeq.isLatest(seq)) return;
+    if (st) renderCredBanner(st);
     if (st && st.quota) accountsQuota = st.quota;
     // The applied time range rides the /api/tokens query ('' = all-time
     // cumulative; from/to = SQLite minute-bucket aggregation; 'quota' rolls

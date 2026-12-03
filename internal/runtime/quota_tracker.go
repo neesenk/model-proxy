@@ -286,7 +286,7 @@ func (t *QuotaTracker) PollAllGeneration(now time.Time, generation uint64) {
 		go func(n string, p provider.Provider) {
 			defer wg.Done()
 			s := t.FetchQuota(p, now) // fetchQuota retries transient errors
-			t.recordSyncOutcome(n, s, now)
+			t.recordSyncOutcome(n, s, now, generation)
 			resultsMu.Lock()
 			results[n] = s
 			resultsMu.Unlock()
@@ -326,22 +326,43 @@ func (t *QuotaTracker) PollAllGeneration(now time.Time, generation uint64) {
 	}
 }
 
-// clearForGeneration drops quota snapshots owned by the previous config. The
-// The caller changes the runtime Manager generation first; stale clears are
-// rejected by the same generation gate as poll commits. The tracker-side sync
-// error records prune to the new provider set too — a provider removed by the
-// reload must not keep advertising a failure. provs() is read BEFORE t.mu so no
+// ClearForGeneration drops quota snapshots owned by the previous config and
+// prunes tracker-side sync error records to the live provider set. The caller
+// changes the runtime Manager generation first; stale clears are rejected by
+// the same generation gate as poll commits. provs() is read BEFORE t.mu so no
 // tracker-mu → caller-lock order is ever taken.
 func (t *QuotaTracker) ClearForGeneration(generation uint64) {
 	t.runtime.ClearQuotas(generation)
 	live := t.provs()
+	liveKeys := make(map[string]bool, len(live))
+	for key, prov := range live {
+		if prov != nil {
+			liveKeys[key] = true
+		}
+	}
+	t.PruneSyncErrors(generation, liveKeys)
+}
+
+// PruneSyncErrors drops tracker-side failed-sync records for keys not in
+// liveKeys (the runtime provider key set after a reload) without wiping the
+// carried quota snapshots. Generation-gated under t.mu alongside
+// recordSyncOutcome so an in-flight poll from a superseded generation cannot
+// re-insert a removed account's error after reload, and an older reload
+// finishing late cannot prune a newer generation's records. Nil-receiver-safe
+// (quota-disabled Proxy).
+func (t *QuotaTracker) PruneSyncErrors(generation uint64, liveKeys map[string]bool) {
+	if t == nil {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if generation != 0 && t.CurrentGeneration() != generation {
+		return
+	}
 	for key := range t.syncErrs {
-		if live[key] != nil {
-			continue
+		if !liveKeys[key] {
+			delete(t.syncErrs, key)
 		}
-		delete(t.syncErrs, key)
 	}
 }
 
@@ -351,15 +372,20 @@ func (t *QuotaTracker) ClearForGeneration(generation uint64) {
 // previous snapshot on failure, quotaSyncFailedKeepsExisting, so without this
 // record a provider whose upstream usage endpoint is down would silently serve
 // an aging snapshot with no operator-visible trace of WHY it is aging); a
-// successful sync clears the record. The log lines are unchanged.
-func (t *QuotaTracker) recordSyncOutcome(name string, s *provider.QuotaSnapshot, now time.Time) {
+// successful sync clears the record. Generation-gated inside t.mu so a poll
+// from a superseded generation cannot repopulate syncErrs after reload pruned
+// a removed account. The log lines are unchanged.
+func (t *QuotaTracker) recordSyncOutcome(name string, s *provider.QuotaSnapshot, now time.Time, generation uint64) {
+	t.mu.Lock()
+	if generation != 0 && t.CurrentGeneration() != generation {
+		t.mu.Unlock()
+		return
+	}
 	if s == nil || s.Err == "" {
-		t.mu.Lock()
 		delete(t.syncErrs, name)
 		t.mu.Unlock()
 		return
 	}
-	t.mu.Lock()
 	t.syncErrs[name] = QuotaSyncError{Err: s.Err, At: now}
 	t.mu.Unlock()
 	if prev := t.runtime.Quota(name); prev != nil {
@@ -407,7 +433,7 @@ func (t *QuotaTracker) PollOne(key string) bool {
 	}
 	now := time.Now()
 	s := t.FetchQuota(p, now)
-	t.recordSyncOutcome(key, s, now)
+	t.recordSyncOutcome(key, s, now, generation)
 	if t.commitSnapshot(generation, key, s) != QuotaCommitApplied {
 		return false
 	}
@@ -460,7 +486,7 @@ func (t *QuotaTracker) RefreshOne(name string, generations ...uint64) {
 	if p := t.provs()[name]; p != nil {
 		fetchNow := time.Now()
 		s := t.FetchQuota(p, fetchNow)
-		t.recordSyncOutcome(name, s, fetchNow)
+		t.recordSyncOutcome(name, s, fetchNow, generation)
 		if t.commitSnapshot(generation, name, s) == QuotaCommitApplied {
 			if err := t.Persist(); err != nil {
 				logx.Warnf("[quota] persist after refreshOne(%s) failed: %v", name, err)
