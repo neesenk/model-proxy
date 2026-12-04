@@ -68,7 +68,7 @@ func TestUnreachableTypedAndTextAgreeOnADeadProxy(t *testing.T) {
 	}
 }
 
-func TestUnreachableOwnerAndRedact(t *testing.T) {
+func TestUnreachableDescribeAndRedact(t *testing.T) {
 	u := Unreachable{Proxy: "127.0.0.1:7897", Cause: "connection refused"}
 	if got, want := u.Describe(), "Proxy 127.0.0.1:7897 is unreachable (connection refused)"; got != want {
 		t.Errorf("Describe = %q, want %q", got, want)
@@ -77,15 +77,6 @@ func TestUnreachableOwnerAndRedact(t *testing.T) {
 		t.Errorf("Describe(empty) = %q, want %q", got, want)
 	}
 	own := "http://user:secret@127.0.0.1:7897"
-	if !u.SetBy(own) || u.SetBy("off") || u.SetBy("") || u.SetBy("http://127.0.0.1:9999") || u.SetBy("http://127.0.0.1") {
-		t.Errorf("SetBy must match only a setting naming the same proxy")
-	}
-	if got, want := u.Owner(own), "set by this provider's proxy_url"; got != want {
-		t.Errorf("Owner(own) = %q, want %q", got, want)
-	}
-	if got, want := u.Owner(""), "not set on this provider (it inherits the global proxy, environment or system proxy)"; got != want {
-		t.Errorf("Owner(none) = %q, want %q", got, want)
-	}
 	if got, want := Redact(own), "http://127.0.0.1:7897"; got != want {
 		t.Errorf("Redact = %q, want %q", got, want)
 	}

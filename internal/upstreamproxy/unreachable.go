@@ -3,7 +3,6 @@ package upstreamproxy
 import (
 	"errors"
 	"net"
-	"net/url"
 	"strings"
 )
 
@@ -95,7 +94,10 @@ func ParseUnreachable(text string) (Unreachable, bool) {
 	return u, true
 }
 
-// Describe is the what-and-why half of the operator explanation.
+// Describe is the operator explanation's what-and-why: which proxy, and why
+// the dial failed. It is all the CLI lines add (cli/status, provider usage);
+// whether the proxy was this provider's own setting is said only by the Web
+// hint (pure.js proxyFailureHint), which has the address comparison itself.
 func (u Unreachable) Describe() string {
 	what := "The proxy is unreachable"
 	if u.Proxy != "" {
@@ -105,31 +107,6 @@ func (u Unreachable) Describe() string {
 		what += " (" + u.Cause + ")"
 	}
 	return what
-}
-
-// SetBy reports whether providerSetting — a provider's own proxy_url — names
-// the proxy that could not be dialed.
-func (u Unreachable) SetBy(providerSetting string) bool {
-	if u.Proxy == "" || providerSetting == "" || IsOff(providerSetting) {
-		return false
-	}
-	parsed, err := url.Parse(strings.TrimSpace(providerSetting))
-	if err != nil || parsed.Host == "" {
-		return false
-	}
-	if u.Proxy == parsed.Host {
-		return true
-	}
-	host, _, err := net.SplitHostPort(parsed.Host)
-	return err == nil && u.Proxy == host
-}
-
-// Owner is the whose-setting half of the operator explanation.
-func (u Unreachable) Owner(providerSetting string) string {
-	if u.SetBy(providerSetting) {
-		return "set by this provider's proxy_url"
-	}
-	return "not set on this provider (it inherits the global proxy, environment or system proxy)"
 }
 
 // rootCause unwraps to the innermost error: "connect: connection refused"
