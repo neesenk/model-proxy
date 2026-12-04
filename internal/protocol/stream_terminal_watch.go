@@ -18,8 +18,9 @@
 //   - openai:    a non-empty finish_reason or a data: [DONE] delimiter
 //   - responses: response.completed / response.incomplete / response.failed
 //
-// When the upstream body ends (EOF or a read error) after the stream has
-// begun (at least one data: line) without any terminal, the watcher appends a
+// When the upstream body ends (EOF or a read error) without any terminal —
+// after the stream has begun (at least one data: line), or before it began at
+// all, which is the empty 200 — the watcher appends a
 // synthesized protocol-native terminal error event BEFORE reporting the end:
 // anthropic event: error, an openai error chunk (never a fake finish_reason
 // and never [DONE] — the same fail-closed rule as the converters), responses
@@ -92,8 +93,18 @@ type watchResponsesFailedEvent struct {
 // stream (below any effects/recording wrappers): every byte the upstream sent
 // is forwarded unchanged, and the synthesized terminal — appended only when
 // the upstream ends without one — becomes part of the client-visible stream.
-func WatchStreamTerminal(body io.ReadCloser, proto Protocol) *TerminalWatcher {
-	return &TerminalWatcher{body: body, proto: proto}
+//
+// deliverable reports whether bytes written to the client now can still reach
+// it (the executor passes the liveness of the caller-owned request context).
+// It only matters for a stream that never started — one the upstream ended
+// before its first data: line. That stream is terminated fail-closed like any
+// other (a bare empty 200 reads as a zero-chunk success to lenient clients;
+// 2026-12-03: 30 of them in one day), but only while it is deliverable: once
+// the caller left, nothing can be delivered and the exchange must stay
+// exactly as the client saw it — nothing. A stream that did begin is
+// terminated regardless of deliverable. deliverable must not be nil.
+func WatchStreamTerminal(body io.ReadCloser, proto Protocol, deliverable func() bool) *TerminalWatcher {
+	return &TerminalWatcher{body: body, proto: proto, deliverable: deliverable}
 }
 
 // ObserveStreamTerminal wraps a stream whose termination another layer owns
@@ -127,6 +138,13 @@ type TerminalWatcher struct {
 	sawError   bool   // protocol-native error terminal seen upstream
 	errExcerpt string // bounded single-line excerpt of the upstream error frame payload
 	respID     string // responses: response id tracked from the first event
+	// upstreamBytes counts the bytes read from the body under the watcher —
+	// on a passthrough stream the real upstream bytes. The synthesized
+	// terminal is served from synth and never counted here.
+	upstreamBytes int64
+	// deliverable (WatchStreamTerminal) gates the terminal of a stream that
+	// never started; nil only on an observing watcher, which never synthesizes.
+	deliverable func() bool
 	// gaveUp: the scanner saw a single line exceed sseScanBuf (the shared SSE
 	// line cap). Terminal detection is disabled for the rest of the stream —
 	// the bytes still forward untouched, but no terminal is synthesized on a
@@ -168,6 +186,19 @@ func (w *TerminalWatcher) UpstreamErrorTerminal() bool { return w.sawError }
 // keeps such a stream as a plain status 200, so this excerpt is the evidence a
 // serve.log line can carry.
 func (w *TerminalWatcher) UpstreamErrorEvidence() string { return w.errExcerpt }
+
+// SawData reports whether any data: line reached the scanner — whether the
+// stream began. False on a stream the upstream ended before its first data
+// line, which is terminated like a truncated one (see finish).
+func (w *TerminalWatcher) SawData() bool { return w.sawData }
+
+// UpstreamBytes reports how many bytes were read from the body under the
+// watcher. On a passthrough stream that is the real upstream traffic: zero
+// means the client-facing body holds nothing but a synthesized terminal, so
+// the executor can still tell an empty upstream answer (model lock) from one
+// that carried data — the recording chain above the watcher counts the
+// synthesized bytes as well.
+func (w *TerminalWatcher) UpstreamBytes() int64 { return w.upstreamBytes }
 
 // watchErrorEvidenceCap bounds the upstream error-frame excerpt.
 const watchErrorEvidenceCap = 200
@@ -221,6 +252,7 @@ func (w *TerminalWatcher) Read(p []byte) (int, error) {
 		}
 		n, err := w.body.Read(p)
 		if n > 0 {
+			w.upstreamBytes += int64(n)
 			w.scan(p[:n])
 		}
 		if err != nil {
@@ -242,19 +274,29 @@ func (w *TerminalWatcher) Read(p []byte) (int, error) {
 // Close propagates to the upstream body (the watcher adds no resources).
 func (w *TerminalWatcher) Close() error { return w.body.Close() }
 
-// finish consumes the upstream end. Synthesis is warranted only when the
-// stream began (an empty 200 must keep the executor's zero-byte failure path),
-// no client-acceptable terminal and no upstream error terminal arrived, the
+// finish consumes the upstream end. A terminal is synthesized when no
+// client-acceptable terminal and no upstream error terminal arrived and the
 // scanner did not give up (a gave-up scanner cannot prove a terminal is
-// missing), and the watcher owns termination — an observing one never
-// synthesizes.
+// missing) — whether the stream was cut mid-answer or never started. A
+// stream that never started is the empty 200: its bare end reaches a lenient
+// client as a successful answer with no chunks, so it is closed with the same
+// protocol-native error (2026-12-04; the executor keeps its zero-byte model
+// lock by keying on UpstreamBytes instead of on the bytes the client saw).
+// Two deliberate exceptions: an observing watcher never synthesizes (the
+// converter below it owns termination), and a never-started stream is left as
+// it is when it is no longer deliverable — the caller left, so the terminal
+// could not be delivered and the exchange must stay what the client saw.
 func (w *TerminalWatcher) finish(err error) {
 	w.done = true
 	w.end = err
-	if !w.observe && !w.terminal && !w.sawError && w.sawData && !w.gaveUp {
-		w.synth = append(w.synthSeparator(), w.synthesize()...)
-		w.synthed = true
+	if w.observe || w.terminal || w.sawError || w.gaveUp {
+		return
 	}
+	if !w.sawData && !w.deliverable() {
+		return
+	}
+	w.synth = append(w.synthSeparator(), w.synthesize()...)
+	w.synthed = true
 }
 
 // synthSeparator returns the line and frame terminators the synthesized

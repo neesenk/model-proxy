@@ -130,7 +130,9 @@ type AttemptDTO struct {
 	// stream caller, or a stream folded into JSON for a non-stream caller)
 	// writes its first byte only once the whole answer exists: its TTFT is the
 	// generation time, which is no evidence of how fast the account starts
-	// answering.
+	// answering. Nor is a terminal the proxy synthesized for an upstream that
+	// ended before its first data line: the bytes reached the client, but no
+	// upstream byte did (see UpstreamBodyStarted).
 	Streamed bool
 	Usage    Usage
 	// ObservedUsage, when set by the executor, returns the full-stream usage
@@ -138,7 +140,15 @@ type AttemptDTO struct {
 	// CaptureResponse's close callback because CaptureUsage wraps
 	// CaptureResponse and commits before closing it.
 	ObservedUsage func() Usage
-	Scope         Scope
+	// UpstreamBodyStarted, when set by the executor for a passthrough stream,
+	// reports whether at least one UPSTREAM body byte has been read so far —
+	// false while the only bytes the client-facing body carries are the
+	// proxy's own synthesized terminal (the empty 200). Read on the reader
+	// goroutine while the body flows, like the request log's TTFT stamp: a
+	// proxy-written terminal is no first token. Nil when there is no such
+	// watcher.
+	UpstreamBodyStarted func() bool
+	Scope               Scope
 }
 
 // Usage is deliberately independent of root metrics/token types.
@@ -782,8 +792,18 @@ func (executor Executor) commit(
 		terminalWatch = protocol.ObserveStreamTerminal(body, plan.ClientProtocol())
 		body = terminalWatch
 	} else if !convert && upstreamStream {
-		terminalWatch = protocol.WatchStreamTerminal(body, plan.ClientProtocol())
+		// A stream the upstream ended before its first data line (the empty
+		// 200) is closed with the same terminal — but only while the caller
+		// can still receive it (the watcher's deliverable predicate).
+		terminalWatch = protocol.WatchStreamTerminal(body, plan.ClientProtocol(), func() bool {
+			return exchange.Request.Context().Err() == nil
+		})
 		body = terminalWatch
+		// First-token evidence for the effects chain, read while the body
+		// flows: the recording chain above the watcher counts the synthesized
+		// terminal as client bytes, so "no upstream byte" is only visible here.
+		upstreamWatch := terminalWatch
+		dto.UpstreamBodyStarted = func() bool { return upstreamWatch.UpstreamBytes() > 0 }
 	}
 	// The wrapper order intentionally mirrors the root pipeline: transformed
 	// client bytes are captured for continuation, then logging, usage and client.
@@ -828,7 +848,18 @@ func (executor Executor) commit(
 		end = flushCopy(exchange.Writer, counting)
 	}
 	body.Close()
-	if response.StatusCode < 300 && counting.Count == 0 && end == streamEOF && exchange.Request.Context().Err() == nil {
+	// zeroUpstreamBody: nothing of the upstream's body ever reached the
+	// client-facing stream. On a watched passthrough stream that is the
+	// watcher's count, not the recording chain's: the chain above the watcher
+	// also carries the terminal it synthesized for exactly this case (an
+	// upstream that ended before its first data line is closed fail-closed
+	// like a truncated one), so counting.Count no longer sees the answer as
+	// empty.
+	zeroUpstreamBody := counting.Count == 0
+	if terminalWatch != nil && terminalWatch.UpstreamBytes() == 0 {
+		zeroUpstreamBody = true
+	}
+	if response.StatusCode < 300 && zeroUpstreamBody && end == streamEOF && exchange.Request.Context().Err() == nil {
 		if executor.State != nil {
 			executor.State.RecordModelFailure(dto.Target)
 		}
@@ -861,6 +892,14 @@ func (executor Executor) commit(
 			// The one cancel that is NOT the caller's is the server's own
 			// force-close, which announces itself through the context cause
 			// (ServerCloseCause) and must not read as a client walk-away.
+			//
+			// A stream that never began (no data line — the empty 200) is
+			// called out by name: it gets the same terminal, but it is a
+			// different investigation from an answer cut mid-way.
+			endedBefore := "terminal sequence"
+			if !terminalWatch.SawData() {
+				endedBefore = "first data line"
+			}
 			switch {
 			case serverCause != nil:
 				logx.Warnf("[proto=%s provider=%s] server closed the client connection mid-stream — synthesized terminal not delivered; not an upstream fault (%v)",
@@ -869,11 +908,11 @@ func (executor Executor) commit(
 				logx.Infof("[proto=%s provider=%s] client disconnected mid-stream — synthesized terminal not delivered; not an upstream fault",
 					plan.ClientProtocol(), dto.Target.Provider)
 			case ctx.Err() != nil:
-				logx.Warnf("[proto=%s provider=%s] scheduling timeout ended the stream before its terminal sequence — synthesized terminal delivered",
-					plan.ClientProtocol(), dto.Target.Provider)
+				logx.Warnf("[proto=%s provider=%s] scheduling timeout ended the stream before its %s — synthesized terminal delivered",
+					plan.ClientProtocol(), dto.Target.Provider, endedBefore)
 			default:
-				logx.Warnf("[proto=%s provider=%s] upstream stream ended before its terminal sequence — synthesized a protocol-native error terminal for the client (delivered)",
-					plan.ClientProtocol(), dto.Target.Provider)
+				logx.Warnf("[proto=%s provider=%s] upstream stream ended before its %s — synthesized a protocol-native error terminal for the client (delivered)",
+					plan.ClientProtocol(), dto.Target.Provider, endedBefore)
 			}
 		case terminalWatch.UpstreamErrorTerminal() && convertedStream:
 			// The converter appended its fail-closed terminal: the upstream read
@@ -911,9 +950,10 @@ func (executor Executor) commit(
 			// a client-side write failed while the upstream was still streaming
 			// (buffered upstream data trips the sticky write error before the
 			// watcher sees an upstream end), OR the request context canceled
-			// before the upstream delivered a single body byte (sawData stays
-			// false so the watcher deliberately does not synthesize, and the
-			// canceled upstream Read returns streamUpstreamErr). A terminal
+			// before the upstream delivered a single body byte (a stream that
+			// never started is left as it is once the caller left — the
+			// terminal could not be delivered — and the canceled upstream Read
+			// returns streamUpstreamErr). A terminal
 			// already seen means the upstream HAD finished and only trailing
 			// bytes were lost — not a mid-stream cut, and it stays unlogged.
 			if serverCause != nil {
@@ -925,10 +965,11 @@ func (executor Executor) commit(
 			}
 		case end == streamUpstreamErr && !terminalWatch.TerminalSeen():
 			// The upstream body read failed without any terminal and without
-			// synthesis — typically after 200 headers arrived but before the
-			// first SSE data line (sawData == false; clean EOF already logged
-			// as "200 with zero-byte body" above), or after the watcher gave
-			// up on an oversized line.
+			// synthesis — after the watcher gave up on an oversized line (it
+			// can no longer prove a terminal is missing). Every other end
+			// before the first data line is terminated while the caller is
+			// still there, and a clean empty EOF is logged as "200 with
+			// zero-byte body" above, next to its delivered line.
 			if ctx.Err() != nil {
 				logx.Warnf("[proto=%s provider=%s] scheduling timeout ended the stream before its terminal — nothing synthesized",
 					plan.ClientProtocol(), dto.Target.Provider)
@@ -939,19 +980,30 @@ func (executor Executor) commit(
 		}
 	}
 	dto.TotalMilliseconds = time.Since(dto.Started).Milliseconds()
-	if timedWriter.hasFirstByte {
+	// firstUpstreamByte: at least one UPSTREAM body byte reached the
+	// client-facing stream. The terminal the watcher synthesized for an
+	// upstream that ended before its first data line is client-visible, but it
+	// is the proxy's own error, not a first token — it must not become a TTFT
+	// sample (12-02: zero-byte streams fabricated TTFT into first_byte_count
+	// and the quality EWMA).
+	firstUpstreamByte := true
+	if dto.UpstreamBodyStarted != nil {
+		firstUpstreamByte = dto.UpstreamBodyStarted()
+	}
+	if timedWriter.hasFirstByte && firstUpstreamByte {
 		dto.TTFTMilliseconds = timedWriter.firstByte.Sub(dto.Started).Milliseconds()
 	}
 	dto.BodyReads = counting.Reads
 	// TTFT is first-token evidence only when the answer streamed end to end AND
-	// at least one body byte reached the client: the upstream produced it
+	// at least one upstream body byte reached the client: the upstream produced it
 	// incrementally and the client body is that stream. On a mode mismatch the
 	// proxy buffered one side (a stream folded into JSON, or JSON expanded into
 	// SSE), so the first client byte waited for the whole answer; on a
-	// zero-byte 200 stream (upstream empty 200 or client canceled before the
-	// first SSE chunk) no first byte was ever observed, so neither
-	// first_byte_count nor the scheduling quality EWMA should take a sample.
-	dto.Streamed = upstreamStream && clientStream && timedWriter.hasFirstByte
+	// zero-byte 200 stream (upstream empty 200, or client canceled before the
+	// first SSE chunk) no upstream byte was ever observed — even when the
+	// proxy's terminal was — so neither first_byte_count nor the scheduling
+	// quality EWMA takes a sample.
+	dto.Streamed = upstreamStream && clientStream && timedWriter.hasFirstByte && firstUpstreamByte
 	if executor.Effects != nil {
 		executor.Effects.Committed(dto)
 	}

@@ -260,14 +260,36 @@ type doerFunc func(*http.Request) (*http.Response, error)
 
 func (fn doerFunc) Do(req *http.Request) (*http.Response, error) { return fn(req) }
 
-// TestExecutorZeroByteStreamAbortedBeforeFirstByteLogsAttribution: regression
-// (2026-12-02: 15 zero-byte 200 SSE streams — including 11 client timeouts at
-// 17:38–17:44 after 180s — left zero attribution lines in serve.log and still
-// fabricated TTFT = TotalMilliseconds into first_byte_count / quality EWMA).
-// When the upstream sends 200 text/event-stream headers and the stream ends
-// before any body byte arrives, serve.log must attribute the abort and the
-// committed attempt must report TTFTMilliseconds=0 and Streamed=false.
-func TestExecutorZeroByteStreamAbortedBeforeFirstByteLogsAttribution(t *testing.T) {
+// zeroByteTerminal is the protocol-native terminal a passthrough OpenAI stream
+// gets when the upstream ends without one — the same bytes for a stream cut
+// mid-answer and for one that never started.
+const zeroByteTerminal = "data: {\"error\":{\"code\":null,\"message\":\"upstream stream ended without a terminal finish_reason\",\"param\":null,\"type\":\"api_error\"}}\n\n"
+
+// TestExecutorZeroByteStreamAbortedBeforeFirstByte: the five ways a 200
+// text/event-stream answer can end before its first body byte (2026-12-02:
+// 15 such streams left zero attribution lines and fabricated TTFT into
+// first_byte_count / quality EWMA; 2026-12-03: 30 more reached a batch client
+// as "200 + empty body"). While the caller is still there the stream is
+// terminated fail-closed — the client receives the protocol-native error
+// terminal instead of a bare empty 200 — and the abort is attributed in
+// serve.log. When the caller already left, nothing is synthesized and the
+// exchange stays as the client saw it. Either way the committed attempt
+// reports TTFTMilliseconds=0 and Streamed=false: a proxy-written terminal is
+// no first token. The clean empty 200 keeps its model lock, which now keys on
+// upstream bytes rather than on the bytes the client saw.
+func TestExecutorZeroByteStreamAbortedBeforeFirstByte(t *testing.T) {
+	// assertNoFirstToken pins the committed attempt: no first-byte evidence.
+	assertNoFirstToken := func(t *testing.T, attempt AttemptDTO) {
+		t.Helper()
+		if attempt.Streamed || attempt.TTFTMilliseconds != 0 {
+			t.Fatalf("zero-byte commit fabricated first-byte evidence: streamed=%v ttft=%d",
+				attempt.Streamed, attempt.TTFTMilliseconds)
+		}
+		if attempt.UpstreamBodyStarted == nil || attempt.UpstreamBodyStarted() {
+			t.Fatalf("UpstreamBodyStarted must be set and report that no upstream byte arrived (nil=%v)", attempt.UpstreamBodyStarted == nil)
+		}
+	}
+
 	t.Run("client disconnect before first byte", func(t *testing.T) {
 		logs := captureLogs(t)
 		reqCtx, cancel := context.WithCancel(context.Background())
@@ -283,20 +305,21 @@ func TestExecutorZeroByteStreamAbortedBeforeFirstByteLogsAttribution(t *testing.
 		})
 		state := &executorState{}
 		effects := &executorEffects{}
+		recorder := httptest.NewRecorder()
 		result := (Executor{Client: doer, State: state, Effects: effects}).Execute(
-			streamingAttemptWithRuntime(t, Runtime{}, request, httptest.NewRecorder()))
+			streamingAttemptWithRuntime(t, Runtime{}, request, recorder))
 		if !result.Committed || effects.commits != 1 {
 			t.Fatalf("result=%+v commits=%d", result, effects.commits)
 		}
 		assertLoggedOnce(t, logs.String(),
 			"[proto=openai provider=upstream] client disconnected mid-stream before its terminal — nothing synthesized; not an upstream fault")
+		if got := recorder.Body.String(); got != "" {
+			t.Fatalf("a client that already left must not have a terminal written into its exchange, got %q", got)
+		}
 		if state.modelFailures != 0 {
 			t.Fatalf("client disconnect must not lock model: modelFailures=%d", state.modelFailures)
 		}
-		if effects.lastCommit.Streamed || effects.lastCommit.TTFTMilliseconds != 0 {
-			t.Fatalf("zero-byte commit fabricated first-byte evidence: streamed=%v ttft=%d",
-				effects.lastCommit.Streamed, effects.lastCommit.TTFTMilliseconds)
-		}
+		assertNoFirstToken(t, effects.lastCommit)
 	})
 
 	t.Run("server force-close before first byte", func(t *testing.T) {
@@ -313,20 +336,21 @@ func TestExecutorZeroByteStreamAbortedBeforeFirstByteLogsAttribution(t *testing.
 			}, nil
 		})
 		effects := &executorEffects{}
+		recorder := httptest.NewRecorder()
 		result := (Executor{Client: doer, State: &executorState{}, Effects: effects}).Execute(
-			streamingAttemptWithRuntime(t, Runtime{}, request, httptest.NewRecorder()))
+			streamingAttemptWithRuntime(t, Runtime{}, request, recorder))
 		if !result.Committed {
 			t.Fatalf("result=%+v", result)
 		}
 		assertLoggedOnce(t, logs.String(),
 			"[proto=openai provider=upstream] server closed the client connection mid-stream before its terminal — nothing synthesized; not an upstream fault ("+cause.Error()+")")
-		if effects.lastCommit.Streamed || effects.lastCommit.TTFTMilliseconds != 0 {
-			t.Fatalf("zero-byte commit fabricated first-byte evidence: streamed=%v ttft=%d",
-				effects.lastCommit.Streamed, effects.lastCommit.TTFTMilliseconds)
+		if got := recorder.Body.String(); got != "" {
+			t.Fatalf("a connection the server is closing must not have a terminal written into it, got %q", got)
 		}
+		assertNoFirstToken(t, effects.lastCommit)
 	})
 
-	t.Run("scheduling timeout before first byte", func(t *testing.T) {
+	t.Run("scheduling timeout before first byte delivers the terminal", func(t *testing.T) {
 		logs := captureLogs(t)
 		request := httptest.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions", nil)
 		doer := doerFunc(func(upstreamReq *http.Request) (*http.Response, error) {
@@ -338,20 +362,21 @@ func TestExecutorZeroByteStreamAbortedBeforeFirstByteLogsAttribution(t *testing.
 		})
 		runtime := Runtime{Scheduling: configdomain.Scheduling{UpstreamTimeout: "20ms"}}
 		effects := &executorEffects{}
+		recorder := httptest.NewRecorder()
 		result := (Executor{Client: doer, State: &executorState{}, Effects: effects}).Execute(
-			streamingAttemptWithRuntime(t, runtime, request, httptest.NewRecorder()))
+			streamingAttemptWithRuntime(t, runtime, request, recorder))
 		if !result.Committed {
 			t.Fatalf("result=%+v", result)
 		}
 		assertLoggedOnce(t, logs.String(),
-			"[proto=openai provider=upstream] scheduling timeout ended the stream before its terminal — nothing synthesized")
-		if effects.lastCommit.Streamed || effects.lastCommit.TTFTMilliseconds != 0 {
-			t.Fatalf("zero-byte commit fabricated first-byte evidence: streamed=%v ttft=%d",
-				effects.lastCommit.Streamed, effects.lastCommit.TTFTMilliseconds)
+			"[proto=openai provider=upstream] scheduling timeout ended the stream before its first data line — synthesized terminal delivered")
+		if got := recorder.Body.String(); got != zeroByteTerminal {
+			t.Fatalf("client bytes = %q, want the protocol-native terminal %q", got, zeroByteTerminal)
 		}
+		assertNoFirstToken(t, effects.lastCommit)
 	})
 
-	t.Run("upstream read error before first byte", func(t *testing.T) {
+	t.Run("upstream read error before first byte delivers the terminal", func(t *testing.T) {
 		logs := captureLogs(t)
 		request := httptest.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions", nil)
 		doer := &sequenceDoer{responses: []*http.Response{{
@@ -361,23 +386,28 @@ func TestExecutorZeroByteStreamAbortedBeforeFirstByteLogsAttribution(t *testing.
 		}}}
 		state := &executorState{}
 		effects := &executorEffects{}
+		recorder := httptest.NewRecorder()
 		result := (Executor{Client: doer, State: state, Effects: effects}).Execute(
-			streamingAttemptWithRuntime(t, Runtime{}, request, httptest.NewRecorder()))
+			streamingAttemptWithRuntime(t, Runtime{}, request, recorder))
 		if !result.Committed {
 			t.Fatalf("result=%+v", result)
 		}
-		assertLoggedOnce(t, logs.String(),
-			"[proto=openai provider=upstream] upstream stream read failed before its terminal — nothing synthesized")
+		logged := logs.String()
+		assertLoggedOnce(t, logged,
+			"[proto=openai provider=upstream] upstream stream ended before its first data line — synthesized a protocol-native error terminal for the client (delivered)")
+		if strings.Contains(logged, "nothing synthesized") || strings.Contains(logged, "zero-byte body") {
+			t.Fatalf("upstream read error must neither read as an unsynthesized abort nor lock the model:\n%s", logged)
+		}
+		if got := recorder.Body.String(); got != zeroByteTerminal {
+			t.Fatalf("client bytes = %q, want the protocol-native terminal %q", got, zeroByteTerminal)
+		}
 		if state.modelFailures != 0 {
 			t.Fatalf("upstream read error must not lock model: modelFailures=%d", state.modelFailures)
 		}
-		if effects.lastCommit.Streamed || effects.lastCommit.TTFTMilliseconds != 0 {
-			t.Fatalf("zero-byte commit fabricated first-byte evidence: streamed=%v ttft=%d",
-				effects.lastCommit.Streamed, effects.lastCommit.TTFTMilliseconds)
-		}
+		assertNoFirstToken(t, effects.lastCommit)
 	})
 
-	t.Run("clean empty 200 keeps zero-byte model lock without double logging", func(t *testing.T) {
+	t.Run("clean empty 200 locks the model and still delivers the terminal", func(t *testing.T) {
 		logs := captureLogs(t)
 		request := httptest.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions", nil)
 		doer := &sequenceDoer{responses: []*http.Response{{
@@ -387,24 +417,24 @@ func TestExecutorZeroByteStreamAbortedBeforeFirstByteLogsAttribution(t *testing.
 		}}}
 		state := &executorState{}
 		effects := &executorEffects{}
+		recorder := httptest.NewRecorder()
 		result := (Executor{Client: doer, State: state, Effects: effects}).Execute(
-			streamingAttemptWithRuntime(t, Runtime{}, request, httptest.NewRecorder()))
+			streamingAttemptWithRuntime(t, Runtime{}, request, recorder))
 		if !result.Committed {
 			t.Fatalf("result=%+v", result)
 		}
 		logged := logs.String()
 		assertLoggedOnce(t, logged,
 			"[proto=openai provider=upstream] 200 with zero-byte body — model locked post-commit; next request fails over")
-		if strings.Contains(logged, "nothing synthesized") {
-			t.Fatalf("clean empty 200 double-logged an abort line:\n%s", logged)
+		assertLoggedOnce(t, logged,
+			"[proto=openai provider=upstream] upstream stream ended before its first data line — synthesized a protocol-native error terminal for the client (delivered)")
+		if got := recorder.Body.String(); got != zeroByteTerminal {
+			t.Fatalf("client bytes = %q, want the protocol-native terminal %q", got, zeroByteTerminal)
 		}
 		if state.modelFailures != 1 {
 			t.Fatalf("clean empty 200 modelFailures = %d, want 1", state.modelFailures)
 		}
-		if effects.lastCommit.Streamed || effects.lastCommit.TTFTMilliseconds != 0 {
-			t.Fatalf("zero-byte commit fabricated first-byte evidence: streamed=%v ttft=%d",
-				effects.lastCommit.Streamed, effects.lastCommit.TTFTMilliseconds)
-		}
+		assertNoFirstToken(t, effects.lastCommit)
 	})
 }
 

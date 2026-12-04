@@ -196,9 +196,18 @@ func (effects targetExecutionEffects) CaptureResponse(
 		// TTFT for the log = the pipeline's first read of the committed
 		// body (stamped before the capture callback fires inside Close, so
 		// the record built there already carries it). Same goroutine reads
-		// then completes — no synchronization needed.
+		// then completes — no synchronization needed. That first read counts
+		// only when an upstream byte stands behind it: the terminal the
+		// executor synthesizes for an upstream that ended before its first
+		// data line is the proxy's own error, not a first token, so the row
+		// keeps ttft_ms = 0 like the empty answer it records.
 		firstReadMs := int64(0)
-		body = &ttftReadCloser{ReadCloser: body, started: attempt.Started, onFirst: func(t int64) { firstReadMs = t }}
+		body = &ttftReadCloser{ReadCloser: body, started: attempt.Started, onFirst: func(t int64) {
+			if attempt.UpstreamBodyStarted != nil && !attempt.UpstreamBodyStarted() {
+				return
+			}
+			firstReadMs = t
+		}}
 		body = bodycapture.New(body, logger.MaxBodyBytes(), func(captured []byte, total int64, truncated bool) {
 			in := input
 			in.TTFTMilliseconds = firstReadMs

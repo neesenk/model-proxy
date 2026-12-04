@@ -448,7 +448,7 @@ selector 腿只打上调那一行；guard 判定 seam（`internal/app/model_call
   `missingModel`：`does not exist` 只在 `model <名字> does not exist` 形态下算，
   `not supported by this endpoint` 须带 `model ` 前缀——其余同名措辞是普通 4xx）；
 - `Content-Length: 0` 的成功响应；
-- 流式成功响应在 clean EOF、零字节且客户端仍连接时。
+- 流式成功响应在 clean EOF、上游零字节（首个 `data:` 行前就结束）且客户端仍连接时；零字节按上游字节计，客户端此时收到的代理合成错误终帧不算应答内容（`docs/architecture/protocol-conversion.md`「同协议透传同样 fail-closed」，决策 72）。
 
 客户端断开、写错误、上游 read error 都不得学习为空响应。最后一个 target 的 404、模型拒绝的 400/403 仍原样 commit 给客户端，但模型锁继续记录，供后续请求跳过。
 

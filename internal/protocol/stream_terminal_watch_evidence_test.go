@@ -43,7 +43,7 @@ func TestTerminalWatcher_VerdictAccessorsClassifyHowTheStreamEnded(t *testing.T)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &chunkSource{chunks: [][]byte{[]byte(tc.stream)}}
-			w := WatchStreamTerminal(src, tc.proto)
+			w := watchStream(src, tc.proto)
 			out, _ := drainAll(t, w)
 			// Upstream bytes always lead untouched; a stream that reached a
 			// terminal (either kind) gets nothing appended.

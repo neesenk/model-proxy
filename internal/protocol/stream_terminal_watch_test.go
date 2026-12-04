@@ -33,6 +33,12 @@ func (c *chunkSource) Close() error {
 	return nil
 }
 
+// watchStream wraps like the executor does while the caller is still there:
+// every byte written is deliverable, so termination never hinges on it.
+func watchStream(body io.ReadCloser, proto Protocol) *TerminalWatcher {
+	return WatchStreamTerminal(body, proto, func() bool { return true })
+}
+
 // drainAll reads the watcher to its end, tolerating the non-EOF end error the
 // source injected (the synthesized terminal must still have been served).
 func drainAll(t *testing.T, w *TerminalWatcher) ([]byte, error) {
@@ -83,7 +89,7 @@ const watchResponsesComplete = watchResponsesPartial +
 
 func TestTerminalWatcher_AnthropicTruncatedSynthesizesErrorEvent(t *testing.T) {
 	src := &chunkSource{chunks: [][]byte{[]byte(watchAnthropicPartial)}}
-	w := WatchStreamTerminal(src, Anthropic)
+	w := watchStream(src, Anthropic)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -110,7 +116,7 @@ func TestTerminalWatcher_AnthropicTruncatedSynthesizesErrorEvent(t *testing.T) {
 
 func TestTerminalWatcher_AnthropicCompleteIsByteIdentical(t *testing.T) {
 	src := &chunkSource{chunks: [][]byte{[]byte(watchAnthropicComplete)}}
-	w := WatchStreamTerminal(src, Anthropic)
+	w := watchStream(src, Anthropic)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -131,7 +137,7 @@ func TestTerminalWatcher_AnthropicBareMessageStopUntouched(t *testing.T) {
 		"event: message_stop\n" +
 		`data: {"type":"message_stop"}` + "\n\n"
 	src := &chunkSource{chunks: [][]byte{[]byte(bare)}}
-	w := WatchStreamTerminal(src, Anthropic)
+	w := watchStream(src, Anthropic)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -152,7 +158,7 @@ func TestTerminalWatcher_AnthropicUpstreamErrorEventUntouched(t *testing.T) {
 	failed = strings.Replace(failed,
 		`data: {"type":"message_stop"}`, `data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}`, 1)
 	src := &chunkSource{chunks: [][]byte{[]byte(failed)}}
-	w := WatchStreamTerminal(src, Anthropic)
+	w := watchStream(src, Anthropic)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -167,7 +173,7 @@ func TestTerminalWatcher_AnthropicUpstreamErrorEventUntouched(t *testing.T) {
 
 func TestTerminalWatcher_OpenAITruncatedSynthesizesErrorChunk(t *testing.T) {
 	src := &chunkSource{chunks: [][]byte{[]byte(watchChatPartial)}}
-	w := WatchStreamTerminal(src, OpenAI)
+	w := watchStream(src, OpenAI)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -193,7 +199,7 @@ func TestTerminalWatcher_OpenAIFinishReasonWithoutDONEUntouched(t *testing.T) {
 	stream := watchChatPartial +
 		`data: {"id":"c1","model":"gpt-x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n"
 	src := &chunkSource{chunks: [][]byte{[]byte(stream)}}
-	w := WatchStreamTerminal(src, OpenAI)
+	w := watchStream(src, OpenAI)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -209,7 +215,7 @@ func TestTerminalWatcher_OpenAIFinishReasonWithoutDONEUntouched(t *testing.T) {
 func TestTerminalWatcher_OpenAIDoneDelimiterOnlyUntouched(t *testing.T) {
 	stream := watchChatPartial + "data: [DONE]\n\n"
 	src := &chunkSource{chunks: [][]byte{[]byte(stream)}}
-	w := WatchStreamTerminal(src, OpenAI)
+	w := watchStream(src, OpenAI)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -224,7 +230,7 @@ func TestTerminalWatcher_OpenAIDoneDelimiterOnlyUntouched(t *testing.T) {
 
 func TestTerminalWatcher_ResponsesTruncatedSynthesizesFailed(t *testing.T) {
 	src := &chunkSource{chunks: [][]byte{[]byte(watchResponsesPartial)}}
-	w := WatchStreamTerminal(src, Responses)
+	w := watchStream(src, Responses)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -244,7 +250,7 @@ func TestTerminalWatcher_ResponsesTruncatedSynthesizesFailed(t *testing.T) {
 
 func TestTerminalWatcher_ResponsesCompletedUntouched(t *testing.T) {
 	src := &chunkSource{chunks: [][]byte{[]byte(watchResponsesComplete)}}
-	w := WatchStreamTerminal(src, Responses)
+	w := watchStream(src, Responses)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -265,7 +271,7 @@ func TestTerminalWatcher_ResponsesUpstreamFailedUntouched(t *testing.T) {
 	failed = strings.Replace(failed,
 		`"status":"completed"`, `"status":"failed"`, 1)
 	src := &chunkSource{chunks: [][]byte{[]byte(failed)}}
-	w := WatchStreamTerminal(src, Responses)
+	w := watchStream(src, Responses)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -283,7 +289,7 @@ func TestTerminalWatcher_ResponsesUpstreamFailedUntouched(t *testing.T) {
 func TestTerminalWatcher_ReadErrorServesSynthesisBeforeError(t *testing.T) {
 	sentinel := errors.New("upstream connection reset")
 	src := &chunkSource{chunks: [][]byte{[]byte(watchAnthropicPartial)}, end: sentinel}
-	w := WatchStreamTerminal(src, Anthropic)
+	w := watchStream(src, Anthropic)
 	out, err := drainAll(t, w)
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("end error = %v, want the upstream sentinel", err)
@@ -297,21 +303,139 @@ func TestTerminalWatcher_ReadErrorServesSynthesisBeforeError(t *testing.T) {
 	}
 }
 
-// The stream-began gate: an empty body must stay empty so the executor's
-// zero-byte 200 failure path (model lock) keeps working.
-func TestTerminalWatcher_EmptyBodyStaysEmpty(t *testing.T) {
-	src := &chunkSource{}
-	w := WatchStreamTerminal(src, Anthropic)
-	out, err := drainAll(t, w)
+// datalessTerminal returns the terminal a TRUNCATED stream gets from the
+// watcher (a reference run over a stream with data, minus the bytes it
+// forwarded), adapted to a stream that carried no data: the Responses terminal
+// echoes the response id the stream announced, and an empty stream announced
+// none. The reference is the truncation path, so it does not depend on the
+// empty-stream rule under test.
+func datalessTerminal(t *testing.T, proto Protocol) []byte {
+	t.Helper()
+	partial := map[Protocol]string{Anthropic: watchAnthropicPartial, OpenAI: watchChatPartial, Responses: watchResponsesPartial}[proto]
+	out, err := drainAll(t, watchStream(&chunkSource{chunks: [][]byte{[]byte(partial)}}, proto))
 	if err != io.EOF {
-		t.Fatalf("end error = %v, want io.EOF", err)
+		t.Fatalf("reference run: end error = %v, want io.EOF", err)
 	}
-	if len(out) != 0 {
-		t.Fatalf("empty stream synthesized %d bytes", len(out))
+	if !bytes.HasPrefix(out, []byte(partial)) || len(out) == len(partial) {
+		t.Fatalf("reference run must forward the stream and append a terminal:\n%s", out)
 	}
-	if w.Synthesized() {
-		t.Fatal("Synthesized() = true on an empty stream")
+	terminal := append([]byte(nil), out[len(partial):]...)
+	if proto == Responses {
+		if !bytes.Contains(terminal, []byte(`"id":"resp_1"`)) {
+			t.Fatalf("reference Responses terminal does not echo the stream id:\n%s", terminal)
+		}
+		terminal = bytes.Replace(terminal, []byte(`"id":"resp_1"`), []byte(`"id":""`), 1)
 	}
+	return terminal
+}
+
+// An empty stream is terminated fail-closed too (2026-12-04, 12-03 daily
+// check: 27 zero-byte 200 streams reached a batch client as "200 + empty
+// body"). When the upstream ends — clean EOF or a read error — before its
+// first data line, the watcher appends the same protocol-native terminal a
+// truncated stream gets: a lenient client would otherwise read the bare end
+// of a 200 as an answer with no chunks. Comment-only keepalives and a first
+// data line cut mid-line are "no data" as well; a partial line is closed
+// before the terminal so the terminal still starts on its own line.
+func TestTerminalWatcher_EmptyStreamSynthesizesTerminal(t *testing.T) {
+	ends := []struct {
+		name string
+		end  error
+	}{
+		{"clean EOF", nil},
+		{"read error", errors.New("upstream connection reset")},
+	}
+	for _, proto := range []Protocol{Anthropic, OpenAI, Responses} {
+		want := datalessTerminal(t, proto)
+		for _, ending := range ends {
+			t.Run(string(proto)+"/empty/"+ending.name, func(t *testing.T) {
+				out, err := drainAll(t, watchStream(&chunkSource{end: ending.end}, proto))
+				if ending.end == nil && err != io.EOF || ending.end != nil && !errors.Is(err, ending.end) {
+					t.Fatalf("end error = %v, want the upstream end", err)
+				}
+				if !bytes.Equal(out, want) {
+					t.Fatalf("empty stream bytes = %q, want the truncation terminal %q", out, want)
+				}
+			})
+		}
+		t.Run(string(proto)+"/comment only", func(t *testing.T) {
+			out, err := drainAll(t, watchStream(&chunkSource{chunks: [][]byte{[]byte(": ping\n\n")}}, proto))
+			if err != io.EOF {
+				t.Fatalf("end error = %v, want io.EOF", err)
+			}
+			if got, want := string(out), ": ping\n\n"+string(want); got != want {
+				t.Fatalf("comment-only stream = %q, want comments forwarded then the terminal %q", got, want)
+			}
+		})
+		t.Run(string(proto)+"/first data line cut mid-line", func(t *testing.T) {
+			out, err := drainAll(t, watchStream(&chunkSource{chunks: [][]byte{[]byte("data: {\"cho")}}, proto))
+			if err != io.EOF {
+				t.Fatalf("end error = %v, want io.EOF", err)
+			}
+			if got, want := string(out), "data: {\"cho\n\n"+string(want); got != want {
+				t.Fatalf("cut first line = %q, want the partial line closed then the terminal %q", got, want)
+			}
+		})
+	}
+}
+
+// The terminal of a never-started stream is written only while it can be
+// delivered, and only by a watcher that owns termination; a stream that did
+// begin is closed whatever the caller did.
+func TestTerminalWatcher_NeverStartedTerminalIsDeliverableGated(t *testing.T) {
+	ends := []struct {
+		name string
+		end  error
+	}{
+		{"clean EOF", nil},
+		{"read error", errors.New("upstream connection reset")},
+	}
+	for _, ending := range ends {
+		wantErr := ending.end
+		if wantErr == nil {
+			wantErr = io.EOF
+		}
+		t.Run("caller left/"+ending.name, func(t *testing.T) {
+			w := WatchStreamTerminal(&chunkSource{end: ending.end}, OpenAI, func() bool { return false })
+			out, err := drainAll(t, w)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("end error = %v, want the upstream end %v", err, wantErr)
+			}
+			if len(out) != 0 || w.Synthesized() {
+				t.Fatalf("a stream nobody can read any more was terminated: bytes=%q synthesized=%v", out, w.Synthesized())
+			}
+			if w.UpstreamBytes() != 0 || w.SawData() {
+				t.Fatalf("an empty stream reports upstream bytes=%d sawData=%v, want 0/false", w.UpstreamBytes(), w.SawData())
+			}
+		})
+		t.Run("caller present/"+ending.name, func(t *testing.T) {
+			w := WatchStreamTerminal(&chunkSource{end: ending.end}, OpenAI, func() bool { return true })
+			out, err := drainAll(t, w)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("end error = %v, want the upstream end %v", err, wantErr)
+			}
+			if want := datalessTerminal(t, OpenAI); !bytes.Equal(out, want) || !w.Synthesized() {
+				t.Fatalf("bytes=%q synthesized=%v, want the terminal %q", out, w.Synthesized(), want)
+			}
+		})
+	}
+	t.Run("observing watcher stays empty", func(t *testing.T) {
+		w := ObserveStreamTerminal(&chunkSource{}, OpenAI)
+		out, err := drainAll(t, w)
+		if err != io.EOF || len(out) != 0 || w.Synthesized() {
+			t.Fatalf("observing watcher appended %q (err=%v synthesized=%v); the converter below owns termination", out, err, w.Synthesized())
+		}
+	})
+	t.Run("a stream that began is closed after the caller left too", func(t *testing.T) {
+		w := WatchStreamTerminal(&chunkSource{chunks: [][]byte{[]byte(watchChatPartial)}}, OpenAI, func() bool { return false })
+		out, err := drainAll(t, w)
+		if err != io.EOF || !bytes.HasPrefix(out, []byte(watchChatPartial)) || len(out) == len(watchChatPartial) || !w.Synthesized() {
+			t.Fatalf("a begun stream must keep its terminal regardless of deliverable: bytes=%q err=%v synthesized=%v", out, err, w.Synthesized())
+		}
+		if w.UpstreamBytes() != int64(len(watchChatPartial)) || !w.SawData() {
+			t.Fatalf("upstream bytes=%d sawData=%v, want %d/true", w.UpstreamBytes(), w.SawData(), len(watchChatPartial))
+		}
+	})
 }
 
 // Read chunk boundaries are arbitrary: frames split mid-JSON, mid-line and in
@@ -339,7 +463,7 @@ func TestTerminalWatcher_ChunkBoundariesDoNotAffectClassification(t *testing.T) 
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &chunkSource{chunks: split(tc.stream)}
-			w := WatchStreamTerminal(src, tc.proto)
+			w := watchStream(src, tc.proto)
 			out, err := drainAll(t, w)
 			if err != io.EOF {
 				t.Fatalf("end error = %v, want io.EOF", err)
@@ -369,7 +493,7 @@ func TestTerminalWatcher_FoldedDataLinesClassifyAsOneFrame(t *testing.T) {
 		"data: {\"type\":\n" +
 		`data: "message_stop"}` + "\n\n"
 	src := &chunkSource{chunks: [][]byte{[]byte(stream)}}
-	w := WatchStreamTerminal(src, Anthropic)
+	w := watchStream(src, Anthropic)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -384,7 +508,7 @@ func TestTerminalWatcher_FoldedDataLinesClassifyAsOneFrame(t *testing.T) {
 
 func TestTerminalWatcher_ClosePropagates(t *testing.T) {
 	src := &chunkSource{chunks: [][]byte{[]byte(watchChatComplete)}}
-	w := WatchStreamTerminal(src, OpenAI)
+	w := watchStream(src, OpenAI)
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close() = %v", err)
 	}
@@ -401,7 +525,7 @@ func TestTerminalWatcher_ChatEventLineErrorFrameNoSynthesis(t *testing.T) {
 		"event: error\n" +
 		`data: {"message":"provider overloaded","detail":"retry later"}` + "\n\n"
 	src := &chunkSource{chunks: [][]byte{[]byte(stream)}}
-	w := WatchStreamTerminal(src, OpenAI)
+	w := watchStream(src, OpenAI)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -421,7 +545,7 @@ func TestTerminalWatcher_AnthropicEventLineOnlyClassification(t *testing.T) {
 		"event: message_stop\n" +
 		`data: {"stop":true}` + "\n\n"
 	src := &chunkSource{chunks: [][]byte{[]byte(stop)}}
-	w := WatchStreamTerminal(src, Anthropic)
+	w := watchStream(src, Anthropic)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -434,7 +558,7 @@ func TestTerminalWatcher_AnthropicEventLineOnlyClassification(t *testing.T) {
 		"event: error\n" +
 		`data: {"message":"overloaded"}` + "\n\n"
 	src = &chunkSource{chunks: [][]byte{[]byte(failed)}}
-	w = WatchStreamTerminal(src, Anthropic)
+	w = watchStream(src, Anthropic)
 	out, err = drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -452,7 +576,7 @@ func TestTerminalWatcher_ResponsesEventLineFailedNoSynthesis(t *testing.T) {
 		"event: response.failed\n" +
 		`data: {"response":{"id":"resp_1","object":"response","status":"failed"}}` + "\n\n"
 	src := &chunkSource{chunks: [][]byte{[]byte(stream)}}
-	w := WatchStreamTerminal(src, Responses)
+	w := watchStream(src, Responses)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -474,7 +598,7 @@ func TestTerminalWatcher_OversizedLineDisablesDetectionWithoutRewrite(t *testing
 		"data: " + strings.Repeat("x", sseScanBuf+64) + "\n\n"
 	// chunkSource drops the unread tail of a chunk, so serve the 8 MiB+
 	// stream through a plain reader instead.
-	w := WatchStreamTerminal(io.NopCloser(bytes.NewReader([]byte(stream))), OpenAI)
+	w := watchStream(io.NopCloser(bytes.NewReader([]byte(stream))), OpenAI)
 	out, err := drainAll(t, w)
 	if err != io.EOF {
 		t.Fatalf("end error = %v, want io.EOF", err)
@@ -510,7 +634,7 @@ func TestTerminalWatcher_KeySpellingsDecodedLikeTheFrameParse(t *testing.T) {
 		{"anthropic delta mentioning error", Anthropic, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"error\"}}\n\n", false, false},
 	}
 	for _, tc := range cases {
-		watcher := WatchStreamTerminal(io.NopCloser(strings.NewReader(tc.body)), tc.proto)
+		watcher := watchStream(io.NopCloser(strings.NewReader(tc.body)), tc.proto)
 		if _, err := io.ReadAll(watcher); err != nil {
 			t.Fatalf("%s: read: %v", tc.name, err)
 		}
@@ -540,7 +664,7 @@ func TestTerminalWatcher_AllocationsDoNotScaleWithFrames(t *testing.T) {
 	buf := make([]byte, 8<<10)
 	allocs := func(raw string) float64 {
 		return testing.AllocsPerRun(10, func() {
-			watcher := WatchStreamTerminal(io.NopCloser(strings.NewReader(raw)), OpenAI)
+			watcher := watchStream(io.NopCloser(strings.NewReader(raw)), OpenAI)
 			if _, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, struct{ io.Reader }{watcher}, buf); err != nil {
 				t.Fatal(err)
 			}
@@ -583,7 +707,7 @@ func TestTerminalWatcher_SynthesizedTerminalStartsOnItsOwnLine(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &chunkSource{chunks: [][]byte{[]byte(watchChatPartial + tc.tail)}}
-			w := WatchStreamTerminal(src, OpenAI)
+			w := watchStream(src, OpenAI)
 			out, err := drainAll(t, w)
 			if err != io.EOF {
 				t.Fatalf("end error = %v, want io.EOF", err)
@@ -600,7 +724,7 @@ func TestTerminalWatcher_SynthesizedTerminalStartsOnItsOwnLine(t *testing.T) {
 	// The separators precede whatever terminal shape the protocol emits.
 	const anthropicTail = `{"retcode":50000,"message":"upstream_error"}`
 	src := &chunkSource{chunks: [][]byte{[]byte(watchAnthropicPartial + anthropicTail)}}
-	out, err := drainAll(t, WatchStreamTerminal(src, Anthropic))
+	out, err := drainAll(t, watchStream(src, Anthropic))
 	if err != io.EOF {
 		t.Fatalf("anthropic end error = %v, want io.EOF", err)
 	}
@@ -609,7 +733,7 @@ func TestTerminalWatcher_SynthesizedTerminalStartsOnItsOwnLine(t *testing.T) {
 		t.Errorf("anthropic stream = %q\nwant            %q", out, want)
 	}
 	src = &chunkSource{chunks: [][]byte{[]byte(watchResponsesPartial + `data: {"type":"response.output_text.delta","delta":"par`)}}
-	out, err = drainAll(t, WatchStreamTerminal(src, Responses))
+	out, err = drainAll(t, watchStream(src, Responses))
 	if err != io.EOF {
 		t.Fatalf("responses end error = %v, want io.EOF", err)
 	}
