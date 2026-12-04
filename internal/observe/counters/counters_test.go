@@ -19,6 +19,11 @@ func TestDetectAgent(t *testing.T) {
 		want string
 	}{
 		{"claude session header", "", map[string]string{"x-claude-code-session-id": "s"}, "claude-code"},
+		// UA takes precedence over x-claude-code-session-id: non-Claude clients
+		// may reuse that header for session stickiness while identifying
+		// themselves in User-Agent.
+		{"ua beats claude session header", "ssc-analysis/1.0", map[string]string{"x-claude-code-session-id": "s"}, "ssc-analysis"},
+		{"known ua beats claude session header", "codex_cli_rs/0.5.0", map[string]string{"x-claude-code-session-id": "s"}, "codex"},
 		{"claude-cli ua", "claude-cli/1.2.3", nil, "claude-code"},
 		{"codex ua", "codex_cli_rs/0.5.0", nil, "codex"},
 		{"opencode ua", "opencode/0.1", nil, "opencode"},

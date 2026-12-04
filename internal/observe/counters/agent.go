@@ -21,10 +21,7 @@ import (
 // whitespace (no signal whatsoever).
 func DetectAgent(r *http.Request) string {
 	ua := strings.ToLower(r.Header.Get("user-agent"))
-	// Claude Code sends x-claude-code-session-id AND a "claude-cli/<ver>" UA;
-	// either is a strong, unambiguous signal.
-	if r.Header.Get("x-claude-code-session-id") != "" ||
-		strings.Contains(ua, "claude-cli") || strings.Contains(ua, "claude-code") {
+	if strings.Contains(ua, "claude-cli") || strings.Contains(ua, "claude-code") {
 		return "claude-code"
 	}
 	if strings.Contains(ua, "codex") { // codex_cli_rs/<ver>
@@ -42,6 +39,12 @@ func DetectAgent(r *http.Request) string {
 		return "pi"
 	}
 	if ua == "" {
+		// Fall back to x-claude-code-session-id only when no User-Agent is
+		// present: non-Claude clients may send this header for session
+		// stickiness while identifying themselves in User-Agent.
+		if r.Header.Get("x-claude-code-session-id") != "" {
+			return "claude-code"
+		}
 		return "unknown"
 	}
 	return uaLabel(ua)
