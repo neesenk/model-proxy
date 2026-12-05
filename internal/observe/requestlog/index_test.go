@@ -708,6 +708,29 @@ func TestIndexDetailFallbackReturnsAllTailMatches(t *testing.T) {
 	if len(got) != indexDetailLimit {
 		t.Fatalf("detail = %d records, want capped at %d", len(got), indexDetailLimit)
 	}
+	// The cap must select the rows the indexed path's newest-first LIMIT
+	// selects — the NEWEST indexDetailLimit, not the oldest: the attempt a
+	// retried request's page must show is its latest one.
+	newest, oldest := strconv.Itoa(len(many)-1), strconv.Itoa(len(many)-indexDetailLimit)
+	if got[0].ResponseBody != newest || got[len(got)-1].ResponseBody != oldest {
+		t.Fatalf("capped detail kept rows %s..%s, want the newest %d (%s..%s)",
+			got[0].ResponseBody, got[len(got)-1].ResponseBody, indexDetailLimit, newest, oldest)
+	}
+	// The same fixture through the indexed path must agree row by row.
+	mustReconcile(t, indexer)
+	indexed, err := indexer.Detail("burst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(indexed) != len(got) {
+		t.Fatalf("indexed detail = %d rows, tail detail = %d", len(indexed), len(got))
+	}
+	for i := range indexed {
+		if indexed[i].ResponseBody != got[i].ResponseBody {
+			t.Fatalf("row %d: indexed = %s, tail fallback = %s — the two read engines must cap to the same rows",
+				i, indexed[i].ResponseBody, got[i].ResponseBody)
+		}
+	}
 }
 
 // TestIndexUsageParity: the usage columns written at index time equal

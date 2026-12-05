@@ -1051,10 +1051,13 @@ func (x *Indexer) tailScan(requestID string) ([]Record, error) {
 	return matches, nil
 }
 
-// scanTailForID reads the JSONL lines beyond cursor collecting every record
-// with the given request id, at most limit of them — a non-positive limit
-// collects nothing (never an unbounded tail scan of a multi-GB file, the
-// hazard this bounded scan exists to avoid). cursor sits on a line
+// scanTailForID reads the JSONL lines beyond cursor collecting the records
+// with the given request id, at most limit of them — the NEWEST limit, like
+// the indexed Detail's newest-first LIMIT (the attempt a retried request's
+// page must show is its latest one). A non-positive limit collects nothing.
+// The retention cap is not a read cap: an id with fewer matches than the limit
+// already reads to EOF, so keeping the last limit instead of stopping at the
+// first limit changes no worst case — only which rows survive. cursor sits on a line
 // boundary by construction (reconcile advances it only past
 // newline-terminated lines); the final unterminated line is parsed too when
 // it decodes (the scan path's convention — the writer's newline lands in the
@@ -1078,11 +1081,17 @@ func scanTailForID(dir, name string, cursor int64, requestID string, limit int) 
 	reader := bufio.NewReaderSize(file, 256<<10)
 	needle := []byte(requestID)
 	var matches []Record
-	for len(matches) < limit {
+	for {
 		line, readErr := reader.ReadBytes('\n')
 		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 && bytes.Contains(trimmed, needle) {
 			var record Record
 			if json.Unmarshal(trimmed, &record) == nil && record.RequestID == requestID {
+				if len(matches) == limit {
+					// Full: drop the oldest, keeping the newest limit rows in
+					// tail (oldest-first) order for the caller's flip.
+					copy(matches, matches[1:])
+					matches = matches[:limit-1]
+				}
 				matches = append(matches, record)
 			}
 		}
@@ -1093,7 +1102,6 @@ func scanTailForID(dir, name string, cursor int64, requestID string, limit int) 
 			return matches, nil
 		}
 	}
-	return matches, nil
 }
 
 // readRecordAt reads and decodes one raw JSONL line at its indexed position.
