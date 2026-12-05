@@ -257,6 +257,40 @@ func TestUsageScannerShapesAndChunking(t *testing.T) {
 	}
 }
 
+// TestUsageScannerChatCacheSpellings pins the chat dialect's cache shares.
+// The READ side has its own wire-shape and fallback tests; what they never
+// carry is the WRITE share — this stream covers both write spellings (the
+// converter's prompt_tokens_details.cache_write_tokens and the anthropic
+// direct cache_creation_input_tokens) alongside openai's cached_tokens and
+// deepseek's prompt_cache_hit_tokens. prompt_tokens is INCLUSIVE of the
+// shares, so the reported input is prompt_tokens minus the two (the
+// anthropic-normalized ledger requestlog.ExtractUsage keeps), and the split is
+// taken TOGETHER from the frame with the largest prompt_tokens (usage chunks
+// repeat cumulative counters), never field by field: pairing the early
+// frame's input with the later frame's cache share would bill it twice.
+func TestUsageScannerChatCacheSpellings(t *testing.T) {
+	tc := NewTokenCounter()
+	k := TokenKey{Provider: "p", Model: "m"}
+	stream := "data: {\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":10,\"prompt_cache_hit_tokens\":100,\"prompt_tokens_details\":{\"cache_write_tokens\":5}}}\n\n" +
+		"data: {\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":900},\"cache_creation_input_tokens\":40}}\n\n" +
+		// A smaller trailing reading (a late frame that repeats less of the
+		// cumulative counter): the split must stay with the LARGEST frame, not
+		// the latest one — under latest-wins this frame's 1100/50/7 would
+		// replace the answer. Output takes the max over every frame too (20,
+		// not this frame's 5).
+		"data: {\"usage\":{\"prompt_tokens\":1100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":50},\"cache_creation_input_tokens\":7}}\n\n"
+	s := NewUsageScanner(io.NopCloser(strings.NewReader(stream)), k, tc, nil)
+	if _, err := io.Copy(io.Discard, s); err != nil {
+		t.Fatal(err)
+	}
+	// The second frame has the largest prompt_tokens, so the whole split comes
+	// from it: 1200 inclusive − 900 read − 40 written = 260 of fresh input.
+	want := TokenUsage{Input: 260, Output: 20, CacheRead: 900, CacheCreation: 40, Requests: 1}
+	if snap := tc.Snapshot()[k]; snap != want {
+		t.Fatalf("committed = %+v, want %+v (inclusive prompt_tokens split, taken from the largest frame)", snap, want)
+	}
+}
+
 // scanWireFixture replays one recorded wire stream through a UsageScanner and
 // returns the committed usage.
 func scanWireFixture(t *testing.T, name string) TokenUsage {
