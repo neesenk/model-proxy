@@ -131,6 +131,7 @@ func TestDoListPins(t *testing.T) {
 // daemon via a temp config whose listen points at it. Covers the os.Exit-free
 // command wrappers (arg parse → do* → print).
 func TestCmdPin_InProcess(t *testing.T) {
+	isolateHome(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/pin":

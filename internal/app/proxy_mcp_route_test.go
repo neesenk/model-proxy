@@ -885,4 +885,52 @@ func TestMCPRoute_DeleteRejectsForeignSession(t *testing.T) {
 	if dresp.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE with an unknown session = %d, want the idempotent 200", dresp.StatusCode)
 	}
+
+	// The other half of "only its own": the route's OWN session still ends —
+	// 200, its sub-session child reaped, the id no longer served. Without this
+	// half the ownership check is one-sided: answering 404 for every known id
+	// passes everything above.
+	resp = mcpPost(t, srv.URL+"/mcp/web", "", routeInitBody)
+	ownSID := resp.Header.Get("Mcp-Session-Id")
+	mustRead(resp)
+	if ownSID == "" {
+		t.Fatal("no session minted on the route under test")
+	}
+	if r := mcpPost(t, srv.URL+"/mcp/web", ownSID, routeCallBody("analyze")); r.StatusCode != http.StatusOK {
+		t.Fatalf("own route call = %d", r.StatusCode)
+	} else {
+		mustRead(r)
+	}
+	if _, ok := p.mcpStdio.get(mcpRouteStdioKey(ownSID, "vision")); !ok {
+		t.Fatal("own route sub-session child not registered")
+	}
+	req, _ = http.NewRequest(http.MethodDelete, srv.URL+"/mcp/web", nil)
+	req.Header.Set("Mcp-Session-Id", ownSID)
+	dresp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dresp.Body.Close()
+	if dresp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE of the route's own session = %d, want 200", dresp.StatusCode)
+	}
+	if _, ok := p.mcpSessions.Get(ownSID); ok {
+		t.Fatal("the route's own session survived its DELETE")
+	}
+	if _, ok := p.mcpStdio.get(mcpRouteStdioKey(ownSID, "vision")); ok {
+		t.Fatal("the route's own sub-session child survived its DELETE")
+	}
+	if r := mcpPost(t, srv.URL+"/mcp/web", ownSID, routeCallBody("analyze")); r.StatusCode != http.StatusNotFound {
+		t.Fatalf("a call on the deleted session = %d, want 404 re-initialize", r.StatusCode)
+	} else {
+		mustRead(r)
+	}
+	// Ending its own session spares the same neighbours the foreign ids had to
+	// spare.
+	if _, ok := p.mcpStdio.get(pinnedSID); !ok {
+		t.Fatal("the route's own DELETE killed a pinned server's child")
+	}
+	if _, ok := p.mcpStdio.get(mcpRouteStdioKey(otherSID, "vision")); !ok {
+		t.Fatal("the route's own DELETE killed another route's sub-session child")
+	}
 }

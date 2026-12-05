@@ -22,10 +22,14 @@ import (
 type executorTestProvider struct {
 	refreshes int
 	authErr   error
+	// refreshErr, when set, is what Refresh returns — the 401-then-failed-
+	// refresh path (the credential is rejected again and the account is
+	// denied, not retried).
+	refreshErr error
 }
 
 func (p *executorTestProvider) AuthHeaders(*http.Request) error { return p.authErr }
-func (p *executorTestProvider) Refresh() error                  { p.refreshes++; return nil }
+func (p *executorTestProvider) Refresh() error                  { p.refreshes++; return p.refreshErr }
 func (p *executorTestProvider) RewriteRequest(url string, body []byte, _ string) (string, []byte) {
 	return url, body
 }
@@ -200,6 +204,52 @@ func TestExecutorExhausted401RecordsFailoverWithoutFailureMetric(t *testing.T) {
 	}
 	if body := string(result.AttemptBody); body != "second" {
 		t.Errorf("AttemptBody = %q, want the second (terminal) 401 body", body)
+	}
+}
+
+// TestExecutor401WithFailedRefreshDeniesWithoutRetry: a 401 whose auth refresh
+// FAILS is terminal on this target — no second dispatch (the refreshed request
+// would be the same rejected credential) — and the account is reported as
+// credential-denied with the upstream's own body as evidence: the denial is
+// what the credential banner and the Accounts page read (the quota poller
+// alone never saw step-plan's lapsed plan). The circuit still ticks and the
+// caller still fails over, but the failure metric stays untouched, exactly
+// like an exhausted refresh. The refresh failure itself is logged.
+func TestExecutor401WithFailedRefreshDeniesWithoutRetry(t *testing.T) {
+	logs := captureLogs(t)
+	provider := &executorTestProvider{refreshErr: errors.New("refresh denied")}
+	attempt, _ := testAttempt(provider, `{"model":"model"}`, Policy{})
+	doer := &sequenceDoer{responses: []*http.Response{
+		testResponse(http.StatusUnauthorized, `{"error":{"message":"session expired"}}`),
+	}}
+	state := &executorState{}
+	effects := &executorEffects{}
+
+	result := (Executor{Client: doer, State: state, Effects: effects}).Execute(attempt)
+
+	if result.Committed || result.Outcome != OutcomeFailedHard ||
+		doer.calls != 1 || provider.refreshes != 1 ||
+		state.failures != 1 || state.success != 0 || state.rateLimits != 0 ||
+		effects.failovers != 1 || effects.failures != 0 || effects.commits != 0 {
+		t.Fatalf("result=%+v calls=%d refresh=%d state=%+v effects=%+v — a failed refresh must not redispatch",
+			result, doer.calls, provider.refreshes, state, effects)
+	}
+	if result.AttemptStatus != http.StatusUnauthorized ||
+		!bytes.Contains(result.AttemptBody, []byte("session expired")) {
+		t.Errorf("leg evidence = status %d body %q, want the observed 401 with the upstream's denial body",
+			result.AttemptStatus, result.AttemptBody)
+	}
+	if len(state.denials) != 1 {
+		t.Fatalf("credential denials = %+v, want exactly one", state.denials)
+	}
+	denial := state.denials[0]
+	if denial.provider != "upstream" || denial.kind != DenialAuth ||
+		!strings.Contains(denial.evidence, "session expired") {
+		t.Errorf("denial = %+v, want upstream/DenialAuth carrying the upstream's denial body", denial)
+	}
+	if !strings.Contains(logs.String(), "auth refresh failed") ||
+		!strings.Contains(logs.String(), "refresh denied") {
+		t.Errorf("serve.log lacks the refresh-failure evidence:\n%s", logs.String())
 	}
 }
 

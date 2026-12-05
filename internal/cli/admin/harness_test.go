@@ -17,3 +17,14 @@ func TestHelperProcess(t *testing.T) {
 		"freeze":   RunFreeze,
 	})
 }
+
+// isolateHome pins HOME to a fresh temp dir for the in-process command tests:
+// the credential-pool seam (framework.LazyAccountStore) resolves HomeDir
+// lazily on every call precisely so tests can isolate it, and without this an
+// in-process RunPin/RunUnpin/RunFreeze/RunUnfreeze would resolve the real
+// ~/.model-proxy. The subprocess runner (clitest.RunCLI*) already pins HOME
+// and TMPDIR per invocation; these four tests bypass it.
+func isolateHome(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+}

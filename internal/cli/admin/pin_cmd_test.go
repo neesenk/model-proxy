@@ -42,6 +42,7 @@ func pinDaemonConfig(t *testing.T, srv *httptest.Server) string {
 // TestCmdPin_ListInProcess: bare `pin` lists the active pins (no os.Exit on
 // the success path).
 func TestCmdPin_ListInProcess(t *testing.T) {
+	isolateHome(t)
 	srv := pinDaemon(t)
 	cfg := pinDaemonConfig(t, srv)
 	out := clitest.GrabStdout(t, func() { RunPin([]string{"--config", cfg}) })
@@ -55,6 +56,7 @@ func TestCmdPin_ListInProcess(t *testing.T) {
 // dropped the argument would clear every account — then prints the cleared
 // line; the no-argument form posts an empty provider (every account).
 func TestCmdUnfreeze_InProcess(t *testing.T) {
+	isolateHome(t)
 	plainText(t)
 	var gotProvider string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -81,6 +83,7 @@ func TestCmdUnfreeze_InProcess(t *testing.T) {
 // TestCmdFreeze_InProcess: `freeze <provider>` posts the freeze and prints the
 // frozen line (no os.Exit on the success path).
 func TestCmdFreeze_InProcess(t *testing.T) {
+	isolateHome(t)
 	srv := pinDaemon(t)
 	cfg := pinDaemonConfig(t, srv)
 	out := clitest.GrabStdout(t, func() { RunFreeze([]string{"zhipu", "--config", cfg}) })
