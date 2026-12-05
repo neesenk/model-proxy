@@ -907,6 +907,32 @@ func TestExecutorRedispatchesFastFailConnThen200(t *testing.T) {
 	}
 }
 
+// TestExecutorRedispatchesAddrNotAvailThen200: EADDRNOTAVAIL on an established
+// connection's read (macOS: the connection's local address vanished — a default
+// interface switch or a TUN adapter rebuild, 2026-12-04 18:08–18:22) is the
+// same external-path hiccup as ECONNRESET: a fresh connection works, so one
+// same-target redispatch must absorb it WITHOUT recording a failure. Treating
+// it as a provider hard failure instead charged the circuit + failure metric
+// and burned a cross-target failover hop for 92 requests that day — the waves
+// at 18:18:43/18:20:04 landed after the network was already back.
+func TestExecutorRedispatchesAddrNotAvailThen200(t *testing.T) {
+	provider := &executorTestProvider{}
+	attempt, writer := testAttempt(provider, `{"model":"model"}`, Policy{LastTarget: true})
+	doer := &sequenceDoer{
+		errors:    []error{fastFailConnError(syscall.EADDRNOTAVAIL), nil},
+		responses: []*http.Response{nil, testResponse(200, `{"ok":true}`)},
+	}
+	state := &executorState{}
+	effects := &executorEffects{}
+	result := (Executor{Client: doer, State: state, Effects: effects}).Execute(attempt)
+	if !result.Committed || doer.calls != 2 || provider.refreshes != 0 ||
+		state.success != 1 || state.failures != 0 || state.releases != 0 ||
+		effects.failures != 0 || effects.failovers != 0 || effects.commits != 1 || writer.Code != 200 {
+		t.Fatalf("result=%+v calls=%d state=%+v effects=%+v status=%d",
+			result, doer.calls, state, effects, writer.Code)
+	}
+}
+
 // TestExecutorRedispatchesGoAwayThen200: a server-initiated HTTP/2 GOAWAY
 // (upstream connection recycle) takes the same fast-fail redispatch path —
 // the stream was past LastStreamID, the server never processed the request,

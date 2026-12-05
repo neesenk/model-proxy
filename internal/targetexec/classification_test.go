@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/url"
+	"os"
 	"syscall"
 	"testing"
 )
@@ -58,6 +60,18 @@ func TestIsFastFailConnError(t *testing.T) {
 		{"ECONNRESET", syscall.ECONNRESET, true},
 		{"EPIPE", syscall.EPIPE, true},
 		{"ECONNREFUSED", syscall.ECONNREFUSED, true},
+		{"EADDRNOTAVAIL", syscall.EADDRNOTAVAIL, true},
+		// The production shape on macOS when the local address of an established
+		// connection vanishes (default-interface switch / TUN adapter rebuild):
+		//   Post "https://…": read tcp 198.18.0.1:53356->198.18.0.6:443: read: can't assign requested address
+		// errors.Is must unwrap *url.Error → *net.OpError → *os.SyscallError.
+		{"EADDRNOTAVAIL full production chain", &url.Error{
+			Op: "Post", URL: "https://upstream.test/v1/chat/completions",
+			Err: &net.OpError{Op: "read", Net: "tcp",
+				Source: &net.TCPAddr{IP: net.ParseIP("198.18.0.1"), Port: 53356},
+				Addr:   &net.TCPAddr{IP: net.ParseIP("198.18.0.6"), Port: 443},
+				Err:    &os.SyscallError{Syscall: "read", Err: syscall.EADDRNOTAVAIL}},
+		}, true},
 		{"http2 GOAWAY", goAway, true},
 		{"url.Error-wrapped GOAWAY", &url.Error{Op: "Post", Err: goAway}, true},
 		{"timeout excluded", context.DeadlineExceeded, false},

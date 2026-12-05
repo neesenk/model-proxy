@@ -432,12 +432,16 @@ func HTMLTitle(body []byte) string {
 
 // IsFastFailConnError reports whether err is a connection-level failure —
 // the peer closed or reset an established connection mid-exchange, refused
-// the dial, or gracefully recycled an HTTP/2 connection via GOAWAY past this
-// stream. These usually come back in milliseconds, but the predicate is the
-// error kind alone, never the elapsed time: a connection the peer closes
-// after a long wait for the first byte is the same hiccup and is
-// redispatched too (2026-12-03: 169 redispatches, dozens of seconds in the
-// making; the wait itself stays on the hop's clock — AttemptDTO.Started).
+// the dial, gracefully recycled an HTTP/2 connection via GOAWAY past this
+// stream, or the LOCAL stack dropped an established connection whose address
+// vanished (EADDRNOTAVAIL on read: macOS kills a socket when its local
+// address leaves the interface — default-interface switch, DHCP re-address,
+// TUN adapter rebuild; 2026-12-04 18:08–18:22, 92 legs). These usually come
+// back in milliseconds, but the predicate is the error kind alone, never the
+// elapsed time: a connection the peer closes after a long wait for the first
+// byte is the same hiccup and is redispatched too (2026-12-03: 169
+// redispatches, dozens of seconds in the making; the wait itself stays on
+// the hop's clock — AttemptDTO.Started).
 // These are the signature of
 // an external-path hiccup (proxy chain recycle, LB roll, node switch) rather
 // than a dead provider, and a redispatch on a fresh connection is cheap and
@@ -450,7 +454,8 @@ func IsFastFailConnError(err error) bool {
 		errors.Is(err, io.EOF) ||
 		errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNREFUSED) {
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL) {
 		return true
 	}
 	// Server-initiated GOAWAY (upstream gateways recycle HTTP/2 connections
