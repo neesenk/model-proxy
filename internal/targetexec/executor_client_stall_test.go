@@ -340,6 +340,124 @@ func TestClientWriteDeadline(t *testing.T) {
 	}
 }
 
+// writeDeadlineRecorder records every client-write deadline the executor arms
+// on the connection behind it (http.ResponseController reaches it through
+// timingResponseWriter.Unwrap) — a plain recorder never receives one.
+type writeDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (recorder *writeDeadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	recorder.deadlines = append(recorder.deadlines, deadline)
+	return nil
+}
+
+// armedWriteDeadline is the last non-zero deadline the executor armed (the
+// copy clears the deadline again on its way out).
+func (recorder *writeDeadlineRecorder) armedWriteDeadline() time.Time {
+	for i := len(recorder.deadlines) - 1; i >= 0; i-- {
+		if !recorder.deadlines[i].IsZero() {
+			return recorder.deadlines[i]
+		}
+	}
+	return time.Time{}
+}
+
+// stallingThenServingDoer parks its first dispatch on release and fails it
+// with a fast-fail connection error, so the executor redispatches once to the
+// same target; the redispatch answers a complete non-stream body at once. It
+// stamps both dispatches.
+type stallingThenServingDoer struct {
+	entered chan time.Time
+	release chan struct{}
+	calls   int
+	first   time.Time
+	last    time.Time
+}
+
+func (doer *stallingThenServingDoer) Do(*http.Request) (*http.Response, error) {
+	doer.calls++
+	doer.last = time.Now()
+	if doer.calls == 1 {
+		doer.first = doer.last
+		doer.entered <- doer.first
+		<-doer.release
+		return nil, fastFailConnError(io.ErrUnexpectedEOF)
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+	}, nil
+}
+
+// TestExecutorClientWriteBudgetStartsAtTheCommittedDispatch pins the budget
+// commit hands clientWriteDeadline: the span from the committed exchange's
+// OWN dispatch to the upstream deadline — the configured timeout less
+// whatever the same-target retry before it spent. That is deliberately not
+// AttemptDTO.Started, the hop origin the latency fields measure from: a budget
+// taken from there is the whole timeout again, as if the dead first try had
+// cost nothing, and the tail grace of a stream that committed after the retry
+// outlives what is left of the request's budget. The upstream timeout here is
+// below the 5s grace, so the grace IS the budget and the armed deadline —
+// upstream deadline plus grace — lands one budget after the committed
+// dispatch; the retry's stall must not stretch it. The stall is a fifth of
+// the timeout: the hop still commits well inside its deadline even on a
+// loaded machine, while the two budgets sit a full stall apart.
+func TestExecutorClientWriteBudgetStartsAtTheCommittedDispatch(t *testing.T) {
+	const (
+		timeout   = time.Second            // upstream timeout, shared by the whole hop
+		stall     = 200 * time.Millisecond // how long the dead first try holds the hop
+		tolerance = 50 * time.Millisecond
+	)
+	runtime := Runtime{Scheduling: configdomain.Scheduling{UpstreamTimeout: timeout.String()}}
+	request := httptest.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions", nil)
+	recorder := &writeDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	attempt := attemptWithRuntimeBody(t, runtime, request, recorder, `{"model":"model"}`)
+	doer := &stallingThenServingDoer{entered: make(chan time.Time, 1), release: make(chan struct{})}
+	effects := &executorEffects{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		(Executor{Client: doer, State: &executorState{}, Effects: effects}).Execute(attempt)
+	}()
+	var firstDispatch time.Time
+	select {
+	case firstDispatch = <-doer.entered:
+	case <-done:
+		t.Fatal("Execute returned before dispatching to the upstream")
+	}
+	// The first try parks until the clock has demonstrably moved, so the
+	// committed dispatch is at least stall later (decision-relative window, no
+	// fixed sleep).
+	testsyn.WaitUntil(t, "clock advanced past the first try", func() bool {
+		return time.Since(firstDispatch) >= stall
+	})
+	close(doer.release)
+	<-done
+
+	if doer.calls != 2 || recorder.Code != http.StatusOK || effects.commits != 1 {
+		t.Fatalf("calls=%d status=%d commits=%d", doer.calls, recorder.Code, effects.commits)
+	}
+	armed := recorder.armedWriteDeadline()
+	if armed.IsZero() {
+		t.Fatalf("no client-write deadline was armed on the connection; deadlines=%v", recorder.deadlines)
+	}
+	stalled := doer.last.Sub(doer.first)
+	if stalled < stall {
+		t.Fatalf("the first try lasted %v, want at least the %v stall", stalled, stall)
+	}
+	// armed = upstream deadline + grace; the grace is the budget left at the
+	// committed dispatch (upstream deadline − last dispatch, under the 5s cap),
+	// so armed − last dispatch is exactly twice that budget.
+	want := 2 * (timeout - stalled)
+	if got := armed.Sub(doer.last); got < want-tolerance || got > want+tolerance {
+		t.Fatalf("client-write deadline is %v after the committed dispatch, want about %v — the %v left of the timeout at the committed dispatch, and the same again as its grace; a wider bound measured the budget from the hop origin, leaving the retry's %v stall uncharged",
+			got, want, timeout-stalled, stalled)
+	}
+}
+
 // completeSSEDoer answers every request with the same finished stream.
 type completeSSEDoer struct{}
 

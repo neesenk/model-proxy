@@ -438,6 +438,119 @@ func TestExecutorZeroByteStreamAbortedBeforeFirstByte(t *testing.T) {
 	})
 }
 
+// watcherLineCap mirrors protocol's SSE line cap (sseScanBuf, unexported): a
+// single line beyond it makes the passthrough terminal watcher give up for the
+// rest of the stream — it keeps forwarding bytes untouched but synthesizes
+// nothing on any later end, since it can no longer prove a terminal is
+// missing. Should the cap move, the oversized line below stops tripping the
+// watcher and the test that serves it fails loudly instead of passing vacuously.
+const watcherLineCap = 8 << 20
+
+// oversizedLineBody serves one SSE data line beyond the watcher's cap, with no
+// newline anywhere, and then ends: with err at once, or — with ctx set, the
+// upstream request's context — once that context expires, like a transport
+// body whose Read fails at the scheduling timeout.
+type oversizedLineBody struct {
+	line []byte
+	ctx  context.Context
+	err  error
+}
+
+func (body *oversizedLineBody) Read(p []byte) (int, error) {
+	if len(body.line) > 0 {
+		n := copy(p, body.line)
+		body.line = body.line[n:]
+		return n, nil
+	}
+	if body.ctx != nil {
+		<-body.ctx.Done()
+		return 0, body.ctx.Err()
+	}
+	return 0, body.err
+}
+
+func (*oversizedLineBody) Close() error { return nil }
+
+// TestExecutorStreamReadFailureAfterWatcherGaveUpIsLogged: the passthrough
+// watcher gave up on an oversized line (terminal detection disabled, nothing
+// synthesized on any later end) and the upstream body then failed its Read.
+// Neither the synthesized-terminal arm nor the client-gone arm of the
+// attribution switch applies to that end, so without the read-failure case the
+// stream leaves no line at all — a 200 whose answer the upstream cut,
+// invisible in serve.log. The line names the scheduling timeout when the
+// request's own deadline ended the read, and the upstream otherwise; either
+// way the bytes reach the client untouched, with nothing appended.
+func TestExecutorStreamReadFailureAfterWatcherGaveUpIsLogged(t *testing.T) {
+	line := []byte("data: " + strings.Repeat("x", watcherLineCap+1))
+	const (
+		upstreamLine  = "[proto=openai provider=upstream] upstream stream read failed before its terminal — nothing synthesized"
+		deadlineLine  = "[proto=openai provider=upstream] scheduling timeout ended the stream before its terminal — nothing synthesized"
+		synthesizedIn = "synthesized a protocol-native error terminal"
+	)
+	t.Run("upstream read error", func(t *testing.T) {
+		logs := captureLogs(t)
+		request := httptest.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions", nil)
+		body := &oversizedLineBody{line: line, err: io.ErrUnexpectedEOF}
+		doer := doerFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       body,
+			}, nil
+		})
+		recorder := httptest.NewRecorder()
+		result := (Executor{Client: doer, State: &executorState{}}).Execute(
+			streamingAttemptWithRuntime(t, Runtime{}, request, recorder))
+		if !result.Committed {
+			t.Fatalf("result=%+v; headers had committed, the stream copy must finish committed", result)
+		}
+		if !bytes.Equal(recorder.Body.Bytes(), line) {
+			t.Fatalf("client bytes = %d (want %d, the oversized line alone — nothing synthesized)\n...%q",
+				recorder.Body.Len(), len(line), recorder.Body.Bytes()[max(0, recorder.Body.Len()-160):])
+		}
+		logged := logs.String()
+		assertLoggedOnce(t, logged, upstreamLine)
+		if strings.Contains(logged, deadlineLine) || strings.Contains(logged, synthesizedIn) {
+			t.Fatalf("an upstream read failure with a live deadline was attributed otherwise:\n%s", logged)
+		}
+	})
+	t.Run("scheduling timeout", func(t *testing.T) {
+		logs := captureLogs(t)
+		request := httptest.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions", nil)
+		body := &oversizedLineBody{line: line}
+		doer := doerFunc(func(upstreamReq *http.Request) (*http.Response, error) {
+			// ctx is the upstream request's context, set before any reader
+			// goroutine exists.
+			body.ctx = upstreamReq.Context()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       body,
+			}, nil
+		})
+		// The body serves the whole line whatever the clock says and only then
+		// waits for the deadline, so the watcher has always given up by the
+		// time the read fails — the end does not depend on how slow the 8 MiB
+		// copy is.
+		runtime := Runtime{Scheduling: configdomain.Scheduling{UpstreamTimeout: "40ms"}}
+		recorder := httptest.NewRecorder()
+		result := (Executor{Client: doer, State: &executorState{}}).Execute(
+			streamingAttemptWithRuntime(t, runtime, request, recorder))
+		if !result.Committed {
+			t.Fatalf("result=%+v; headers had committed, the stream copy must finish committed", result)
+		}
+		if !bytes.Equal(recorder.Body.Bytes(), line) {
+			t.Fatalf("client bytes = %d (want %d, the oversized line alone — nothing synthesized)\n...%q",
+				recorder.Body.Len(), len(line), recorder.Body.Bytes()[max(0, recorder.Body.Len()-160):])
+		}
+		logged := logs.String()
+		assertLoggedOnce(t, logged, deadlineLine)
+		if strings.Contains(logged, upstreamLine) || strings.Contains(logged, synthesizedIn) {
+			t.Fatalf("a read ended by the scheduling timeout was attributed otherwise:\n%s", logged)
+		}
+	})
+}
+
 func assertLoggedOnce(t *testing.T, logged, want string) {
 	t.Helper()
 	if n := strings.Count(logged, want); n != 1 {
