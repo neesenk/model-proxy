@@ -69,7 +69,8 @@ type usageProbe struct {
 // input/cache split comes from one frame (see extractSSEUsage); and an
 // anthropic message stream is read off its terminal frame — a field
 // message_delta carries, explicit zero included, is final and message_start
-// supplies only what it omits (see anthropicTerminalUsage).
+// supplies only what it omits (see anthropicTerminalUsage); no other frame of
+// that stream is a usage frame (see anthropicStreamEvent).
 // Bodies without a usage object (errors, truncation) yield the zero Usage.
 //
 // Cache accounting is normalized to anthropic buckets: openai's
@@ -239,7 +240,8 @@ type anthropicTerminalUsage struct {
 // responses usage frames merge per field by maximum (see ExtractUsage); a
 // chat-dialect frame's input/cache split comes from one frame; and an
 // anthropic message stream (message_start / message_delta frames) is read
-// off its terminal frame. Only reached when the whole body is not a JSON
+// off its terminal frame, its other frames contributing nothing (see
+// anthropicStreamEvent). Only reached when the whole body is not a JSON
 // document, i.e. genuine stream text.
 func extractSSEUsage(body string) Usage {
 	var u, chat, anth Usage
@@ -299,6 +301,16 @@ func extractSSEUsage(body string) Usage {
 					}
 				}
 				anth.Output = max(anth.Output, frame.Output)
+			case anthropicStreamEvent(p.Type):
+				// Any other frame of an anthropic message stream is not a
+				// usage frame. step-plan repeats its message_start placeholder
+				// split (input 1 + cache_read prompt-1, output growing) at the
+				// top level of every content_block_delta; left to the untyped
+				// ledger below, the per-field maximum carried the placeholder
+				// past message_delta's real split (serve audit 2026-12-05: 11
+				// requests indexed with 259,353 cache-read tokens their
+				// terminal frames never reported). counters.UsageScanner reads
+				// usage off message_start/message_delta only — same rule here.
 			default:
 				u.Input = max(u.Input, frame.Input)
 				u.Output = max(u.Output, frame.Output)
@@ -335,6 +347,21 @@ func extractSSEUsage(body string) Usage {
 	u.CacheRead = max(u.CacheRead, chat.CacheRead, anth.CacheRead)
 	u.CacheCreation = max(u.CacheCreation, chat.CacheCreation, anth.CacheCreation)
 	return u
+}
+
+// anthropicStreamEvent reports whether an SSE event type belongs to the
+// anthropic message stream (the spec's closed event set). Of those events only
+// message_start (usage under "message") and the terminal message_delta are
+// usage frames; a usage object on any other one is an interim reading the
+// dialect repeats as it goes.
+func anthropicStreamEvent(typ string) bool {
+	switch typ {
+	case "message_start", "message_delta", "message_stop",
+		"content_block_start", "content_block_delta", "content_block_stop",
+		"ping", "error":
+		return true
+	}
+	return false
 }
 
 // chatPromptTokens reports whether a frame's usage is the chat dialect

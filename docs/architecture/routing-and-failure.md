@@ -246,7 +246,7 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   `docs/architecture/protocol-conversion.md`）：chat 方言帧的 input/cache 拆分整体
   取自 `prompt_tokens` 最大的一帧、output 取最大值（存在逐 chunk 重复累计值的网关，
   曾把单请求膨胀成上亿 token；也曾把份额帧间增长误读成增量而把 input 重复计一次），
-  anthropic 帧按终帧读取，responses 快照逐字段取 MAX；跨形态（anthropic 帧与 openai
+  anthropic 帧按终帧读取（流的其余帧不是 usage 帧，逐 delta 重复的占位值不计），responses 快照逐字段取 MAX；跨形态（anthropic 帧与 openai
   chunk / responses 快照）仍求和——索引侧取最大，这是两侧唯一有意的跨形态差异。
   四桶账本归一化为 anthropic 口径（input 不含 cache）：inclusive 计数器
   （openai `prompt_tokens`、responses `input_tokens` 自带 cached 份额）

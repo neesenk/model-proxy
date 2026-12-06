@@ -117,6 +117,103 @@ func TestExtractUsageAnthropicTerminalUsageFrameIsFinal(t *testing.T) {
 	}
 }
 
+// anthropicPerDeltaUsageStream builds a step-plan message stream in the wire
+// shape recorded on 2026-12-05: a usage object also sits at the TOP LEVEL of
+// the content_block_delta frames (for step-plan the message_start placeholder
+// split with a growing output_tokens), before and after the message_delta
+// frames. before/after carry those content frames' usage objects, deltas the
+// message_delta ones.
+func anthropicPerDeltaUsageStream(start string, before, deltas []string, after ...string) string {
+	var b strings.Builder
+	b.WriteString("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":" + start + "}}\n\n")
+	content := func(usages []string) {
+		for _, usage := range usages {
+			b.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"a\"},\"usage\":" + usage + "}\n\n")
+		}
+	}
+	content(before)
+	for _, usage := range deltas {
+		b.WriteString("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":" + usage + "}\n\n")
+	}
+	content(after)
+	b.WriteString("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	return b.String()
+}
+
+// TestExtractUsageAnthropicNonTerminalFramesAreNotUsageFrames: within an
+// anthropic message stream only message_start and the terminal message_delta
+// are usage frames. A usage object on any other frame of the stream is an
+// interim reading the dialect repeats as it goes — it has no standing of its
+// own and never reaches the untyped per-field ledger.
+//
+// Regression (serve audit 2026-12-05): step-plan started repeating its
+// message_start placeholder split (input_tokens 1 + cache_read_input_tokens
+// prompt-1) on every content_block_delta. Those typed frames matched neither
+// anthropic case and fell through to the untyped per-field maximum, which the
+// closing cross-shape merge then preferred over message_delta's real split:
+// 11 requests were indexed with 259,353 more cache-read tokens than their
+// terminal frames reported — a first turn with no cache hit at all (terminal
+// input 245,820 / cache_read 0) was indexed as 245,819 cached. The stats
+// ledger (counters.UsageScanner) reads usage off message_start/message_delta
+// only and reported the terminal values; the two ledgers diverged.
+func TestExtractUsageAnthropicNonTerminalFramesAreNotUsageFrames(t *testing.T) {
+	const placeholder = `{"input_tokens":1,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":10533}`
+	cases := []struct {
+		name string
+		body string
+		want Usage
+	}{
+		{
+			name: "step-plan per-delta: placeholder repeated on every content_block_delta, real split at message_delta",
+			body: anthropicPerDeltaUsageStream(placeholder,
+				[]string{
+					`{"input_tokens":1,"output_tokens":8,"cache_creation_input_tokens":0,"cache_read_input_tokens":10533}`,
+					`{"input_tokens":1,"output_tokens":671,"cache_creation_input_tokens":0,"cache_read_input_tokens":10533}`,
+				},
+				[]string{`{"input_tokens":5670,"output_tokens":672,"cache_creation_input_tokens":0,"cache_read_input_tokens":4864}`}),
+			want: Usage{Input: 5670, Output: 672, CacheRead: 4864},
+		},
+		{
+			name: "step-plan per-delta: no cache hit — the explicit zero at message_delta is final",
+			body: anthropicPerDeltaUsageStream(`{"input_tokens":1,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":245819}`,
+				[]string{`{"input_tokens":1,"output_tokens":408,"cache_creation_input_tokens":0,"cache_read_input_tokens":245819}`},
+				[]string{`{"input_tokens":245820,"output_tokens":409,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}`}),
+			want: Usage{Input: 245820, Output: 409},
+		},
+		{
+			name: "per-delta usage after the terminal frame does not resurrect the placeholder",
+			body: anthropicPerDeltaUsageStream(placeholder,
+				[]string{`{"input_tokens":1,"output_tokens":671,"cache_creation_input_tokens":0,"cache_read_input_tokens":10533}`},
+				[]string{`{"input_tokens":5670,"output_tokens":672,"cache_creation_input_tokens":0,"cache_read_input_tokens":4864}`},
+				placeholder),
+			want: Usage{Input: 5670, Output: 672, CacheRead: 4864},
+		},
+		{
+			name: "usage on any other frame of the stream counts for nothing — not only content_block_delta",
+			body: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":" + placeholder + "}}\n\n" +
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0,\"usage\":" + placeholder + "}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":5670,\"output_tokens\":672,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":4864}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\",\"usage\":" + placeholder + "}\n\n",
+			want: Usage{Input: 5670, Output: 672, CacheRead: 4864},
+		},
+		{
+			// Same reading as counters.UsageScanner gives the same bytes: a
+			// stream cut before its terminal frame has the message_start
+			// figures only (for step-plan that is still the placeholder split).
+			name: "cut before message_delta: the message_start figures stand, the per-delta frames add nothing",
+			body: anthropicPerDeltaUsageStream(placeholder,
+				[]string{`{"input_tokens":1,"output_tokens":671,"cache_creation_input_tokens":0,"cache_read_input_tokens":10533}`},
+				nil),
+			want: Usage{Input: 1, CacheRead: 10533},
+		},
+	}
+	for _, c := range cases {
+		if got := ExtractUsage(c.body); got != c.want {
+			t.Errorf("%s: ExtractUsage = %+v, want %+v", c.name, got, c.want)
+		}
+	}
+}
+
 // TestExtractUsageAnthropicWireDialects pins the ledger against every
 // recorded anthropic-protocol stream: each value is the stream's final usage
 // (message_delta where it reports the field, else message_start).

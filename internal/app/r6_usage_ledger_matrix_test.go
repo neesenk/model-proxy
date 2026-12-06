@@ -210,6 +210,28 @@ func TestUsageLedgerMatrix_MultiFrameSequences(t *testing.T) {
 			want: requestlog.Usage{Input: 4926, Output: 393},
 		},
 		{
+			// step-plan's 2026-12-05 wire shape: the placeholder split is also
+			// repeated at the top level of every content_block_delta frame.
+			// Those frames are not usage frames on either ledger — the index
+			// side used to fold them into its untyped per-field maximum and
+			// prefer the placeholder over message_delta's real split.
+			name: "anthropic step-plan per-delta: placeholder repeated on content_block_delta, real split at message_delta",
+			body: frame(`{"type":"message_start","message":{"usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":10533,"output_tokens":0}}}`) +
+				frame(`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"a"},"usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":10533,"output_tokens":8}}`) +
+				frame(`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"b"},"usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":10533,"output_tokens":671}}`) +
+				frame(`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":5670,"cache_creation_input_tokens":0,"cache_read_input_tokens":4864,"output_tokens":672}}`) +
+				frame(`{"type":"message_stop"}`),
+			want: requestlog.Usage{Input: 5670, Output: 672, CacheRead: 4864},
+		},
+		{
+			name: "anthropic step-plan per-delta: no cache hit — explicit zero at message_delta is final",
+			body: frame(`{"type":"message_start","message":{"usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":245819,"output_tokens":0}}}`) +
+				frame(`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"a"},"usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":245819,"output_tokens":408}}`) +
+				frame(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":245820,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":409}}`) +
+				frame(`{"type":"message_stop"}`),
+			want: requestlog.Usage{Input: 245820, Output: 409},
+		},
+		{
 			name: "anthropic deepseek: the same cumulative values in both frames count once",
 			body: anthropicStream(`{"input_tokens":39,"cache_creation_input_tokens":0,"cache_read_input_tokens":256,"output_tokens":0}`,
 				`{"input_tokens":39,"cache_creation_input_tokens":0,"cache_read_input_tokens":256,"output_tokens":72}`),
