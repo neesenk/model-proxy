@@ -45,6 +45,9 @@ type MiMoProvider struct {
 	baseProbe
 	cfg          *Config
 	providerName string
+	// MiMoErrorTranslator renders this vendor's error dialect (the *_errors.go
+	// file next to it); the forward path reaches it through ErrorTranslator.
+	MiMoErrorTranslator
 }
 
 // mimoConsoleURL is the MiMo console balance page. Shown in the CLI `usage`
@@ -119,9 +122,8 @@ func (p *MiMoProvider) ExtraHeaders(req *http.Request, _ []byte, _ string, path 
 // link to the real numbers (qwen-plan/step-plan pattern). BillingUnknown →
 // the surplus scheduler ranks MiMo by priority (neutral); exhaustion is
 // handled reactively: the upstream answers 402 "Insufficient Balance", which
-// targetexec's body-proven quota-denied policy already classifies (its marker
-// table covers insufficient balance / account balance / 余额不足) → quota
-// cooldown + failover, no MiMo-specific code.
+// MiMoErrorTranslator (mimo_errors.go) translates into a spent quota → quota
+// cooldown + failover.
 func (p *MiMoProvider) Quota() (*QuotaSnapshot, error) {
 	return &QuotaSnapshot{
 		Billing:      BillingUnknown,

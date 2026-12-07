@@ -100,8 +100,10 @@ func TestClassifyFailureVendorWordingIsTheVendorsOwn(t *testing.T) {
 			vendor:     "deepseek",
 			translator: provider.DeepSeekErrorTranslator{},
 			replies: map[string]UpstreamReply{
-				"developer role 400": {Status: http.StatusBadRequest, Body: []byte("{\"error\":{\"message\":\"Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `developer`, expected one of `system`\"}}")},
-				"developer role 422": {Status: http.StatusUnprocessableEntity, Body: []byte("{\"error\":{\"message\":\"Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `developer`, expected one of `system`\"}}")},
+				"developer role 400":       {Status: http.StatusBadRequest, Body: []byte("{\"error\":{\"message\":\"Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `developer`, expected one of `system`\"}}")},
+				"developer role 422":       {Status: http.StatusUnprocessableEntity, Body: []byte("{\"error\":{\"message\":\"Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `developer`, expected one of `system`\"}}")},
+				"insufficient balance 402": {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"Insufficient Balance","type":"insufficient_balance","param":null,"code":"invalid_request_error"}}`)},
+				"余额不足 402":                 {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"余额不足，请充值后重试"}}`)},
 			},
 		},
 		{
@@ -109,6 +111,28 @@ func TestClassifyFailureVendorWordingIsTheVendorsOwn(t *testing.T) {
 			translator: provider.ZhipuErrorTranslator{},
 			replies: map[string]UpstreamReply{
 				"role information incorrect 400": {Status: http.StatusBadRequest, Body: []byte(`{"code":"1214","message":"角色信息不正确"}`)},
+				"balance or resource pack 429":   {Status: http.StatusTooManyRequests, Body: []byte(`{"error":{"code":"1113","message":"余额不足或无可用资源包,请充值。"}}`)},
+			},
+		},
+		{
+			vendor:     "mimo",
+			translator: provider.MiMoErrorTranslator{},
+			replies: map[string]UpstreamReply{
+				"account balance 402": {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"Insufficient account balance"}}`)},
+			},
+		},
+		{
+			vendor:     "qwen-plan",
+			translator: provider.QwenPlanErrorTranslator{},
+			replies: map[string]UpstreamReply{
+				"allocated quota exceeded 429": {Status: http.StatusTooManyRequests, Body: []byte(`{"code":"ArrearQuotaExceeded","message":"Allocated quota exceeded"}`)},
+			},
+		},
+		{
+			vendor:     "typesafe",
+			translator: provider.TypeSafeErrorTranslator{},
+			replies: map[string]UpstreamReply{
+				"unknown model 400": {Status: http.StatusBadRequest, Body: []byte(`api_usage_error: Unknown model`)},
 			},
 		},
 	}

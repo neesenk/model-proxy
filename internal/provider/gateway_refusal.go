@@ -41,11 +41,19 @@ var gatewayBanner = regexp.MustCompile(`(?i)<center>(?:nginx|openresty|tengine)(
 
 // GatewayRefusalText reports whether a bounded evidence string names the
 // nginx family's refusal document: the 403 status, the page's title and the
-// family's server banner, all three. The title alone is not evidence —
+// family's server banner, all of them. The title alone is not evidence —
 // another server's 403 page and an HTML error page of the provider's own can
 // carry the same title.
+// gatewayRefusalMarkers are the text facts a bounded evidence string must
+// all carry before its banner is read: the status and the page's title.
+var gatewayRefusalMarkers = []string{"http 403", "<title>403 forbidden</title>"}
+
 func GatewayRefusalText(text string) bool {
-	return strings.Contains(strings.ToLower(text), "http 403") &&
-		strings.Contains(strings.ToLower(text), "<title>403 forbidden</title>") &&
-		gatewayBanner.MatchString(text)
+	lower := strings.ToLower(text)
+	for _, marker := range gatewayRefusalMarkers {
+		if !strings.Contains(lower, marker) {
+			return false
+		}
+	}
+	return gatewayBanner.MatchString(text)
 }

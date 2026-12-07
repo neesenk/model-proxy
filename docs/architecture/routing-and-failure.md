@@ -359,18 +359,32 @@ Claude Code server-side thread、Responses 加密 reasoning 项（`rs_*`）这�
 
 ### 公共词表
 
-公共规则读措辞的地方只有 `internal/targetexec` 的 `rate_limit.go` 与 `failure.go` 里的几张表，它们是
-**白名单**：一条措辞只有在仓内没有厂商对它有记录在案的出处时才留在公共层；出处查到即迁走，
-白名单只缩不涨。三道守卫（`internal/archtest/architecture_error_vocabulary_contract_test.go`）：
+公共规则读措辞的地方只有规则文件里的表和正则：`internal/targetexec` 的 `rate_limit.go`、`failure.go`
+与网关拒绝文件 `internal/provider/gateway_refusal.go`。它们是**白名单**：一条措辞只有在仓内没有厂商
+对它有记录在案的出处时才留在公共层；出处查到即迁走。**白名单只能减少，不能增加**（2026-12-07
+复核时定）：新的上游措辞写进该厂商的翻译器，不写进公共层。守卫
+（`internal/archtest/architecture_error_vocabulary_contract_test.go` 与
+`architecture_error_wording_inline_contract_test.go`）：
 
-- `TestCommonVocabularyIsAFrozenAllowlist`：逐条冻结下面两张表——公共规则文件里每张表、每个
-  正则与守卫里的清单逐条相等；新增条目、改写条目、新增一张表均红。删条目必须同一次改动里同步
-  删守卫的清单（只缩不涨的执行形式）。
-- `TestCommonFailureVocabularyNamesNoVendor`：公共规则文件（`classify.go`、`rate_limit.go`、
-  `failure.go` 与协议文件 `error_translator.go`，注释在内）不出现任何厂商名。
+- `TestCommonVocabularyIsAFrozenAllowlist`：逐条冻结下面的表——规则文件里每张表、每个正则与守卫里的
+  清单逐条相等；新增条目、改写条目、新增一张表均红。删条目必须同一次改动里同步删守卫的清单。
+- `TestTargetexecDeclaresNoVocabularyOutsideTheRuleFiles`：`internal/targetexec` 其余生产代码里不得
+  出现清单之外的措辞表或正则（不是措辞的字符串表要在守卫里显式列名，目前只有
+  `upstreamHeaderWhitelist`）。
+- `TestCommonRulesCarryNoInlineWording`：规则文件里的措辞只能以表或正则存在。`switch` 的字符串
+  分支、与字符串字面量的相等比较、`Contains`/`EqualFold`/`HasPrefix`/`HasSuffix` 的字面量参数，
+  只允许守卫里显式列出的协议记号（头名、内容类型、Cloudflare 挑战值、developer-role 与
+  adaptive-thinking 两个改写值）和 reset hint 的单位词。
+- `TestCommonFailureVocabularyNamesNoVendor`：规则文件（`classify.go`、`rate_limit.go`、
+  `failure.go`、协议文件 `error_translator.go`、网关拒绝 `gateway_refusal.go`，注释在内）不出现
+  任何厂商名。
 - `TestVendorErrorTranslatorsAreWired`：`TranslateError` 只在 `internal/provider` 声明，每个
   `<Vendor>ErrorTranslator` 恰好被一个 provider 嵌入，文件名 `<vendor>_errors.go` 的厂商名在守卫
   的厂商清单里。
+
+守卫的边界：它管的是规则文件，以及 `internal/targetexec` 任何位置的表和正则。把措辞直接写进别的
+文件的函数体（例如 `executor.go` 里一句 `bytes.Contains(body, …)`）不在守卫范围内，靠评审和
+`docs/engineering/pitfalls.md` 条目 50。
 
 分类口径：「标准」= HTTP 状态语义、`Retry-After`、OpenAI/Anthropic 文档化的错误码；「协议族约定」=
 OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported parameter、JSON-path 等）；「厂商」=
@@ -381,6 +395,7 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | 措辞 | 厂商（出处） | 翻译结果 |
 |---|---|---|
 | 402 `type: insufficient_credit` / message `no left credit` | step-plan（2026-12-07 事故形态，`docs/backend-contracts.md` StepFun） | `StepPlanErrorTranslator` → 限频（quota） |
+| 402 `type` / `code` = `quota_exceeded` | step-plan（`docs/backend-contracts.md` StepFun 的 402 形态） | `StepPlanErrorTranslator` → 限频（quota）；方言内配额佐证优先于下面的订阅陈述 |
 | 400 message `no active step plan subscription` | step-plan（40f923e4） | `StepPlanErrorTranslator` → 账号拒绝（plan-inactive） |
 | 429 `concurrency reached, current: N, limit: M` | step-plan（eda1a836） | `StepPlanErrorTranslator` → 限频（并发，上限 M） |
 | 402 `retcode 40200` + `no available budget` | aqp（compass 网关，ddbcd7d9） | `AqpErrorTranslator` → 限频（quota） |
@@ -391,7 +406,19 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | 400/422 `role 'developer' is not a valid role` | kimi-code（3588991b） | `KimiCodeErrorTranslator` → 学习课程 `developer_role` |
 | 400/422 `invalid value: \`developer\`` | volcengine（3588991b；该 body 同时符合公共 JSON-path 语法） | `VolcengineErrorTranslator` → 学习课程 `developer_role` |
 | 400/422 `unknown variant \`developer\`` | deepseek（3588991b、d71830f3） | `DeepSeekErrorTranslator` → 学习课程 `developer_role` |
+| 402 message `Insufficient Balance`、402 `余额不足` | deepseek（`internal/cli/mcpserver` 的 402 夹具；决策 66 记的瞬时 402，只记了措辞和状态码） | `DeepSeekErrorTranslator` → 限频（quota） |
 | 400 `角色信息不正确` | zhipu（3588991b） | `ZhipuErrorTranslator` → 学习课程 `developer_role` |
+| 429 code 1113 `余额不足或无可用资源包` | zhipu（线录夹具 `testdata/wire/chat_zhipu.err`） | `ZhipuErrorTranslator` → 限频（quota） |
+| 402 message `Insufficient Balance`、`Insufficient account balance` | mimo（官方 Error Codes，`docs/backend-contracts.md` MiMo；字节未线录） | `MiMoErrorTranslator` → 限频（quota） |
+| 429 message `Allocated quota exceeded` | qwen-plan（`docs/backend-contracts.md` 千问） | `QwenPlanErrorTranslator` → 限频（quota） |
+| 400/403 `api_usage_error: Unknown model` | typesafe（`docs/backend-contracts.md` TypeSafe；状态码未记录，按模型拒绝的 400/403 认） | `TypeSafeErrorTranslator` → 模型拒绝 |
+
+一句话可以同时是两家的在案措辞（`Insufficient Balance` = deepseek 与 mimo）：各家翻译器各认各的，
+不因此回到公共层。厂商翻译器读的是错误信封自己的 message（budget 状态 429/402/403 上的
+`error.message` / 顶层 `message`）；嵌套字段、别的字段名、非 JSON 的 body 都不算证据。
+
+收窄的代价对所有行一致：没有翻译器的 provider 回出表里的某句话时，公共层不再认它——429 仍是瞬时
+限频（60s，无配额冷却），402/403 与 400 原样提交。需要时给那一家写翻译器，证据用该厂商自己的线录。
 
 #### 留在公共层的词表（冻结）
 
@@ -399,20 +426,26 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 |---|---|---|---|
 | `dailyQuotaMarkers` | today's quota、todays quota、daily quota、daily limit、per-day、per day quota、每日限额、每日额度、日配额、今日额度 | 来源未明 | 05be7372 三分类时整批引入，无任何厂商夹具 |
 | `quotaExhaustedMarkers` | `insufficient_quota`、`exceeded your current quota` | 标准（OpenAI） | |
-| | `quota_exceeded` | 来源未明 | 初始批次即有；StepFun 文档记为 step-plan 的 402 type——step-plan 翻译器也认它以保持方言内「配额佐证优先于订阅陈述」，对其他 provider 维持原行为 |
-| | `insufficient quota`、`quota exceeded`、`quota exhausted`、`quota_exhausted`、`credit balance`、`balance not enough` | 来源未明 | 初始批次即有的白话配额措辞；仓内唯一带厂商标注的夹具是 qwen-plan 的 `Allocated quota exceeded`，不为白话单设翻译器 |
-| | `insufficient balance`、`account balance`、`余额不足` | 来源未明（多厂商白话） | 初始批次即有；deepseek（402 Insufficient Balance）、mimo（Insufficient account balance）、zhipu（429 code 1113 余额不足）三家文档/夹具在案——用语通用，留在公共层 |
+| | `insufficient quota`、`quota exhausted`、`quota_exhausted`、`credit balance`、`balance not enough` | 来源未明 | 初始批次即有的白话配额措辞，仓内没有厂商夹具 |
 | `retryAfterRe`、`resetInRe`、`resetInWordsRe`、`rfc3339KeyedRe` | `retry after N unit`、`reset in …`、reset/retry 关键词邻近的 RFC3339 | 协议族约定（reset hint 语法） | 05be7372 |
 | `cnResetHintRe` | 中文 `N 秒/分钟/小时/天 后重试` | 协议族约定 | cb0e2fef，GLM/Qwen/Kimi 的实测形态 |
 | `contextOverflowMarkers` | `context_length_exceeded`、`prompt is too long` | 标准（OpenAI / Anthropic 文档化） | |
 | | `maximum context length`、`context length`、`reduce the length` | 协议族约定 | OpenAI 方言句式，deepseek/zhipu 沿用 |
 | | `context window`、`too many tokens` | 来源未明 | |
-| `modelDeniedMarkers`、`missingModel` | model not found、model_not_found、model does not exist、no such model、model is not available、model unavailable、do not have access to model、not have access to the model、no access to model、not entitled to access model、invalid model、unknown model、模型不存在、模型已下线、模型不可用、无权限访问模型、没有该模型的访问权限；`model 'x' does not exist` | 来源未明 | 05be7372 整批；`unknown model` 另见 TypeSafe 文档的 `api_usage_error: Unknown model`（初始批次即有的白话） |
+| `modelDeniedMarkers`、`missingModel` | model not found、model_not_found、model does not exist、no such model、model is not available、model unavailable、do not have access to model、not have access to the model、no access to model、not entitled to access model、invalid model、模型不存在、模型已下线、模型不可用、无权限访问模型、没有该模型的访问权限；`model 'x' does not exist` | 来源未明 | 05be7372 整批 |
 | unsupported-parameter 家族（五个正则） | `Unsupported/Unknown/Unrecognized parameter`、`X is not supported`、`"param":"x"` | 协议族约定（请求形状语法） | 05be7372；codex（`{"detail":"Unsupported parameter: …"}`）与 compass 文档在案 |
+| `unsupportedWords` | `unsupported` | 协议族约定 | `ParseUnsupportedParam` 宽松形状的门控（body 含该词且带 `"param"`）；原是函数体里的内联字面量，守卫看不到，2026-12-07 改成表 |
 | `developerRolePathRe` | `messages.role … developer` | 协议族约定（JSON-path 语法） | 3588991b |
-| `accountDisabled` | `error.code` = account_disabled / account_deactivated / account_suspended | 来源未明 | 215bc282，无厂商夹具 |
+| `accountDisabledCodes` | `error.code` = account_disabled / account_deactivated / account_suspended | 来源未明 | 215bc282，无厂商夹具；原写在 `switch` 分支里，守卫看不到，2026-12-07 改成表 |
 | `contentRefusalMarkers` | content policy、content_policy、content filter、content_filter、content filtering、content moderation、safety system、output blocked、blocked by content、response protection、flagged as sensitive、内容安全、内容审核、敏感内容、安全策略、不符合相关法律法规 | 来源未明 | f78f2f4c；注释把 safety system 归 OpenAI、response protection 归 ChatGPT（经任意 OpenAI 方言腿到达，仓内无 provider 实测记录）；中文五条分组归 GLM/Qwen/Kimi、逐条未明 |
 | `htmlPrefixes`、`htmlTitleRE` | HTML 文档前缀与 `<title>` | 协议族约定 | 2xx-HTML 伪成功判定，与厂商无关 |
+| `nginxForbidden`、`gatewayBanner`、`gatewayRefusalMarkers` | nginx/openresty/tengine 系 403 页面、`<title>403 Forbidden</title>`、`http 403` | 协议族约定（边缘网关页，与厂商无关） | `provider.GatewayRefused` / `GatewayRefusalText`；Cloudflare 挑战按 `Cf-Mitigated` 头判定，头名与值列在守卫的协议记号清单里 |
+
+2026-12-07 复核：上表每一行都追过首引入提交（`git log -S`，含打平前的路径）。能确定出处的六组已迁到
+上上表（`insufficient balance`、`account balance`、`余额不足`、`quota exceeded`、`quota_exceeded`、
+`unknown model`）。其余条目的首引入提交都是不带厂商归属的通用批次（05be7372、86d45ee4、ec421ef4、
+f78f2f4c、215bc282、3588991b），仓内没有哪一家 provider 的线录或文档单独认领——`safety system` 与
+`response protection` 是 OpenAI 产品用语，中文内容拒绝五条只到 GLM/Qwen/Kimi 分组。
 
 相邻但不在本协议范围的一处同类表：`internal/runtime/wirecap/policy.go` 的能力探测词表
 （`modelRejectionPhrases` 等，含 aqp 网关、OpenCode Go、zhipu 套餐权限的措辞）——语义是「这条腿是否
@@ -741,11 +774,16 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
   `TestExecutorPolicyIsKeyedByTheTranslatedFault`、`TestClassifyFailureVendorWordingIsTheVendorsOwn`，
   `internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`）：策略只按翻译出的公共语义选；
   厂商措辞只在带该厂商翻译器的 provider 上生效。
-- 公共词表白名单（`internal/archtest/architecture_error_vocabulary_contract_test.go`）：
+- 公共词表白名单（`internal/archtest/architecture_error_vocabulary_contract_test.go` 与
+  `architecture_error_wording_inline_contract_test.go`）：
   `TestCommonVocabularyIsAFrozenAllowlist` 逐条冻结公共词表（增条目、改条目、新增表均红），
   `TestCommonFailureVocabularyNamesNoVendor` 公共规则文件（注释在内）不出现厂商名，
+  `TestCommonRulesCarryNoInlineWording` 规则文件里不内联比较上游措辞，
+  `TestTargetexecDeclaresNoVocabularyOutsideTheRuleFiles` 规则文件之外不声明措辞表，
   `TestVendorErrorTranslatorsAreWired` 每个翻译器恰好被一个 provider 嵌入。变异检查：往公共表补
-  一条厂商措辞、注释里点名厂商、写一个没人嵌入的翻译器，三者均红。
+  一条厂商措辞、注释里点名厂商、写一个没人嵌入的翻译器，三者均红；同日复核再验五项：往公共表
+  加回一条已迁走的措辞、在账号停用判定里内联一个新码、在 `executor.go` 新声明一张措辞表、给网关
+  拒绝词表加一条、给 reset hint 的单位 `switch` 加一个分支、摘掉 typesafe 的翻译器嵌入，均红。
 - 凭据拒绝记录（`internal/targetexec` 的 `TestExecutorRecordsCredentialDenialOnlyForAccountAttributions`、
   `internal/admin` 的 `TestDashboardForwardCredentialDenials`、`internal/app` 的
   `TestForward_CredentialDenialSurfacesInStatusE2E`）：三处账号归因各上报恰好一条、其它失败

@@ -14,8 +14,6 @@ func TestClassify429(t *testing.T) {
 		want RateLimitKind
 	}{
 		{`{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}`, RateLimitQuota},
-		{`{"error":"quota exceeded for this plan"}`, RateLimitQuota},
-		{`{"code":429,"msg":"余额不足，请充值"}`, RateLimitQuota},
 		{`{"msg":"套餐额度已用完"}`, RateLimitQuota},
 		{`{"error":"credit balance too low"}`, RateLimitQuota},
 		{`{"error":"You have used up today's quota, resets at midnight"}`, RateLimitDaily},
@@ -23,7 +21,6 @@ func TestClassify429(t *testing.T) {
 		{`{"msg":"每日限额已达上限"}`, RateLimitDaily},
 		{`{"error":"rate limit reached, retry after 20s"}`, RateLimitTransient},
 		{`{"error":"too many requests"}`, RateLimitTransient},
-		{`{"code":"ArrearQuotaExceeded","message":"Allocated quota exceeded"}`, RateLimitQuota},
 		{`{"message":"Requests rate limit exceeded"}`, RateLimitTransient},
 		{`{"error":{"code":"Insufficient_Quota","message":"You Exceeded Your Current Quota"}}`, RateLimitQuota},
 		{`{"error":"Daily Quota Exhausted"}`, RateLimitDaily},
@@ -195,7 +192,7 @@ func TestParseRateLimit(t *testing.T) {
 	}
 
 	response.Header.Set("Retry-After", "120")
-	decision = decideRateLimit(response.Header, []byte(`{"error":"quota exceeded, reset after 2h5m"}`), now, scheduling, 0)
+	decision = decideRateLimit(response.Header, []byte(`{"error":"quota_exhausted, reset after 2h5m"}`), now, scheduling, 0)
 	if decision.Until.Sub(now) != 2*time.Hour+5*time.Minute || decision.Kind != RateLimitQuota {
 		t.Errorf("body hint should win over header: %+v", decision)
 	}

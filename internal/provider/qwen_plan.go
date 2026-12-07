@@ -12,9 +12,9 @@ import (
 // There is NO public Credits-usage API (personal-edition usage is console-only),
 // so Quota() returns BillingUnknown carrying the console subscription URL in
 // Notes; the 5h/7d window exhaustion surfaces reactively via the 429
-// "Allocated quota exceeded" body, classified as quota by targetexec rate-limit
-// policy
-// → quota cooldown + failover.
+// "Allocated quota exceeded" body, which QwenPlanErrorTranslator
+// (qwen_plan_errors.go) translates into a spent quota → quota cooldown +
+// failover.
 type QwenPlanProvider struct {
 	*ApiKeyBase
 	// anthropic_base_url is the primary path for Claude Code — anthropic probe
@@ -22,6 +22,10 @@ type QwenPlanProvider struct {
 	anthropicMessagesProbe
 	cfg          *Config
 	providerName string
+	// QwenPlanErrorTranslator renders this vendor's error dialect (the
+	// *_errors.go file next to it); the forward path reaches it through
+	// ErrorTranslator.
+	QwenPlanErrorTranslator
 }
 
 // qwenPlanConsoleURL is the personal-edition subscription/usage page. Shown in

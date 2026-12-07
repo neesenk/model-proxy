@@ -325,7 +325,7 @@
     子进程 owner 时同样要给回收加上界；契约见 `docs/architecture/mcp.md`「stdio 后端」，取舍见
     `docs/decisions/intentional-behaviors.md` 条目 70。
 
-50. **厂商的错误措辞不进公共词表：加词前先问，已有先例不等于方向认可**（2026-12-07，12-06 日检，
+50. **厂商的错误措辞不进公共词表：加词前先问，已有先例不等于方向认可**（2026-12-07，12-06 日检，**公共词表只能减少、不能增加**（用户同日复核时定）：冻结守卫覆盖规则文件里的表、正则与内联比较，以及 `internal/targetexec` 其他文件里的表——往公共层加措辞会直接红；它管不到别的文件函数体里直接写死的比较，那种靠评审。
     用户裁定）：`internal/targetexec` 的公共词表（`quotaExhaustedMarkers` 等）靠 substring 认措辞，
     夹具又只钉了臆测的 body——step-plan 把额度耗尽换成 402 `insufficient_credit` 后，没有任何翻译者，
     1,487 笔拒绝被原样提交（决策 74）。第一版修法是照 aqp 的先例把词补进公共表，被否决：别的

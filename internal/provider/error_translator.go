@@ -3,6 +3,7 @@ package provider
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -182,4 +183,26 @@ func modelDeniedStatus(status int) bool {
 // — the statuses the learn-and-retry lessons read.
 func requestShapeStatus(status int) bool {
 	return status == http.StatusBadRequest || status == http.StatusUnprocessableEntity
+}
+
+// budgetWording is the shared half of a vendor's spent-budget translation: on
+// a budget-refused status (budgetDeniedStatus), it reports whether the
+// answer's own envelope message carries one of the vendor's wordings and
+// names the spent budget a quota. Evidence is the envelope's message alone —
+// a nested field, a body of another shape or another status says nothing.
+func budgetWording(reply UpstreamReply, wordings ...string) (Translation, bool) {
+	if !budgetDeniedStatus(reply.Status) {
+		return Translation{}, false
+	}
+	envelope, ok := parseErrorEnvelope(reply.Body)
+	if !ok {
+		return Translation{}, false
+	}
+	message := strings.ToLower(envelope.Message + " " + envelope.Error.Message)
+	for _, wording := range wordings {
+		if strings.Contains(message, wording) {
+			return Translation{Fault: FaultRateLimited, Limit: LimitQuota}, true
+		}
+	}
+	return Translation{}, false
 }

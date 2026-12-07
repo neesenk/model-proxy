@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -48,7 +49,6 @@ var modelDeniedMarkers = [][]byte{
 	[]byte("no access to model"),
 	[]byte("not entitled to access model"),
 	[]byte("invalid model"),
-	[]byte("unknown model"),
 	[]byte("模型不存在"),
 	[]byte("模型已下线"),
 	[]byte("模型不可用"),
@@ -106,6 +106,14 @@ func gatewayRefusalText(text string) bool {
 	return provider.GatewayRefusalText(text)
 }
 
+// accountDisabledCodes are the error.code spellings that say the ACCOUNT was
+// disabled — an account fact, unlike a model or a request verdict.
+var accountDisabledCodes = []string{
+	"account_disabled",
+	"account_deactivated",
+	"account_suspended",
+}
+
 func accountDisabled(body []byte) bool {
 	var envelope struct {
 		Error struct{ Code string } `json:"error"`
@@ -113,11 +121,7 @@ func accountDisabled(body []byte) bool {
 	if json.Unmarshal(body, &envelope) != nil {
 		return false
 	}
-	switch envelope.Error.Code {
-	case "account_disabled", "account_deactivated", "account_suspended":
-		return true
-	}
-	return false
+	return slices.Contains(accountDisabledCodes, envelope.Error.Code)
 }
 
 var (
@@ -133,13 +137,17 @@ var neverStripParams = map[string]bool{
 	"stream": true, "tools": true, "tool_choice": true, "response_format": true,
 }
 
+// unsupportedWords gates the loose shape below: a body that says the word and
+// names a "param".
+var unsupportedWords = [][]byte{[]byte("unsupported")}
+
 func ParseUnsupportedParam(peek []byte) (string, bool) {
 	for _, re := range []*regexp.Regexp{unsupportedParamRE, unknownParamRE, unrecognizedParamRE, notSupportedRE} {
 		if match := re.FindSubmatch(peek); match != nil && !neverStripParams[string(match[1])] {
 			return string(match[1]), true
 		}
 	}
-	if bytes.Contains(bytes.ToLower(peek), []byte("unsupported")) {
+	if bytes.Contains(bytes.ToLower(peek), unsupportedWords[0]) {
 		if match := jsonParamRE.FindSubmatch(peek); match != nil && !neverStripParams[string(match[1])] {
 			return string(match[1]), true
 		}

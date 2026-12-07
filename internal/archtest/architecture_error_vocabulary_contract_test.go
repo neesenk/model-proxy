@@ -16,8 +16,8 @@ import (
 // only the common semantics (docs/architecture/routing-and-failure.md,
 // 「错误翻译协议」 and 「公共词表」; decision 74). These contracts keep it that
 // way after review: naming a vendor in the common layer, growing the common
-// vocabulary, or writing a translator that is not wired into its provider all
-// fail here.
+// vocabulary — in a table, a regexp or inline — or writing a translator that
+// is not wired into its provider all fail here.
 
 // commonRuleFiles are the common rules of failure classification. Every
 // comment and string in them must name no vendor.
@@ -26,6 +26,7 @@ var commonRuleFiles = []string{
 	"internal/targetexec/rate_limit.go",
 	"internal/targetexec/failure.go",
 	"internal/provider/error_translator.go",
+	"internal/provider/gateway_refusal.go",
 }
 
 // upstreamVendors names the vendors the proxy speaks to — the providers of
@@ -55,10 +56,10 @@ var frozenCommonVocabulary = map[string][]string{
 		"每日限额", "每日额度", "日配额", "今日额度",
 	},
 	"quotaExhaustedMarkers": {
-		"insufficient_quota", "insufficient quota", "insufficient balance", "quota_exceeded", "quota exceeded",
+		"insufficient_quota", "insufficient quota",
 		"exceeded your current quota", "quota exhausted", "quota_exhausted", "credit balance",
-		"balance not enough", "account balance",
-		"余额不足", "额度不足", "配额不足", "套餐额度", "配额已用完", "额度已用完",
+		"balance not enough",
+		"额度不足", "配额不足", "套餐额度", "配额已用完", "额度已用完",
 	},
 	"retryAfterRe":    {`(?i)retry[ -]?after[^0-9]{0,20}(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)`},
 	"resetInRe":       {`(?i)resets?\s*(?:after|in)[^0-9]{0,20}((?:\d+\s*[hms]\s*){1,3})`},
@@ -75,7 +76,7 @@ var frozenCommonVocabulary = map[string][]string{
 		"model not found", "model_not_found", "model does not exist", "no such model",
 		"model is not available", "model unavailable", "do not have access to model",
 		"not have access to the model", "no access to model", "not entitled to access model",
-		"invalid model", "unknown model",
+		"invalid model",
 		"模型不存在", "模型已下线", "模型不可用", "无权限访问模型", "没有该模型的访问权限",
 	},
 	"missingModel": {`\bmodel ['"]?[a-z0-9_./:-]+['"]? does not exist\b`},
@@ -93,6 +94,12 @@ var frozenCommonVocabulary = map[string][]string{
 		"response protection", "flagged as sensitive",
 		"内容安全", "内容审核", "敏感内容", "安全策略", "不符合相关法律法规",
 	},
+
+	"accountDisabledCodes":  {"account_disabled", "account_deactivated", "account_suspended"},
+	"unsupportedWords":      {"unsupported"},
+	"nginxForbidden":        {`(?i)^\s*<html>\s*<head><title>403 Forbidden</title></head>\s*<body>\s*<center><h1>403 Forbidden</h1></center>\s*<hr><center>(?:nginx|openresty|tengine)(?:/[0-9.]+)?</center>\s*</body>\s*</html>\s*$`},
+	"gatewayBanner":         {`(?i)<center>(?:nginx|openresty|tengine)(?:/[0-9.]+)?<`},
+	"gatewayRefusalMarkers": {"http 403", "<title>403 forbidden</title>"},
 
 	"htmlPrefixes": {"<!doctype", "<html", "<head", "<body", "<title", "<script"},
 	"htmlTitleRE":  {`(?is)<title[^>]*>([^<]{0,120})`},
@@ -119,13 +126,11 @@ func TestCommonFailureVocabularyNamesNoVendor(t *testing.T) {
 // TestCommonVocabularyIsAFrozenAllowlist: every table and pattern of upstream
 // wording the common rules read is the frozen allowlist above — no table the
 // allowlist does not name, no entry the allowlist does not carry, in the
-// same order.
+// same order — and the rest of the package declares no wording table of its
+// own (architecture_error_wording_inline_contract_test.go).
 func TestCommonVocabularyIsAFrozenAllowlist(t *testing.T) {
 	found := map[string][]string{}
 	for _, path := range commonRuleFiles {
-		if strings.HasPrefix(path, "internal/provider/") {
-			continue
-		}
 		file, _ := parseGoFile(t, path)
 		for name, entries := range vocabularyTablesIn(file) {
 			if _, seen := found[name]; seen {
@@ -243,6 +248,9 @@ func vocabularyTablesIn(file *ast.File) map[string][]string {
 func vocabularyEntriesIn(expression ast.Expr) ([]string, bool) {
 	switch expression := expression.(type) {
 	case *ast.CompositeLit:
+		if _, slice := expression.Type.(*ast.ArrayType); expression.Type != nil && !slice {
+			return nil, false // a value of another shape, e.g. an interface assertion
+		}
 		entries := make([]string, 0, len(expression.Elts))
 		for _, element := range expression.Elts {
 			literal, ok := stringConstantIn(element)

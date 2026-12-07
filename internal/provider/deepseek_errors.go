@@ -13,12 +13,17 @@ var deepseekDeveloperRoleRe = regexp.MustCompile(`(?i)unknown variant ?["'` + "`
 
 // TranslateError maps one DeepSeek answer to the common fault it means:
 //
+//   - a spent balance: 402 "Insufficient Balance", and the transient 402
+//     余额不足 recorded by decision 66 → a spent quota.
 //   - a chat body carrying the OpenAI developer role is rejected by the serde
 //     deserializer: "Failed to deserialize the JSON body into the target type:
 //     messages[0].role: unknown variant `developer`, expected one of …" → the
 //     developer-role lesson. api.deepseek.com answers it 400 and, on some
 //     surfaces, 422 Unprocessable Entity — the lesson fires on both.
 func (DeepSeekErrorTranslator) TranslateError(reply UpstreamReply) (Translation, bool) {
+	if translation, ok := budgetWording(reply, "insufficient balance", "余额不足"); ok {
+		return translation, true
+	}
 	if !requestShapeStatus(reply.Status) || !deepseekDeveloperRoleRe.Match(reply.Body) {
 		return Translation{}, false
 	}
