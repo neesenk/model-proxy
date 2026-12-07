@@ -71,6 +71,16 @@ func TestIsFastFailConnError(t *testing.T) {
 		}, true},
 		{"http2 GOAWAY", goAway, true},
 		{"url.Error-wrapped GOAWAY", &url.Error{Op: "Post", Err: goAway}, true},
+		// The local HTTP/2 transport force-closes the whole client connection
+		// when one stream's request-body write fails (Go: cleanupWriteRequest →
+		// ClientConn.Close); every other stream on that connection then fails
+		// with this text before its response headers — one dead connection, N
+		// casualties (2026-12-07 12:35:09: 7 legs beside a single broken pipe).
+		{"http2 client connection force closed", &url.Error{
+			Op: "Post", URL: "https://upstream.test/v1/chat/completions",
+			Err: errors.New("http2: client connection force closed via ClientConn.Close"),
+		}, true},
+		{"force-close wording without the transport's text", errors.New("http2: client connection was force closed"), false},
 		{"timeout excluded", context.DeadlineExceeded, false},
 		{"canceled excluded", context.Canceled, false},
 		{"plain error excluded", errors.New("upstream said no"), false},

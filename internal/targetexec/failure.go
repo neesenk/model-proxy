@@ -424,6 +424,9 @@ func IsFastFailConnError(err error) bool {
 		errors.Is(err, syscall.EADDRNOTAVAIL) {
 		return true
 	}
+	if err == nil {
+		return false
+	}
 	// Server-initiated GOAWAY (upstream gateways recycle HTTP/2 connections
 	// after a stream budget — observed live as periodic LastStreamID≈2000
 	// ErrCode=NO_ERROR recycles). A GOAWAY surfaced by http.Client.Do means
@@ -431,8 +434,22 @@ func IsFastFailConnError(err error) bool {
 	// request, so a redispatch is safe, not a duplicate. net/http's goAwayError
 	// is unexported inside the h2 bundle, so the message is the only externally
 	// observable contract.
-	return err != nil && strings.Contains(err.Error(), goAwayMessage)
+	if strings.Contains(err.Error(), goAwayMessage) {
+		return true
+	}
+	// The local transport force-closing an HTTP/2 client connection: when one
+	// stream's request-body write fails (a dead connection's broken pipe),
+	// net/http closes the whole ClientConn and every other stream on it fails
+	// with this text before its response headers — the casualties of the same
+	// dead connection, not N independent provider failures (2026-12-07
+	// 12:35:09: 7 legs counted against the circuit beside one broken pipe).
+	// Like GOAWAY the error value is unexported; the text is the contract.
+	return strings.Contains(err.Error(), clientConnForceClosedMessage)
 }
 
 // goAwayMessage is the stable error text of net/http's HTTP/2 goAwayError.
 const goAwayMessage = "server sent GOAWAY"
+
+// clientConnForceClosedMessage is the stable error text of net/http's HTTP/2
+// errClientConnForceClosed (ClientConn.Close).
+const clientConnForceClosedMessage = "http2: client connection force closed via ClientConn.Close"

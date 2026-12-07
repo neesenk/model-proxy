@@ -985,6 +985,34 @@ func TestExecutorRedispatchesGoAwayThen200(t *testing.T) {
 	}
 }
 
+// TestExecutorRedispatchesHTTP2ForceCloseThen200: the local HTTP/2 transport
+// force-closes a client connection whose write side is dead, and every other
+// in-flight stream on it fails with errClientConnForceClosed before any
+// response header. That is the same external-path hiccup as the broken pipe
+// that triggered it: one same-target redispatch on a fresh connection, and on
+// success no failure is counted. Before this, one dead connection on
+// 2026-12-07 12:35:09 cost 7 circuit ticks and 7 failover hops.
+func TestExecutorRedispatchesHTTP2ForceCloseThen200(t *testing.T) {
+	provider := &executorTestProvider{}
+	attempt, writer := testAttempt(provider, `{"model":"model"}`, Policy{LastTarget: true})
+	doer := &sequenceDoer{
+		errors: []error{
+			fastFailConnError(errors.New("http2: client connection force closed via ClientConn.Close")),
+			nil,
+		},
+		responses: []*http.Response{nil, testResponse(200, `{"ok":true}`)},
+	}
+	state := &executorState{}
+	effects := &executorEffects{}
+	result := (Executor{Client: doer, State: state, Effects: effects}).Execute(attempt)
+	if !result.Committed || doer.calls != 2 || provider.refreshes != 0 ||
+		state.success != 1 || state.failures != 0 ||
+		effects.failures != 0 || effects.failovers != 0 || effects.commits != 1 || writer.Code != 200 {
+		t.Fatalf("result=%+v calls=%d state=%+v effects=%+v status=%d",
+			result, doer.calls, state, effects, writer.Code)
+	}
+}
+
 // goAwayTestError reproduces the production error shape: *url.Error wrapping
 // net/http's HTTP/2 goAwayError message verbatim as captured from the live
 // daemon log (2026/10/15 00:10:32).
