@@ -273,7 +273,14 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   落盘（全链失败的请求仍可 replay）；attempt 序号排在最后一跳之后；
   `latency_ms` 自首轮派发起算（跨全部 pass 与冷却等待）；不携带 usage。该请求的
   所有腿折入这一行，所以 `attempt_only` 独立成行的只剩未应答请求（终态写出前 client 断开，
-  live 事件 499）；client 断开与「无目标可试的转换错误 400」不落终态行。运行日志侧，forward 的 failover 警告行同源携带该跳状态：`[proto=… model=…] target N (<provider>/<model>) failed (status <code>); trying next`——传输层错误带 502 且其专属的 `upstream error:` 行就在上方，零字节 2xx、模型拒答与 403/订阅失效归因腿带观测到的真实状态；**派发前门禁拒绝**（model lock / 熔断开路 / 并发饱和）打 `skipped (<reason>); trying next`（`OutcomeSkipped`：无网络接触、无熔断计数，attempt 行以 502 + 原因文本落档），链因调用方 ctx 结束而终止时另有 `failover abandoned after N failed hop(s)` 收口行（措辞与归因见「客户端取消不计熔断」），serve.log 单文件即可回答"这一跳为何失败/为何没派发/这条链为何没有下文"，无需 join 索引。存储语义之外的**查询折叠**：`/api/requests` 列表把已配对腿折入其已提交行的 `failed_hops`（未应答请求的最新一腿独立成行），status/errors 过滤看存活行终态、facets 排除腿——索引与扫描两路逐字段一致（见 `docs/web-api.md`）。
+  live 事件 499）；client 断开与「无目标可试的转换错误 400」不落终态行。运行日志侧，forward 的 failover 警告行同源携带该跳状态：`[proto=… model=…] target N (<provider>/<model>) failed (status <code>); trying next`——传输层错误带 502 且其专属的 `upstream error:` 行就在上方，零字节 2xx、模型拒答与 403/订阅失效归因腿带观测到的真实状态；**派发前门禁拒绝**（model lock / 熔断开路 / 并发饱和）打 `skipped (<reason>); trying next`（`OutcomeSkipped`：无网络接触、无熔断计数，attempt 行以 502 + 原因文本落档），链因调用方 ctx 结束而终止时另有 `failover abandoned after N failed hop(s)` 收口行（措辞与归因见「客户端取消不计熔断」）；链以全链失败收尾时同样落一行收口（Warn，
+  `forward.writeAllTargetsFailed`）：`[proto=… model=…] all targets failed — <hops> hop(s) tried across
+  <passes> pass(es); answering <status> to the client`——跳数是这条链打开的 hop 行数（即终态行的
+  attempt 序号，跨全部 pass 累计），pass 数是 `serveOnce` 的轮数（一跳未派的那几轮也算：调度器
+  丢掉全部饱和候选的请求读作 `0 hop(s) tried across 3 pass(es)`），状态即客户端拿到的 502/429；
+  不依赖 request log 是否开启（12-07：按状态扫 serve.log 读到 0×502，而当天 277 笔 `all targets
+  failed` 只留在 `(failover)` 行与 stats 计数里）。
+  serve.log 单文件即可回答"这一跳为何失败/为何没派发/这条链为何没有下文"，无需 join 索引。存储语义之外的**查询折叠**：`/api/requests` 列表把已配对腿折入其已提交行的 `failed_hops`（未应答请求的最新一腿独立成行），status/errors 过滤看存活行终态、facets 排除腿——索引与扫描两路逐字段一致（见 `docs/web-api.md`）。
 - **绑定粒度 (会话, 路由)**：sticky 键是 `runtime.StickyKey(sessionKey, exposed)`
   ——一个会话在每个路由上持有**独立绑定**（同会话换模型 = 新绑定，不把旧路由选中的
   账号拖带到新路由，与 latchKey/repeat_turn 同粒度；Bifrost「绑定按请求的 model
@@ -763,7 +770,10 @@ request-aware 过滤的目标照旧不参与——它们在排链结果里，不
 - 并发上限（在途门禁）：账本、门禁与两个 seam 见 `docs/engineering/testing.md` 的对应行与
   `docs/decisions/intentional-behaviors.md` 决策 53；链首已试失败、兄弟饱和时等空位，以及
   调度留下的兄弟进入等待层（`internal/forward` 的 `forward_wait_targets_test.go`、
-  `internal/app` 的 `forward_saturated_sibling_test.go`，决策 75）；分类入口的唯一性由 `internal/archtest` 的
+  `internal/app` 的 `forward_saturated_sibling_test.go`，决策 75）；全链失败的收口行（`internal/forward` 的
+  `failover_closing_line_test.go`、`internal/app` 的 `forward_terminal_line_test.go`，决策 76）：一行即终局，
+  跳数 = 该链的 hop 行数 = 终态行 attempt 序号、pass 数跨轮累计、状态 = 客户端拿到的 502/429，
+  request log 关闭时照落、warn 级过滤下仍可见；分类入口的唯一性由 `internal/archtest` 的
   `TestRateLimitPolicyArchitecture` 钉住（分类入口唯一：四个调用上游的路径各恰好一次
   `ClassifyFailure`、组合根不得有解析副本、翻译器只在入口内被问到）。
 - 2xx-HTML 伪成功：两臂判定、502 语义 failover+熔断、标题进诊断、真实 JSON 提交不受

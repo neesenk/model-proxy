@@ -65,7 +65,9 @@ detach 属性的平台差异位于 `internal/cli/serve/detach_unix.go` / `intern
   request-log attempt 腿仍以 502 落档。派发前门禁拒绝（model lock / 熔断开路 / 并发饱和——账号
   已学到并发上限且在途已满）另打
   `target N (<provider>/<model>) skipped (<reason>); trying next`（无网络接触、无熔断
-  计数，attempt 腿以 502 + 原因文本落档）。流式应答中途终止另有归因行：client 断开
+  计数，attempt 腿以 502 + 原因文本落档）。全链失败的终局另有一行收口（Warn
+  `all targets failed — <hops> hop(s) tried across <passes> pass(es); answering <status> to the client`：
+  跳数与轮数都是整条请求的累计，状态即客户端拿到的 502/429）。流式应答中途终止另有归因行：client 断开
   （Info，两种形态：watcher 已合成终态但未送达、或对端先于上游终态消失而拷贝循环
   因写失败先行退出——两者都是"非上游故障"；上游已送达终态之后的写失败不算中途
   终止、不打行）、服务端自己强关连接（Warn `server closed the client connection

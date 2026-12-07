@@ -534,6 +534,17 @@ func (p pipeline) writeAllTargetsFailed(
 		status = http.StatusTooManyRequests
 		msg = fmt.Sprintf("all providers for model %q are rate-limited; retry after %ds", req.exposed, decision.RetryAfterSeconds)
 	}
+	// The chain's closing line, and the only place serve.log learns how an
+	// all-targets-failed request ended: each hop had logged "…; trying next"
+	// and then nothing — a status scan of serve.log read 0×502 on 2026-12-07
+	// while 277 requests were answered 502, a record held by the request-log
+	// rows and the stats counter alone. So it does not ride on the request
+	// log being enabled. st.attempt is the hop count across every pass (the
+	// index the terminal row carries) and st.passes the rounds run, the ones
+	// that dispatched nothing included: a saturated route reads "0 hop(s)
+	// tried across 3 pass(es)".
+	logx.Warnf("[proto=%s model=%s] all targets failed — %d hop(s) tried across %d pass(es); answering %d to the client",
+		req.proto, req.exposed, st.attempt, st.passes, status)
 	// Live monitor (#6): every target failed → emit an end event so the live
 	// view surfaces the failure (a retry-looping agent that always errors is
 	// otherwise invisible — only starts, never ends).
@@ -648,6 +659,7 @@ type serveState struct {
 	dispatchStarted   time.Time
 	retriedForContext bool // the larger-context retry is one-shot per request
 	attempt           int  // monotonic target-attempt index for the request log (ti resets on a context retry)
+	passes            int  // wait-retry rounds serveOnce ran for the request (the all-targets-failed closing line reports it)
 	profiled          bool // request profile computed (see requestProfile)
 	profile           routing.Profile
 	// logProfile caches the request-log projection of the profile plus the
@@ -881,6 +893,7 @@ type serveResult struct {
 // routing → try each target in order. forward
 // calls it in a wait-retry loop for all-cooldown situations.
 func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
+	st.passes++
 	runtime := req.runtime
 	cfg := runtime.Cfg
 	generation := runtime.Generation
