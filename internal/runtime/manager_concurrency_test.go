@@ -297,13 +297,17 @@ func TestCooldownStateTreatsSaturationAsRateLimitClass(t *testing.T) {
 	if allDown, _, _ := m.CooldownState(targets, now, time.Hour); allDown {
 		t.Fatal("one free target read as all-down")
 	}
+	// Only the saturated sibling is worth a slot wait: a still has a free slot.
+	if got := m.SlotWaitTargets(targets, now, time.Hour); len(got) != 1 || got[0].Provider != "b" {
+		t.Fatalf("waitable = %+v, want only the saturated b", got)
+	}
 	a := saturate("a")
 	allDown, allRateLimited, earliest := m.CooldownState(targets, now, time.Hour)
 	if !allDown || !allRateLimited || !earliest.Equal(now) {
 		t.Fatalf("all saturated: allDown=%v allRateLimited=%v earliest=%v, want true/true/now", allDown, allRateLimited, earliest)
 	}
-	if !m.ConcurrencyWaitable(targets, now, time.Hour) {
-		t.Fatal("saturated-only targets are not waitable")
+	if got := m.SlotWaitTargets(targets, now, time.Hour); len(got) != 2 {
+		t.Fatalf("waitable = %+v, want both saturated accounts", got)
 	}
 	m.ReleaseInflightSlot(b, InflightFailed)
 	b = saturate("b")
@@ -312,9 +316,14 @@ func TestCooldownStateTreatsSaturationAsRateLimitClass(t *testing.T) {
 	if !allDown || allRateLimited {
 		t.Fatalf("saturated + circuit-open: allDown=%v allRateLimited=%v, want true/false", allDown, allRateLimited)
 	}
+	// A freed slot does not make a circuit-open account schedulable: only a
+	// is a way in.
+	if got := m.SlotWaitTargets(targets, now, time.Hour); len(got) != 1 || got[0].Provider != "a" {
+		t.Fatalf("waitable = %+v, want only a", got)
+	}
 	m.FreezeHealth("a", nil, []string{"a"})
-	if m.ConcurrencyWaitable(targets, now, time.Hour) {
-		t.Fatal("a frozen account is not waitable even while saturated")
+	if got := m.SlotWaitTargets(targets, now, time.Hour); len(got) != 0 {
+		t.Fatalf("waitable = %+v, want none: a frozen account is not waitable even while saturated", got)
 	}
 	m.ReleaseInflightSlot(a, InflightFailed)
 	m.ReleaseInflightSlot(b, InflightFailed)

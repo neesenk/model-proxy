@@ -552,7 +552,7 @@ streak 每次释放都清零，「持续上探」恰好只在账号过载、最�
 step-plan 两个账号的 429 率在在途数达到文案上限时从 0–2% 跳到 40–44%；zcode（1302，无数字）
 的 429 率随在途数平滑上升（4→3%、5→10%、6→20%、9→45%），推断上限会稳定在 5–6。
 
-**全部候选饱和**：`ConcurrencyWaitable` 报告「至少一个目标仅因并发占满而不可用」时，
+**全部候选饱和**：`SlotWaitTargets` 报告出「仅因并发占满而不可用」的目标时，
 `routing.DecideFailure` 返回带 `WaitForSlot` 的 `FailureWait`——forward 等空位
 （`WaitInflightSlot`：任一目标有请求完成即唤醒，其它账号的完成只会让等待者复核后继续等、不耗等待轮次；单轮上限 `retry_wait`，轮次预算与冷却等待
 共享的 ≤2 轮），期间客户端断开按 499 收尾；预算用尽仍饱和则 429 + `Retry-After: 1`
@@ -560,6 +560,15 @@ step-plan 两个账号的 429 率在在途数达到文案上限时从 0–2% 跳
 关闭该等待。等待是有界的「静默重试」而不是队列：唤醒是广播，抢到空位的只有一个请求，
 其余各耗一轮后重新停驻——排队深度大于 2 时多出来的请求会在两次空位周转内收到 429，
 由客户端按 `Retry-After` 重试。
+
+**链首已试失败、其余候选饱和**（2026-12-07，决策 75）：等空位不要求全链都不可用。链首
+（凡仍健康的目标）本 pass 已试且失败、熔断未开，按健康读它「可用」，于是 `AllDown` 为假，
+全down 规则不触发——但此刻没有任何「可用且未试」的目标（那属于零等待重排的 TOCTOU
+情形），一个仅因并发占满而不可用的兄弟就是请求剩下的入口：同样等空位（同一 `retry_wait`
+与 ≤2 轮预算），醒来后重新排链。等待只停在 `SlotWaitTargets` 报出的那些目标上：已失败的
+那个有空位，留在等待集合里会让 `WaitInflightSlot` 立刻返回、把轮次预算空转掉；全down 时
+每个目标都被阻塞，仍按整个候选集合等待（冷却到期的恢复也能在唤醒时被复核）。预算用尽
+仍无位：出现过硬失败回 502，否则同上 429。
 
 **生命周期**：在途计数跨 reload 保留；`ReplaceGeneration` 按存活账号剪枝（存活账号保留上限与
 在途请求，被移除账号的在途请求释放时落到空处）；`unfreeze` / `POST /api/health/reset` 清除学到的
@@ -569,7 +578,9 @@ step-plan 两个账号的 429 率在在途数达到文案上限时从 0–2% 跳
 运行日志（转发执行器路径）：学上限只在值变化时打一行——`429 states a concurrency limit of N — dispatch capped`
 或 `429 with K other request(s) in flight — concurrency cap lowered to K`——上调一行
 `concurrency cap raised to N — full-occupancy successes probe upward`，等待一行
-`every target is at its concurrency limit — waiting up to <retry_wait> for a slot`。decisions
+`every target is at its concurrency limit — waiting up to <retry_wait> for a slot`
+（全down），或一行 `the tried target(s) failed and every remaining target is at its
+concurrency limit — waiting up to <retry_wait> for a slot`（链首已试失败、其余候选饱和）。decisions
 selector 腿只打上调那一行；guard 判定 seam（`internal/app/model_call.go`）学上限与上调都不打行。
 每个账号的在途数与上限经 `/api/status` 的 health 条目暴露（`inflight`、`concurrency_cap`、
 `concurrency_cap_stated`，见 `docs/web-api.md`）。
@@ -703,7 +714,8 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
 `retry_wait` 默认 10s，`"0"` 关闭。`forward` 通过可重入的 `serveOnce` 执行完整调度和 failover：
 
 - 仅当全部实际候选目标都处于冷却且最早恢复时间不超过预算时等待；全部候选都在并发上限上
-  时等的是空位而非 horizon（事件驱动，见「并发上限（在途门禁）」）；
+  时等的是空位而非 horizon（事件驱动，见「并发上限（在途门禁）」）；链首已试失败、其余
+  候选仅因并发占满而不可用时同样等空位，不要求全链都不可用；
 - 最多整体重试两次；
 - 重试轮共享首轮的 per-request 缓存：请求画像（rawProfile）与 route_policy selector 的
   decisions 结果都按「每请求至多计算一次」缓存在 `serveState`，后续轮复用而非重新付费
@@ -715,6 +727,15 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
 ### 等待层目标来源
 
 等待层基于 `serveResult.effectiveTargets` —— `serveOnce` 实际考虑的目标集合（schedule 过滤冷却目标、request-aware 改道、context overflow 替换之后），而非原始 route targets。`forward` 用它计算 cooldown / Retry-After / TOCTOU；effective 为空（例如 schedule 因全部冷却而返回空）时回退到原始 targets。这避免「健康但被过滤的兄弟目标」让 `cooldownState` 误判仍有可用目标而跳过等待。
+
+调度在排链时因不可用（健康、饱和、模型锁、配额耗尽）留下的兄弟目标由
+`serveResult.schedulerDropped` 带回等待层（决策 75），cooldown / TOCTOU / 等空位共用这份集合：
+它们不可用正是「排链那一刻」的状态，而等待层读到的是「失败那一刻」的状态——一个跑了数分钟的
+pass 不能停在链对兄弟的旧视图上（12-07：兄弟早已腾出空位，仍被读成「无目标可试」）。带回的
+只限本请求本来可用的目标：pin 之外的不算（pin 的收窄不是可用性）；须像链上目标一样通过请求
+适配（`routing.Planner.FittingTargets`，与 `ApplyWithProfile` 是同一个谓词）；带 grades 的
+route_policy 不带回（档位准入只在排链后的集合上判定）；context overflow 替换链后清空。被
+request-aware 过滤的目标照旧不参与——它们在排链结果里，不在 `schedulerDropped` 里。
 
 `hasRecoveredUntried` 只依赖「是否存在 available 但本 pass 未尝试的目标」：冷却中途恢复（TOCTOU）或全部目标同时恢复时给予零等待重排，由 forward 的 round budget（≤2）防止无限循环。不再要求「至少仍有一个目标在冷却」。
 
@@ -740,7 +761,9 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
 
 - half-open 的成功、5xx、429、普通 4xx 生命周期。
 - 并发上限（在途门禁）：账本、门禁与两个 seam 见 `docs/engineering/testing.md` 的对应行与
-  `docs/decisions/intentional-behaviors.md` 决策 53；分类入口的唯一性由 `internal/archtest` 的
+  `docs/decisions/intentional-behaviors.md` 决策 53；链首已试失败、兄弟饱和时等空位，以及
+  调度留下的兄弟进入等待层（`internal/forward` 的 `forward_wait_targets_test.go`、
+  `internal/app` 的 `forward_saturated_sibling_test.go`，决策 75）；分类入口的唯一性由 `internal/archtest` 的
   `TestRateLimitPolicyArchitecture` 钉住（分类入口唯一：四个调用上游的路径各恰好一次
   `ClassifyFailure`、组合根不得有解析副本、翻译器只在入口内被问到）。
 - 2xx-HTML 伪成功：两臂判定、502 语义 failover+熔断、标题进诊断、真实 JSON 提交不受

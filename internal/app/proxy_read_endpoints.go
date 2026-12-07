@@ -163,12 +163,26 @@ func (p *Proxy) hasRecoveredUntried(targets []configdomain.RouteTarget, tried ma
 	return p.runtimeState.HasRecoveredUntried(runtimeTargetsBare(targets), tried, now, quotaMaxAge)
 }
 
-// concurrencyWaitable reports whether at least one target is unavailable
-// solely because its concurrency slots are full — such a target becomes
-// schedulable the moment one of its requests completes. The wait-retry
-// decision treats an all-down route with one as worth a bounded wait.
-func (p *Proxy) concurrencyWaitable(targets []configdomain.RouteTarget, now time.Time, quotaMaxAge time.Duration) bool {
-	return p.runtimeState.ConcurrencyWaitable(runtimeTargetsBare(targets), now, quotaMaxAge)
+// slotWaitTargets reports which targets are unavailable solely because their
+// concurrency slots are full — each becomes schedulable the moment one of its
+// requests completes. A route with one is worth a bounded wait rather than an
+// immediate error, and the wait parks on exactly these. The runtime answers
+// in (provider, model); the caller's own target values are returned.
+func (p *Proxy) slotWaitTargets(targets []configdomain.RouteTarget, now time.Time, quotaMaxAge time.Duration) []configdomain.RouteTarget {
+	waitable := p.runtimeState.SlotWaitTargets(runtimeTargetsBare(targets), now, quotaMaxAge)
+	if len(waitable) == 0 {
+		return nil
+	}
+	out := make([]configdomain.RouteTarget, 0, len(waitable))
+	for _, target := range targets {
+		for _, w := range waitable {
+			if w.Provider == target.Provider && w.Model == target.Model {
+				out = append(out, target)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // waitInflightSlot parks the caller until one of the targets frees a

@@ -272,19 +272,22 @@ func (m *Manager) anyWaitableLocked(targets []Target, now time.Time, quotaMaxAge
 	return false
 }
 
-// ConcurrencyWaitable reports whether at least one target is unavailable
-// solely because its concurrency slots are full: such a target becomes
+// SlotWaitTargets returns the targets that are unavailable solely because
+// their concurrency slots are full, in the given order: each becomes
 // schedulable the moment one of its requests completes, with no time horizon
-// to wait for — the wait-retry decision treats it as worth a bounded wait.
-func (m *Manager) ConcurrencyWaitable(targets []Target, now time.Time, quotaMaxAge time.Duration) bool {
+// to wait for. The wait-retry decision treats a route with one as worth a
+// bounded wait, and parks on exactly these — a target with a free slot is not
+// what such a wait is for.
+func (m *Manager) SlotWaitTargets(targets []Target, now time.Time, quotaMaxAge time.Duration) []Target {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var waitable []Target
 	for _, target := range targets {
 		if m.waitableLocked(target, now, quotaMaxAge) {
-			return true
+			waitable = append(waitable, target)
 		}
 	}
-	return false
+	return waitable
 }
 
 // schedulableLocked reports whether nothing but a full slot-set keeps the

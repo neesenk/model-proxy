@@ -302,6 +302,13 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 		checkTargets := res.effectiveTargets
 		if len(checkTargets) == 0 {
 			checkTargets = targets
+		} else {
+			// Plus the eligible siblings the scheduler left out: each was
+			// unavailable when the pass was scheduled, which is exactly the
+			// state re-read here — a pass that ran for minutes must not end on
+			// the chain's stale view of them (2026-12-07: a sibling that had
+			// long since freed its slot still read as "nothing left").
+			checkTargets = append(append(make([]RouteTarget, 0, len(checkTargets)+len(res.schedulerDropped)), checkTargets...), res.schedulerDropped...)
 		}
 		now := time.Now()
 		// Same freshness window the scheduler uses for its quota-exhausted
@@ -312,18 +319,27 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 		// target is down only because its concurrency slots are full, and the
 		// next request completing on it makes it schedulable again. Waiting
 		// for that beats a 429 the client would only retry.
-		saturated := allDown && p.concurrencyWaitable(checkTargets, now, quotaMaxAge)
+		waitable := p.slotWaitTargets(checkTargets, now, quotaMaxAge)
+		saturated := allDown && len(waitable) > 0
 		bypassWait := forcedProvider != ""
 		recoveredUntried := false
 		if !bypassWait && retryWait > 0 && round < 2 && !allDown {
 			recoveredUntried = p.hasRecoveredUntried(checkTargets, res.tried, now, quotaMaxAge)
+			if !recoveredUntried {
+				// Not all-down, yet nothing can serve the request now: every
+				// target still up was tried this pass and failed. A sibling
+				// that is down only for a full slot-set is then the request's
+				// remaining way in — the same bounded slot wait an all-down
+				// route gets (2026-12-07: 277 immediate 502s beside one).
+				saturated = len(waitable) > 0
+			}
 		}
 		decision := routing.DecideFailure(routing.FailureInput{
 			SawHard:            sawHard,
 			SawRateLimit:       sawCool,
 			AllDown:            allDown,
 			AllDownRateLimited: allRateLimited,
-			AllDownSaturated:   saturated,
+			SlotWaitable:       saturated,
 			RecoveredUntried:   recoveredUntried,
 			BypassWait:         bypassWait,
 			Round:              round,
@@ -338,8 +354,21 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 			if decision.WaitForSlot {
 				// No horizon to sleep to: wake on the request that frees a
 				// slot, bounded by retry_wait like the cooldown wait.
-				logx.Infof("[proto=%s model=%s] every target is at its concurrency limit — waiting up to %s for a slot", proto, exposed, decision.Wait)
-				if p.waitInflightSlot(checkTargets, quotaMaxAge, decision.Wait, r.Context()) {
+				if allDown {
+					logx.Infof("[proto=%s model=%s] every target is at its concurrency limit — waiting up to %s for a slot", proto, exposed, decision.Wait)
+				} else {
+					logx.Infof("[proto=%s model=%s] the tried target(s) failed and every remaining target is at its concurrency limit — waiting up to %s for a slot", proto, exposed, decision.Wait)
+				}
+				// Once something is still up, the park is on the saturated
+				// targets alone: a target with a free slot (the head that
+				// already failed this pass) would end the wait at once and
+				// spend the rounds on nothing. All-down, every target is
+				// blocked and the whole set stays in, recoveries included.
+				waitOn := checkTargets
+				if !allDown {
+					waitOn = waitable
+				}
+				if p.waitInflightSlot(waitOn, quotaMaxAge, decision.Wait, r.Context()) {
 					p.recordLatchOutcome(execution, res)
 					noteAbandonedChain(proto, exposed, legsWritten, r.Context(), false)
 					p.publishTerminalEvent(requestID, r, proto, exposed, statusClientGone)
@@ -837,6 +866,15 @@ type serveResult struct {
 	// returns immediately) or schedule produced nothing (forward falls back to
 	// the original targets).
 	effectiveTargets []RouteTarget
+	// schedulerDropped lists the route targets the scheduler left out of this
+	// pass's chain and that the request could otherwise have used: each was
+	// unavailable when the pass was scheduled (health, saturation, model lock,
+	// quota) and none is excluded by anything else — a pin's narrowing, a
+	// grade policy's admission, the request's own fit, or a context-overflow
+	// replacement chain all empty it. forward re-reads exactly that state when
+	// the pass fails, so these belong in its cooldown / TOCTOU / slot-wait
+	// picture next to the chain that ran. Nil when nothing was left out.
+	schedulerDropped []RouteTarget
 }
 
 // serveOnce runs ONE full scheduling + failover pass: schedule → request-aware
@@ -889,6 +927,14 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 		scheduleSource = ScheduleSourceForce
 	}
 	st.scheduleSource = scheduleSource
+	// Siblings the scheduler left out of the chain: each was unavailable when
+	// this pass was scheduled, which is exactly the state forward re-reads if
+	// the pass fails (serveResult.schedulerDropped). A pin's narrowing is not
+	// availability — under a pin nothing outside it ever comes back.
+	var schedulerDropped []RouteTarget
+	if !force {
+		schedulerDropped = targetsOutside(targets, ordered)
+	}
 	// `force` (pin) was computed before scheduling. A pin is EXCLUSIVE: it
 	// overrides request-aware routing (no cross-route reroute away from the pinned
 	// provider) and, via the `force` flag into the attempt, bypasses the circuit
@@ -933,6 +979,13 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 					st.routing = selectorRes.routingDecision(st.routing)
 				}
 			}
+		}
+		// Only what this request could have used may come back as a way in: a
+		// left-out sibling must fit the request like a scheduled one, and a
+		// grade policy admits its own grades only.
+		schedulerDropped = planner.FittingTargets(schedulerDropped, p.requestProfile(st, cat, origBody))
+		if policy, ok := cfg.RoutePolicies[exposed]; ok && policy.HasGrades() {
+			schedulerDropped = nil
 		}
 	}
 	if p.svc.Metrics != nil {
@@ -1115,7 +1168,8 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 			st.retriedForContext = true
 			logx.Warnf("[proto=%s model=%s] target %d (%s/%s) context overflow; retrying with larger-context targets", proto, exposed, ti, t.Provider, t.Model)
 			ordered = result.Retried
-			ti = -1 // restart at the first replacement target (post-statement ti++ → 0)
+			schedulerDropped = nil // the chain is a cross-route replacement now
+			ti = -1                // restart at the first replacement target (post-statement ti++ → 0)
 			continue
 		}
 		// The status is the leg's observed upstream answer (429/401/5xx…);
@@ -1176,7 +1230,24 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 	// request-aware narrowing / context retry) so forward's cooldown + TOCTOU
 	// decisions key on what was really in play, not the original route targets.
 	res.effectiveTargets = ordered
+	res.schedulerDropped = schedulerDropped
 	return res
+}
+
+// targetsOutside returns, in their original order, the targets of all that
+// are not in scheduled — what one schedule left out.
+func targetsOutside(all, scheduled []RouteTarget) []RouteTarget {
+	in := make(map[RouteTarget]bool, len(scheduled))
+	for _, t := range scheduled {
+		in[t] = true
+	}
+	var out []RouteTarget
+	for _, t := range all {
+		if !in[t] {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // noteAbandonedChain closes, in serve.log, the narrative a

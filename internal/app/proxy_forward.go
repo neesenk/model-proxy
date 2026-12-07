@@ -76,8 +76,8 @@ func (s proxyRouteState) HasRecoveredUntried(targets []configdomain.RouteTarget,
 	return s.proxy.hasRecoveredUntried(targets, tried, now, quotaMaxAge)
 }
 
-func (s proxyRouteState) ConcurrencyWaitable(targets []configdomain.RouteTarget, now time.Time, quotaMaxAge time.Duration) bool {
-	return s.proxy.concurrencyWaitable(targets, now, quotaMaxAge)
+func (s proxyRouteState) SlotWaitTargets(targets []configdomain.RouteTarget, now time.Time, quotaMaxAge time.Duration) []configdomain.RouteTarget {
+	return s.proxy.slotWaitTargets(targets, now, quotaMaxAge)
 }
 
 func (s proxyRouteState) WaitInflightSlot(targets []configdomain.RouteTarget, quotaMaxAge, max time.Duration, ctx context.Context) bool {

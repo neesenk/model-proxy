@@ -457,6 +457,34 @@ func routeProviderSet(targets []configdomain.RouteTarget) map[string]bool {
 	return set
 }
 
+// FittingTargets keeps the targets a request with this profile can be sent to,
+// in order — the in-route half of ApplyWithProfile as a predicate on any target
+// set. forward applies it to the siblings the scheduler left out of a chain
+// (they never pass through ApplyWithProfile): a dropped sibling may only count
+// as a way in for a request that fits it. A nil catalog fits everything.
+func (planner Planner) FittingTargets(targets []configdomain.RouteTarget, profile Profile) []configdomain.RouteTarget {
+	if planner.catalog == nil {
+		return targets
+	}
+	fitting := make([]configdomain.RouteTarget, 0, len(targets))
+	for _, target := range targets {
+		if planner.fits(target, profile) {
+			fitting = append(fitting, target)
+		}
+	}
+	return fitting
+}
+
+// fits reports whether the request profile can be sent to one target.
+func (planner Planner) fits(target configdomain.RouteTarget, profile Profile) bool {
+	return Fits(
+		planner.catalog,
+		CapabilitiesFor(planner.config, planner.parentOf, target),
+		target.Model,
+		profile,
+	)
+}
+
 // ApplyWithProfile narrows ordered to in-route targets that fit a pre-computed
 // request profile: the forward path profiles the (immutable) request body once
 // and reuses it across the wait-retry rounds and the context-overflow retry
@@ -471,17 +499,7 @@ func (planner Planner) ApplyWithProfile(
 	if planner.catalog == nil {
 		return ordered
 	}
-	inRoute := make([]configdomain.RouteTarget, 0, len(ordered))
-	for _, target := range ordered {
-		if Fits(
-			planner.catalog,
-			CapabilitiesFor(planner.config, planner.parentOf, target),
-			target.Model,
-			profile,
-		) {
-			inRoute = append(inRoute, target)
-		}
-	}
+	inRoute := planner.FittingTargets(ordered, profile)
 	if len(inRoute) == len(ordered) {
 		return ordered
 	}
@@ -491,12 +509,7 @@ func (planner Planner) ApplyWithProfile(
 	pool := CollectCrossRoute(
 		planner.expandedRoutes,
 		func(target configdomain.RouteTarget) bool {
-			return Fits(
-				planner.catalog,
-				CapabilitiesFor(planner.config, planner.parentOf, target),
-				target.Model,
-				profile,
-			)
+			return planner.fits(target, profile)
 		},
 	)
 	scheduled := planner.schedule(exposed+"#req", sessionKey, pool)

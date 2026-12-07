@@ -421,6 +421,46 @@ func TestPlannerApply(t *testing.T) {
 	})
 }
 
+// TestPlannerFittingTargets: the in-route half of ApplyWithProfile as a
+// predicate on any target set. forward applies it to the siblings the
+// scheduler left out — they never pass through ApplyWithProfile, and a
+// dropped sibling may only count as a way in for a request that fits it.
+func TestPlannerFittingTargets(t *testing.T) {
+	cat := testCatalog(map[string]struct {
+		Context int64
+		Input   []string
+	}{
+		"text":   {Context: 8000, Input: []string{"text"}},
+		"vision": {Context: 32000, Input: []string{"text", "image"}},
+	})
+	text := configdomain.RouteTarget{Provider: "text-p", Model: "text", Priority: 1}
+	vision := configdomain.RouteTarget{Provider: "vision-p", Model: "vision", Priority: 2}
+	imageProfile := ProfileRequest([]byte(`{"messages":[{"content":[{"type":"image"}]}]}`))
+	plainProfile := ProfileRequest([]byte(`{"messages":[{"content":[{"type":"text","text":"hi"}]}]}`))
+
+	t.Run("nil catalog keeps everything", func(t *testing.T) {
+		targets := []configdomain.RouteTarget{text, vision}
+		if got := NewPlanner(PlannerInput{}).FittingTargets(targets, imageProfile); !reflect.DeepEqual(got, targets) {
+			t.Fatalf("got=%+v, want the input unchanged", got)
+		}
+	})
+	t.Run("keeps the targets the request fits, in order", func(t *testing.T) {
+		planner := NewPlanner(PlannerInput{Catalog: cat})
+		if got := planner.FittingTargets([]configdomain.RouteTarget{text, vision}, imageProfile); !reflect.DeepEqual(got, []configdomain.RouteTarget{vision}) {
+			t.Fatalf("image request = %+v, want vision only", got)
+		}
+		if got := planner.FittingTargets([]configdomain.RouteTarget{text, vision}, plainProfile); !reflect.DeepEqual(got, []configdomain.RouteTarget{text, vision}) {
+			t.Fatalf("text request = %+v, want both", got)
+		}
+	})
+	t.Run("nothing fits", func(t *testing.T) {
+		got := NewPlanner(PlannerInput{Catalog: cat}).FittingTargets([]configdomain.RouteTarget{text}, imageProfile)
+		if len(got) != 0 {
+			t.Fatalf("got=%+v, want none", got)
+		}
+	})
+}
+
 func TestPlannerContextOverflowRetry(t *testing.T) {
 	cat := testCatalog(map[string]struct {
 		Context int64

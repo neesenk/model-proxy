@@ -286,12 +286,27 @@ type fakeRouteState struct {
 	// flip the branch to the 429 terminal (the flake this seam prevents).
 	earliestIn       time.Duration
 	recoveredUntried bool
-	// saturated stands in for the runtime Manager's ConcurrencyWaitable (at
+	// saturated stands in for the runtime Manager's SlotWaitTargets (at
 	// least one target down solely because its concurrency slots are full);
 	// waitSlot replaces its WaitInflightSlot. Both nil/zero = no saturation.
 	saturated   bool
 	waitSlot    func(max time.Duration) (freed, canceled bool)
 	quotaMaxAge time.Duration
+	// saturatedProviders, when non-nil, replaces the coarse `saturated` switch:
+	// SlotWaitTargets names exactly the queried targets in the set (the runtime
+	// Manager's waitableLocked, saturated-only).
+	saturatedProviders map[string]bool
+	// freeProviders, when non-nil, mirrors WaitInflightSlot's first check on
+	// the runtime Manager: a target whose provider is in the set has a free
+	// slot, so a wait over any set containing it returns at once — the wait
+	// only parks when every target it names is blocked. waitSlot then stands
+	// in for the park itself.
+	freeProviders map[string]bool
+	// waitQueried records the providers of every target set the wait layer was
+	// asked about (SlotWaitTargets / HasRecoveredUntried): what forward let the
+	// layer see. parkedOn records, per park, the targets it waited on.
+	waitQueried [][]string
+	parkedOn    [][]string
 	// latch owns the (session, route) latch and repeat-turn window exactly
 	// like production. Construction must go through newFakeRouteState so the
 	// generation gate matches the harness snapshots (Generation 1).
@@ -331,14 +346,74 @@ func (s *fakeRouteState) CooldownState(targets []RouteTarget, now time.Time, quo
 	return s.allDown, s.allRateLimited, now.Add(s.earliestIn)
 }
 func (s *fakeRouteState) HasRecoveredUntried(targets []RouteTarget, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) bool {
+	s.noteWaitQuery(targets)
 	return s.recoveredUntried
 }
-func (s *fakeRouteState) ConcurrencyWaitable(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) bool {
-	return s.saturated
+func (s *fakeRouteState) SlotWaitTargets(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) []RouteTarget {
+	s.noteWaitQuery(targets)
+	if s.saturatedProviders == nil {
+		if s.saturated {
+			return targets
+		}
+		return nil
+	}
+	waitable := make([]RouteTarget, 0, len(targets))
+	for _, t := range targets {
+		if s.saturatedProviders[t.Provider] {
+			waitable = append(waitable, t)
+		}
+	}
+	return waitable
+}
+
+// noteWaitQuery records one wait-layer query; waitSaw reports whether the
+// named provider was ever in one.
+func (s *fakeRouteState) noteWaitQuery(targets []RouteTarget) {
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	providers := make([]string, 0, len(targets))
+	for _, t := range targets {
+		providers = append(providers, t.Provider)
+	}
+	s.waitQueried = append(s.waitQueried, providers)
+}
+
+func (s *fakeRouteState) waitSaw(provider string) bool {
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	for _, query := range s.waitQueried {
+		for _, p := range query {
+			if p == provider {
+				return true
+			}
+		}
+	}
+	return false
 }
 func (s *fakeRouteState) WaitInflightSlot(targets []RouteTarget, quotaMaxAge, max time.Duration, ctx context.Context) bool {
+	if s.freeProviders != nil {
+		for _, t := range targets {
+			if s.freeProviders[t.Provider] {
+				return false // a slot is already free: the Manager returns at once
+			}
+		}
+	}
+	s.refreshMu.Lock()
+	providers := make([]string, 0, len(targets))
+	for _, t := range targets {
+		providers = append(providers, t.Provider)
+	}
+	s.parkedOn = append(s.parkedOn, providers)
+	s.refreshMu.Unlock()
 	_, canceled := s.waitSlot(max)
 	return canceled
+}
+
+// parkedOnProviders lists, per park, the providers the wait was parked on.
+func (s *fakeRouteState) parkedOnProviders() [][]string {
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	return append([][]string(nil), s.parkedOn...)
 }
 func (s *fakeRouteState) QuotaFreshnessMaxAge(cfg *Config) time.Duration { return s.quotaMaxAge }
 func (s *fakeRouteState) LatchValue(sessionKey, route string) (Latch, bool) {

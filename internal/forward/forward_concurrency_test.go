@@ -131,7 +131,7 @@ func TestServeSaturatedWithoutRetryWaitSkipsTheWait(t *testing.T) {
 }
 
 // TestServeAllDownWithoutSaturationKeepsHorizonRules: saturation is opt-in
-// through ConcurrencyWaitable — an all-down route with no waitable target
+// through SlotWaitTargets — an all-down route with no waitable target
 // still follows the dated-horizon rules (here: no horizon, so the terminal
 // Retry-After is the transient backoff).
 func TestServeAllDownWithoutSaturationKeepsHorizonRules(t *testing.T) {

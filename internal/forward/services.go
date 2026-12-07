@@ -90,11 +90,12 @@ type RouteState interface {
 	// HasRecoveredUntried reports the TOCTOU case: a target is available now
 	// but was NOT tried in the failed pass — answer with an immediate re-pass.
 	HasRecoveredUntried(targets []RouteTarget, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) bool
-	// ConcurrencyWaitable reports whether at least one target is unavailable
-	// solely because its concurrency slots are full: such a target becomes
-	// schedulable the moment one of its requests completes, so an all-down
-	// route is worth a bounded wait rather than an immediate error.
-	ConcurrencyWaitable(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) bool
+	// SlotWaitTargets reports which of the targets are unavailable solely
+	// because their concurrency slots are full — each becomes schedulable the
+	// moment one of its requests completes. A route with one is worth a
+	// bounded wait rather than an immediate error, and the wait parks on
+	// exactly these.
+	SlotWaitTargets(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) []RouteTarget
 	// WaitInflightSlot parks until one of the targets frees a concurrency
 	// slot, max elapses, or the context ends — which is the only outcome the
 	// caller tells apart: canceled. Whether a slot actually freed is not
@@ -179,8 +180,8 @@ func (p pipeline) hasRecoveredUntried(targets []RouteTarget, tried map[string]bo
 	return p.state.HasRecoveredUntried(targets, tried, now, quotaMaxAge)
 }
 
-func (p pipeline) concurrencyWaitable(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) bool {
-	return p.state.ConcurrencyWaitable(targets, now, quotaMaxAge)
+func (p pipeline) slotWaitTargets(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) []RouteTarget {
+	return p.state.SlotWaitTargets(targets, now, quotaMaxAge)
 }
 
 func (p pipeline) waitInflightSlot(targets []RouteTarget, quotaMaxAge, max time.Duration, ctx context.Context) bool {

@@ -28,11 +28,14 @@ type FailureInput struct {
 	RateLimitBackoff   time.Duration
 	EarliestRecovery   time.Time
 	Now                time.Time
-	// AllDownSaturated: every target is down AND at least one is down solely
-	// because its concurrency slots are full (the runtime Manager's
-	// ConcurrencyWaitable). Such a target recovers the moment one of its
-	// requests completes — there is no dated horizon to wait for.
-	AllDownSaturated bool
+	// SlotWaitable: a slot wait is the request's way in. At least one target
+	// is down solely because its concurrency slots are full (the runtime
+	// Manager's SlotWaitTargets) — such a target recovers the moment one
+	// of its requests completes, there is no dated horizon to wait for — and
+	// nothing else can serve the request now: either every target is down
+	// (AllDown), or every target still up was already tried this pass and
+	// failed and none recovered untried.
+	SlotWaitable bool
 }
 
 // FailureDecision describes either another bounded pass or the terminal
@@ -50,13 +53,15 @@ type FailureDecision struct {
 // short all-down windows wait, a recovered-but-untried target retries
 // immediately, and terminal status is 429 only when no hard failure occurred.
 // An all-down set that includes a saturated target waits for a slot instead
-// of for a horizon (WaitForSlot), whatever any sibling's cooldown says.
+// of for a horizon (WaitForSlot), whatever any sibling's cooldown says — and
+// so does a set whose targets still up were all tried this pass and failed:
+// nothing else can serve the request now, and a slot frees first.
 func DecideFailure(input FailureInput) FailureDecision {
 	if !input.BypassWait &&
 		input.RetryWait > 0 &&
 		input.Round < input.MaxRetryRounds {
 		if input.AllDown {
-			if input.AllDownSaturated {
+			if input.SlotWaitable {
 				return FailureDecision{Action: FailureWait, Wait: input.RetryWait, WaitForSlot: true}
 			}
 			wait := input.EarliestRecovery.Sub(input.Now)
@@ -65,6 +70,8 @@ func DecideFailure(input FailureInput) FailureDecision {
 			}
 		} else if input.RecoveredUntried {
 			return FailureDecision{Action: FailureRetryNow}
+		} else if input.SlotWaitable {
+			return FailureDecision{Action: FailureWait, Wait: input.RetryWait, WaitForSlot: true}
 		}
 	}
 
@@ -75,7 +82,7 @@ func DecideFailure(input FailureInput) FailureDecision {
 	}
 	retryAfter := input.EarliestRecovery.Sub(input.Now)
 	if retryAfter <= 0 {
-		if input.AllDownSaturated {
+		if input.SlotWaitable {
 			// A slot frees within a request's lifetime, not a backoff's.
 			retryAfter = time.Second
 		} else {
