@@ -15,10 +15,9 @@ import (
 // and lives in its implementation: a provider whose upstream answers a common
 // fault in its own wording embeds an ErrorTranslator and maps the answer
 // here. Nothing else moves: the policy never reads vendor wording, and a
-// vendor's translator never decides policy (2026-12-07: step-plan answers a
-// spent Credit pool as 402 "insufficient_credit"; spelled into a shared word
-// list instead, one vendor's mapping sat in the common layer for every
-// provider).
+// vendor's translator never decides policy (2026-12-07: a vendor that answers
+// a spent credit pool as 402 had its wording spelled into a shared word list,
+// so one vendor's mapping sat in the common layer for every provider).
 
 // UpstreamReply is the evidence of one upstream answer: the status the
 // upstream answered, the response headers and a bounded body excerpt. It is
@@ -151,4 +150,31 @@ func parseErrorEnvelope(body []byte) (errorEnvelope, bool) {
 		return errorEnvelope{}, false
 	}
 	return envelope, true
+}
+
+// The three status gates below are the common half of a vendor's translation:
+// they say which statuses an answer of a given KIND arrives on, so a vendor
+// translator supplies only the wording and the same words on another status
+// keep that status's meaning.
+
+// budgetDeniedStatus reports whether status is one an upstream answers when
+// it refuses a request because a budget is spent (429, 402, 403) — the
+// statuses the rate-limit policy reads. Budget wording on a 5xx belongs to
+// the 5xx.
+func budgetDeniedStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == http.StatusPaymentRequired || status == http.StatusForbidden
+}
+
+// modelDeniedStatus reports whether status is one an upstream answers when it
+// refuses THIS model (400, 403) rather than when the route itself is missing
+// (404, which the common rules read by status alone).
+func modelDeniedStatus(status int) bool {
+	return status == http.StatusBadRequest || status == http.StatusForbidden
+}
+
+// requestShapeStatus reports whether status is one an upstream answers when
+// it rejects the SHAPE of a request (400; serde-strict dialects answer 422)
+// — the statuses the learn-and-retry lessons read.
+func requestShapeStatus(status int) bool {
+	return status == http.StatusBadRequest || status == http.StatusUnprocessableEntity
 }

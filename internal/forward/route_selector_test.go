@@ -131,11 +131,17 @@ func TestServeRouteSelectorFailureKeepsOrder(t *testing.T) {
 	}
 }
 
-// stepPlanProv is the harness provider carrying step-plan's REAL error
-// translator, the way StepPlanProvider itself does.
-type stepPlanProv struct {
+// vendorDialectProv is the harness provider carrying a vendor's REAL error
+// translator, the way the vendor's provider itself does.
+type vendorDialectProv struct {
 	fakeProv
-	provider.StepPlanErrorTranslator
+	provider.ErrorTranslator
+}
+
+// dialectProv builds the harness provider that authenticates with key and
+// answers in the error dialect the given translator renders.
+func dialectProv(key string, translator provider.ErrorTranslator) provider.Provider {
+	return &vendorDialectProv{fakeProv: fakeProv{key: key}, ErrorTranslator: translator}
 }
 
 // TestServeRouteSelectorConcurrency429TeachesLimit: the selector's own
@@ -154,7 +160,7 @@ func TestServeRouteSelectorConcurrency429TeachesLimit(t *testing.T) {
 	snap := routeSelectorSnapshot(t, h, upA, upB, upSel)
 	// The selector states its limit in step-plan's dialect; the double carries
 	// that vendor's real translator.
-	snap.Providers["sel"] = &stepPlanProv{fakeProv: fakeProv{key: "key-sel"}}
+	snap.Providers["sel"] = dialectProv("key-sel", provider.StepPlanErrorTranslator{})
 	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}"`
 
 	w := h.serve(snap, "openai", "/v1/chat/completions", body, nil)

@@ -6,6 +6,7 @@ import (
 	"io"
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/observe/counters"
+	"model-proxy/internal/provider"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -747,7 +748,7 @@ func TestForward_LearnsThinkingAdaptiveE2E(t *testing.T) {
 		Routes:    map[string][]configdomain.RouteTarget{"m": {{Provider: "s", Model: "m", Protocol: "anthropic"}}},
 	}
 	p := newTestProxy(t, cfg)
-	p.providers["s"] = &testProv{key: "k"}
+	p.providers["s"] = dialectProv("k", provider.AqpErrorTranslator{})
 	px := httptest.NewServer(http.HandlerFunc(p.Handler))
 	defer px.Close()
 
@@ -838,7 +839,7 @@ func TestForward_ModelDeniedNewWordingE2E(t *testing.T) {
 			Routes:    map[string][]configdomain.RouteTarget{"m": {{Provider: "s", Model: "m"}}},
 		}
 		p := newTestProxy(t, cfg)
-		p.providers["s"] = &testProv{key: "k"}
+		p.providers["s"] = dialectProv("k", provider.AqpErrorTranslator{})
 		px := httptest.NewServer(http.HandlerFunc(p.Handler))
 		defer px.Close()
 

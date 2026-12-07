@@ -259,7 +259,7 @@ func TestExecutorConcurrency429TeachesLimitInsteadOfCooldown(t *testing.T) {
 			// Only the first case's upstream speaks step-plan's dialect.
 			var attempt Attempt
 			if tc.wantNote.limit > 0 {
-				attempt = streamingGateAttemptSpeaking(t, &stepPlanDialect{})
+				attempt = streamingGateAttemptSpeaking(t, dialect(provider.StepPlanErrorTranslator{}))
 			} else {
 				attempt = streamingGateAttempt(t)
 			}
@@ -297,7 +297,7 @@ func TestParseRateLimitConcurrency(t *testing.T) {
 		reply := UpstreamReply{Status: http.StatusTooManyRequests, Body: stated}
 		return DecideRateLimit(ClassifyFailure(impl, reply), reply, now, scheduling, 0)
 	}
-	if got := statedBy(&stepPlanDialect{}); got != (RateLimitDecision{Kind: RateLimitConcurrency, ConcurrencyLimit: 10, ConcurrencyInflight: 0, Until: now}) {
+	if got := statedBy(dialect(provider.StepPlanErrorTranslator{})); got != (RateLimitDecision{Kind: RateLimitConcurrency, ConcurrencyLimit: 10, ConcurrencyInflight: 0, Until: now}) {
 		t.Fatalf("stated limit = %+v, want concurrency / 10 / 0", got)
 	}
 	// Off its vendor the wording states nothing: alone on the account it is

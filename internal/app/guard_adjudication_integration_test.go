@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/provider"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -409,7 +410,7 @@ func TestGuardAdjudication_Concurrency429CapsJudgeAccount(t *testing.T) {
 	judge.gate = make(chan struct{})
 	p, proxyURL, _, _, _ := newAdjudicationProxy(t, judge, "off")
 	// The judge answers the concurrency 429 in step-plan's dialect.
-	p.providers["judge"] = &stepPlanProv{testProv: testProv{key: "jk"}}
+	p.providers["judge"] = dialectProv("jk", provider.StepPlanErrorTranslator{})
 	// Release the held judge call when the test body ends, on every path:
 	// httptest's Server.Close waits for in-flight requests.
 	var releaseOnce sync.Once

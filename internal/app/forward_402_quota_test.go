@@ -48,12 +48,12 @@ func TestForward_BodyProvenQuotaFailsOverE2E(t *testing.T) {
 		{
 			name:   "aqp budget",
 			body:   `{"retcode":40200,"message":"Project: 0123456789abcdef0123456789abcdef, no available budget"}`,
-			speaks: func(key string) provider.Provider { return &testProv{key: key} },
+			speaks: func(key string) provider.Provider { return dialectProv(key, provider.AqpErrorTranslator{}) },
 		},
 		{
 			name:   "step-plan credit",
 			body:   stepPlanCredit,
-			speaks: func(key string) provider.Provider { return &stepPlanProv{testProv: testProv{key: key}} },
+			speaks: func(key string) provider.Provider { return dialectProv(key, provider.StepPlanErrorTranslator{}) },
 		},
 	}
 

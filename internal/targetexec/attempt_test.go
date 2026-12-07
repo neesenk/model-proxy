@@ -141,20 +141,11 @@ func TestRenameDeveloperRole(t *testing.T) {
 	}
 }
 
-// TestThinkingDialectRejectionAndRewrite pins the adaptive-thinking lesson:
-// shopee's wording is detected, budget thinking is rewritten to adaptive, and
-// already-adaptive or thinking-less bodies pass through unchanged.
+// TestThinkingDialectRejectionAndRewrite pins the adaptive-thinking lesson's
+// rewrite half: a FaultThinkingAdaptive answer (the vendor's translator reads
+// the wording — TestAqpTranslateError) rewrites budget thinking to adaptive,
+// and already-adaptive or thinking-less bodies pass through unchanged.
 func TestThinkingDialectRejectionAndRewrite(t *testing.T) {
-	shopee := `{"type":"error","error":{"type":"invalid_request_error","message":"\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\""}}`
-	if !IsThinkingDialectRejection(400, []byte(shopee)) {
-		t.Error("shopee wording not detected")
-	}
-	if IsThinkingDialectRejection(400, []byte("Unsupported parameter: 'temperature' is not supported")) {
-		t.Error("param rejection misclassified as thinking dialect")
-	}
-	if IsThinkingDialectRejection(500, []byte(shopee)) {
-		t.Error("non-400 must not trigger")
-	}
 
 	in := []byte(`{"model":"m","thinking":{"type":"enabled","budget_tokens":8000},"messages":[{"role":"user","content":"hi"}]}`)
 	out, changed := RewriteThinkingAdaptive(in)

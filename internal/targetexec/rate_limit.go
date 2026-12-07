@@ -75,10 +75,6 @@ var quotaExhaustedMarkers = [][]byte{
 	// backend-contracts.md pins the body-proven quota-denied path for them.
 	[]byte("limit_source"),
 	[]byte("not enough credits"),
-	// aqp (compass) answers a project out of budget with 402 and a retcode
-	// envelope that spells none of the quota words (2026-12-01: committed raw
-	// to a batch client while the route's other accounts served it).
-	[]byte("no available budget"),
 }
 
 var (

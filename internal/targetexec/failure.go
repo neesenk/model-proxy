@@ -38,8 +38,6 @@ func IsContextOverflow(status int, peek []byte) bool {
 
 var modelDeniedMarkers = [][]byte{
 	[]byte("model not found"),
-	// shopee gateway: {"retcode":40403,"message":"Model not supported by this endpoint"}
-	[]byte("model not supported by this endpoint"),
 	[]byte("model_not_found"),
 	[]byte("model does not exist"),
 	[]byte("no such model"),
@@ -272,23 +270,10 @@ func mustMarshalRaw(v any) json.RawMessage {
 }
 
 // ParamThinkingAdaptive is the paramBlock lesson for anthropic upstreams that
-// reject budget-based thinking (shopee's claude gateway: "\"thinking.type.enabled\"
-// is not supported for this model. Use \"thinking.type.adaptive\""). Applying it
-// rewrites the request's thinking object to {"type":"adaptive"}.
+// reject budget-based thinking (a FaultThinkingAdaptive answer — the vendor's
+// translator reads the wording). Applying it rewrites the request's thinking
+// object to {"type":"adaptive"}.
 const ParamThinkingAdaptive = "thinking_adaptive"
-
-// IsThinkingDialectRejection reports whether a 400 body is an anthropic
-// upstream demanding the adaptive thinking spelling over budget-based
-// enabled thinking.
-func IsThinkingDialectRejection(status int, peek []byte) bool {
-	if status != http.StatusBadRequest || len(peek) == 0 {
-		return false
-	}
-	lower := bytes.ToLower(peek)
-	return bytes.Contains(lower, []byte("thinking.type")) &&
-		(bytes.Contains(lower, []byte("not supported")) || bytes.Contains(lower, []byte("unsupported"))) &&
-		bytes.Contains(lower, []byte("adaptive"))
-}
 
 // RewriteThinkingAdaptive replaces a budget-based thinking config with the
 // adaptive spelling. Best-effort: bodies without a thinking object (or with

@@ -377,7 +377,7 @@ func TestExecutor402QuotaBodyRateLimits(t *testing.T) {
 	}
 	for name, body := range shapes {
 		t.Run(name, func(t *testing.T) {
-			attempt, _ := testAttempt(&stepPlanDialect{}, `{}`, Policy{})
+			attempt, _ := testAttempt(dialect(provider.StepPlanErrorTranslator{}), `{}`, Policy{})
 			state, effects := &executorState{}, &executorEffects{}
 			before := time.Now()
 			result := (Executor{
@@ -429,8 +429,9 @@ func TestExecutor402OpenRouterLimitSourceRateLimits(t *testing.T) {
 // rule must catch that shape too: reactive cooldown + failover, not the raw
 // denial.
 func TestExecutor402AqpBudgetBodyRateLimits(t *testing.T) {
-	provider := &executorTestProvider{}
-	attempt, _ := testAttempt(provider, `{}`, Policy{})
+	// The upstream speaks the compass gateway's dialect: the double carries
+	// aqp's real translator.
+	attempt, _ := testAttempt(dialect(provider.AqpErrorTranslator{}), `{}`, Policy{})
 	state := &executorState{}
 	effects := &executorEffects{}
 	body := `{"retcode":40200,"message":"Project: 0123456789abcdef0123456789abcdef, no available budget"}`
@@ -601,7 +602,7 @@ func TestExecutorLapsedPlanSubscriptionFailsOver(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			prov := &stepPlanDialect{}
+			prov := dialect(provider.StepPlanErrorTranslator{})
 			attempt, writer := testAttempt(prov, "{}", Policy{LastTarget: tc.last})
 			// The wire shape observed in the request log: a JSON error body
 			// served as text/plain.
@@ -646,7 +647,7 @@ func TestExecutorLapsedPlanSubscriptionFailsOver(t *testing.T) {
 // lapsed-subscription statement keeps the quota verdict — a rate-limit
 // cooldown with a horizon, not a circuit tick.
 func TestExecutorQuotaProofOutranksSubscriptionAttribution(t *testing.T) {
-	attempt, writer := testAttempt(&stepPlanDialect{}, "{}", Policy{})
+	attempt, writer := testAttempt(dialect(provider.StepPlanErrorTranslator{}), "{}", Policy{})
 	body := `{"error":{"code":"quota_exceeded","message":"quota exceeded: you have no active step plan subscription"}}`
 	state, effects := &executorState{}, &executorEffects{}
 	result := (Executor{Client: &sequenceDoer{responses: []*http.Response{testResponse(http.StatusPaymentRequired, body)}}, State: state, Effects: effects}).Execute(attempt)
@@ -702,7 +703,7 @@ func TestExecutorRecordsCredentialDenialOnlyForAccountAttributions(t *testing.T)
 			prov := &executorTestProvider{authErr: tc.authErr}
 			var impl provider.Provider = prov
 			if tc.stepPlan {
-				impl = &stepPlanDialect{executorTestProvider: executorTestProvider{authErr: tc.authErr}}
+				impl = &vendorDialect{executorTestProvider: executorTestProvider{authErr: tc.authErr}, ErrorTranslator: provider.StepPlanErrorTranslator{}}
 			}
 			if tc.noImpl {
 				impl = nil

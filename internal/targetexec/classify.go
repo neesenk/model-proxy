@@ -79,9 +79,6 @@ func commonFailure(reply UpstreamReply) Translation {
 		if IsDeveloperRoleRejection(status, body) {
 			return Translation{Fault: FaultDeveloperRole}
 		}
-		if IsThinkingDialectRejection(status, body) {
-			return Translation{Fault: FaultThinkingAdaptive}
-		}
 	case status >= 500 && IsContentRefusal(body):
 		return Translation{Fault: FaultContentRefusal}
 	}

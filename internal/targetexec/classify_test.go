@@ -36,65 +36,72 @@ func onStatus(translation provider.Translation, statuses ...int) *translatingPro
 	return &translatingProvider{statuses: seen, translation: translation}
 }
 
-// stepPlanDialect stands in for a provider answering in step-plan's error
-// dialect: the neutral executor double carrying step-plan's REAL translator,
-// the way StepPlanProvider itself carries it. It is the double for every
-// regression that was recorded on that vendor's wire.
-type stepPlanDialect struct {
+// vendorDialect stands in for a provider answering in a vendor's error
+// dialect: the neutral executor double carrying that vendor's REAL
+// translator, the way the vendor's provider itself carries it. It is the
+// double for every regression that was recorded on a vendor's wire.
+type vendorDialect struct {
 	executorTestProvider
-	provider.StepPlanErrorTranslator
+	provider.ErrorTranslator
+}
+
+// dialect builds the double that answers in the error dialect the given
+// translator renders.
+func dialect(translator provider.ErrorTranslator) *vendorDialect {
+	return &vendorDialect{ErrorTranslator: translator}
 }
 
 // TestClassifyFailureVendorWordingIsTheVendorsOwn is the narrowing the
 // translation seam exists for: a vendor's wording means something only on
 // that vendor. Through a provider that translates nothing, the very bytes
-// that bench a step-plan account or cool it down are an ordinary answer.
+// that bench an account, cool it down or teach a lesson are an ordinary
+// answer. One block per vendor whose dialect has been migrated.
 func TestClassifyFailureVendorWordingIsTheVendorsOwn(t *testing.T) {
-	for name, reply := range map[string]UpstreamReply{
-		"spent credit 402":      {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"you have no left credit for step plan","type":"insufficient_credit"}}`)},
-		"older quota code 402":  {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"type":"quota_exceeded","message":"Step Plan credit exhausted"}}`)},
-		"lapsed plan 400":       {Status: http.StatusBadRequest, Body: []byte(`{"error":{"message":"you have no active step plan subscription","type":"request_params_invalid"}}`)},
-		"concurrency limit 429": {Status: http.StatusTooManyRequests, Body: []byte(`{"error":{"message":"concurrency reached, current: 11, limit: 10"}}`)},
-		"concurrency in a 400":  {Status: http.StatusBadRequest, Body: []byte(`{"error":{"message":"concurrency reached"}}`)},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if got := ClassifyFailure(&stepPlanDialect{}, reply); got.Fault == FaultNone {
-				t.Errorf("on the vendor = %+v, want its dialect translated", got)
-			}
-			// The same bytes on a provider that translates nothing: 429 is a
-			// rate limit by its status alone, everything else is not a fault
-			// the common layer knows.
-			want := FaultNone
-			if reply.Status == http.StatusTooManyRequests {
-				want = FaultRateLimited
-			}
-			if got := ClassifyFailure(&executorTestProvider{}, reply); got.Fault != want || got.Limit != "" || got.ConcurrencyLimit != 0 {
-				t.Errorf("off the vendor = %+v, want fault %d with nothing read from the wording", got, want)
+	spoken := []struct {
+		vendor     string
+		translator provider.ErrorTranslator
+		replies    map[string]UpstreamReply
+	}{
+		{
+			vendor:     "step-plan",
+			translator: provider.StepPlanErrorTranslator{},
+			replies: map[string]UpstreamReply{
+				"spent credit 402":      {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"you have no left credit for step plan","type":"insufficient_credit"}}`)},
+				"older quota code 402":  {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"type":"quota_exceeded","message":"Step Plan credit exhausted"}}`)},
+				"lapsed plan 400":       {Status: http.StatusBadRequest, Body: []byte(`{"error":{"message":"you have no active step plan subscription","type":"request_params_invalid"}}`)},
+				"concurrency limit 429": {Status: http.StatusTooManyRequests, Body: []byte(`{"error":{"message":"concurrency reached, current: 11, limit: 10"}}`)},
+			},
+		},
+		{
+			vendor:     "aqp",
+			translator: provider.AqpErrorTranslator{},
+			replies: map[string]UpstreamReply{
+				"project out of budget 402": {Status: http.StatusPaymentRequired, Body: []byte(`{"retcode":40200,"message":"Project: 0123456789abcdef0123456789abcdef, no available budget"}`)},
+				"model not served 400":      {Status: http.StatusBadRequest, Body: []byte(`{"retcode":40403,"message":"Model not supported by this endpoint"}`)},
+				"thinking adaptive 400":     {Status: http.StatusBadRequest, Body: []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\""}}`)},
+			},
+		},
+	}
+	for _, spoken := range spoken {
+		t.Run(spoken.vendor, func(t *testing.T) {
+			for name, reply := range spoken.replies {
+				t.Run(name, func(t *testing.T) {
+					if got := ClassifyFailure(dialect(spoken.translator), reply); got.Fault == FaultNone {
+						t.Errorf("on the vendor = %+v, want its dialect translated", got)
+					}
+					// The same bytes on a provider that translates nothing:
+					// 429 is a rate limit by its status alone, everything else
+					// is not a fault the common layer knows.
+					want := FaultNone
+					if reply.Status == http.StatusTooManyRequests {
+						want = FaultRateLimited
+					}
+					if got := ClassifyFailure(&executorTestProvider{}, reply); got.Fault != want || got.Limit != "" || got.ConcurrencyLimit != 0 {
+						t.Errorf("off the vendor = %+v, want fault %d with nothing read from the wording", got, want)
+					}
+				})
 			}
 		})
-	}
-}
-
-// TestClassifyFailureAsksTheProviderFirst: the vendor's own translator
-// supplies the meaning of its dialect; the common layer supplies the rules
-// that name no vendor — and only those.
-func TestClassifyFailureAsksTheProviderFirst(t *testing.T) {
-	dialect := UpstreamReply{Status: http.StatusTeapot, Body: []byte(`{"error":{"message":"the teapot budget is spent"}}`)}
-	if got := ClassifyFailure(&executorTestProvider{}, dialect); got.Fault != FaultNone {
-		t.Errorf("without a translator = %+v, want FaultNone: the common layer knows no vendor's wording", got)
-	}
-	want := provider.Translation{Fault: provider.FaultRateLimited, Limit: provider.LimitQuota}
-	if got := ClassifyFailure(onStatus(want, dialect.Status), dialect); got != want {
-		t.Errorf("through the translator = %+v, want %+v", got, want)
-	}
-	// A translator that claims nothing about an answer hands it back to the
-	// common rules unchanged.
-	plain := UpstreamReply{Status: http.StatusTooManyRequests, Body: []byte(`slow down`)}
-	if got := ClassifyFailure(onStatus(want, dialect.Status), plain); got.Fault != FaultRateLimited {
-		t.Errorf("unclaimed answer = %+v, want the common 429 rule (FaultRateLimited)", got)
-	}
-	if got := ClassifyFailure(nil, plain); got.Fault != FaultRateLimited {
-		t.Errorf("nil provider implementation = %+v, want the common 429 rule", got)
 	}
 }
 

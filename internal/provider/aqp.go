@@ -13,6 +13,9 @@ import (
 // monthly_usage.
 type AqpProvider struct {
 	baseProbe
+	// AqpErrorTranslator renders the compass gateway's error dialect
+	// (aqp_errors.go); the forward path reaches it through ErrorTranslator.
+	AqpErrorTranslator
 	cfg  *Config
 	auth authInjector
 }

@@ -370,11 +370,13 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | 402 `quota_exceeded`、402 `insufficient_credit` / `no left credit` | step-plan（`docs/backend-contracts.md` StepFun） | `provider.StepPlanErrorTranslator` → 限频（quota） |
 | 400 message `no active step plan subscription` | step-plan | `provider.StepPlanErrorTranslator` → 账号拒绝（plan-inactive） |
 | 429 `concurrency reached, current: N, limit: M` | step-plan | `provider.StepPlanErrorTranslator` → 限频（并发，上限 M） |
+| 402 `retcode 40200` + `no available budget` | aqp（compass 网关，`docs/backend-contracts.md` compass） | `provider.AqpErrorTranslator` → 限频（quota） |
+| 400 `retcode 40403` + `Model not supported by this endpoint` | aqp | `provider.AqpErrorTranslator` → 模型拒绝 |
+| 400 `thinking.type.enabled` … `Use thinking.type.adaptive` | aqp（shopee 账号的 claude 网关） | `provider.AqpErrorTranslator` → 学习课程 `thinking_adaptive` |
 | `insufficient_quota`、`exceeded your current quota` | 标准（OpenAI） | 公共表 `quotaExhaustedMarkers` |
 | `retry after N unit`、`reset in …`、reset/retry 关键词邻近的 RFC3339、中文 `N 秒/分/小时/天 后重试` | 协议族约定（reset hint 语法，中文形态出自 GLM/Qwen/Kimi） | 公共表 reset-hint 正则 |
 
-其余有记录在案出处的厂商措辞（aqp、openrouter、kimi-code、qwen-plan、mimo、zhipu、deepseek、
-volcengine、typesafe、codex 各自的词）此刻仍在公共表里，按出处逐厂商迁回各自的翻译器——
+其余有记录在案出处的厂商措辞（openrouter、kimi-code、qwen-plan、mimo、zhipu、deepseek、volcengine、typesafe、codex 各自的词）此刻仍在公共表里，按出处逐厂商迁回各自的翻译器——
 一个厂商一个提交；仓内无出处的措辞（日配额短语、账号停用码、模型拒绝与内容拒绝短语等）
 迁完后冻结为「来源未明」。
 
@@ -612,10 +614,10 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
 3. 当次剥离并重试一次；
 4. 后续请求在 `RewriteRequest` 后预防性剥离。
 
-同一学习-重试家族还有两条**改写型**课程（`internal/targetexec/failure.go`，只在本上游真的拒绝后才改写——接受该形状的上游永不被碰）：
+同一学习-重试家族还有两条**改写型**课程（改写在 `internal/targetexec/failure.go`，措辞由各厂商的翻译器认领；只在本上游真的拒绝后才改写——接受该形状的上游永不被碰）：
 
 - `developer_role`：chat 方言拒绝 OpenAI `developer` role（volcengine "invalid value: \`developer\`"、deepseek "unknown variant"——**400 与 422 两种拼写**、kimi-code "not a valid role"、zhipu "角色信息不正确"）→ 把 `messages[].role` 的 `developer` 改写为 `system` 后重试一次。
-- `thinking_adaptive`：anthropic 方言拒绝 budget 式 thinking（shopee claude 网关 400 "thinking.type.enabled is not supported … Use thinking.type.adaptive"）→ 把 `thinking` 改写为 `{"type":"adaptive"}` 后重试一次。
+- `thinking_adaptive`：anthropic 方言拒绝 budget 式 thinking（aqp 的翻译器认领 compass 网关的 400 `"thinking.type.enabled" is not supported for this model. Use "thinking.type.adaptive"`）→ 把 `thinking` 改写为 `{"type":"adaptive"}` 后重试一次。
 
 两条课程与剥参一样持久化在 `(provider, model)` 的 paramBlock 里，经 `applyParamBlock` 在后续请求上预先应用。
 

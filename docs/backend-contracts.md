@@ -41,7 +41,7 @@ opencode-go / openrouter / step-plan —— 曾只有不可取消的旧版 `Fetc
 
 CQP key 长效，缓存 50min。SSO cookie 值已含 `SSO_C=` 前缀，直接作 Cookie 头值。`/v1/messages` 走 cqp 时需 `?beta=true`、`anthropic-version: 2023-06-01`、`x-compass-request-id`(UUID)。转发头用白名单（不透传客户端 Cookie/Authorization）。
 
-**预算耗尽**（2026-12-01 00:03:05 线上实测一例）：`/compass-api/v1/chat/completions` 答 **402** `{"retcode":40200,"message":"Project: <project_id>, no available budget"}`（无 reset hint、无 Retry-After；同账号下一笔即 200——瞬时与持续耗尽同一形态）。公共层 body-proven 配额规则（`targetexec.ClassifyFailure` 的公共词表，见 `docs/architecture/routing-and-failure.md`「错误翻译协议」）认得 `no available budget`，命中即按配额耗尽分类（默认 `quota_cooldown`）+ failover，腿带观测到的 402 与上游错误体；规则见 `docs/architecture/routing-and-failure.md` 的限频冷却清单，取舍见 `docs/decisions/intentional-behaviors.md` 条目 66。
+**预算耗尽**（2026-12-01 00:03:05 线上实测一例）：`/compass-api/v1/chat/completions` 答 **402** `{"retcode":40200,"message":"Project: <project_id>, no available budget"}`（无 reset hint、无 Retry-After；同账号下一笔即 200——瞬时与持续耗尽同一形态）。`provider.AqpErrorTranslator`（错误翻译协议，见 `docs/architecture/routing-and-failure.md`）把这一形态翻成限频（quota），公共层据此按配额耗尽分类（默认 `quota_cooldown`）+ failover，腿带观测到的 402 与上游错误体；规则见 `docs/architecture/routing-and-failure.md` 的限频冷却清单，取舍见 `docs/decisions/intentional-behaviors.md` 条目 66。
 
 **0.2.1 实测增补**（2026-07-28，对照 AIS Switch 0.2.1 二进制 + 线上探测；均为增量、向后兼容，model-proxy 无需改动）：
 
