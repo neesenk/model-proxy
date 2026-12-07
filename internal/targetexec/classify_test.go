@@ -81,6 +81,14 @@ func TestClassifyFailureVendorWordingIsTheVendorsOwn(t *testing.T) {
 				"thinking adaptive 400":     {Status: http.StatusBadRequest, Body: []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\""}}`)},
 			},
 		},
+		{
+			vendor:     "openrouter",
+			translator: provider.OpenRouterErrorTranslator{},
+			replies: map[string]UpstreamReply{
+				"limit_source 402":       {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"Not enough credits: 0.05 required, but only 0.02 remaining on your key.","code":402,"metadata":{"limit_source":"openrouter_credits"}}}`)},
+				"credits message on 403": {Status: http.StatusForbidden, Body: []byte(`{"error":{"message":"Not enough credits: 10 required, but only 1 remaining."}}`)},
+			},
+		},
 	}
 	for _, spoken := range spoken {
 		t.Run(spoken.vendor, func(t *testing.T) {

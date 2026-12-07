@@ -402,8 +402,9 @@ func TestExecutor402QuotaBodyRateLimits(t *testing.T) {
 // shape too (backend-contracts.md), or the raw 402 keeps committing with no
 // cooldown and no failover.
 func TestExecutor402OpenRouterLimitSourceRateLimits(t *testing.T) {
-	provider := &executorTestProvider{}
-	attempt, _ := testAttempt(provider, `{}`, Policy{})
+	// The upstream speaks OpenRouter's dialect: the double carries its real
+	// translator.
+	attempt, _ := testAttempt(dialect(provider.OpenRouterErrorTranslator{}), `{}`, Policy{})
 	state := &executorState{}
 	effects := &executorEffects{}
 	body := `{"error":{"message":"Not enough credits: 0.05 required, but only 0.02 remaining. Please add more credits and try again.","code":402,"metadata":{"limit_source":"openrouter_credits"}}}`

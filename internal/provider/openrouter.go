@@ -34,11 +34,15 @@ import (
 // per-key credit cap (optional), current UTC day/week/month spend, and the
 // free-model daily request counter. No windowed budget → RemainingPct stays
 // -1 (deepseek's pay-as-you-go contract); exhaustion surfaces reactively as
-// the upstream 402 (targetexec's body-proven quota-denied policy classifies
-// openrouter's limit_source-marked 402s) → cooldown + failover.
+// the upstream 402 (OpenRouterErrorTranslator renders the limit_source-marked
+// 402 into the common quota rate limit) → cooldown + failover.
 type OpenRouterProvider struct {
 	*ApiKeyBase
 	baseProbe
+	// OpenRouterErrorTranslator renders OpenRouter's error dialect
+	// (openrouter_errors.go); the forward path reaches it through
+	// ErrorTranslator.
+	OpenRouterErrorTranslator
 	cfg          *Config
 	providerName string
 }

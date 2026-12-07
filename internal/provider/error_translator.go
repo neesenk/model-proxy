@@ -134,9 +134,14 @@ type ErrorTranslator interface {
 // each keeping its own decode.
 type errorEnvelope struct {
 	Error struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-		Type    string `json:"type"`
+		// Code is spelled as a string by most upstreams and as the HTTP
+		// status number by some, so it is read untyped and compared as text.
+		Code     any    `json:"code"`
+		Message  string `json:"message"`
+		Type     string `json:"type"`
+		Metadata struct {
+			LimitSource string `json:"limit_source"`
+		} `json:"metadata"`
 	} `json:"error"`
 	Retcode *int   `json:"retcode"`
 	Message string `json:"message"`

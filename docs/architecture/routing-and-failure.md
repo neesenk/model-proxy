@@ -373,10 +373,11 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | 402 `retcode 40200` + `no available budget` | aqp（compass 网关，`docs/backend-contracts.md` compass） | `provider.AqpErrorTranslator` → 限频（quota） |
 | 400 `retcode 40403` + `Model not supported by this endpoint` | aqp | `provider.AqpErrorTranslator` → 模型拒绝 |
 | 400 `thinking.type.enabled` … `Use thinking.type.adaptive` | aqp（shopee 账号的 claude 网关） | `provider.AqpErrorTranslator` → 学习课程 `thinking_adaptive` |
+| 402 `error.metadata.limit_source`、`Not enough credits` | openrouter（`docs/backend-contracts.md` OpenRouter） | `provider.OpenRouterErrorTranslator` → 限频（quota） |
 | `insufficient_quota`、`exceeded your current quota` | 标准（OpenAI） | 公共表 `quotaExhaustedMarkers` |
 | `retry after N unit`、`reset in …`、reset/retry 关键词邻近的 RFC3339、中文 `N 秒/分/小时/天 后重试` | 协议族约定（reset hint 语法，中文形态出自 GLM/Qwen/Kimi） | 公共表 reset-hint 正则 |
 
-其余有记录在案出处的厂商措辞（openrouter、kimi-code、qwen-plan、mimo、zhipu、deepseek、volcengine、typesafe、codex 各自的词）此刻仍在公共表里，按出处逐厂商迁回各自的翻译器——
+其余有记录在案出处的厂商措辞（kimi-code、volcengine、deepseek、zhipu 各自的词）此刻仍在公共表里，按出处逐厂商迁回各自的翻译器——
 一个厂商一个提交；仓内无出处的措辞（日配额短语、账号停用码、模型拒绝与内容拒绝短语等）
 迁完后冻结为「来源未明」。
 
