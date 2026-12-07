@@ -645,7 +645,7 @@ func TestForward_LearnsDeveloperRoleRename(t *testing.T) {
 		Routes:    map[string][]configdomain.RouteTarget{"m1": {{Provider: "v", Model: "m1"}}},
 	}
 	p := newTestProxy(t, cfg)
-	p.providers["v"] = &testProv{key: "k"}
+	p.providers["v"] = dialectProv("k", provider.VolcengineErrorTranslator{})
 	px := httptest.NewServer(http.HandlerFunc(p.Handler))
 	defer px.Close()
 
@@ -703,7 +703,7 @@ func TestForward_LearnsDeveloperRoleRename422(t *testing.T) {
 		Routes:    map[string][]configdomain.RouteTarget{"m1": {{Provider: "v", Model: "m1"}}},
 	}
 	p := newTestProxy(t, cfg)
-	p.providers["v"] = &testProv{key: "k"}
+	p.providers["v"] = dialectProv("k", provider.DeepSeekErrorTranslator{})
 	px := httptest.NewServer(http.HandlerFunc(p.Handler))
 	defer px.Close()
 

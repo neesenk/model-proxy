@@ -58,38 +58,23 @@ func TestNewAttemptPreservesFiveTypedGroups(t *testing.T) {
 	}
 }
 
-// TestDeveloperRoleRejectionDetection covers the observed 400 wordings of
-// chat upstreams that predate the OpenAI developer role, and the 422 spellings
-// (a serde-strict dialect answers the same rejection with 422). A vendor's own
-// wording is pinned by its translator tests (internal/provider).
+// TestDeveloperRoleRejectionDetection covers the common half of the
+// developer-role lesson: the JSON-path grammar serde-strict dialects answer
+// with, its 422 spelling, and the false positives. Every vendor's own wording
+// is pinned by its translator tests (internal/provider).
 func TestDeveloperRoleRejectionDetection(t *testing.T) {
-	volc := "{\"code\":\"InvalidParameter\",\"message\":\"The parameter `messages.role` specified in the request are not valid: invalid value: `developer`, supported values are [system user assistant tool]\"}"
-	deepseek := "{\"message\":\"Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `developer`, expected one of `system`, `user`, `assistant`, `tool`, `latest_reminder`\"}"
-	zhipu := "{\"code\":\"1214\",\"message\":\"角色信息不正确\"}"
-	for name, body := range map[string]string{
-		"volcengine invalid value": volc,
-		"deepseek unknown variant": deepseek,
-		"zhipu generic role":       zhipu,
-	} {
-		if !IsDeveloperRoleRejection(400, []byte(body)) {
-			t.Errorf("%s: not detected", name)
-		}
-	}
-	// deepseek's api.deepseek.com reports the identical role rejection as 422
-	// Unprocessable Entity — the rename-retry must fire on that spelling too.
-	for name, body := range map[string]string{
-		"deepseek 422 unknown variant": deepseek,
-		"volcengine 422 invalid value": volc,
-	} {
-		if !IsDeveloperRoleRejection(422, []byte(body)) {
-			t.Errorf("%s: not detected", name)
+	path := `{"message":"messages.role: invalid value 'developer', expected one of [system user assistant tool]"}`
+	for _, status := range []int{400, 422} {
+		if !IsDeveloperRoleRejection(status, []byte(path)) {
+			t.Errorf("status %d: the JSON-path wording not detected", status)
 		}
 	}
 	for name, body := range map[string]string{
-		"param not supported": "Unsupported parameter: 'max_tokens' is not supported",
-		"model not found":     "Model not found: m1",
-		"empty":               "",
-		"422 unrelated body":  "{\"error\":{\"message\":\"content too long\",\"type\":\"invalid_request_error\"}}",
+		"param not supported":      "Unsupported parameter: 'max_tokens' is not supported",
+		"model not found":          "Model not found: m1",
+		"empty":                    "",
+		"422 unrelated body":       "{\"error\":{\"message\":\"content too long\",\"type\":\"invalid_request_error\"}}",
+		"another role on the path": `{"message":"messages.role: invalid value 'sys'}`,
 	} {
 		if IsDeveloperRoleRejection(400, []byte(body)) {
 			t.Errorf("%s: false positive", name)
@@ -98,7 +83,7 @@ func TestDeveloperRoleRejectionDetection(t *testing.T) {
 	if IsDeveloperRoleRejection(422, []byte("Unsupported parameter: 'max_tokens' is not supported")) {
 		t.Error("unrelated 422 body must not trigger")
 	}
-	if IsDeveloperRoleRejection(500, []byte(volc)) {
+	if IsDeveloperRoleRejection(500, []byte(path)) {
 		t.Error("non-400/422 status must not trigger")
 	}
 }

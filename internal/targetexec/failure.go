@@ -170,17 +170,12 @@ func StripTopLevelParam(body []byte, param string) ([]byte, bool) {
 // anything — system is the universally accepted spelling.
 const ParamDeveloperRole = "developer_role"
 
-// developerRoleRejectionREs match 400/422 bodies that reject the developer
-// role by naming it on the messages role path — the JSON-path grammar of
+// developerRolePathRe matches a 400/422 body that rejects the developer role
+// by naming it on the messages role path — the JSON-path grammar of
 // serde-strict dialects ("messages.role: … developer"). A vendor's own wording
 // is read by its translator. The rename is idempotent for bodies that don't
 // carry a developer message (RenameDeveloperRole reports changed=false).
-var developerRoleRejectionREs = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)invalid value: ?["'` + "`" + `]?developer`),
-	regexp.MustCompile(`(?i)unknown variant ?["'` + "`" + `]?developer`),
-	regexp.MustCompile(`(?i)messages\.role.{0,80}developer`),
-	regexp.MustCompile(`角色信息不正确`),
-}
+var developerRolePathRe = regexp.MustCompile(`(?i)messages\.role.{0,80}developer`)
 
 // requestShapeStatus reports whether an upstream status carries a
 // request-shape rejection body worth sniffing for self-healing lessons
@@ -199,12 +194,7 @@ func IsDeveloperRoleRejection(status int, peek []byte) bool {
 	if !requestShapeStatus(status) || len(peek) == 0 {
 		return false
 	}
-	for _, re := range developerRoleRejectionREs {
-		if re.Match(peek) {
-			return true
-		}
-	}
-	return false
+	return developerRolePathRe.Match(peek)
 }
 
 // RenameDeveloperRole rewrites messages[i].role == "developer" to "system".

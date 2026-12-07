@@ -11,6 +11,10 @@ import (
 type ZhipuProvider struct {
 	*ApiKeyBase
 	baseProbe
+	// ZhipuErrorTranslator renders this vendor's error dialect (the
+	// *_errors.go file next to it); the forward path reaches it through
+	// ErrorTranslator.
+	ZhipuErrorTranslator
 	cfg          *Config
 	providerName string
 }

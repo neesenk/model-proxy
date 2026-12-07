@@ -376,12 +376,14 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | 402 `error.metadata.limit_source`、`Not enough credits` | openrouter（`docs/backend-contracts.md` OpenRouter） | `provider.OpenRouterErrorTranslator` → 限频（quota） |
 | 403 message `5-hour usage limit` | kimi-code（b609dbfc，2026-09-20：订阅窗口耗尽答 403） | `provider.KimiCodeErrorTranslator` → 限频（quota） |
 | 400 `role 'developer' is not a valid role` | kimi-code（3588991b） | `provider.KimiCodeErrorTranslator` → 学习课程 `developer_role` |
+| 400/422 `invalid value: \`developer\`` | volcengine（3588991b；该 body 同时符合公共 JSON-path 语法） | `provider.VolcengineErrorTranslator` → 学习课程 `developer_role` |
+| 400/422 `unknown variant \`developer\`` | deepseek（3588991b、d71830f3） | `provider.DeepSeekErrorTranslator` → 学习课程 `developer_role` |
+| 400 `角色信息不正确` | zhipu（3588991b） | `provider.ZhipuErrorTranslator` → 学习课程 `developer_role` |
 | `insufficient_quota`、`exceeded your current quota` | 标准（OpenAI） | 公共表 `quotaExhaustedMarkers` |
 | `retry after N unit`、`reset in …`、reset/retry 关键词邻近的 RFC3339、中文 `N 秒/分/小时/天 后重试` | 协议族约定（reset hint 语法，中文形态出自 GLM/Qwen/Kimi） | 公共表 reset-hint 正则 |
 
-其余有记录在案出处的厂商措辞（volcengine、deepseek、zhipu 的 developer-role 拒绝措辞）此刻仍在公共表里，按出处迁回各自的翻译器；
-仓内无出处或多厂商共用的措辞（日配额短语、账号停用码、模型拒绝与内容拒绝短语、余额白话等）
-冻结为「来源未明」。
+有记录在案出处的厂商措辞已全部迁回各自的翻译器。仓内无出处或多厂商共用的措辞（日配额短语、账号停用码、
+模型拒绝与内容拒绝短语、余额白话等）冻结为「来源未明」，查到出处再迁。
 
 ## 429 分类
 
@@ -392,7 +394,7 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | `transient` | 请求速率或短期 token rate | `rate_limit_backoff`，默认 60s |
 | `quota` | 账号余额、套餐或总配额耗尽 | `quota_cooldown`，默认 1h |
 | `daily` | 当日配额耗尽 | 本地时间下一日 00:00 |
-| `concurrency` | 账号的同时在途请求上限已满（step-plan `concurrency reached, current: 11, limit: 10`；另一形态是无数字的并发文案，如 zcode code 1302——该 provider 已于 2026-11-26 移除，判据仍是通用的并发措辞 + 在途数） | 不冷却——空位在一个请求完成时释放，没有时间 horizon；约束是「上限 + 在途数」（见「并发上限（在途门禁）」） |
+| `concurrency` | 账号的同时在途请求上限已满（step-plan `concurrency reached, current: 11, limit: 10`；另一形态是厂商翻译器给出并发语义但未带数字，或派发时账号上另有在途请求——上限按在途数推断） | 不冷却——空位在一个请求完成时释放，没有时间 horizon |
 
 冷却时间采用顺序：
 
@@ -619,7 +621,7 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
 
 同一学习-重试家族还有两条**改写型**课程（改写在 `internal/targetexec/failure.go`，措辞由各厂商的翻译器认领；只在本上游真的拒绝后才改写——接受该形状的上游永不被碰）：
 
-- `developer_role`：chat 方言拒绝 OpenAI `developer` role——厂商措辞由各厂商的翻译器认领（kimi-code `role 'developer' is not a valid role`；volcengine `invalid value: \`developer\``、deepseek `unknown variant`——**400 与 422 两种拼写**、zhipu `角色信息不正确` 待迁），JSON-path 语法（`messages.role … developer`）留在公共规则 → 把 `messages[].role` 的 `developer` 改写为 `system` 后重试一次。
+- `developer_role`：chat 方言拒绝 OpenAI `developer` role——厂商措辞由各厂商的翻译器认领（volcengine `invalid value: \`developer\``、deepseek `unknown variant`——**400 与 422 两种拼写**、kimi-code `role 'developer' is not a valid role`、zhipu `角色信息不正确`），JSON-path 语法（`messages.role … developer`）留在公共规则 → 把 `messages[].role` 的 `developer` 改写为 `system` 后重试一次。
 - `thinking_adaptive`：anthropic 方言拒绝 budget 式 thinking（aqp 的翻译器认领 compass 网关的 400 `"thinking.type.enabled" is not supported for this model. Use "thinking.type.adaptive"`）→ 把 `thinking` 改写为 `{"type":"adaptive"}` 后重试一次。
 
 两条课程与剥参一样持久化在 `(provider, model)` 的 paramBlock 里，经 `applyParamBlock` 在后续请求上预先应用。

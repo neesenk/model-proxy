@@ -97,6 +97,21 @@ func TestClassifyFailureVendorWordingIsTheVendorsOwn(t *testing.T) {
 				"developer role 400":    {Status: http.StatusBadRequest, Body: []byte(`{"error":{"message":"role 'developer' is not a valid role"}}`)},
 			},
 		},
+		{
+			vendor:     "deepseek",
+			translator: provider.DeepSeekErrorTranslator{},
+			replies: map[string]UpstreamReply{
+				"developer role 400": {Status: http.StatusBadRequest, Body: []byte("{\"error\":{\"message\":\"Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `developer`, expected one of `system`\"}}")},
+				"developer role 422": {Status: http.StatusUnprocessableEntity, Body: []byte("{\"error\":{\"message\":\"Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `developer`, expected one of `system`\"}}")},
+			},
+		},
+		{
+			vendor:     "zhipu",
+			translator: provider.ZhipuErrorTranslator{},
+			replies: map[string]UpstreamReply{
+				"role information incorrect 400": {Status: http.StatusBadRequest, Body: []byte(`{"code":"1214","message":"角色信息不正确"}`)},
+			},
+		},
 	}
 	for _, spoken := range spoken {
 		t.Run(spoken.vendor, func(t *testing.T) {
