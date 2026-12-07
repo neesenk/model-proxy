@@ -164,21 +164,20 @@ func StripTopLevelParam(body []byte, param string) ([]byte, bool) {
 }
 
 // ParamDeveloperRole is the paramBlock lesson for chat upstreams that reject
-// the OpenAI "developer" message role (volcengine: "invalid value: `developer`",
-// deepseek: "unknown variant `developer`", kimi-code: "role 'developer' is not
-// a valid role", zhipu: "角色信息不正确"). Applying it renames developer→system
-// instead of stripping anything — system is the universally accepted spelling.
+// the OpenAI "developer" message role (a FaultDeveloperRole answer — a
+// vendor's wording is read by its translator, the JSON-path grammar by the
+// common rules). Applying it renames developer→system instead of stripping
+// anything — system is the universally accepted spelling.
 const ParamDeveloperRole = "developer_role"
 
-// developerRoleRejectionREs match the observed 400 bodies of upstreams whose
-// chat dialects predate the developer role. zhipu's wording is generic
-// ("角色信息不正确" = role information incorrect), so it is gated on the error
-// mentioning a role at all; the rename is idempotent for bodies that don't
+// developerRoleRejectionREs match 400/422 bodies that reject the developer
+// role by naming it on the messages role path — the JSON-path grammar of
+// serde-strict dialects ("messages.role: … developer"). A vendor's own wording
+// is read by its translator. The rename is idempotent for bodies that don't
 // carry a developer message (RenameDeveloperRole reports changed=false).
 var developerRoleRejectionREs = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)invalid value: ?["'` + "`" + `]?developer`),
 	regexp.MustCompile(`(?i)unknown variant ?["'` + "`" + `]?developer`),
-	regexp.MustCompile(`(?i)role ?["'` + "`" + `]?developer["'` + "`" + `]? .{0,24}(?:is not|not a valid|not valid|not supported|are not valid)`),
 	regexp.MustCompile(`(?i)messages\.role.{0,80}developer`),
 	regexp.MustCompile(`角色信息不正确`),
 }

@@ -341,8 +341,9 @@ func TestExecutor429And5xxFailover(t *testing.T) {
 // reactive rate-limit cooldown + failover path (same as 429), not the
 // plain-4xx commit that keeps dispatching into the dead account.
 func TestExecutor403QuotaBodyRateLimits(t *testing.T) {
-	provider := &executorTestProvider{}
-	attempt, _ := testAttempt(provider, `{}`, Policy{})
+	// The upstream speaks kimi-code's dialect: the double carries its real
+	// translator.
+	attempt, _ := testAttempt(dialect(provider.KimiCodeErrorTranslator{}), `{}`, Policy{})
 	state := &executorState{}
 	effects := &executorEffects{}
 	body := `{"error":{"message":"You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/membership/subscription?tab=quota"}}`

@@ -60,16 +60,15 @@ func TestNewAttemptPreservesFiveTypedGroups(t *testing.T) {
 
 // TestDeveloperRoleRejectionDetection covers the observed 400 wordings of
 // chat upstreams that predate the OpenAI developer role, and the 422 spellings
-// (deepseek's serde deserializer answers the same rejection with 422).
+// (a serde-strict dialect answers the same rejection with 422). A vendor's own
+// wording is pinned by its translator tests (internal/provider).
 func TestDeveloperRoleRejectionDetection(t *testing.T) {
 	volc := "{\"code\":\"InvalidParameter\",\"message\":\"The parameter `messages.role` specified in the request are not valid: invalid value: `developer`, supported values are [system user assistant tool]\"}"
 	deepseek := "{\"message\":\"Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `developer`, expected one of `system`, `user`, `assistant`, `tool`, `latest_reminder`\"}"
-	kimi := "{\"message\":\"role 'developer' is not a valid role\"}"
 	zhipu := "{\"code\":\"1214\",\"message\":\"角色信息不正确\"}"
 	for name, body := range map[string]string{
 		"volcengine invalid value": volc,
 		"deepseek unknown variant": deepseek,
-		"kimi not a valid role":    kimi,
 		"zhipu generic role":       zhipu,
 	} {
 		if !IsDeveloperRoleRejection(400, []byte(body)) {
@@ -99,7 +98,7 @@ func TestDeveloperRoleRejectionDetection(t *testing.T) {
 	if IsDeveloperRoleRejection(422, []byte("Unsupported parameter: 'max_tokens' is not supported")) {
 		t.Error("unrelated 422 body must not trigger")
 	}
-	if IsDeveloperRoleRejection(500, []byte(kimi)) {
+	if IsDeveloperRoleRejection(500, []byte(volc)) {
 		t.Error("non-400/422 status must not trigger")
 	}
 }

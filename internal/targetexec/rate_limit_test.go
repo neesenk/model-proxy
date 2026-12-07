@@ -28,7 +28,6 @@ func TestClassify429(t *testing.T) {
 		{`{"error":{"code":"Insufficient_Quota","message":"You Exceeded Your Current Quota"}}`, RateLimitQuota},
 		{`{"error":"Daily Quota Exhausted"}`, RateLimitDaily},
 		{`{"error":"Too Many Requests"}`, RateLimitTransient},
-		{`{"error":{"message":"You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends."}}`, RateLimitQuota},
 		{``, RateLimitTransient},
 	}
 	for _, test := range cases {

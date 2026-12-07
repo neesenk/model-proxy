@@ -374,12 +374,14 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | 400 `retcode 40403` + `Model not supported by this endpoint` | aqp | `provider.AqpErrorTranslator` → 模型拒绝 |
 | 400 `thinking.type.enabled` … `Use thinking.type.adaptive` | aqp（shopee 账号的 claude 网关） | `provider.AqpErrorTranslator` → 学习课程 `thinking_adaptive` |
 | 402 `error.metadata.limit_source`、`Not enough credits` | openrouter（`docs/backend-contracts.md` OpenRouter） | `provider.OpenRouterErrorTranslator` → 限频（quota） |
+| 403 message `5-hour usage limit` | kimi-code（b609dbfc，2026-09-20：订阅窗口耗尽答 403） | `provider.KimiCodeErrorTranslator` → 限频（quota） |
+| 400 `role 'developer' is not a valid role` | kimi-code（3588991b） | `provider.KimiCodeErrorTranslator` → 学习课程 `developer_role` |
 | `insufficient_quota`、`exceeded your current quota` | 标准（OpenAI） | 公共表 `quotaExhaustedMarkers` |
 | `retry after N unit`、`reset in …`、reset/retry 关键词邻近的 RFC3339、中文 `N 秒/分/小时/天 后重试` | 协议族约定（reset hint 语法，中文形态出自 GLM/Qwen/Kimi） | 公共表 reset-hint 正则 |
 
-其余有记录在案出处的厂商措辞（kimi-code、volcengine、deepseek、zhipu 各自的词）此刻仍在公共表里，按出处逐厂商迁回各自的翻译器——
-一个厂商一个提交；仓内无出处的措辞（日配额短语、账号停用码、模型拒绝与内容拒绝短语等）
-迁完后冻结为「来源未明」。
+其余有记录在案出处的厂商措辞（volcengine、deepseek、zhipu 的 developer-role 拒绝措辞）此刻仍在公共表里，按出处迁回各自的翻译器；
+仓内无出处或多厂商共用的措辞（日配额短语、账号停用码、模型拒绝与内容拒绝短语、余额白话等）
+冻结为「来源未明」。
 
 ## 429 分类
 
@@ -617,7 +619,7 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
 
 同一学习-重试家族还有两条**改写型**课程（改写在 `internal/targetexec/failure.go`，措辞由各厂商的翻译器认领；只在本上游真的拒绝后才改写——接受该形状的上游永不被碰）：
 
-- `developer_role`：chat 方言拒绝 OpenAI `developer` role（volcengine "invalid value: \`developer\`"、deepseek "unknown variant"——**400 与 422 两种拼写**、kimi-code "not a valid role"、zhipu "角色信息不正确"）→ 把 `messages[].role` 的 `developer` 改写为 `system` 后重试一次。
+- `developer_role`：chat 方言拒绝 OpenAI `developer` role——厂商措辞由各厂商的翻译器认领（kimi-code `role 'developer' is not a valid role`；volcengine `invalid value: \`developer\``、deepseek `unknown variant`——**400 与 422 两种拼写**、zhipu `角色信息不正确` 待迁），JSON-path 语法（`messages.role … developer`）留在公共规则 → 把 `messages[].role` 的 `developer` 改写为 `system` 后重试一次。
 - `thinking_adaptive`：anthropic 方言拒绝 budget 式 thinking（aqp 的翻译器认领 compass 网关的 400 `"thinking.type.enabled" is not supported for this model. Use "thinking.type.adaptive"`）→ 把 `thinking` 改写为 `{"type":"adaptive"}` 后重试一次。
 
 两条课程与剥参一样持久化在 `(provider, model)` 的 paramBlock 里，经 `applyParamBlock` 在后续请求上预先应用。

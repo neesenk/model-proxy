@@ -89,6 +89,14 @@ func TestClassifyFailureVendorWordingIsTheVendorsOwn(t *testing.T) {
 				"credits message on 403": {Status: http.StatusForbidden, Body: []byte(`{"error":{"message":"Not enough credits: 10 required, but only 1 remaining."}}`)},
 			},
 		},
+		{
+			vendor:     "kimi-code",
+			translator: provider.KimiCodeErrorTranslator{},
+			replies: map[string]UpstreamReply{
+				"spent plan window 403": {Status: http.StatusForbidden, Body: []byte(`{"error":{"message":"You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends."}}`)},
+				"developer role 400":    {Status: http.StatusBadRequest, Body: []byte(`{"error":{"message":"role 'developer' is not a valid role"}}`)},
+			},
+		},
 	}
 	for _, spoken := range spoken {
 		t.Run(spoken.vendor, func(t *testing.T) {

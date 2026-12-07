@@ -35,6 +35,10 @@ type KimiCodeProvider struct {
 	// the primary path — anthropic probe + anthropic-version header
 	// (see anthropicMessagesProbe).
 	anthropicMessagesProbe
+	// KimiCodeErrorTranslator renders Kimi Code's error dialect
+	// (kimi_code_errors.go); the forward path reaches it through
+	// ErrorTranslator.
+	KimiCodeErrorTranslator
 	cfg *Config
 }
 
