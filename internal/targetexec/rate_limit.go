@@ -55,6 +55,7 @@ var quotaExhaustedMarkers = [][]byte{
 	[]byte("insufficient_quota"),
 	[]byte("insufficient quota"),
 	[]byte("insufficient balance"),
+	[]byte("quota_exceeded"),
 	[]byte("quota exceeded"),
 	[]byte("exceeded your current quota"),
 	[]byte("quota exhausted"),

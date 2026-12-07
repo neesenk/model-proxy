@@ -181,15 +181,15 @@ var developerRolePathRe = regexp.MustCompile(`(?i)messages\.role.{0,80}developer
 // request-shape rejection body worth sniffing for self-healing lessons
 // (unsupported param, developer-role rename): 400 Bad Request and 422
 // Unprocessable Entity. Most chat dialects spell these rejections 400, but
-// deepseek's serde errors ("unknown variant", "unknown field") answer 422 —
-// the same lesson families must fire on both.
+// serde-strict ones answer their deserialization errors 422 — the same lesson
+// families must fire on both.
 func requestShapeStatus(status int) bool {
 	return status == http.StatusBadRequest || status == http.StatusUnprocessableEntity
 }
 
 // IsDeveloperRoleRejection reports whether a 400/422 body is a chat-dialect
-// rejection of the developer role specifically (mentions developer, or zhipu's
-// generic role wording).
+// rejection of the developer role by the common JSON-path grammar. A vendor's
+// own spelling of the same rejection is read by its translator.
 func IsDeveloperRoleRejection(status int, peek []byte) bool {
 	if !requestShapeStatus(status) || len(peek) == 0 {
 		return false
@@ -292,14 +292,15 @@ func RewriteThinkingAdaptive(body []byte) ([]byte, bool) {
 }
 
 // contentRefusalMarkers are multi-word phrases that prove a 5xx body is a
-// CONTENT verdict, not a provider outage: vendor safety filters and response
-// protection layers answer with these on refused prompts (OpenAI's safety
-// system message, ChatGPT's 502 "response protection", moderation layers, and
-// the Chinese phrasings of GLM/Qwen/Kimi). A request-attributable refusal
-// must not tick the provider's circuit breaker or cool anything down — the
-// same request on another provider may be perfectly servable, and the account
-// itself is healthy. Single generic words are deliberately excluded (a real
-// 500 error page must never misclassify).
+// CONTENT verdict, not a provider outage: safety filters, response-protection
+// and moderation layers answer with these on refused prompts, in English and
+// in Chinese. A request-attributable refusal must not tick the provider's
+// circuit breaker or cool anything down — the same request on another
+// provider may be perfectly servable, and the account itself is healthy.
+// Single generic words are deliberately excluded (a real 500 error page must
+// never misclassify). Like every table in this file the list is an allowlist
+// of wordings no vendor is on record for (docs/architecture/
+// routing-and-failure.md, 「公共词表」): it only shrinks.
 var contentRefusalMarkers = [][]byte{
 	[]byte("content policy"),
 	[]byte("content_policy"),

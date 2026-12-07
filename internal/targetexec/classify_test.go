@@ -67,7 +67,6 @@ func TestClassifyFailureVendorWordingIsTheVendorsOwn(t *testing.T) {
 			translator: provider.StepPlanErrorTranslator{},
 			replies: map[string]UpstreamReply{
 				"spent credit 402":      {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"you have no left credit for step plan","type":"insufficient_credit"}}`)},
-				"older quota code 402":  {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"type":"quota_exceeded","message":"Step Plan credit exhausted"}}`)},
 				"lapsed plan 400":       {Status: http.StatusBadRequest, Body: []byte(`{"error":{"message":"you have no active step plan subscription","type":"request_params_invalid"}}`)},
 				"concurrency limit 429": {Status: http.StatusTooManyRequests, Body: []byte(`{"error":{"message":"concurrency reached, current: 11, limit: 10"}}`)},
 			},
