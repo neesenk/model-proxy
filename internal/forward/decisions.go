@@ -223,9 +223,14 @@ func (p pipeline) callDecisions(ctx context.Context, in decisionsInput) (out dec
 	if len(peek) > 8<<10 {
 		peek = peek[:8<<10]
 	}
+	// One classification for this answer, through the same entry the executor
+	// and the guard seam use: the vendor's translator first, then the rules
+	// that name no vendor.
+	reply := targetexec.UpstreamReply{Status: resp.StatusCode, Header: resp.Header, Body: peek}
+	translation := targetexec.ClassifyFailure(plan.Provider(), reply)
 	switch {
 	case resp.StatusCode == 429:
-		decision := targetexec.ParseRateLimitFor(resp, peek, time.Now(), sched, slot.Level)
+		decision := targetexec.DecideRateLimit(translation, reply, time.Now(), sched, slot.Level)
 		if decision.Kind == targetexec.RateLimitConcurrency {
 			// Same rule and the same vantage point as the executor's: a
 			// concurrency limit caps the account; it is not a time horizon
@@ -244,7 +249,7 @@ func (p pipeline) callDecisions(ctx context.Context, in decisionsInput) (out dec
 		// — this leg counts none on any failure class (429, transport,
 		// 401/4xx, ordinary 5xx), and a moderation refusal must not become
 		// the one path that does.
-		if targetexec.IsContentRefusal(peek) {
+		if translation.Fault == targetexec.FaultContentRefusal {
 			out.Err = fmt.Errorf("upstream status %d proved a content refusal", resp.StatusCode)
 			break
 		}
@@ -254,7 +259,7 @@ func (p pipeline) callDecisions(ctx context.Context, in decisionsInput) (out dec
 	case resp.StatusCode == http.StatusUnauthorized:
 		gate.RecordFailure(m.Provider, sched, in.Runtime.Generation)
 		out.Err = fmt.Errorf("upstream status %d after auth refresh", resp.StatusCode)
-	case resp.StatusCode == http.StatusNotFound || targetexec.IsModelDenied(resp.StatusCode, respBody):
+	case resp.StatusCode == http.StatusNotFound || translation.Fault == targetexec.FaultModelDenied:
 		gate.RecordModelFailure(m.Provider, m.Model, sched, in.Runtime.Generation)
 		out.Err = fmt.Errorf("model unavailable (status %d)", resp.StatusCode)
 	case resp.StatusCode >= 300:

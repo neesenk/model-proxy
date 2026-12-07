@@ -72,7 +72,8 @@ func TestForward_LapsedPlanSubscriptionFailsOverE2E(t *testing.T) {
 		proxy, dir, drain := newReqLogProxy(t, cfg)
 		for i := range responders {
 			name := string(rune('a' + i))
-			proxy.providers[name] = &testProv{key: name}
+			// The accounts answer in step-plan's dialect.
+			proxy.providers[name] = &stepPlanProv{testProv: testProv{key: name}}
 		}
 		server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
 		t.Cleanup(server.Close)
@@ -260,7 +261,7 @@ func TestForward_CredentialDenialSurfacesInStatusE2E(t *testing.T) {
 				}},
 			}
 			proxy, _, _ := newReqLogProxy(t, cfg)
-			proxy.providers["a"] = &testProv{key: "a"}
+			proxy.providers["a"] = &stepPlanProv{testProv: testProv{key: "a"}}
 			proxy.providers["b"] = &testProv{key: "b"}
 			for _, name := range []string{"a", "b"} {
 				proxy.runtimeState.SetQuota(name, &provider.QuotaSnapshot{Billing: provider.BillingUnknown}, 1)

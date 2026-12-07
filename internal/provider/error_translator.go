@@ -1,0 +1,154 @@
+package provider
+
+import (
+	"encoding/json"
+	"net/http"
+	"time"
+)
+
+// Error translation is the seam between an upstream's error dialect and the
+// forward path's failure policy. The policy — how long a rate-limited account
+// cools down, when a circuit opens and releases, which denials fail over and
+// which never count against the account — is written once, in the common
+// layer (internal/targetexec), and speaks only in the common faults below.
+// HOW a given vendor spells one of those faults is that vendor's knowledge
+// and lives in its implementation: a provider whose upstream answers a common
+// fault in its own wording embeds an ErrorTranslator and maps the answer
+// here. Nothing else moves: the policy never reads vendor wording, and a
+// vendor's translator never decides policy (2026-12-07: step-plan answers a
+// spent Credit pool as 402 "insufficient_credit"; spelled into a shared word
+// list instead, one vendor's mapping sat in the common layer for every
+// provider).
+
+// UpstreamReply is the evidence of one upstream answer: the status the
+// upstream answered, the response headers and a bounded body excerpt. It is
+// read-only — the body slice belongs to the forward path.
+type UpstreamReply struct {
+	Status int
+	Header http.Header
+	Body   []byte
+}
+
+// Fault is what an upstream answer MEANS to the forward path, independent of
+// how the vendor spelled it. Every policy in the common layer is keyed by one
+// of these; adding a fault means adding its policy there, once.
+type Fault uint8
+
+const (
+	// FaultNone: the answer carries no recognized meaning; the forward path
+	// falls back to the bare status semantics.
+	FaultNone Fault = iota
+	// FaultRateLimited: an account budget is spent or a limit is hit. Handled
+	// as 429: cooldown + failover, released by the cooldown's own horizon.
+	FaultRateLimited
+	// FaultAccountDenied: the ACCOUNT is refused — a credential that survives
+	// its refresh, a disabled account, a lapsed plan. Handled as an exhausted
+	// 401: credential-denial accounting + failover on the auth circuit, never
+	// passed through, not even on the last candidate.
+	FaultAccountDenied
+	// FaultModelDenied: the model is unknown on, or not permitted to, this
+	// account. Handled as 404: locks (provider, model) and fails over.
+	FaultModelDenied
+	// FaultContextOverflow: the request exceeds the model's context; retried
+	// on larger-context targets.
+	FaultContextOverflow
+	// FaultUnsupportedParam: the request names a top-level parameter this
+	// upstream rejects; learned per (provider, model), stripped, retried once.
+	FaultUnsupportedParam
+	// FaultDeveloperRole: the chat dialect rejects the developer role;
+	// learned, renamed to system, retried once.
+	FaultDeveloperRole
+	// FaultThinkingAdaptive: the anthropic dialect demands adaptive thinking
+	// over budget-based thinking; learned, rewritten, retried once.
+	FaultThinkingAdaptive
+	// FaultContentRefusal: the upstream refused the CONTENT. Fails over (a
+	// sibling with a different policy may serve it) but never counts against
+	// the account: no circuit tick, no failure metric, no cooldown.
+	FaultContentRefusal
+	// FaultGatewayRefused: an edge/WAF refused the network path, not the key
+	// and not the account. Fails over and counts on the gateway-refusal
+	// streak only.
+	FaultGatewayRefused
+)
+
+// LimitKind names which budget a rate-limited answer says is spent. The wire
+// values are the rate-limit kinds runtime state persists (quota_state.json).
+type LimitKind string
+
+const (
+	LimitTransient   LimitKind = "transient"
+	LimitQuota       LimitKind = "quota"
+	LimitDaily       LimitKind = "daily"
+	LimitConcurrency LimitKind = "concurrency"
+)
+
+// DenialKind names which account-scoped credential failure an account denial
+// is. The wire values are the credential classes the status surfaces speak
+// (runtime credential_alerts), so adding a kind means teaching the Web UI
+// its wording.
+type DenialKind string
+
+const (
+	DenialAuth            DenialKind = "auth"
+	DenialAccountDisabled DenialKind = "account-disabled"
+	DenialPlanInactive    DenialKind = "plan-inactive"
+)
+
+// Translation is what one upstream answer means, in the common vocabulary.
+// Only the fields of its Fault are read.
+type Translation struct {
+	Fault Fault
+	// Limit is the spent budget of a FaultRateLimited answer: an empty value
+	// leaves the kind to the common rules (the bare status semantics, the
+	// Retry-After header, the generic reset-hint grammar).
+	Limit LimitKind
+	// ConcurrencyLimit is the simultaneous-request limit the upstream stated
+	// on a FaultRateLimited answer with Limit LimitConcurrency; 0 = it stated
+	// none and the account's in-flight count infers it.
+	ConcurrencyLimit int
+	// ResetAt is the recovery moment the upstream stated for a
+	// FaultRateLimited answer; zero = none stated.
+	ResetAt time.Time
+	// Param is the rejected top-level parameter of a FaultUnsupportedParam
+	// answer.
+	Param string
+	// Denial is the account-scoped class of a FaultAccountDenied answer; an
+	// empty value reads as DenialAuth.
+	Denial DenialKind
+}
+
+// ErrorTranslator is the optional seam a provider implements when its
+// upstream spells a common fault in a vendor-specific way. The implementation
+// belongs to the provider: it reads only this vendor's dialect, is pure (no
+// I/O, no state) and decides nothing about policy.
+type ErrorTranslator interface {
+	// TranslateError maps one answer of THIS provider's upstream to the
+	// common fault it means. ok=false says the answer carries none of this
+	// vendor's evidence — the common rules then apply to it unchanged.
+	TranslateError(reply UpstreamReply) (translation Translation, ok bool)
+}
+
+// errorEnvelope is the de-facto error body shape shared by the
+// OpenAI-compatible and Anthropic-style API families ({"error":{"code",
+// "message","type"}}), plus the flattened retcode/message form gateways
+// answer with. Vendor translators read their wording through it instead of
+// each keeping its own decode.
+type errorEnvelope struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Type    string `json:"type"`
+	} `json:"error"`
+	Retcode *int   `json:"retcode"`
+	Message string `json:"message"`
+}
+
+// parseErrorEnvelope decodes an error envelope; ok=false for a body that is
+// not a JSON object.
+func parseErrorEnvelope(body []byte) (errorEnvelope, bool) {
+	var envelope errorEnvelope
+	if json.Unmarshal(body, &envelope) != nil {
+		return errorEnvelope{}, false
+	}
+	return envelope, true
+}

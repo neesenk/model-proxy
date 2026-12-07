@@ -364,27 +364,54 @@ func (executor Executor) Execute(attempt Attempt) Result {
 			executor.credentialDenied(target, DenialAuth, peek)
 			return Result{Outcome: OutcomeFailedHard, AttemptStatus: response.StatusCode, AttemptBody: peek}
 		}
-		if response.StatusCode == http.StatusTooManyRequests {
-			peek := peekResponseBody(response, 8<<10)
+		// Everything below is keyed by the COMMON FAULT the answer means, never
+		// by vendor wording: ClassifyFailure reads the vendor's translator
+		// first, then the rules that name no vendor, and the policy for each
+		// fault is written here once. The observed status and body ride along
+		// as the leg's evidence. A failed answer's body is always read (bounded)
+		// before it is judged — what a body means does not depend on the
+		// status it arrived on — and replayed for a status that is passed
+		// through unchanged.
+		var peek []byte
+		translation := Translation{Fault: FaultNone}
+		if response.StatusCode >= http.StatusBadRequest {
+			peekLimit := int64(contextOverflowPeek)
+			if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
+				peekLimit = 8 << 10
+			}
+			peek = peekResponseBody(response, int(peekLimit))
+			translation = ClassifyFailure(providerImpl, UpstreamReply{Status: response.StatusCode, Header: response.Header, Body: peek})
+		}
+		if response.StatusCode == http.StatusTooManyRequests || translation.Fault == FaultRateLimited {
 			response.Body.Close()
-			decision := ParseRateLimitFor(response, peek, time.Now(), runtime.Scheduling, slot.Level)
+			decision := DecideRateLimit(translation, UpstreamReply{Status: response.StatusCode, Header: response.Header, Body: peek}, time.Now(), runtime.Scheduling, slot.Level)
 			if executor.State != nil {
-				executor.noteRateLimit(plan, target, decision)
+				if response.StatusCode == http.StatusTooManyRequests {
+					executor.noteRateLimit(plan, target, decision)
+				} else {
+					// A non-429 status that proves a spent budget takes the same
+					// reactive cooldown + failover path as 429, or the route keeps
+					// committing the raw upstream denial (no cooldown, no
+					// failover); the quota poller only gates scheduling on the
+					// ultimate window.
+					executor.State.RecordRateLimit(target.Provider, decision)
+					logx.Infof("[proto=%s provider=%s] %d body proves %s exhaustion - skipped until %s",
+						plan.ClientProtocol(), target.Provider, response.StatusCode, decision.Kind, decision.Until.Format(time.RFC3339))
+				}
 			}
 			executor.rateLimited(target)
 			return Result{Outcome: OutcomeRateLimited, AttemptStatus: response.StatusCode, AttemptBody: peek}
 		}
 		if response.StatusCode >= 500 {
-			peek := peekResponseBody(response, 8<<10)
 			response.Body.Close()
-			// A 5xx whose body proves a CONTENT refusal (safety filter /
-			// response protection / moderation) is request-attributable, not a
-			// provider fault: fail over to the next target (another provider's
-			// policy may serve the same request) but never tick the circuit
-			// breaker or failure metric — the account is healthy (magpie's
-			// content-refusal bucket; mis-reading it once silently benched all
-			// its accounts for days).
-			if IsContentRefusal(peek) {
+			// A 5xx that proves a CONTENT refusal (safety filter / response
+			// protection / moderation) is request-attributable, not a provider
+			// fault: fail over to the next target (another provider's policy may
+			// serve the same request) but never tick the circuit breaker or
+			// failure metric — the account is healthy (magpie's content-refusal
+			// bucket; mis-reading it once silently benched all of its accounts
+			// for days).
+			if translation.Fault == FaultContentRefusal {
 				logx.Infof("[proto=%s provider=%s] %d proved a content refusal — failing over without cooldown accounting",
 					plan.ClientProtocol(), target.Provider, response.StatusCode)
 				executor.release(target.Provider)
@@ -394,51 +421,29 @@ func (executor Executor) Execute(attempt Attempt) Result {
 			executor.failure(target, true)
 			return Result{Outcome: OutcomeFailedHard, AttemptStatus: response.StatusCode, AttemptBody: peek}
 		}
-		if response.StatusCode >= 400 {
-			var peek []byte
-			if policy.ContextRetry != nil || response.StatusCode == 400 || response.StatusCode == 402 || response.StatusCode == 403 || response.StatusCode == 404 || response.StatusCode == 422 {
-				peek = peekResponseBody(response, contextOverflowPeek)
-			}
-			// kimi-code answers the exhausted 5-hour coding-plan window with
-			// 403 "You've reached your 5-hour usage limit", step-plan answers
-			// the exhausted Credit 月池 with 402 "quota_exceeded", and aqp
-			// answers a project out of budget with 402 "no available budget" -
-			// quota exhaustion proven by the body on a non-429 status must take
-			// the same reactive cooldown + failover path as 429, or the route
-			// keeps committing the raw upstream denial (no cooldown, no
-			// failover); the quota poller only gates scheduling on the ultimate
-			// window.
-			if response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusPaymentRequired {
-				if decision, ok := ParseQuotaDenied(response, peek, time.Now(), runtime.Scheduling); ok {
-					response.Body.Close()
-					if executor.State != nil {
-						executor.State.RecordRateLimit(target.Provider, decision)
-						logx.Infof("[proto=%s provider=%s] %d body proves %s exhaustion - skipped until %s",
-							plan.ClientProtocol(), target.Provider, response.StatusCode, decision.Kind, decision.Until.Format(time.RFC3339))
-					}
-					executor.rateLimited(target)
-					// The leg carries the observed status and the body that
-					// proved the quota, like the 429 branch above: dropped
-					// here, the attempt row read "502, 0 bytes" and serve.log
-					// "failed (status 0)" for every body-proven quota hop.
-					return Result{Outcome: OutcomeRateLimited, AttemptStatus: response.StatusCode, AttemptBody: peek}
-				}
-			}
-			// A lapsed plan subscription denies the ACCOUNT — every model,
-			// every request shape — yet step-plan spells it as a plain 400
-			// with a generic error type, so neither a quota marker nor an
-			// account code vouches for it (2026-11-25: 11 of these were
-			// committed as terminal 400s while both sibling accounts served
-			// the same route). Same accounting as an exhausted 401: fail over
-			// — the last candidate included, the account error is never
-			// passed through — tick the circuit, skip the failure metric, and
-			// leave a credential denial for the operator surfaces.
-			if accountUnsubscribed(peek) {
+		if response.StatusCode >= http.StatusBadRequest {
+			// An account denial (a lapsed plan, a disabled account) is the
+			// ACCOUNT's fault, never the request's: same accounting as an
+			// exhausted 401 — fail over, the last candidate included, the
+			// account error is never passed through — one circuit tick, no
+			// failure metric, and a credential denial for the operator
+			// surfaces.
+			if translation.Fault == FaultAccountDenied {
 				response.Body.Close()
-				logx.Infof("[proto=%s provider=%s] %d body proves the account has no active plan subscription — failing over (auth circuit)",
-					plan.ClientProtocol(), target.Provider, response.StatusCode)
-				executor.credentialDenied(target, DenialPlanInactive, peek)
-				return Result{Outcome: OutcomeFailedHard, AttemptStatus: response.StatusCode, AttemptBody: peek}
+				denial := translation.Denial
+				if denial == "" {
+					denial = DenialAuth
+				}
+				if denial == DenialPlanInactive {
+					logx.Infof("[proto=%s provider=%s] %d body proves the account has no active plan subscription — failing over (auth circuit)",
+						plan.ClientProtocol(), target.Provider, response.StatusCode)
+				}
+				executor.credentialDenied(target, denial, peek)
+				legBody := peek
+				if denial == DenialAccountDisabled {
+					legBody = []byte("upstream denied the account")
+				}
+				return Result{Outcome: OutcomeFailedHard, AttemptStatus: response.StatusCode, AttemptBody: legBody}
 			}
 			if response.StatusCode == http.StatusRequestEntityTooLarge && !retriedImages {
 				if smaller, changed := protocol.ShrinkImages(body, 1<<20, 2048); changed {
@@ -449,7 +454,7 @@ func (executor Executor) Execute(attempt Attempt) Result {
 					continue
 				}
 			}
-			if policy.ContextRetry != nil && IsContextOverflow(response.StatusCode, peek) {
+			if translation.Fault == FaultContextOverflow && policy.ContextRetry != nil {
 				if larger := policy.ContextRetry(); len(larger) > 0 {
 					response.Body.Close()
 					executor.release(target.Provider)
@@ -457,7 +462,7 @@ func (executor Executor) Execute(attempt Attempt) Result {
 					return Result{Retried: larger}
 				}
 			}
-			if response.StatusCode == http.StatusNotFound || IsModelDenied(response.StatusCode, peek) {
+			if response.StatusCode == http.StatusNotFound || translation.Fault == FaultModelDenied {
 				if plan.ViaResponsesVerdict() && response.StatusCode == http.StatusNotFound {
 					if executor.State != nil {
 						executor.State.NoteWireResponsesMiss(target)
@@ -471,51 +476,37 @@ func (executor Executor) Execute(attempt Attempt) Result {
 					executor.failover(target)
 					return Result{Outcome: OutcomeFailedHard, AttemptStatus: response.StatusCode, AttemptBody: peek}
 				}
-			} else if response.StatusCode == http.StatusForbidden {
-				if accountDisabled(peek) {
+			} else if translation.Fault == FaultGatewayRefused {
+				// An edge/WAF refusal is about the path this client is calling
+				// from, not the key: no credential record. It counts towards the
+				// circuit on its own streak (a run of refusals means the gateway
+				// is refusing this client).
+				executor.noteGatewayRefusal(target)
+				if !policy.LastTarget {
 					response.Body.Close()
-					executor.credentialDenied(target, DenialAccountDisabled, peek) // Auth failure, like an exhausted 401.
-					return Result{Outcome: OutcomeFailedHard, AttemptStatus: response.StatusCode, AttemptBody: []byte("upstream denied the account")}
+					executor.release(target.Provider)
+					executor.failover(target)
+					return Result{Outcome: OutcomeFailedHard, AttemptStatus: response.StatusCode, AttemptBody: []byte("upstream gateway refused the request")}
 				}
-				if gatewayRefused(response.Header, peek) {
-					// An edge/WAF refusal is about the path this client is
-					// calling from, not the key: no credential record. It
-					// counts towards the circuit on its own streak (a run of
-					// refusals means the gateway is refusing this client).
-					executor.noteGatewayRefusal(target)
-					if !policy.LastTarget {
-						response.Body.Close()
-						executor.release(target.Provider)
-						executor.failover(target)
-						return Result{Outcome: OutcomeFailedHard, AttemptStatus: response.StatusCode, AttemptBody: []byte("upstream gateway refused the request")}
-					}
-					// The last candidate: the raw 403 stays the client's
-					// answer (the ordinary commit below releases the
-					// half-open slot).
+				// The last candidate: the raw 403 stays the client's answer (the
+				// ordinary commit below releases the half-open slot).
+			}
+			// The request-shape lessons (unsupported parameter, developer role,
+			// thinking dialect): learned per (provider, model) and retried once
+			// in place. None consumes the 401 refresh slot.
+			if translation.Fault == FaultUnsupportedParam && !strippedParam {
+				if executor.State != nil {
+					executor.State.LearnParamBlock(target, translation.Param)
+				}
+				if shaped, changed := StripTopLevelParam(body, translation.Param); changed {
+					response.Body.Close()
+					body = shaped
+					strippedParam = true
+					authAttempt--
+					continue
 				}
 			}
-			if requestShapeStatus(response.StatusCode) && !strippedParam {
-				if parameter, ok := ParseUnsupportedParam(peek); ok {
-					if executor.State != nil {
-						executor.State.LearnParamBlock(target, parameter)
-					}
-					if shaped, changed := StripTopLevelParam(body, parameter); changed {
-						response.Body.Close()
-						body = shaped
-						strippedParam = true
-						authAttempt--
-						continue
-					}
-				}
-			}
-			// Same learning-retry family, different lesson: an upstream whose
-			// chat dialect rejects the developer role (400/422 naming the role
-			// or zhipu's generic role wording) learns ParamDeveloperRole and
-			// the request retries once with developer renamed to system. Like
-			// the param strip, this only fires after THIS upstream actually
-			// rejected the role — OpenAI-proper backends that accept developer
-			// are never rewritten.
-			if requestShapeStatus(response.StatusCode) && !renamedRole && IsDeveloperRoleRejection(response.StatusCode, peek) {
+			if translation.Fault == FaultDeveloperRole && !renamedRole {
 				if shaped, changed := RenameDeveloperRole(body); changed {
 					if executor.State != nil {
 						executor.State.LearnParamBlock(target, ParamDeveloperRole)
@@ -527,10 +518,7 @@ func (executor Executor) Execute(attempt Attempt) Result {
 					continue
 				}
 			}
-			// Budget-based → adaptive thinking, same self-healing shape:
-			// shopee's claude gateway 400s thinking.type.enabled on the
-			// adaptive-only models; retry once with {"type":"adaptive"}.
-			if response.StatusCode == http.StatusBadRequest && !adaptedThinking && IsThinkingDialectRejection(response.StatusCode, peek) {
+			if translation.Fault == FaultThinkingAdaptive && !adaptedThinking {
 				if shaped, changed := RewriteThinkingAdaptive(body); changed {
 					if executor.State != nil {
 						executor.State.LearnParamBlock(target, ParamThinkingAdaptive)

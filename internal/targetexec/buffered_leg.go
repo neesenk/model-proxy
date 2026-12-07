@@ -155,7 +155,11 @@ func (leg BufferedLeg) Do(ctx context.Context, body []byte) (status int, respBod
 			}
 		}
 		if resp.StatusCode == http.StatusBadRequest && !strippedParam {
-			if param, found := ParseUnsupportedParam(respBody); found {
+			// The same single classification entry as the executor's: the
+			// vendor's translator first, then the common rules.
+			translation := ClassifyFailure(impl, UpstreamReply{Status: resp.StatusCode, Header: resp.Header, Body: respBody})
+			if translation.Fault == FaultUnsupportedParam {
+				param := translation.Param
 				if leg.LearnParamBlock != nil {
 					leg.LearnParamBlock(param)
 				}

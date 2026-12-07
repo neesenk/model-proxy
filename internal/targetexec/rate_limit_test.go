@@ -48,28 +48,42 @@ func TestClassify429(t *testing.T) {
 	}
 }
 
-func TestParseQuotaDenied(t *testing.T) {
+// decideRateLimit is the 429 path's policy read end to end for a provider
+// that translates nothing: the single entry classifies the answer by the
+// common rules, then the policy decides the cooldown.
+func decideRateLimit(header http.Header, body []byte, now time.Time, scheduling configdomain.Scheduling, inflight int) RateLimitDecision {
+	reply := UpstreamReply{Status: http.StatusTooManyRequests, Header: header, Body: body}
+	return DecideRateLimit(ClassifyFailure(&executorTestProvider{}, reply), reply, now, scheduling, inflight)
+}
+
+// TestClassifyFailureBodyProvenQuota: an answer that proves a spent budget
+// with its BODY (not its status) is a quota rate limit through the single
+// entry — the same kind and horizon a 429 carrying that proof yields.
+func TestClassifyFailureBodyProvenQuota(t *testing.T) {
 	now := time.Date(2026, 9, 20, 22, 0, 0, 0, time.UTC)
 	scheduling := configdomain.Scheduling{RateLimitBackoff: "60s", QuotaCooldown: "2h"}
+	proved := []byte(`{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}`)
 
-	kimiBody := []byte(`{"error":{"message":"You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends."}}`)
-	decision, ok := ParseQuotaDenied(nil, kimiBody, now, scheduling)
-	if !ok || decision.Kind != RateLimitQuota {
-		t.Fatalf("kimi 403 body = %+v ok=%v, want quota", decision, ok)
-	}
-	if want := now.Add(2 * time.Hour); decision.Until != want {
-		t.Errorf("quota horizon = %v, want scheduling default %v", decision.Until, want)
+	for _, status := range []int{http.StatusPaymentRequired, http.StatusForbidden} {
+		reply := UpstreamReply{Status: status, Body: proved}
+		translation := ClassifyFailure(&executorTestProvider{}, reply)
+		if translation.Fault != FaultRateLimited || translation.Limit != RateLimitQuota {
+			t.Fatalf("status %d with a quota-proving body = %+v, want rate-limited quota", status, translation)
+		}
+		if got := DecideRateLimit(translation, reply, now, scheduling, 0); got.Kind != RateLimitQuota || got.Until != now.Add(2*time.Hour) {
+			t.Errorf("status %d decision = %+v, want the quota cooldown until %v", status, got, now.Add(2*time.Hour))
+		}
 	}
 
-	if _, ok := ParseQuotaDenied(nil, []byte(`{"error":"forbidden"}`), now, scheduling); ok {
-		t.Error("plain 403 body must not classify as quota denial")
-	}
-	if _, ok := ParseQuotaDenied(nil, nil, now, scheduling); ok {
-		t.Error("empty body must not classify as quota denial")
-	}
-	// Transient rate-limit phrasing proves nothing about quota on a 403.
-	if _, ok := ParseQuotaDenied(nil, []byte(`{"error":"too many requests"}`), now, scheduling); ok {
-		t.Error("transient body must not classify as quota denial")
+	for name, body := range map[string][]byte{
+		"plain":     []byte(`{"error":"forbidden"}`),
+		"empty":     nil,
+		"transient": []byte(`{"error":"too many requests"}`),
+	} {
+		// Transient rate-limit phrasing proves nothing about quota on a 403.
+		if got := ClassifyFailure(&executorTestProvider{}, UpstreamReply{Status: http.StatusForbidden, Body: body}); got.Fault == FaultRateLimited {
+			t.Errorf("%s 403 body classified as rate-limited: %+v", name, got)
+		}
 	}
 }
 
@@ -154,62 +168,62 @@ func TestParseRateLimit(t *testing.T) {
 	scheduling := configdomain.Scheduling{RateLimitBackoff: "60s", QuotaCooldown: "2h"}
 
 	response := &http.Response{Header: http.Header{"Retry-After": []string{"120"}}}
-	decision := ParseRateLimit(response, nil, now, scheduling)
+	decision := decideRateLimit(response.Header, nil, now, scheduling, 0)
 	if decision.Until.Sub(now) != 120*time.Second || decision.Kind != RateLimitTransient {
 		t.Errorf("seconds Retry-After = %+v, want transient +120s", decision)
 	}
 
 	response.Header.Set("Retry-After", "-5")
-	decision = ParseRateLimit(response, nil, now, scheduling)
+	decision = decideRateLimit(response.Header, nil, now, scheduling, 0)
 	if !decision.Until.Equal(now) {
 		t.Errorf("negative Retry-After = %+v, want now", decision)
 	}
 
 	future := now.Add(2 * time.Hour)
 	response.Header.Set("Retry-After", future.UTC().Format(http.TimeFormat))
-	decision = ParseRateLimit(response, nil, now, scheduling)
+	decision = decideRateLimit(response.Header, nil, now, scheduling, 0)
 	if decision.Until.Unix() != future.Unix() {
 		t.Errorf("HTTP-date Retry-After = %v, want %v", decision.Until, future)
 	}
 
 	past := now.Add(-time.Hour)
 	response.Header.Set("Retry-After", past.UTC().Format(http.TimeFormat))
-	decision = ParseRateLimit(response, nil, now, scheduling)
+	decision = decideRateLimit(response.Header, nil, now, scheduling, 0)
 	if !decision.Until.Equal(now) {
 		t.Errorf("past HTTP-date = %v, want now", decision.Until)
 	}
 
 	response.Header.Del("Retry-After")
-	decision = ParseRateLimit(response, nil, now, scheduling)
+	decision = decideRateLimit(response.Header, nil, now, scheduling, 0)
 	if decision.Until.Sub(now) != time.Minute {
 		t.Errorf("missing Retry-After = %+v, want transient +60s", decision)
 	}
 
 	response.Header.Set("Retry-After", "not-a-number-or-date")
-	decision = ParseRateLimit(response, nil, now, scheduling)
+	decision = decideRateLimit(response.Header, nil, now, scheduling, 0)
 	if decision.Until.Sub(now) != time.Minute {
 		t.Errorf("garbage Retry-After = %+v, want transient +60s", decision)
 	}
 
 	response.Header.Set("Retry-After", "120")
-	decision = ParseRateLimit(response, []byte(`{"error":"quota exceeded, reset after 2h5m"}`), now, scheduling)
+	decision = decideRateLimit(response.Header, []byte(`{"error":"quota exceeded, reset after 2h5m"}`), now, scheduling, 0)
 	if decision.Until.Sub(now) != 2*time.Hour+5*time.Minute || decision.Kind != RateLimitQuota {
 		t.Errorf("body hint should win over header: %+v", decision)
 	}
 
 	response.Header.Del("Retry-After")
-	decision = ParseRateLimit(response, []byte(`{"error":"insufficient_quota"}`), now, scheduling)
+	decision = decideRateLimit(response.Header, []byte(`{"error":"insufficient_quota"}`), now, scheduling, 0)
 	if decision.Until.Sub(now) != 2*time.Hour || decision.Kind != RateLimitQuota {
 		t.Errorf("quota default = %+v, want quota +2h", decision)
 	}
 
-	decision = ParseRateLimit(response, []byte(`{"error":"today's quota exhausted"}`), now, scheduling)
+	decision = decideRateLimit(response.Header, []byte(`{"error":"today's quota exhausted"}`), now, scheduling, 0)
 	midnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, location)
 	if !decision.Until.Equal(midnight) || decision.Kind != RateLimitDaily {
 		t.Errorf("daily default = %+v, want daily until %v", decision, midnight)
 	}
 
-	decision = ParseRateLimit(nil, nil, now, scheduling)
+	decision = decideRateLimit(nil, nil, now, scheduling, 0)
 	if decision.Until.Sub(now) != time.Minute || decision.Kind != RateLimitTransient {
 		t.Errorf("nil response = %+v, want transient default", decision)
 	}
@@ -221,7 +235,7 @@ func TestParseRateLimitPrecedenceAndBoundaries(t *testing.T) {
 	scheduling := configdomain.Scheduling{RateLimitBackoff: "60s", QuotaCooldown: "2h"}
 
 	// The daily marker must win even when the body also contains generic quota.
-	daily := ParseRateLimit(nil, []byte(`daily quota exhausted: quota exceeded`), now, scheduling)
+	daily := decideRateLimit(nil, []byte(`daily quota exhausted: quota exceeded`), now, scheduling, 0)
 	wantMidnight := time.Date(2026, 7, 22, 0, 0, 0, 0, location)
 	if daily.Kind != RateLimitDaily || !daily.Until.Equal(wantMidnight) {
 		t.Fatalf("daily precedence = %+v, want daily until %v", daily, wantMidnight)
@@ -229,27 +243,27 @@ func TestParseRateLimitPrecedenceAndBoundaries(t *testing.T) {
 
 	// A body reset is authoritative even when an HTTP Retry-After disagrees.
 	response := &http.Response{Header: http.Header{"Retry-After": []string{"1"}}}
-	bodyHint := ParseRateLimit(response, []byte(`daily quota exhausted; reset after 3h`), now, scheduling)
+	bodyHint := decideRateLimit(response.Header, []byte(`daily quota exhausted; reset after 3h`), now, scheduling, 0)
 	if bodyHint.Kind != RateLimitDaily || bodyHint.Until.Sub(now) != 3*time.Hour {
 		t.Fatalf("body hint precedence = %+v", bodyHint)
 	}
 
 	// An HTTP Retry-After remains authoritative over a quota default.
-	header := ParseRateLimit(&http.Response{Header: http.Header{"Retry-After": []string{"5"}}}, []byte(`insufficient_quota`), now, scheduling)
+	header := decideRateLimit(http.Header{"Retry-After": []string{"5"}}, []byte(`insufficient_quota`), now, scheduling, 0)
 	if header.Kind != RateLimitQuota || header.Until.Sub(now) != 5*time.Second {
 		t.Fatalf("header precedence = %+v", header)
 	}
 
 	// Body-duration overflow, past reset and the seven-day horizon are clamped.
-	overflow := ParseRateLimit(nil, []byte(`retry after 999999999999999 days`), now, scheduling)
+	overflow := decideRateLimit(nil, []byte(`retry after 999999999999999 days`), now, scheduling, 0)
 	if overflow.Until.Sub(now) != maxResetHint {
 		t.Fatalf("overflow clamp = %+v", overflow)
 	}
-	past := ParseRateLimit(nil, []byte(`reset_at 2026-07-20T00:00:00-07:00`), now, scheduling)
+	past := decideRateLimit(nil, []byte(`reset_at 2026-07-20T00:00:00-07:00`), now, scheduling, 0)
 	if !past.Until.Equal(now) {
 		t.Fatalf("past clamp = %+v, want %v", past, now)
 	}
-	future := ParseRateLimit(nil, []byte(`reset_at 2026-08-20T00:00:00-07:00`), now, scheduling)
+	future := decideRateLimit(nil, []byte(`reset_at 2026-08-20T00:00:00-07:00`), now, scheduling, 0)
 	if future.Until.Sub(now) != maxResetHint {
 		t.Fatalf("future clamp = %+v", future)
 	}
@@ -266,20 +280,20 @@ func TestParseRateLimitHeaderClamp(t *testing.T) {
 
 	response := &http.Response{Header: http.Header{}}
 	response.Header.Set("Retry-After", "100000000000000") // 1e14s — overflows Duration×Second
-	decision := ParseRateLimit(response, nil, now, scheduling)
+	decision := decideRateLimit(response.Header, nil, now, scheduling, 0)
 	if until := decision.Until; until.Sub(now) > maxResetHint || until.Before(now) {
 		t.Errorf("overflow Retry-After = %v (Δ%v), want clamped to ≤ +7d and not in the past", until, until.Sub(now))
 	}
 
 	response.Header.Set("Retry-After", "10000000") // ~115.7 days — no overflow, over the cap
-	decision = ParseRateLimit(response, nil, now, scheduling)
+	decision = decideRateLimit(response.Header, nil, now, scheduling, 0)
 	if decision.Until.Sub(now) != maxResetHint {
 		t.Errorf("over-cap Retry-After = Δ%v, want +7d", decision.Until.Sub(now))
 	}
 
 	future := now.Add(30 * 24 * time.Hour)
 	response.Header.Set("Retry-After", future.UTC().Format(http.TimeFormat))
-	decision = ParseRateLimit(response, nil, now, scheduling)
+	decision = decideRateLimit(response.Header, nil, now, scheduling, 0)
 	if decision.Until.Sub(now) != maxResetHint {
 		t.Errorf("far-future HTTP-date = Δ%v, want +7d", decision.Until.Sub(now))
 	}

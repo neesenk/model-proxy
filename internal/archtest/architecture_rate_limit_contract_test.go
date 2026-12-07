@@ -2,19 +2,27 @@ package archtest
 
 import (
 	"go/ast"
+	"strings"
 	"testing"
 )
 
-// TestRateLimitPolicyArchitecture keeps 429 classification and horizon policy
-// leaf-owned. The composition root (internal/app, the forward pipeline in
-// internal/forward, plus the thin root package) may only adapt the precomputed
-// decision to runtime state — the duplicate ban must cover internal/app and
-// internal/forward, where the request path lives today.
+// TestRateLimitPolicyArchitecture keeps upstream-failure classification and
+// horizon policy leaf-owned, behind ONE entry: every path that calls an
+// upstream (the executor, BufferedLeg, the decisions selector leg and the
+// guard adjudication exchange) reads a failed answer through
+// targetexec.ClassifyFailure — the vendor's translator first, then the rules
+// that name no vendor — and nowhere else. The composition root (internal/app,
+// the forward pipeline in internal/forward, plus the thin root package) may
+// only adapt the precomputed decision to runtime state — the duplicate ban
+// must cover internal/app and internal/forward, where the request path lives
+// today.
 func TestRateLimitPolicyArchitecture(t *testing.T) {
 	forbiddenRoot := map[string]bool{
-		"classify429": true, "parseResetHint": true, "hintDuration": true, "parseRateLimit": true,
-		// The concurrency half of the classification is leaf-owned too.
-		"parseConcurrencyLimit": true, "hasTimeHint": true, "parseTimedRateLimit": true,
+		"classify429": true, "parseResetHint": true, "hintDuration": true,
+		"hasTimeHint": true, "parseTimedRateLimit": true,
+		// The classification entry and its policy half: a composition root
+		// that reads an upstream answer itself is a second classification.
+		"ClassifyFailure": true, "DecideRateLimit": true, "commonFailure": true,
 	}
 	for _, dir := range []string{".", "internal/app", "internal/forward"} {
 		for _, path := range productionGoFilesIn(t, dir) {
@@ -28,43 +36,81 @@ func TestRateLimitPolicyArchitecture(t *testing.T) {
 		}
 	}
 
-	if parseCount := declarationCountIn(t, "internal/targetexec", "ParseRateLimit"); parseCount != 1 {
-		t.Errorf("internal/targetexec must declare exactly one ParseRateLimit, got %d", parseCount)
-	}
-	// ParseRateLimitFor is the whole classification — ParseRateLimit is its
-	// no-vantage-point delegate — and the concurrency reader exists once.
-	for _, name := range []string{"ParseRateLimitFor", "parseConcurrencyLimit"} {
+	// The entry and its two halves are each declared once, in the leaf.
+	for _, name := range []string{"ClassifyFailure", "DecideRateLimit", "commonFailure"} {
 		if got := declarationCountIn(t, "internal/targetexec", name); got != 1 {
 			t.Errorf("internal/targetexec must declare exactly one %s, got %d", name, got)
 		}
 	}
-	// The executor classifies exactly once per 429, through the vantage-point
-	// entry: a request that had company on its account is the only evidence
-	// an unstated concurrency limit can be inferred from.
-	execute := namedMethod(t, mustParseFile(t, "internal/targetexec/executor.go"), "Executor", "Execute").Body
-	if got := namedCallCountInNode(execute, "ParseRateLimitFor"); got != 1 {
-		t.Errorf("Executor.Execute ParseRateLimitFor calls = %d, want 1", got)
+	// The retired status-keyed entries stay retired.
+	for _, name := range []string{"ParseRateLimit", "ParseRateLimitFor", "ParseQuotaDenied", "parseConcurrencyLimit"} {
+		if got := declarationCountIn(t, "internal/targetexec", name); got != 0 {
+			t.Errorf("internal/targetexec declares the retired %s (%d): a failed answer is classified through ClassifyFailure", name, got)
+		}
 	}
-	if got := namedCallCountInNode(execute, "ParseRateLimit"); got != 0 {
-		t.Errorf("Executor.Execute ParseRateLimit calls = %d, want 0 (the vantage point would be lost)", got)
+
+	// Inside the leaf the entry is called exactly once per upstream answer.
+	// The executor classifies every answer with a body (the vantage point —
+	// how many other requests the account was running — rides into the
+	// decision) and decides a rate limit exactly once; BufferedLeg classifies
+	// for the one policy it owns (the unsupported-parameter strip) and leaves
+	// every other effect to its caller. Neither consults the common rules
+	// around the vendor's translator.
+	for _, owner := range []struct{ path, receiver, method string }{
+		{"internal/targetexec/executor.go", "Executor", "Execute"},
+		{"internal/targetexec/buffered_leg.go", "BufferedLeg", "Do"},
+	} {
+		body := namedMethod(t, mustParseFile(t, owner.path), owner.receiver, owner.method).Body
+		if got := namedCallCountInNode(body, "ClassifyFailure"); got != 1 {
+			t.Errorf("%s %s.%s ClassifyFailure calls = %d, want 1", owner.path, owner.receiver, owner.method, got)
+		}
+		if got := namedCallCountInNode(body, "commonFailure"); got != 0 {
+			t.Errorf("%s %s.%s commonFailure calls = %d, want 0 (the vendor's translator is asked first)", owner.path, owner.receiver, owner.method, got)
+		}
+		wantDecisions := map[string]int{"internal/targetexec/executor.go": 1, "internal/targetexec/buffered_leg.go": 0}[owner.path]
+		if got := namedCallCountInNode(body, "DecideRateLimit"); got != wantDecisions {
+			t.Errorf("%s %s.%s DecideRateLimit calls = %d, want %d", owner.path, owner.receiver, owner.method, got, wantDecisions)
+		}
 	}
 
 	// The two seams that call an upstream without the executor — the
 	// decisions selector leg and the guard adjudication exchange — classify
-	// through the same vantage-point entry, exactly once and never through
-	// the vantage-point-less delegate: a request that had company on its
-	// account is the only evidence an unstated concurrency limit can be
-	// inferred from.
+	// and decide through the same entry, exactly once each.
 	for _, seam := range []string{"internal/forward/decisions.go", "internal/app/model_call.go"} {
 		file, fileSet := parseGoFile(t, seam)
 		for _, entry := range []struct {
 			name string
 			want int
-		}{{"ParseRateLimitFor", 1}, {"ParseRateLimit", 0}} {
+		}{{"ClassifyFailure", 1}, {"DecideRateLimit", 1}, {"commonFailure", 0}} {
 			calls := importedFunctionCallSites(file, fileSet, seam, "model-proxy/internal/targetexec", entry.name)
 			if len(calls) != entry.want {
 				t.Errorf("%s %s call sites = %v, want exactly %d", seam, entry.name, calls, entry.want)
 			}
+		}
+	}
+	// And those two are the only callers outside the leaf: a new path that
+	// reads an upstream answer classifies through the entry or not at all.
+	for _, entry := range []string{"ClassifyFailure", "DecideRateLimit"} {
+		calls := importedFunctionCallSitesAcrossProduction(t, "model-proxy/internal/targetexec", entry)
+		if len(calls) != 2 {
+			t.Errorf("production %s call sites outside internal/targetexec = %v, want exactly the two seams", entry, calls)
+		}
+		for _, call := range calls {
+			if call.file != "internal/forward/decisions.go" && call.file != "internal/app/model_call.go" {
+				t.Errorf("%s is called at %s: classify through the owning seam instead", entry, call)
+			}
+		}
+	}
+
+	// The vendor's translator is reached only through the entry: nothing
+	// outside the provider package and the entry itself asks a provider what
+	// its answer meant.
+	for _, path := range productionGoFilesRecursively(t, ".") {
+		if path == "internal/targetexec/classify.go" || strings.HasPrefix(path, "internal/provider/") {
+			continue
+		}
+		if mentions := identifierMentions(mustParseFile(t, path), "TranslateError", "ErrorTranslator"); len(mentions) != 0 {
+			t.Errorf("%s reaches provider.ErrorTranslator directly (%v): classify through targetexec.ClassifyFailure", path, mentions)
 		}
 	}
 
@@ -75,6 +121,34 @@ func TestRateLimitPolicyArchitecture(t *testing.T) {
 	if !statePortMethodAcceptsDecision(executor, "RecordConcurrencyLimit") {
 		t.Error("targetexec.State.RecordConcurrencyLimit must accept a precomputed RateLimitDecision")
 	}
+}
+
+// identifierMentions lists the functions of file that name any of names
+// outside its import block (a call, a selector, a type assertion, an
+// embedded field).
+func identifierMentions(file *ast.File, names ...string) []string {
+	wanted := make(map[string]bool, len(names))
+	for _, name := range names {
+		wanted[name] = true
+	}
+	var functions []string
+	for _, declaration := range file.Decls {
+		function, ok := declaration.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		mentioned := false
+		ast.Inspect(function.Body, func(node ast.Node) bool {
+			if identifier, ok := node.(*ast.Ident); ok && wanted[identifier.Name] {
+				mentioned = true
+			}
+			return !mentioned
+		})
+		if mentioned {
+			functions = append(functions, function.Name.Name)
+		}
+	}
+	return functions
 }
 
 // declarationCountIn counts top-level functions with the given name across a

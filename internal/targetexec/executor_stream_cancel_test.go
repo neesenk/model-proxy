@@ -13,6 +13,7 @@ import (
 
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/protocol"
+	"model-proxy/internal/provider"
 )
 
 // Regression (observed live 2026-11-16, 132×/day): a client disconnect
@@ -62,12 +63,20 @@ func (b *parkedBody) Close() error { return nil }
 // streamingAttempt builds a same-protocol streaming attempt (openai→openai,
 // stream:true) against a fake upstream — the passthrough terminal-watcher
 // path production traffic takes.
+// streamingAttempt is the streaming attempt against the neutral executor
+// double; streamingAttemptSpeaking takes the implementation itself — the way
+// a vendor's real error translator reaches the executor under test.
 func streamingAttempt(t *testing.T, request *http.Request, writer http.ResponseWriter) Attempt {
+	t.Helper()
+	return streamingAttemptSpeaking(t, &executorTestProvider{}, request, writer)
+}
+
+func streamingAttemptSpeaking(t *testing.T, impl provider.Provider, request *http.Request, writer http.ResponseWriter) Attempt {
 	t.Helper()
 	plan := NewPlan(PlanInput{
 		Target:          configdomain.RouteTarget{Provider: "upstream", Model: "model"},
 		ProviderConfig:  configdomain.Provider{Provider: "test", OpenAIBaseURL: "https://upstream.test"},
-		Provider:        &executorTestProvider{},
+		Provider:        impl,
 		ClientProtocol:  protocol.OpenAI,
 		BackendProtocol: protocol.OpenAI,
 		ClientPath:      "/v1/chat/completions",

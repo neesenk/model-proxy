@@ -20,17 +20,17 @@ import (
 // the Credit 月池 (monthly pool + 30d booster packs, 1M Credit = ¥1) is
 // console-only — /v1/accounts reads the SEPARATE pay-as-you-go balance — so
 // Quota() returns BillingUnknown carrying the console URL in Notes (qwen-plan
-// pattern); exhaustion surfaces reactively as 402 quota_exceeded, classified
-// by targetexec's body-proven quota-denied policy → cooldown + failover. A
-// lapsed subscription (no active Step Plan) surfaces as 400
-// request_params_invalid "you have no active step plan subscription" — an
-// account fact, classified by targetexec's account attribution → circuit +
-// failover.
+// pattern), so a spent Credit 月池 surfaces only reactively: the upstream's
+// 402 "insufficient_credit" and a lapsed subscription's 400 "you have no
+// active step plan subscription" are this vendor's dialect, rendered into the
+// common faults by StepPlanErrorTranslator — the forward path then applies
+// the rate-limit cooldown + failover and the account-denial circuit.
 type StepPlanProvider struct {
 	*ApiKeyBase
 	// anthropic_base_url is the primary path for Claude Code — anthropic probe
 	// + anthropic-version header (see anthropicMessagesProbe).
 	anthropicMessagesProbe
+	StepPlanErrorTranslator
 	cfg          *Config
 	providerName string
 }

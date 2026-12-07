@@ -178,13 +178,15 @@ func (x scheduledExchange) exchange(ctx context.Context, snap forward.Snapshot, 
 			lastErr = fmt.Errorf("adjudication call (%s): %w", t.Provider, err)
 			continue
 		}
+		// One classification for this answer, through the same entry the
+		// executor and the decisions leg use (routing-and-failure.md), read
+		// from this call's own vantage point. probe replies carry no response
+		// headers, so Retry-After cannot be honored — body reset hints and the
+		// scheduling defaults still apply.
+		reply := targetexec.UpstreamReply{Status: rep.Status, Body: rep.Body}
+		translation := targetexec.ClassifyFailure(impl, reply)
 		if rep.Status == http.StatusTooManyRequests {
-			// Same single classification entry as the executor and decisions
-			// legs (routing-and-failure.md), read from this call's own
-			// vantage point. probe replies carry no response headers, so
-			// Retry-After cannot be honored — body reset hints and the
-			// scheduling defaults still apply.
-			decision := targetexec.ParseRateLimitFor(nil, rep.Body, time.Now(), snap.Cfg.Scheduling, slot.Level)
+			decision := targetexec.DecideRateLimit(translation, reply, time.Now(), snap.Cfg.Scheduling, slot.Level)
 			if decision.Kind == targetexec.RateLimitConcurrency {
 				// A concurrency limit caps the account; it is not a time
 				// horizon to cool down for.
@@ -203,7 +205,7 @@ func (x scheduledExchange) exchange(ctx context.Context, snap forward.Snapshot, 
 			lastErr = fmt.Errorf("adjudication call (%s): status %d (body %d bytes)", t.Provider, rep.Status, len(rep.Body))
 			continue
 		}
-		if rep.Status == 404 || targetexec.IsModelDenied(rep.Status, rep.Body) {
+		if rep.Status == 404 || translation.Fault == targetexec.FaultModelDenied {
 			// Model-level denial locks only this (provider, model) leg — the
 			// provider's other routes stay schedulable.
 			x.p.recordModelFailure(t.Provider, t.Model, snap.Cfg.Scheduling, snap.Generation)

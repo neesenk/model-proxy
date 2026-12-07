@@ -408,6 +408,8 @@ func TestGuardAdjudication_Concurrency429CapsJudgeAccount(t *testing.T) {
 	judge.limit429 = `{"error":{"message":"concurrency reached, current: 2, limit: 1","type":"rate_limited"}}`
 	judge.gate = make(chan struct{})
 	p, proxyURL, _, _, _ := newAdjudicationProxy(t, judge, "off")
+	// The judge answers the concurrency 429 in step-plan's dialect.
+	p.providers["judge"] = &stepPlanProv{testProv: testProv{key: "jk"}}
 	// Release the held judge call when the test body ends, on every path:
 	// httptest's Server.Close waits for in-flight requests.
 	var releaseOnce sync.Once

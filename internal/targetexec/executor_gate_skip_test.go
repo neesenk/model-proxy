@@ -8,6 +8,7 @@ import (
 	"time"
 
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/provider"
 )
 
 // Regression (observed live 2026-11-16, 57 status-0 legs): a target denied by
@@ -63,6 +64,13 @@ func TestExecutorGateDenialReportsSkipReason(t *testing.T) {
 
 func streamingGateAttempt(t *testing.T) Attempt {
 	t.Helper()
+	return streamingGateAttemptSpeaking(t, &executorTestProvider{})
+}
+
+// streamingGateAttemptSpeaking is streamingGateAttempt against the given
+// provider implementation — a double carrying a vendor's real translator.
+func streamingGateAttemptSpeaking(t *testing.T, impl provider.Provider) Attempt {
+	t.Helper()
 	request := httptest.NewRequest(http.MethodPost, "http://proxy.test/v1/chat/completions", nil)
-	return streamingAttempt(t, request, httptest.NewRecorder())
+	return streamingAttemptSpeaking(t, impl, request, httptest.NewRecorder())
 }

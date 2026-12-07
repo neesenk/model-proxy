@@ -79,7 +79,7 @@ func concurrencyRoute(t *testing.T, a, b *fakeUpstream) (*Proxy, *httptest.Serve
 		}},
 	}
 	proxy, _, _ := newReqLogProxy(t, cfg)
-	proxy.providers["a"] = &testProv{key: "a"}
+	proxy.providers["a"] = &stepPlanProv{testProv: testProv{key: "a"}}
 	proxy.providers["b"] = &testProv{key: "b"}
 	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
 	t.Cleanup(server.Close)
@@ -281,7 +281,7 @@ func TestForward_AllTargetsSaturatedAnswers429AfterTheWaits(t *testing.T) {
 		Routes:     map[string][]configdomain.RouteTarget{"m1": {{Provider: "a", Model: "m1"}}},
 		Scheduling: configdomain.Scheduling{RetryWait: "20ms"},
 	})
-	proxy.providers["a"] = &testProv{key: "a"}
+	proxy.providers["a"] = &stepPlanProv{testProv: testProv{key: "a"}}
 	proxy.runtimeState.NoteConcurrencyLimit("a", 1, 0, proxy.runtimeState.Generation())
 	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
 	t.Cleanup(server.Close)

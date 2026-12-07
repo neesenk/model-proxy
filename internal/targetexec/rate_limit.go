@@ -9,30 +9,35 @@ import (
 	"time"
 
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/provider"
+)
+
+// RateLimitKind names which budget a rate-limited answer says is spent.
+// provider.LimitKind is the one definition — a vendor's translator and the
+// forward path's policy speak the same vocabulary — and LimitKind is its
+// spelling on a Translation.
+type (
+	RateLimitKind = provider.LimitKind
+	LimitKind     = provider.LimitKind
 )
 
 const (
-	RateLimitTransient RateLimitKind = "transient"
-	RateLimitQuota     RateLimitKind = "quota"
-	RateLimitDaily     RateLimitKind = "daily"
+	RateLimitTransient = provider.LimitTransient
+	RateLimitQuota     = provider.LimitQuota
+	RateLimitDaily     = provider.LimitDaily
 	// RateLimitConcurrency: the account's limit on SIMULTANEOUS requests is
-	// reached (step-plan "concurrency reached, current: 11, limit: 10"; the
-	// wording may also carry no number). It has no time horizon — it lifts
-	// the moment a request completes — so nothing is cooled down: the
-	// account's learned cap plus its in-flight count are what keep the next
-	// request off it.
-	RateLimitConcurrency RateLimitKind = "concurrency"
-	maxResetHint                       = 7 * 24 * time.Hour
+	// reached. It has no time horizon — it lifts the moment a request
+	// completes — so nothing is cooled down: the account's learned cap plus
+	// its in-flight count are what keep the next request off it.
+	RateLimitConcurrency = provider.LimitConcurrency
+	maxResetHint         = 7 * 24 * time.Hour
 )
 
-var (
-	// concurrencyLimitRe reads the limit an upstream states in a 429 body
-	// ("concurrency reached, current: 11, limit: 10", "concurrency limit of 5").
-	concurrencyLimitRe = regexp.MustCompile(`(?i)concurren\w*.{0,60}?\blimit\D{1,12}(\d{1,4})`)
-	// concurrencyWordRe matches an upstream naming concurrency at all.
-	concurrencyWordRe = regexp.MustCompile(`(?i)concurren|并发`)
-)
-
+// The quota vocabulary below is the common layer's entire knowledge of how an
+// upstream SPELLS a spent budget, and it is an allowlist: an entry stays
+// only while no vendor is on record for it (docs/architecture/
+// routing-and-failure.md, 「公共词表」). A vendor's own spelling lives in its
+// provider.ErrorTranslator.
 var dailyQuotaMarkers = [][]byte{
 	[]byte("today's quota"),
 	[]byte("todays quota"),
@@ -50,7 +55,6 @@ var quotaExhaustedMarkers = [][]byte{
 	[]byte("insufficient_quota"),
 	[]byte("insufficient quota"),
 	[]byte("insufficient balance"),
-	[]byte("quota_exceeded"),
 	[]byte("quota exceeded"),
 	[]byte("exceeded your current quota"),
 	[]byte("quota exhausted"),
@@ -86,35 +90,31 @@ var (
 	durationTokenRe = regexp.MustCompile(`(\d+)\s*([hms])`)
 )
 
-// RateLimitKind classifies which upstream budget a 429 says is exhausted.
-type RateLimitKind string
-
-// RateLimitDecision is the pure 429 policy result, calculated before any
-// runtime mutation so every caller (normal routing and decisions) uses one rule.
+// RateLimitDecision is the pure policy result for a rate-limited answer,
+// calculated before any runtime mutation so every caller (the executor, the
+// decisions leg, the guard seam) applies one rule.
 type RateLimitDecision struct {
 	Until time.Time
 	Kind  RateLimitKind
 	// ConcurrencyLimit is the simultaneous-request limit the upstream itself
-	// stated in the 429 body; 0 = it stated none.
+	// stated; 0 = it stated none.
 	ConcurrencyLimit int
 	// ConcurrencyInflight is how many OTHER requests the account was already
 	// running when the rejected one was dispatched — the request's own
-	// vantage point, set only by ParseRateLimitFor.
+	// vantage point.
 	ConcurrencyInflight int
 }
 
-// ParseRateLimit applies daily-before-quota classification. An explicit body
-// reset hint wins over Retry-After, which wins over the scheduling default.
-func ParseRateLimit(response *http.Response, bodyPeek []byte, now time.Time, scheduling configdomain.Scheduling) RateLimitDecision {
-	return ParseRateLimitFor(response, bodyPeek, now, scheduling, 0)
-}
-
-// ParseRateLimitFor is ParseRateLimit from one request's vantage point:
-// inflight is how many other requests the account was already running when
-// the rejected one was dispatched. Precedence for a 429 carrying no quota or
-// daily proof:
+// DecideRateLimit is the policy half for a rate-limited answer. The kind
+// comes from the translation first — the vendor read its own dialect — and
+// otherwise from the conventions that name no vendor; daily outranks quota,
+// which outranks the transient default. The horizon is the reset the
+// translation states, then a body reset hint, then Retry-After, then the
+// kind's scheduling default. Precedence for an answer with no quota or daily
+// proof:
 //
-//   - the upstream states a concurrency limit → RateLimitConcurrency with it;
+//   - the translation states a concurrency limit (the vendor read the number
+//     its upstream stated) → RateLimitConcurrency with it;
 //   - the body dates its limit (reset hint) or the response carries a usable
 //     Retry-After → that horizon stands, as before: a dated limit is
 //     time-based whatever else was in flight;
@@ -122,47 +122,38 @@ func ParseRateLimit(response *http.Response, bodyPeek []byte, now time.Time, sch
 //     their number;
 //   - alone on the account → the transient default: a 429 with no company is
 //     a rate limit, a plan window or another consumer, not concurrency.
-func ParseRateLimitFor(response *http.Response, bodyPeek []byte, now time.Time, scheduling configdomain.Scheduling, inflight int) RateLimitDecision {
-	kind := classify429(bodyPeek)
-	if kind == RateLimitTransient {
-		if limit, ok := parseConcurrencyLimit(bodyPeek); ok {
-			return RateLimitDecision{Until: now, Kind: RateLimitConcurrency, ConcurrencyLimit: limit, ConcurrencyInflight: inflight}
-		}
-		if inflight >= 1 && !hasTimeHint(response, bodyPeek, now) {
-			return RateLimitDecision{Until: now, Kind: RateLimitConcurrency, ConcurrencyInflight: inflight}
-		}
+//
+// inflight is how many other requests the account was already running when the
+// rejected one was dispatched — the request's own vantage point.
+func DecideRateLimit(translation Translation, reply UpstreamReply, now time.Time, scheduling configdomain.Scheduling, inflight int) RateLimitDecision {
+	kind := RateLimitKind(translation.Limit)
+	if kind == "" {
+		kind = classify429(reply.Body)
 	}
-	return parseTimedRateLimit(response, bodyPeek, now, scheduling, kind)
-}
-
-// parseConcurrencyLimit reads the simultaneous-request limit an upstream
-// states in its 429 body. ok is false when it names none — including when it
-// only names concurrency without a number ("Too many concurrent requests").
-func parseConcurrencyLimit(body []byte) (int, bool) {
-	if len(body) == 0 || !concurrencyWordRe.Match(body) {
-		return 0, false
+	if translation.ConcurrencyLimit > 0 {
+		return RateLimitDecision{Until: now, Kind: RateLimitConcurrency, ConcurrencyLimit: translation.ConcurrencyLimit, ConcurrencyInflight: inflight}
 	}
-	m := concurrencyLimitRe.FindSubmatch(body)
-	if len(m) != 2 {
-		return 0, false
+	if kind == RateLimitConcurrency {
+		// The vendor named a concurrency limit without a number: like any
+		// unqualified rate limit, the account's in-flight count supplies it.
+		kind = RateLimitTransient
 	}
-	limit, err := strconv.Atoi(string(m[1]))
-	if err != nil || limit < 1 {
-		return 0, false
+	if !translation.ResetAt.IsZero() {
+		return RateLimitDecision{Until: clampResetHint(translation.ResetAt, now), Kind: kind}
 	}
-	return limit, true
+	if kind == RateLimitTransient && inflight >= 1 && !hasTimeHint(reply.Header, reply.Body, now) {
+		return RateLimitDecision{Until: now, Kind: RateLimitConcurrency, ConcurrencyInflight: inflight}
+	}
+	return parseTimedRateLimit(reply.Header, reply.Body, now, scheduling, kind)
 }
 
 // hasTimeHint reports whether the 429 dates its own limit: a body reset hint
 // or a Retry-After the timed parser would honor.
-func hasTimeHint(response *http.Response, bodyPeek []byte, now time.Time) bool {
+func hasTimeHint(header http.Header, bodyPeek []byte, now time.Time) bool {
 	if _, ok := parseResetHint(bodyPeek, now); ok {
 		return true
 	}
-	if response == nil {
-		return false
-	}
-	retryAfter := response.Header.Get("Retry-After")
+	retryAfter := header.Get("Retry-After")
 	if _, err := strconv.Atoi(retryAfter); err == nil {
 		return true
 	}
@@ -172,12 +163,12 @@ func hasTimeHint(response *http.Response, bodyPeek []byte, now time.Time) bool {
 
 // parseTimedRateLimit is the time-horizon half of the classification: body
 // reset hint, then Retry-After, then the kind's scheduling default.
-func parseTimedRateLimit(response *http.Response, bodyPeek []byte, now time.Time, scheduling configdomain.Scheduling, kind RateLimitKind) RateLimitDecision {
+func parseTimedRateLimit(header http.Header, bodyPeek []byte, now time.Time, scheduling configdomain.Scheduling, kind RateLimitKind) RateLimitDecision {
 	if until, ok := parseResetHint(bodyPeek, now); ok {
 		return RateLimitDecision{Until: until, Kind: kind}
 	}
-	if response != nil {
-		if retryAfter := response.Header.Get("Retry-After"); retryAfter != "" {
+	{
+		if retryAfter := header.Get("Retry-After"); retryAfter != "" {
 			// Same 7-day cap and overflow clamp as the body reset hints: a
 			// huge seconds value overflows time.Duration×Second into the
 			// past (silently disabling the cooldown) or freezes the provider
@@ -227,19 +218,6 @@ func classify429(body []byte) RateLimitKind {
 	return RateLimitTransient
 }
 
-// ParseQuotaDenied reports whether a non-429 response body proves plan or
-// quota exhaustion (kimi-code answers the exhausted 5-hour coding-plan window
-// with 403 "You've reached your 5-hour usage limit"). ok=false means the body
-// carries no quota proof and the caller must keep its generic status
-// handling; a positive verdict reuses ParseRateLimit for kind and horizon so
-// every caller applies one classification rule.
-func ParseQuotaDenied(response *http.Response, bodyPeek []byte, now time.Time, scheduling configdomain.Scheduling) (RateLimitDecision, bool) {
-	if len(bodyPeek) == 0 || classify429(bodyPeek) == RateLimitTransient {
-		return RateLimitDecision{}, false
-	}
-	return ParseRateLimit(response, bodyPeek, now, scheduling), true
-}
-
 func parseResetHint(body []byte, now time.Time) (time.Time, bool) {
 	if len(body) == 0 {
 		return time.Time{}, false
@@ -287,13 +265,20 @@ func parseResetHint(body []byte, now time.Time) (time.Time, bool) {
 	if until.IsZero() {
 		return time.Time{}, false
 	}
+	return clampResetHint(until, now), true
+}
+
+// clampResetHint bounds a stated recovery moment: never in the past (a hint
+// that already elapsed cools nothing), never beyond maxResetHint (a huge hint
+// must not freeze the account until restart).
+func clampResetHint(until, now time.Time) time.Time {
 	if until.Before(now) {
-		return now, true
+		return now
 	}
 	if max := now.Add(maxResetHint); until.After(max) {
-		return max, true
+		return max
 	}
-	return until, true
+	return until
 }
 
 // cnHintDuration is hintDuration for the Chinese unit words of cnResetHintRe

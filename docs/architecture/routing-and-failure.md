@@ -3,7 +3,9 @@
 ## 适用范围
 
 修改 `internal/forward/forward.go`、`internal/forward/plan.go`、
-`internal/targetexec/executor.go`、`internal/targetexec/rate_limit.go`、
+`internal/targetexec/executor.go`、`internal/targetexec/classify.go`、
+`internal/targetexec/rate_limit.go`、`internal/targetexec/failure.go`、
+`internal/provider/error_translator.go` 与各厂商的 `*_errors.go`、
 `internal/routing/retry.go`、`internal/app/proxy_read_endpoints.go`、
 `internal/app/target_pipeline.go`、`internal/app/wirecap.go`、
 `internal/app/modelcaps.go`、`internal/probe/`、`internal/app/health_test.go`、
@@ -28,7 +30,8 @@
   recovered-untried 与 429/502 终局的纯策略
 - `internal/runtime.Manager`：health、model lock、paramBlock、sticky、pin、
   spread、quota 与 schedule
-- `targetexec.ParseRateLimit`、`targetexec.IsModelDenied`、
+- `targetexec.ClassifyFailure` / `targetexec.DecideRateLimit`（上游失败应答的唯一分类入口与限频
+  策略，见「错误翻译协议」）、`targetexec.IsModelDenied`、`targetexec.ParseUnsupportedParam`
   `targetexec.ParseUnsupportedParam`
 - `cooldownState`、`hasRecoveredUntried`
 
@@ -166,7 +169,7 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   `docs/web-api.md`。其它失败类别不记：模型拒绝、配额冷却、网关拒绝、5xx、派发前跳过，以及
   Auth 层失败（如 aqp mint 失败——由轮询路径报告）。
   熔断状态与请求 metric 是不同语义，普通执行器和 decisions selector leg 必须保持一致。
-- 429 进入 provider 限频冷却，不计熔断；**402/403 且 body 证明配额耗尽**（`targetexec.ParseQuotaDenied`——kimi-code 的 403「5-hour usage limit」、step-plan / OpenRouter / deepseek / aqp 的 402，词表 `quotaExhaustedMarkers`，各上游形态见 `docs/backend-contracts.md`）同路：记限频冷却 + failover，终局按限频类分类；腿带观测到的状态码与上游错误体（与 429 同形——该分支此前不带证据，腿行读作「502, 0 bytes」）。
+- 429 进入 provider 限频冷却，不计熔断；**非 429 的状态被翻译成限频**也同路：厂商翻译器认领的（step-plan 的 402 `insufficient_credit` / `quota_exceeded`）或不点名厂商的 body-proven 规则（402/403 且 body 命中公共词表 `quotaExhaustedMarkers`，各上游形态见 `docs/backend-contracts.md`）——记限频冷却 + failover，终局按限频类分类；腿带观测到的状态码与上游错误体（与 429 同形——该分支此前不带证据，腿行读作「502, 0 bytes」）。
 - 404、model-denied、空 200 只锁 `(provider, model)`。
 - 半开状态使用 `halfOpenInFlight` 单飞。
 - 普通 4xx commit 必须释放半开槽，但不得清除失败历史。
@@ -323,6 +326,58 @@ Claude Code server-side thread、Responses 加密 reasoning 项（`rs_*`）这�
    `thread_unsupported_request` 语义），不得静默失败；
 3. 不得为兼容而静默丢弃/改写加密 reasoning 项。
 
+## 错误翻译协议
+
+上游失败应答的**含义**只在一处判定，**措辞**各归其主（2026-12-07 用户裁定：provider 特定的错误
+处理不进公共层，公共层只留共同语义和抽象；`docs/decisions/intentional-behaviors.md` 决策 74）。
+例：429 的冷却与放开是公共逻辑；step-plan 用 402 `insufficient_credit` 表达同一件事，由 step-plan
+的翻译器把它翻成限频，公共层照常冷却、failover、放开。
+
+- **公共语义**（`internal/provider/error_translator.go`）：`provider.Fault` 说上游应答「是什么」——
+  `rate_limited`、`account_denied`、`model_denied`、`context_overflow`、`unsupported_param`、
+  `developer_role`、`thinking_adaptive`、`content_refusal`、`gateway_refused`；`provider.Translation`
+  带它的限定：`Limit`（`transient`/`quota`/`daily`/`concurrency`）、`ConcurrencyLimit`、`ResetAt`、
+  `Param`、`Denial`（`auth`/`account-disabled`/`plan-inactive`）。每个语义的策略只写一遍（下文
+  各节）：冷却、failover、熔断、模型锁、学习重试都是公共层的事。
+- **厂商翻译器**（可选接口 `provider.ErrorTranslator`）：
+  `TranslateError(provider.UpstreamReply) (Translation, bool)` 把**本厂商**的错误方言翻成公共语义，
+  `ok=false` 即「不是我的证据」。它是零大小的可嵌入 struct（`provider.StepPlanErrorTranslator`），
+  由该厂商的 provider 嵌入——与 `anthropicMessagesProbe` 同一手法；措辞的出处、边界与优先级由该
+  厂商自己的测试钉住（`internal/provider/AGENTS.md`）。
+- **唯一入口** `targetexec.ClassifyFailure(impl, reply)`：先问厂商翻译器，不被认领的应答再交给
+  不点名任何厂商的公共规则 `commonFailure`（状态语义 + 公共词表）。调用上游的四条路径——普通
+  `Executor`、`BufferedLeg`、decisions selector leg、guard 判定 seam——都只经此入口分类，每笔应答
+  恰好一次；翻译器只在入口内被问到（`TestRateLimitPolicyArchitecture` 钉住）。限频的 horizon 由
+  `targetexec.DecideRateLimit` 按 translation 计算（见「429 分类」）。
+- **先读完错误体再判定**：执行器对每个 ≥400 的应答都有界地读错误体（429/5xx 8 KiB，其余 64 KiB）
+  后才分类——一句话的含义不取决于它搭的是哪个状态码；原样提交的状态体经回放保持完整。
+- **一个应答一个语义**：翻译器先于公共规则；公共规则内部多条命中时依次取先（限频 → 上下文
+  溢出 → 模型拒绝 → 账号停用 → 网关拒绝 → 请求形状课程 → 5xx 内容拒绝）。
+- **收窄是有意的**：一句厂商措辞只在它的厂商身上生效；同一份字节出现在不翻译的 provider 上就是
+  一个普通应答（step-plan 的 402 `insufficient_credit` 在别的 provider 上原样 402 提交）。往公共
+  层加厂商措辞前先问——已有先例不等于方向认可（`docs/engineering/pitfalls.md` 条目 50）。
+
+### 公共词表
+
+公共规则读措辞的地方只有 `internal/targetexec` 的几张表，它们是**白名单**：一条措辞只有在仓内
+没有厂商对它有记录在案的出处时才留在公共层；出处查到即迁走，白名单只缩不涨。分类口径：
+「标准」= HTTP 状态语义、`Retry-After`、OpenAI/Anthropic 文档化的错误码；「协议族约定」=
+OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported parameter 等）；「来源未明」=
+仓内无任何厂商证据。
+
+| 措辞 | 分类 / 归属 | 现位置 |
+|---|---|---|
+| 402 `quota_exceeded`、402 `insufficient_credit` / `no left credit` | step-plan（`docs/backend-contracts.md` StepFun） | `provider.StepPlanErrorTranslator` → 限频（quota） |
+| 400 message `no active step plan subscription` | step-plan | `provider.StepPlanErrorTranslator` → 账号拒绝（plan-inactive） |
+| 429 `concurrency reached, current: N, limit: M` | step-plan | `provider.StepPlanErrorTranslator` → 限频（并发，上限 M） |
+| `insufficient_quota`、`exceeded your current quota` | 标准（OpenAI） | 公共表 `quotaExhaustedMarkers` |
+| `retry after N unit`、`reset in …`、reset/retry 关键词邻近的 RFC3339、中文 `N 秒/分/小时/天 后重试` | 协议族约定（reset hint 语法，中文形态出自 GLM/Qwen/Kimi） | 公共表 reset-hint 正则 |
+
+其余有记录在案出处的厂商措辞（aqp、openrouter、kimi-code、qwen-plan、mimo、zhipu、deepseek、
+volcengine、typesafe、codex 各自的词）此刻仍在公共表里，按出处逐厂商迁回各自的翻译器——
+一个厂商一个提交；仓内无出处的措辞（日配额短语、账号停用码、模型拒绝与内容拒绝短语等）
+迁完后冻结为「来源未明」。
+
 ## 429 分类
 
 429 分为：
@@ -342,7 +397,7 @@ Claude Code server-side thread、Responses 加密 reasoning 项（`rs_*`）这�
 
 没有配额/日限证据的 429 再按并发证据细分，优先级从高到低：
 
-1. 上游明说并发上限（body 的 `concurrency … limit N`）→ `concurrency`，上限取 N；
+1. 上游明说并发上限（厂商翻译器读出 `ConcurrencyLimit`——step-plan 的 `concurrency reached, current: 11, limit: 10`）→ `concurrency`，上限取 N；
 2. body 带重置提示，或响应带可用的 `Retry-After` → 该 horizon 照旧：给自己标注了日期的限制是
    时间窗，与当时还有多少在途无关；
 3. 派发时该账号另有在途请求 → `concurrency`，按在途数推断上限；
@@ -352,17 +407,26 @@ body hint 支持 `retry after N s/m/h/d`、`reset after 2h5m`、`Resets in 164h`
 `N 秒/分钟/小时/天 后重试/重置/再试`（`cnResetHintRe`，`个` 可选插入、动词词族收尾——GLM/Qwen/Kimi
 的 429/配额 body 实测形态；无数字的「请稍后重试」仍非 hint）。上限 7 天；duration 在乘法前必须 clamp，防止溢出。
 
-非 429 状态码携带配额耗尽证据时走同一分类器：`targetexec.ParseQuotaDenied`（body 命中 quota/daily 措辞即采纳，否则返回 false 保持通用 4xx 路径）复用 `ParseRateLimit` 的 kind/horizon 计算，executor 对 403 调用它并记 `RecordRateLimit` + failover（kimi-code 把 5 小时套餐窗口耗尽答成 403 "You've reached your 5-hour usage limit"，此前它落入普通 4xx commit：不冷却、不 failover，路由继续把流量派进已耗尽的账号）。
+限频的判定分两半，都在 `internal/targetexec`：
 
-分类与 horizon 只由 `internal/targetexec.ParseRateLimitFor` 计算（`ParseRateLimit` 是它
-不带在途视角的委托，只供没有在途信息的调用方与测试使用）。三个生产调用点——普通
-`targetexec.Executor`、decisions selector leg（`internal/forward/decisions.go`）与 guard 判定的
-调度 seam（`internal/app/model_call.go`）——各自恰好调用一次 `ParseRateLimitFor` 并传入自己
-占位时的在途数：丢掉在途视角就丢掉了推断未明说上限的唯一证据
-（`internal/archtest` 的 `TestRateLimitPolicyArchitecture` 钉住）。三处都把预计算的
-`RateLimitDecision` 交给 runtime adapter（并发型交给 `RecordConcurrencyLimit`，其余交给
-`RecordRateLimit`）。根包不得恢复 `classify429`、`parseResetHint`、`hintDuration`、
-`parseConcurrencyLimit`、`hasTimeHint`、`parseTimedRateLimit` 或 `parseRateLimit` 副本。
+- `ClassifyFailure`（唯一分类入口，「错误翻译协议」）：厂商翻译器先把应答翻成公共语义；不被认领的
+  429 由公共词表读出 kind（daily → quota → transient 默认）。
+- `DecideRateLimit(translation, reply, now, scheduling, inflight)`：kind 取自 translation，未带时才读
+  body；horizon 依次取 translation 声明的 `ResetAt`、body reset hint、`Retry-After`、kind 的调度默认值。
+
+被翻译成 `rate_limited` 的非 429 应答（厂商翻译器，或 402/403 + 公共词表佐证）走同一策略并记
+`RecordRateLimit` + failover——否则路由继续把流量派进已耗尽的账号，把拒绝原样提交给客户端
+（kimi-code 的 403 五小时套餐窗口、aqp 的 402、step-plan 的 402 都曾如此）。
+
+三个调用上游的路径——普通 `targetexec.Executor`、decisions selector leg
+（`internal/forward/decisions.go`）与 guard 判定的调度 seam（`internal/app/model_call.go`）——各自
+恰好分类一次并把自己的在途数交给决策：丢掉在途视角就丢掉了推断未明说上限的唯一证据
+（`internal/archtest` 的 `TestRateLimitPolicyArchitecture` 钉住；`BufferedLeg.Do` 为剥参策略再分类
+自己那一笔应答，不记任何效果）。三处都把预计算的 `RateLimitDecision` 交给 runtime adapter
+（并发型交给 `RecordConcurrencyLimit`，其余交给 `RecordRateLimit`）。组合根不得有 `classify429`、
+`parseResetHint`、`hintDuration`、`hasTimeHint`、`parseTimedRateLimit`、`commonFailure`、
+`ClassifyFailure` 或 `DecideRateLimit` 的副本；`TranslateError` 只在入口内被问到。旧的状态键入口
+（`ParseRateLimit`、`ParseRateLimitFor`、`ParseQuotaDenied`）已退役。
 
 同一 provider 收到多个 429 时，只采用更晚的 horizon；`rateLimitKind` 必须跟随胜出的 horizon，短冷却不能覆盖既有长冷却的 kind。
 
@@ -499,23 +563,30 @@ attempt 腿的诊断只带状态与页面标题（`upstream answered <status> wi
 subscription`，实测形态是 HTTP 400、`type: request_params_invalid`、`content-type:
 text/plain`——通用类型、无 `error.code`，配额冷却与账号停用两条判据都接不住），与账号停用
 同一路径：记一次认证失败并 failover、不记 failure metric、**末候选也不例外**（502 终态，
-单目标路由与 pin/force-provider 同此），腿带观测到的状态码与上游错误体原文。判据边界：
+单目标路由与 pin/force-provider 同此），腿带观测到的状态码与上游错误体原文。这句话是 step-plan
+的方言：由 `provider.StepPlanErrorTranslator` 翻成 `account_denied`（`plan-inactive`），判据边界在
+翻译器一侧（`TestStepPlanTranslateError`）：
 
 - **只认 envelope 自身的 message**：同一句话出现在 body 的其它位置（如回显的请求内容）不算
   ——那是对请求的陈述，不是对账号的；
-- **账号事实先于模型锁**：判定排在 404/模型拒绝之前，不落 `(provider, model)` 锁；同一体内
-  命中配额措辞时配额冷却（402/403 + quota marker）仍然优先；
-- **只看措辞不看状态码**，但仅限执行器本来就 peek 错误体的状态（400/402/403/404/422，或
-  带 context retry 时任意 4xx）；
+- **账号事实先于模型锁**：翻译器先于公共规则，判定排在 404/模型拒绝之前，不落 `(provider, model)`
+  锁；同一体内带配额佐证（`quota_exceeded` / `insufficient_credit`）时翻译器给出的是限频，配额
+  冷却仍然优先；
+- **只看措辞不看状态码**：执行器对每个 ≥400 的应答都先（有界）读完错误体再判定，所以任何失败
+  状态上的这句话都归因（2026-12-07 起含此前不 peek 的 405 等）；
 - 相邻语义不归因：套餐档位不含某个模型（`your active step plan subscription does not include
-  model …`）是对模型的陈述，按普通 4xx 提交。
+  model …`）是对模型的陈述，按普通 4xx 提交；
+- **只在 step-plan 上生效**：同一份字节出现在别的 provider 上就是普通 4xx——收窄是协议的本意
+  （见「错误翻译协议」）。
 
 订阅失效没有可预期的恢复时刻，所以走熔断 + 半开探针（订阅恢复后至多一个 `circuit_cooldown`
 自动回归）而不是 `quota_cooldown`。触发时另打一行 Info（`body proves the account has no
-active plan subscription — failing over (auth circuit)`），serve.log 单文件可答。decisions selector 腿与 guard 判定 seam 不接入（同 403 归因）。锁定测试：
-`TestExecutorLapsedPlanSubscriptionFailsOver`、
-`TestExecutorQuotaProofOutranksSubscriptionAttribution`（`internal/targetexec`）与
-`TestForward_LapsedPlanSubscriptionFailsOverE2E`（`internal/app`）。
+active plan subscription — failing over (auth circuit)`），serve.log 单文件可答。decisions selector
+腿与 guard 判定 seam 不接入（同 403 归因）。锁定测试：
+`TestExecutorLapsedPlanSubscriptionFailsOver`、`TestExecutorQuotaProofOutranksSubscriptionAttribution`、
+`TestClassifyFailureVendorWordingIsTheVendorsOwn`（`internal/targetexec`）、
+`TestStepPlanTranslateError`（`internal/provider`）与 `TestForward_LapsedPlanSubscriptionFailsOverE2E`
+（`internal/app`）。
 
 ## 内容性拒绝不熔断
 
@@ -597,8 +668,8 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
 - half-open 的成功、5xx、429、普通 4xx 生命周期。
 - 并发上限（在途门禁）：账本、门禁与两个 seam 见 `docs/engineering/testing.md` 的对应行与
   `docs/decisions/intentional-behaviors.md` 决策 53；分类入口的唯一性由 `internal/archtest` 的
-  `TestRateLimitPolicyArchitecture` 钉住（三个生产调用点各恰好一次 `ParseRateLimitFor`，组合根
-  不得有解析副本）。
+  `TestRateLimitPolicyArchitecture` 钉住（分类入口唯一：四个调用上游的路径各恰好一次
+  `ClassifyFailure`、组合根不得有解析副本、翻译器只在入口内被问到）。
 - 2xx-HTML 伪成功：两臂判定、502 语义 failover+熔断、标题进诊断、真实 JSON 提交不受
   peek 影响、流式请求不做 body peek（keepalive 契约）。
 - 内容性拒绝 5xx：failover 但零冷却记账（熔断/失败指标/releases 各就各位）、普通 5xx 仍记账。
@@ -622,9 +693,14 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
   错误不进凭据横幅。
 - 订阅失效归因（`internal/targetexec` 的 `TestExecutorLapsedPlanSubscriptionFailsOver` 与
   `TestExecutorQuotaProofOutranksSubscriptionAttribution`、`internal/app` 的
-  `TestForward_LapsedPlanSubscriptionFailsOverE2E`）：message 证明无有效订阅 → 认证失败记账 +
-  failover、末候选终态 502、腿带上游错误体；轮转池里无请求吸收该 400；套餐档位不含该模型、
-  请求内容回显措辞、未 peek 的状态码、普通 400 均不归因；配额佐证优先于订阅失效。
+  `TestForward_LapsedPlanSubscriptionFailsOverE2E`；措辞边界在 `internal/provider` 的
+  `TestStepPlanTranslateError`）：message 证明无有效订阅 → 认证失败记账 + failover、末候选终态
+  502、腿带上游错误体；轮转池里无请求吸收该 400；套餐档位不含该模型、请求内容回显措辞、普通
+  400 均不归因；配额佐证优先于订阅失效；同一份字节在不翻译的 provider 上按普通 4xx 提交。
+- 错误翻译协议（`internal/targetexec` 的 `TestClassifyFailureAsksTheProviderFirst`、
+  `TestExecutorPolicyIsKeyedByTheTranslatedFault`、`TestClassifyFailureVendorWordingIsTheVendorsOwn`，
+  `internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`）：策略只按翻译出的公共语义选；
+  厂商措辞只在带该厂商翻译器的 provider 上生效。
 - 凭据拒绝记录（`internal/targetexec` 的 `TestExecutorRecordsCredentialDenialOnlyForAccountAttributions`、
   `internal/admin` 的 `TestDashboardForwardCredentialDenials`、`internal/app` 的
   `TestForward_CredentialDenialSurfacesInStatusE2E`）：三处账号归因各上报恰好一条、其它失败

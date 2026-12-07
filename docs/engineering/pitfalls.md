@@ -325,6 +325,15 @@
     子进程 owner 时同样要给回收加上界；契约见 `docs/architecture/mcp.md`「stdio 后端」，取舍见
     `docs/decisions/intentional-behaviors.md` 条目 70。
 
+50. **厂商的错误措辞不进公共词表：加词前先问，已有先例不等于方向认可**（2026-12-07，12-06 日检，
+    用户裁定）：`internal/targetexec` 的公共词表（`quotaExhaustedMarkers` 等）靠 substring 认措辞，
+    夹具又只钉了臆测的 body——step-plan 把额度耗尽换成 402 `insufficient_credit` 后，没有任何翻译者，
+    1,487 笔拒绝被原样提交（决策 74）。第一版修法是照 aqp 的先例把词补进公共表，被否决：别的
+    provider 不会有这种行为。**做法**：措辞进该厂商的 `provider.ErrorTranslator`
+    （`internal/provider/AGENTS.md`「抽象边界」），公共层只按翻译出的公共语义执行策略
+    （`docs/architecture/routing-and-failure.md`「错误翻译协议」）；词表是只缩不涨的白名单。
+    遇到词表认不出的新形态，先查它属于哪家，再给那家补翻译器和它的边界测试。
+
 ## 回归要求
 
 - 每个陷阱应有测试或明确的测试缺口。

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/provider"
 	"model-proxy/internal/targetexec"
 )
 
@@ -130,6 +131,13 @@ func TestServeRouteSelectorFailureKeepsOrder(t *testing.T) {
 	}
 }
 
+// stepPlanProv is the harness provider carrying step-plan's REAL error
+// translator, the way StepPlanProvider itself does.
+type stepPlanProv struct {
+	fakeProv
+	provider.StepPlanErrorTranslator
+}
+
 // TestServeRouteSelectorConcurrency429TeachesLimit: the selector's own
 // upstream call is not an executor attempt, but a 429 stating a concurrency
 // limit teaches the account's cap all the same — and starts no time cooldown,
@@ -144,6 +152,9 @@ func TestServeRouteSelectorConcurrency429TeachesLimit(t *testing.T) {
 		_, _ = w.Write([]byte(`{"error":{"message":"concurrency reached, current: 2, limit: 1","type":"rate_limited"}}`))
 	})
 	snap := routeSelectorSnapshot(t, h, upA, upB, upSel)
+	// The selector states its limit in step-plan's dialect; the double carries
+	// that vendor's real translator.
+	snap.Providers["sel"] = &stepPlanProv{fakeProv: fakeProv{key: "key-sel"}}
 	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}"`
 
 	w := h.serve(snap, "openai", "/v1/chat/completions", body, nil)

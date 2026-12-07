@@ -364,27 +364,35 @@ func TestExecutor403QuotaBodyRateLimits(t *testing.T) {
 	}
 }
 
-// step-plan answers the exhausted Credit 月池 with 402 "quota_exceeded" —
-// same body-proven quota rule on another non-429 status: reactive cooldown +
-// failover instead of committing the raw denial.
+// step-plan answers its spent Credit 月池 with a 402 whose body proves it —
+// two shapes on record (docs/backend-contracts.md, StepFun Step Plan) — and
+// its translator turns either into the common quota rate limit: reactive
+// cooldown + failover instead of committing the raw denial. The second shape
+// is the 2026-12-07 incident: 1,487 of these were committed raw in one
+// morning while the route's sibling account served it.
 func TestExecutor402QuotaBodyRateLimits(t *testing.T) {
-	provider := &executorTestProvider{}
-	attempt, _ := testAttempt(provider, `{}`, Policy{})
-	state := &executorState{}
-	effects := &executorEffects{}
-	body := `{"error":{"type":"quota_exceeded","message":"Step Plan credit exhausted. Purchase a booster pack or wait for the monthly reset."}}`
-	before := time.Now()
-	result := (Executor{
-		Client: &sequenceDoer{responses: []*http.Response{testResponse(402, body)}}, State: state, Effects: effects,
-	}).Execute(attempt)
-	if result.Committed || result.Outcome != OutcomeRateLimited || state.rateLimits != 1 ||
-		effects.rateLimits != 1 || effects.failovers != 1 || effects.failures != 0 ||
-		state.rateLimitDecision.Kind != RateLimitQuota ||
-		state.rateLimitDecision.Until.Before(before) {
-		t.Fatalf("402 quota result=%+v state=%+v effects=%+v", result, state, effects)
+	shapes := map[string]string{
+		"quota_exceeded":      `{"error":{"type":"quota_exceeded","message":"Step Plan credit exhausted. Purchase a booster pack or wait for the monthly reset."}}`,
+		"insufficient_credit": `{"error":{"message":"you have no left credit for step plan","type":"insufficient_credit"}}`,
 	}
-	if result.AttemptStatus != 402 || !bytes.Contains(result.AttemptBody, []byte("quota_exceeded")) {
-		t.Errorf("402 quota leg evidence: status=%d body=%q", result.AttemptStatus, result.AttemptBody)
+	for name, body := range shapes {
+		t.Run(name, func(t *testing.T) {
+			attempt, _ := testAttempt(&stepPlanDialect{}, `{}`, Policy{})
+			state, effects := &executorState{}, &executorEffects{}
+			before := time.Now()
+			result := (Executor{
+				Client: &sequenceDoer{responses: []*http.Response{testResponse(402, body)}}, State: state, Effects: effects,
+			}).Execute(attempt)
+			if result.Committed || result.Outcome != OutcomeRateLimited || state.rateLimits != 1 ||
+				effects.rateLimits != 1 || effects.failovers != 1 || effects.failures != 0 ||
+				state.rateLimitDecision.Kind != RateLimitQuota ||
+				state.rateLimitDecision.Until.Before(before) {
+				t.Fatalf("402 quota result=%+v state=%+v effects=%+v", result, state, effects)
+			}
+			if result.AttemptStatus != 402 || string(result.AttemptBody) != body {
+				t.Errorf("402 quota leg evidence: status=%d body=%q", result.AttemptStatus, result.AttemptBody)
+			}
+		})
 	}
 }
 
@@ -535,20 +543,20 @@ func TestExecutor403FailureScope(t *testing.T) {
 }
 
 // TestExecutorLapsedPlanSubscriptionFailsOver pins the 2026-11-25 step-plan
-// incident. An account whose Step Plan subscription had lapsed answered every
-// request shape with HTTP 400
+// incident at the policy level. An account whose Step Plan subscription had
+// lapsed answered every request shape with HTTP 400
 // {"error":{"message":"you have no active step plan subscription",
 // "type":"request_params_invalid"}} — a generic error type, the proof only in
-// the message. No attribution matched (the body-proven quota path needs a
-// quota marker, the account-disablement path needs error.code), so the 400
-// fell through to the ordinary-4xx commit: 11 terminal 400s reached the
-// client while both sibling accounts served the same route. A lapsed
-// subscription is an ACCOUNT fact: one circuit tick + failover with no failure
-// metric, like an exhausted 401 — the last candidate included, the account
-// error is never passed through, and the upstream body rides along as the
-// leg's evidence. The phrase is the evidence, not the status. A plan that
-// merely excludes one model is the adjacent non-match: it stays an ordinary
-// 4xx commit with zero accounting.
+// the message — and 11 terminal 400s reached the client while both sibling
+// accounts served the same route. The sentence is step-plan's dialect: its
+// translator proves it (TestStepPlanTranslateError pins the wording). What it
+// then does is common policy: a lapsed subscription is an ACCOUNT fact, so one
+// circuit tick + failover with no failure metric, like an exhausted 401 — the
+// last candidate included, the account error is never passed through, and the
+// upstream body rides along as the leg's evidence. The sentence is the
+// evidence, not the status: the executor reads every failed answer's body
+// before it judges it. A plan that merely excludes one model is the adjacent
+// non-match: an ordinary 4xx commit with zero accounting.
 func TestExecutorLapsedPlanSubscriptionFailsOver(t *testing.T) {
 	const lapsed = `{"error":{"message":"you have no active step plan subscription","type":"request_params_invalid"}}`
 	cases := []struct {
@@ -559,8 +567,15 @@ func TestExecutorLapsedPlanSubscriptionFailsOver(t *testing.T) {
 	}{
 		{name: "lapsed subscription", body: lapsed, status: http.StatusBadRequest},
 		{name: "last candidate", body: lapsed, status: http.StatusBadRequest, last: true},
-		{name: "case-insensitive", body: `{"error":{"message":"You have no active Step Plan subscription","type":"request_params_invalid"}}`, status: http.StatusBadRequest},
-		{name: "same phrase on 403", body: lapsed, status: http.StatusForbidden},
+		{name: "same sentence on 403", body: lapsed, status: http.StatusForbidden},
+		{
+			// Only a body the executor reads can carry the sentence: this
+			// status was never read for evidence before, so the same answer
+			// used to be an ordinary commit.
+			name:   "same sentence on a status no rule used to read",
+			body:   lapsed,
+			status: http.StatusMethodNotAllowed,
+		},
 		{
 			// An account fact outranks the model lock: a body carrying both
 			// benches the account, never just the model.
@@ -578,25 +593,16 @@ func TestExecutorLapsedPlanSubscriptionFailsOver(t *testing.T) {
 		{
 			// An error body echoing request content is not a statement
 			// about the account: only the envelope's own message counts.
-			name:   "request content echoing the phrase",
+			name:   "request content echoing the sentence",
 			body:   `{"error":{"code":"request_params_invalid","message":"invalid user field"},"request":{"user":"no active step plan subscription"}}`,
 			status: http.StatusBadRequest,
-			commit: true,
-		},
-		{
-			// The phrase is the evidence, but only a body the executor reads
-			// for evidence can carry it: statuses it never peeks stay an
-			// ordinary commit.
-			name:   "phrase on a status whose body is not peeked",
-			body:   lapsed,
-			status: http.StatusMethodNotAllowed,
 			commit: true,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			provider := &executorTestProvider{}
-			attempt, writer := testAttempt(provider, "{}", Policy{LastTarget: tc.last})
+			prov := &stepPlanDialect{}
+			attempt, writer := testAttempt(prov, "{}", Policy{LastTarget: tc.last})
 			// The wire shape observed in the request log: a JSON error body
 			// served as text/plain.
 			resp := testResponse(tc.status, tc.body)
@@ -608,8 +614,8 @@ func TestExecutorLapsedPlanSubscriptionFailsOver(t *testing.T) {
 				accountFailures = 0
 			}
 			if state.failures != accountFailures || state.modelFailures != 0 || state.rateLimits != 0 || state.learned != 0 ||
-				effects.failures != 0 || effects.rateLimits != 0 || provider.refreshes != 0 {
-				t.Fatalf("state=%+v effects=%+v refreshes=%d", state, effects, provider.refreshes)
+				effects.failures != 0 || effects.rateLimits != 0 || prov.refreshes != 0 || len(state.denials) != accountFailures {
+				t.Fatalf("state=%+v effects=%+v refreshes=%d", state, effects, prov.refreshes)
 			}
 			if tc.commit {
 				if !result.Committed || writer.Code != tc.status || writer.Body.String() != tc.body || effects.commits != 1 || effects.failovers != 0 || state.releases != 1 {
@@ -618,20 +624,29 @@ func TestExecutorLapsedPlanSubscriptionFailsOver(t *testing.T) {
 				return
 			}
 			if result.Committed || result.Outcome != OutcomeFailedHard || result.AttemptStatus != tc.status || string(result.AttemptBody) != tc.body ||
+				state.denials[0].kind != DenialPlanInactive || state.denials[0].evidence != tc.body ||
 				effects.failovers != 1 || effects.commits != 0 || writer.Body.Len() != 0 || state.releases != 0 {
-				t.Fatalf("result=%+v effects=%+v releases=%d", result, effects, state.releases)
+				t.Fatalf("result=%+v denials=%+v effects=%+v releases=%d", result, state.denials, effects, state.releases)
 			}
 		})
 	}
+
+	// The narrowing: off its vendor the sentence is an ordinary 400 — the
+	// common layer reads no vendor's wording.
+	attempt, writer := testAttempt(&executorTestProvider{}, "{}", Policy{})
+	state, effects := &executorState{}, &executorEffects{}
+	result := (Executor{Client: &sequenceDoer{responses: []*http.Response{testResponse(http.StatusBadRequest, lapsed)}}, State: state, Effects: effects}).Execute(attempt)
+	if !result.Committed || writer.Code != http.StatusBadRequest || writer.Body.String() != lapsed || state.failures != 0 || len(state.denials) != 0 || effects.failovers != 0 {
+		t.Fatalf("off the vendor: committed=%v status=%d state=%+v effects=%+v, want an ordinary 4xx commit", result.Committed, writer.Code, state, effects)
+	}
 }
 
-// TestExecutorQuotaProofOutranksSubscriptionAttribution: a denial body that
-// carries both a quota marker and the lapsed-subscription statement keeps the
-// quota verdict — a rate-limit cooldown with a horizon, not a circuit tick.
-// The subscription attribution sits behind the body-proven quota path.
+// TestExecutorQuotaProofOutranksSubscriptionAttribution: through step-plan's
+// own translator a body that carries both a quota proof and the
+// lapsed-subscription statement keeps the quota verdict — a rate-limit
+// cooldown with a horizon, not a circuit tick.
 func TestExecutorQuotaProofOutranksSubscriptionAttribution(t *testing.T) {
-	provider := &executorTestProvider{}
-	attempt, writer := testAttempt(provider, "{}", Policy{})
+	attempt, writer := testAttempt(&stepPlanDialect{}, "{}", Policy{})
 	body := `{"error":{"code":"quota_exceeded","message":"quota exceeded: you have no active step plan subscription"}}`
 	state, effects := &executorState{}, &executorEffects{}
 	result := (Executor{Client: &sequenceDoer{responses: []*http.Response{testResponse(http.StatusPaymentRequired, body)}}, State: state, Effects: effects}).Execute(attempt)
@@ -659,21 +674,24 @@ func TestExecutorRecordsCredentialDenialOnlyForAccountAttributions(t *testing.T)
 	const lapsed = `{"error":{"message":"you have no active step plan subscription","type":"request_params_invalid"}}`
 	const disabled = `{"error":{"code":"account_disabled"}}`
 	cases := []struct {
-		name         string
-		statuses     []int
-		bodies       []string
-		authErr      error
-		noImpl       bool
+		name     string
+		statuses []int
+		bodies   []string
+		authErr  error
+		noImpl   bool
+		// stepPlan: the body is step-plan's dialect, read through its real
+		// translator.
+		stepPlan     bool
 		wantKind     CredentialDenialKind
 		wantEvidence string
 	}{
-		{name: "lapsed plan subscription", statuses: []int{400}, bodies: []string{lapsed}, wantKind: DenialPlanInactive, wantEvidence: lapsed},
+		{name: "lapsed plan subscription", statuses: []int{400}, bodies: []string{lapsed}, stepPlan: true, wantKind: DenialPlanInactive, wantEvidence: lapsed},
 		{name: "account disabled", statuses: []int{403}, bodies: []string{disabled}, wantKind: DenialAccountDisabled, wantEvidence: disabled},
 		{name: "401 after refresh", statuses: []int{401, 401}, bodies: []string{"first", "second"}, wantKind: DenialAuth, wantEvidence: "second"},
 		{name: "5xx", statuses: []int{500}, bodies: []string{"boom"}},
 		{name: "model denied", statuses: []int{404}, bodies: []string{"model not found"}},
 		{name: "rate limited", statuses: []int{429}, bodies: []string{"slow down"}},
-		{name: "quota denied", statuses: []int{402}, bodies: []string{`{"error":{"code":"quota_exceeded"}}`}},
+		{name: "quota denied", statuses: []int{402}, bodies: []string{`{"error":{"code":"insufficient_quota"}}`}},
 		{name: "gateway refusal", statuses: []int{403}, bodies: []string{"<html><head><title>403 Forbidden</title></head><body><center><h1>403 Forbidden</h1></center><hr><center>nginx</center></body></html>"}},
 		{name: "generic 403", statuses: []int{403}, bodies: []string{`{"error":{"message":"forbidden"}}`}},
 		{name: "auth-layer failure", statuses: []int{200}, bodies: []string{"ok"}, authErr: errors.New("mint aqp key: HTTP 401: Session expired")},
@@ -683,6 +701,9 @@ func TestExecutorRecordsCredentialDenialOnlyForAccountAttributions(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			prov := &executorTestProvider{authErr: tc.authErr}
 			var impl provider.Provider = prov
+			if tc.stepPlan {
+				impl = &stepPlanDialect{executorTestProvider: executorTestProvider{authErr: tc.authErr}}
+			}
 			if tc.noImpl {
 				impl = nil
 			}
