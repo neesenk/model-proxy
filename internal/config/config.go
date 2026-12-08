@@ -140,8 +140,8 @@ func (c Config) CredentialsMode() string {
 // (rewriting a path would corrupt legitimate coding work). session_scan
 // (default true) additionally detects a known credential fragmented across
 // multiple requests of one session (bounded in-memory tail windows, keyed by
-// x-claude-code-session-id; reported as known_secret_fragmented — redact
-// degrades to log there because a cross-request secret cannot be rewritten).
+// x-claude-code-session-id; reported as known_secret_fragmented — intercepted
+// like every exact-match hit regardless of the secrets action).
 // audit (default
 // true) persists security events to the audit log at audit_path (default
 // ~/.model-proxy/log/security/security.log, resolved by the caller via

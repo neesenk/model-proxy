@@ -379,9 +379,9 @@ mcp_routes:
 #   session_scan: true    # default true; detect a known credential split into
 #                         # fragments across requests of one session
 #                         # (x-claude-code-session-id; bounded in-memory windows,
-#                         # reported as known_secret_fragmented — under secrets=redact
-#                         # a fragmented hit degrades to log: a cross-request secret
-#                         # cannot be rewritten)
+#                         # reported as known_secret_fragmented — intercepted like
+#                         # every exact-match hit: 400 + session block regardless of
+#                         # the secrets action; only secrets=off disables it)
 #   audit_path: ""        # optional absolute path; default ~/.model-proxy/log/security/security.log
 #   extra_patterns:       # user secret formats (gitleaks extend-style)
 #     - {name: myvendor_key, regex: '\bmv-[A-Za-z0-9]{32,}', literal: 'mv-'}

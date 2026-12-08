@@ -150,12 +150,13 @@ routes:  # claude-* 别名 = 普通显式路由（全协议生效）；也可在
 #                           # 请求体出现这些值（含 base64/hex/url 编码形态）即命中，零误报
 #   decode: true            # 默认 true：检测编码形态的秘密（base64/hex 前缀变体，解码后过原规则）
 #   paths: log              # 敏感路径信号：log（默认）| block | off（不支持 redact）。命中按位置分
-#                           # 两级：工具调用/工具结果位（strong）按此动作处理；正文提及（weak）
-#                           # 只是"发出一个地址"、本身不是安全问题——只计数，不发 live event、永不
-#                           # block、不落审计记录
+#                           # 两级：工具调用侧（strong）按此动作处理；正文与工具结果里的提及（weak）
+#                           # 只是"发出一个地址"、本身不是安全问题——完全忽略（不计数、不发 live
+#                           # event、永不 block、不落审计记录）
 #   audit: true             # 默认 true：命中持久化到安全审计日志（`model-proxy audit` 查询）
 #   session_scan: true      # 默认 true：分片泄露检测——同一 session（x-claude-code-session-id）多条请求
-#                           # 拼出一个 known-secret 即命中 known_secret_fragmented（redact 对此降级为 log）
+#                           # 拼出一个 known-secret 即命中 known_secret_fragmented（按精确匹配拦截：不论 secrets
+#                           # 档位，一律 400 + 拉黑会话）
 #   audit_path: ""          # 默认派生 <home>/.model-proxy/log/security/security.log；自定义必须是绝对路径（不展开 ~）
 #   extra_patterns:         # 自定义秘密格式（gitleaks extend 式，热 reload 生效）
 #     - {name: myvendor_key, regex: '\bmv-[A-Za-z0-9]{32,}', literal: 'mv-'}
@@ -471,7 +472,7 @@ routes:
 - **known-secret（默认开）**：把代理自己管理的凭据（账号池 API key/AK/SK、codex/aqp OAuth 文件里的 token）加入扫描集，请求体出现这些值的**原文或 base64/hex/url 编码形态**即命中 `known_secret`——零误报，防注入偷代理自身凭据。匹配集只存在于内存，随 login/logout/reload 自动更新，无需任何规则维护；OAuth token 进程内轮转（codex/aqp 原地刷新写回 auth 文件）后由后台节拍（`scheduling.quota_poll_interval`，默认 5m）自动重扫进集，最迟一个周期生效，无需 reload。
 - **编码逃逸检测（默认开）**：规则前缀的 base64 三对齐/hex 变体命中后，解码外围 token 再过原规则（含熵过滤），不解码任意 span（不碰 base64 图片等正常负载）。
 - **敏感路径信号（默认 log）**：`~/.ssh`、`~/.aws/credentials`、`~/.gnupg`、`~/.kube/config`、`~/.docker/config.json`、`~/.config/gcloud`、`.env` 出现在请求体里即按类别告警（`ssh`/`aws_creds`/…）——在秘密出现之前给出"意图级"信号。命中按出现位置分两级：**strong**（路径在工具**调用侧**——anthropic `tool_use.input`、openai `tool_calls[].function.arguments`、responses `function_call.arguments`，即"agent 发起读敏感文件的动作"的 MCP Tool Poisoning 特征）按 `guard.paths` 配置处理：live event + `("guard", <类别>)` 计数器 + 审计，block 只对 strong 生效；**weak**（正文/user 消息、以及工具**结果侧**内容里提及——tool_result/`role:"tool"`/function_call_output 里的文档、源码、报错文本提到路径只是"发出一个地址"，本身不是安全问题；结果里的真实秘密内容仍由 secret 通道精确兜底）完全忽略——不计数、不发 live event、永不 block、不落审计记录（良性"地址提及"的任何观测面都是噪音）。结构识别是字面量预过滤之后才做的一遍流式 JSON 扫描（干净 body 零成本）；body 非合法 JSON 或结构识别失败时全部按 weak 处理（宁低勿高）。只支持 log/block/off，不支持 redact（改路径会破坏正常编码工作）。
-- **分片泄露检测（`guard.session_scan`，默认开）**：单请求扫描挡不住把秘密拆成多段、每次请求带一段的偷法。代理按 `x-claude-code-session-id` 会话头维护有界内存窗口（每会话保留最近请求 body 尾部 32KiB，LRU 上限 256 会话、总量 ≤8MiB，reload 不清、永不落盘/日志），跟踪每个 known-secret 在该会话中**按序出现的最长前缀**（每段 ≥8 字节）；后续请求补齐剩余部分即命中 `known_secret_fragmented`（计数器/live event/审计与单请求命中同通路）。只覆盖 known-secret（池凭据/OAuth token）原文形态；段间隔超过 32KiB 窗口或会话被淘汰后不追溯（有界启发式，非会话录像）；无会话头的请求不聚合（单请求扫描已覆盖）。**redact 对分片命中降级为 log**——秘密横跨多个请求，任何一个 body 都无法改写；block 拒绝补齐段所在请求（400），此前的分段已放行（它们各自是干净请求）。
+- **分片泄露检测（`guard.session_scan`，默认开）**：单请求扫描挡不住把秘密拆成多段、每次请求带一段的偷法。代理按 `x-claude-code-session-id` 会话头维护有界内存窗口（每会话保留最近请求 body 尾部 32KiB，LRU 上限 256 会话、总量 ≤8MiB，reload 不清、永不落盘/日志），跟踪每个 known-secret 在该会话中**按序出现的最长前缀**（每段 ≥8 字节）；后续请求补齐剩余部分即命中 `known_secret_fragmented`（计数器/live event/审计与单请求命中同通路）。只覆盖 known-secret（池凭据/OAuth token）原文形态；段间隔超过 32KiB 窗口或会话被淘汰后不追溯（有界启发式，非会话录像）；无会话头的请求不聚合（单请求扫描已覆盖）。**分片补齐按精确匹配拦截**——秘密横跨多个请求，任何一个 body 都无法改写，所以不看 `guard.secrets` 档位：补齐请求一律 400 + 拉黑会话（`secrets=off` 除外，它关停整个 secret 通道）；此前的分段已放行（它们各自是干净请求）。
 
 动作与观测：`guard.secrets` 控制秘密类命中（log/redact/block/off），`guard.paths` 控制路径命中（log/block/off；只作用于 strong，weak 完全忽略，见上）。命中只上报**模式类型名/路径类别名**（live event + `("guard", <名>)` 计数器），匹配内容永不落日志、事件或测试输出。同一请求同时命中两类时两类都计数/审计（secrets=block 不短路 paths 扫描），响应动作 secrets 优先、paths=block 只阻断 strong 命中。命中持久化到安全审计日志（默认 `~/.model-proxy/log/security/security*.log`，0600，与请求日志同一持久化模式：活动文件按天命名、同日重启追加同一文件，超大小归档轮转，30 天保留），用 `model-proxy audit [--kind secret|path|drift] [--from 1h] [--json]` 离线查询；`doctor --live` 检出 takeover 漂移（客户端 BASE_URL 被改离代理——API key 劫持手法）时也会写一条 `drift` 审计记录。
 
@@ -507,7 +508,8 @@ model-proxy serve daemon                   # 启动
 ```yaml
 guard:
   secrets: redact    # 观察期确认误报可接受后：命中内容替换 [REDACTED] 转发（agent 收到脱敏文本，工作不中断）
-  # secrets: block   # 最严：直接 400——agent 会报错重试，适合高敏环境；注意 redact/block 对分片命中分别降级为 log/仅拦补齐段
+  # secrets: block   # 最严：直接 400——agent 会报错重试，适合高敏环境；redact/block 只作用于规则表命中——
+  #                   # known-secret 精确命中与分片补齐不论档位，一律拦截 + 拉黑会话
   paths: block       # 只拦"工具调用里读敏感路径"（strong）；正文讨论 .env 永不阻断，可放心开
 ```
 
