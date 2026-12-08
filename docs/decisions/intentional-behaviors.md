@@ -6,20 +6,20 @@
 
 ## 决策
 
-1. **空 200 视为模型失败**：LLM 端点没有合法的空成功响应，部分逆向网关会在过载时返回空 200。
-2. **404 failover 并锁模型**：proxy 只转发已知 LLM 路径，404 表示模型或上游路径不可用。
+1. **空 200 视为模型失败**—— `docs/architecture/routing-and-failure.md`「模型级失败」
+2. **404 failover 并锁模型**—— `docs/architecture/routing-and-failure.md`「模型级失败」
 3. **400/403 拒绝按证据归因**：模型权限只影响当前模型；普通转发的配额、账号停用、套餐订阅失效、网关挑战与未归因 403 的处理见 `docs/architecture/routing-and-failure.md`。
-4. **Unsupported parameter 自动剥离一次**：只处理顶层字段，受 never-strip 白名单保护，并按 `(provider, model)` 学习。
-5. **daily/quota 429 使用长冷却**：body reset hint 始终优先；没有 hint 时 daily 到午夜、quota 默认 1h；`unfreeze` 是人工逃生口（no-arg = 全部），`freeze` 是反向人工开关（显式冻结 provider 至 unfreeze，成功/失败记录不解冻；**刻意只接受显式 provider、无 freeze-all**——全冻结=自我断供，批量形式只留在逃生口一侧）。
-6. **冻结态恢复需要 config fingerprint**：防止不同配置或测试二进制把同名 provider 的旧状态恢复到当前实例。
-7. **最后一个 target commit 上游错误**：保留真实 404/400 状态与错误信息，而不是统一改写成 502；跨协议时只把错误 envelope 翻译为客户端协议，学习到的模型锁仍保留。
-8. **Pin 是硬禁 failover**：即使 pinned provider 已熔断，仍返回失败，不自动逃到其他 provider。
+4. **Unsupported parameter 自动剥离一次**—— `docs/architecture/routing-and-failure.md`「Unsupported parameter 学习」
+5. **daily/quota 429 使用长冷却**—— `docs/architecture/routing-and-failure.md`「429 分类」、`docs/architecture/runtime-state.md`「Freeze」「Unfreeze」
+6. **冻结态恢复需要 config fingerprint**—— `docs/architecture/runtime-state.md`「Freeze」
+7. **最后一个 target commit 上游错误**—— `docs/architecture/routing-and-failure.md`「模型级失败」
+8. **Pin 是硬禁 failover**—— `docs/architecture/runtime-state.md`「Pin」
 9. **请求感知二次 schedule 为空时回落原目标**：宁可尝试可能不匹配的目标，也不允许零尝试 502。
 10. **普通显式历史中的孤儿 tool 对原样透传；仅 previous_response_id miss 修复**：完整 `input/messages` 转换不擅自删改不配对工具项（锁定测试 `TestConvertFault_OrphanToolPairs`）。只有 Responses 跨协议请求声明 `previous_response_id` 且本地状态未命中时，才把 orphan output 降级成 user 文本、删除 dangling call/reasoning，避免无服务端状态后端直接 400。
-11. **wire verdict unknown 时维持透传**：探测未完成或结论为 unknown（超时/5xx）时，协议选择回落到客户端协议透传，与探测功能引入前的行为一致——探测只能"改善"默认行为，不能在 boot 窗口期改变它。模型级矩阵无条目或相关腿未结论时同样不回退客户端协议，而是**回落 provider 级矩阵**再按本条处理（`runtimewire.ResolveModel` → `Resolve`）。锁定测试：`TestResolve`、`TestResolveModel`（`internal/runtime/wirecap/store_test.go`，决策矩阵覆盖 unknown/超时等价路径）。
-12. **provider 级 wire 探测只把 404 与「模型/工具拒绝」400 判 no，其余 4xx 视为端点存在**：provider 级分类（`runtimewire.ClassifyProviderStatus`）里 404→no；400 携带模型/工具拒绝措辞（与模型级共用 `modelRejectionPhrases`，如「Function tools … are not supported for &lt;model&gt; in &lt;path&gt;」）→no——工具注入后该措辞证明此腿对 agentic 流量不可用，yes 会重演裸 ping 假阳性；provider 级 no 有 24h negativeTTL 自愈；其余 2xx–4xx（含 3xx 与 400/401/403/429）→yes，401/403/429 是端点存在的直接证据。运行时 404 纠正只认 404，provider 级 wrong-yes 仍靠显式 `protocol:` 兜底（见 `routing-and-failure.md`）。模型级分类的口径刻意不同，见条目 29。
+11. **wire verdict unknown 时维持透传**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
+12. **provider 级 wire 探测只把 404 与「模型/工具拒绝」400 判 no，其余 4xx 视为端点存在**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 13. **Responses 跨协议 body 解析失败落 502 而非 400**：responses 客户端走跨协议 target 时 body 先经 `responsesState.expand` 做本地历史展开（`internal/forward` 的 serveOnce）；body 本身是非法 JSON 时展开报错、当前 target 被跳过，所有 target 都失败后走统一的 all-targets-failed 路径返回 502，而不是 400。转发主路径不整体解析客户端 body（同协议字节透传），调度层无法区分「客户端 body 坏」和「单 target 处理失败」，保持 fail-closed 跳过语义。
-14. **唯一可转换 target 冷却中时立即 400 而非等待恢复**：本 pass 记录了 `conversionErr` 且 `tried` 为空时（请求转换被 capability scanner 拒绝的 target 不计入 tried；唯一能安全转换的 target 在冷却、未进本轮调度），直接返回 400 `unsupported_protocol_conversion`，跳过 cooldown wait-retry——不等待冷却恢复。重试中的 agent 下一轮自然会再命中已恢复的 target。
+14. **唯一可转换 target 冷却中时立即 400 而非等待恢复**—— `docs/architecture/protocol-conversion.md`「边界」
 15. **guard known-secret 凭据值进内存扫描器**—— `docs/architecture/guard.md`「known-secret 凭据值只进内存」
 16. **guard.paths 不支持 redact**—— `docs/architecture/guard.md`「路径不支持 redact」
 17. **guard 命中永不含匹配内容**—— `docs/architecture/guard.md`「命中永不含匹配内容」
@@ -34,12 +34,12 @@
 26. **guard 扫描按次预算：对抗性 body 有界降级为漏报，不再无界耗时或内存**—— `docs/architecture/guard.md`「按次预算」
 27. **keychain 条目超限（ErrEntryTooLarge）时懒迁移保留明文服务，不锁死账号** —— `docs/architecture/provider-pools.md`「OAuth 账号池（aqp/codex）」
 28. **guard scanner 构建失败：启动降级、换入侧一律拒绝（有意不对称）**—— `docs/architecture/guard.md`「构建与换代」
-29. **模型级探测的分类口径与 provider 级刻意不同**：模型级分类（`runtimewire.ClassifyModelStatus`）里 401/403 判 **unknown**，429 一般也判 **unknown**（auth/quota 回答证明路由存在，但说明不了该模型是否被服务——与 provider 级判 yes 相反），**例外**：429 携带套餐权限类专属措辞（`planPermissionPhrases`，如 BigModel `[1311][当前订阅套餐暂未开放<model>权限]`）→ **no**——否则永久 `? unknown` 无限重探；429 分支只扫该专属列表，不复用 400 的通用拒绝措辞表（网关/CDN 429 错误页样板可能含 "does not exist" 类字样，而模型级 no 是 fingerprint 门控的无 TTL 永久结论）。unknown 腿下一轮探测 pass 重探；400 携带模型拒绝措辞（"model not found"/"does not exist"/"unsupported model"/"invalid model"/"model is not supported"/"model not supported"/"unknown model"/"no such model"/"not supported with this model"/"not supported by this endpoint"（shopee retcode 40403），大小写不敏感，另加正则 "not supported for <model> in <path>" 对齐 aqp 网关措辞）判 **no**；裸的 "not supported for" 子串 **不**判 no——套餐层拒绝（"Streaming is not supported for this plan"）会误伤，而模型级 no 无 TTL、误伤即锁腿，其余 400 仍判 **yes**（形状争议反证该路由服务此模型——与 provider 级同样的刻意粗粒度，由运行时模型粒度 404 纠正兜底：翻转模型级 responses verdict、不锁模型）。裸的 "model" 词不足以判 no——形状争议也会提到模型（"... with this model"）。锁定测试：`TestClassifyModelStatus`（`internal/runtime/wirecap/store_test.go`）。
-30. **anthropic 支持由 config 声明，不在 openai base 上探测或透传**：provider 配置 `anthropic_base_url` 即支持 anthropic（声明 = 事实），未配置即定义上不支持——provider 级探测只有 openai base 的 chat/responses 两条腿，绝不在 openai base 上伪造 anthropic 请求体。旧的「对无 anthropic_base_url 的 provider 在 openai base 上探 `/v1/messages`、网关接受 anthropic 则字节透传」分支已删除：anthropic 客户端打无专用 base 的 provider 现在一律按 verdict **转换**（responses 优先，其次 chat），不再把一个未验证的 anthropic body 字节透传给 openai base。`wire record` 的 anthropic 端点在缺省 `anthropic_base_url` 时仍回落 openai base——那是录制工具的显式探测请求，不是转发决策。
+29. **模型级探测的分类口径与 provider 级刻意不同**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
+30. **anthropic 支持由 config 声明，不在 openai base 上探测或透传**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 
 30b. **跨协议错误体降级不 fail-closed**：`convertErrorResponse` 对无法识别/无法解析的上游错误体（FastAPI `{"detail":...}`、HTML 错误页、空 body）**不**返回错误把 4xx 升级成 "response conversion failed" 502，而是合成携带截断原文（≤500 字节）的目标协议 envelope——客户端必须能看到上游的诊断原文。同协议（如 responses→responses）仍字节透传。锁定测试：`TestConvertErrorResponseDegradesUnrecognizedBodies`。
 
-31. **无 probed-yes 替代腿时的有意透传**：chat/responses 客户端遇模型级当前腿 no 时优先转 probed-yes 替代腿，其次 **unknown** 替代腿（unknown ≠ dead）；三条腿全 no 时**有意维持原协议透传/等效选择**，让上游错误经错误体降级干净浮现，而不是 proxy 侧凭空合成失败。锁定测试：`TestResolveModel` 的 all-no 用例。
+31. **无 probed-yes 替代腿时的有意透传**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 
 
 33. **响应 model 归一化以 calledModel 为唯一客户端可见名（含 `provider/model` 前缀形态）**：只要 target 真实模型与请求里的 calledModel 不同，响应字节的 model 一律改写回 calledModel——客户端（尤其把响应 model 记入 session、resume 时按它寻路的 agent）只能看到自己调用过的名字，上游名永不泄漏。这也覆盖 `provider/model` 前缀调用（响应 echo 完整前缀形态）和显式 claude-* 别名路由。历史 Shadow 记录只进 request log 不回客户端，不参与该归一化。契约与路径清单见 `docs/architecture/protocol-conversion.md` 接线要求。锁定测试：`TestForward_AliasResponseModelNormalizationE2E`（`internal/app`）、`TestExecutorNormalizes*`（`internal/targetexec`）。

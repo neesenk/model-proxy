@@ -429,7 +429,7 @@ session sticky 的会话键按 `forward.AffinityKey` 取（`x-claude-code-sessio
 `pin <route> <provider> [--ttl]` 是排障用硬约束：
 
 - 在 availability 过滤之前收窄目标；
-- pinned provider 熔断或失败也不得 failover；
+- pinned provider 熔断或失败也不得 failover——即使 pinned provider 已熔断仍按失败返回，不自动逃到其他 provider（决策 8）；
 - **唯一例外**：pin 命中被 operator 禁用的目标时按无匹配处理、回落正常调度
   （禁用是更强的 operator 意图，见下文 Disabled models 节）；
 - pin 池化父名等于 pin 全部虚拟账号；
@@ -523,15 +523,15 @@ Disable/Enable）是 (provider, model) 粒度的 operator 覆盖，状态归
 
 `freeze <provider>` / `POST /api/health/freeze` 是 unfreeze 的反向人工开关：在 `providerHealth` 上设置显式 `frozen` 标志，`available()` 恒 false——调度（`decideOrder` 的 availability 过滤）、`TargetHealthy`、`CooldownState`/`HasRecoveredUntried` 全部把它当 down，直到 unfreeze。
 
-- 匹配语义与 unfreeze 同形（池化父名=全部虚拟账号）但**必须显式指定 provider：空名不匹配任何目标（无 freeze-all）**——与 unfreeze 的 no-arg = all 刻意不对称（全冻结=自我断供，只有逃生口保留批量形式）；API 空/缺 `provider` 返回 400 `provider is required`，CLI 不带参数是 usage 错误。匹配在**已知 provider key 全集**（组合根在 `p.mu` 下同锁读出的 `p.providers`：config 名 + 池化虚拟 `name#id`）上迭代并惰性建 health 条目，因此从未失败过的 provider 也能冻结；unknown 名匹配为空。
+- 匹配语义与 unfreeze 同形（池化父名=全部虚拟账号）但**必须显式指定 provider：空名不匹配任何目标（无 freeze-all）**——与 unfreeze 的 no-arg = all 刻意不对称（全冻结=自我断供，只有逃生口保留批量形式——决策 5）；API 空/缺 `provider` 返回 400 `provider is required`，CLI 不带参数是 usage 错误。匹配在**已知 provider key 全集**（组合根在 `p.mu` 下同锁读出的 `p.providers`：config 名 + 池化虚拟 `name#id`）上迭代并惰性建 health 条目，因此从未失败过的 provider 也能冻结；unknown 名匹配为空。
 - 无到期时间；`RecordSuccess`/`RecordFailure`/`RecordRateLimit` 均不清除——只有 ResetHealth（unfreeze，删整条 health 条目）能解冻。
 - 不动 quality EWMA、模型锁、quota、sticky、pin、paramBlock、并发上限与在途计数（对比：unfreeze 会清 quality EWMA 与并发上限）。
-- 持久化：`PersistedHealth.frozen`（omitempty）随 `quota_state.json` health 段落盘，**frozen-only 条目**（无未来冷却、无模型态）不触发零时间丢弃规则；RestoreHealth 在无未来冷却时也恢复 frozen 条目。同一 config 指纹门控，指纹不匹配不恢复。
+- 持久化：`PersistedHealth.frozen`（omitempty）随 `quota_state.json` health 段落盘，**frozen-only 条目**（无未来冷却、无模型态）不触发零时间丢弃规则；RestoreHealth 在无未来冷却时也恢复 frozen 条目。同一 config 指纹门控，指纹不匹配不恢复——防止不同配置或测试二进制把同名 provider 的旧状态恢复到当前实例（决策 6）。
 - `CooldownState` 分类：frozen 是 down 但**不是 rate-limit 类**——走 `default` 分支，`allRateLimited=false`、`until=now`，全冻结路由终局 502（不进入 wait-retry：`DecideFailure` 只在 earliest 严格未来时等待，`now` 不产生等待也不空转——唯一例外是全部候选仅因并发占满而不可用，此时等的是空位而不是时间点，见 `docs/architecture/routing-and-failure.md`「全部候选饱和」）。
 
 ## Unfreeze
 
-`unfreeze [provider]` / `POST /api/health/reset` 清除熔断、限频和模型锁（含 operator 手动冻结标志——删条目即解冻），以及该账号学到的并发上限（明说与推断都清——上限学错时的逃生口；在途计数不动，在跑的请求仍占位直到结束），不清 sticky、pin、paramBlock，也不清转发路径的凭据拒绝记录（unfreeze 是"现在重试"，凭据并没有恢复——只有该账号的下一次成功能清除它）。
+`unfreeze [provider]` / `POST /api/health/reset` 是人工逃生口（no-arg = 全部，决策 5）：清除熔断、限频和模型锁（含 operator 手动冻结标志——删条目即解冻），以及该账号学到的并发上限（明说与推断都清——上限学错时的逃生口；在途计数不动，在跑的请求仍占位直到结束），不清 sticky、pin、paramBlock，也不清转发路径的凭据拒绝记录（unfreeze 是"现在重试"，凭据并没有恢复——只有该账号的下一次成功能清除它）。
 
 空 body 清全部；池化父名清所有虚拟账号。畸形 JSON 必须返回 400，持久化成功后才能返回 200。
 

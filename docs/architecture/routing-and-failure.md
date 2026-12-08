@@ -85,6 +85,17 @@ provider 级 wire verdict 由 `probeAllWireCaps` 在 boot/reload 时异步探测
 | anthropic | verdict.responses == no | 转 chat |
 | anthropic | verdict unknown | 透传（维持现状，探测窗口期不改变行为） |
 
+**取舍**（决策 11、12、30）：unknown 维持透传是因为探测只能"改善"默认行为——探测未完成或
+结论为 unknown（超时/5xx）时，协议选择回落到客户端协议透传，与探测功能引入前的行为一致，
+不能在 boot 窗口期改变它；模型级矩阵无条目或相关腿未结论时同样不回退客户端协议，而是
+**回落 provider 级矩阵**再按本条处理（`runtimewire.ResolveModel` → `Resolve`）。provider 级
+分类判得宽（404 与「模型/工具拒绝」400 之外一律 yes）是因为 401/403/429 是端点存在的直接
+证据，而 provider 级 no 有 24h negativeTTL 自愈、误伤面有兜底。anthropic 改为声明制的后果：
+anthropic 客户端打无专用 base 的 provider 一律按 verdict **转换**（responses 优先，其次
+chat），不再把一个未验证的 anthropic body 字节透传给 openai base；`wire record` 的
+anthropic 端点在缺省 `anthropic_base_url` 时仍回落 openai base——那是录制工具的显式探测
+请求，不是转发决策。
+
 **模型级协议矩阵**：boot/reload 的探测 pass（`(*Proxy).probeAllModelCaps`，`internal/app/modelcaps.go`，与 `probeAllWireCaps` 同由 `startWireCapProbe` 派发，并发上限 4）对每个 provider 的 model 集合（config models ∪ 显式 route target ∪ derived target）经 `probe.ProbeModelProtocols` 并发探三条腿：chat → POST {openai_base}/chat/completions，responses → POST {openai_base}/responses，anthropic → POST {anthropic_base}/v1/messages；腿的 base 未配置则不探（`LegResult.Probed=false`）。**每条腿的 body 都注入一个最小 function tool 声明（`attachProbeTool`，按腿成形：chat 的 `{type:function,function:{...}}` / anthropic 的 `input_schema` / responses 的扁平 `{type:function,...}`），verdict 因此是"agent 级可用性"而非裸 ping**——真实案例：aqp 的 gpt-5.6 系列裸 ping 三协议皆通，但带工具时 chat/anthropic 被上游拒绝（"Function tools ... are not supported for gpt-5.6-luna in /v1/chat/completions"），只有 responses 可用。impl 的 `ProbeRequest` 路径与腿的 canonical 路径一致时（如 codex 的 /responses 方言），impl 的 body 优先于通用最小 body（工具声明仍会并入）；max_tokens→max_completion_tokens 改名重试按腿适用。ProtocolHint 覆盖的 provider（codex、typesafe）不探，直接按 hint 合成（codex → `{responses:yes, chat:no, anthropic:no}`；typesafe（decisions，无对应探测腿）→ 三腿全 no，decisions 解析永远先走 hint）。分类（`runtimewire.ClassifyModelStatus`）与 provider 级不同：未探腿→no（定义上不支持）；2xx→yes；404→no；400 带模型拒绝措辞（"model not found"/"does not exist"/"unsupported model"/"invalid model"/"model is not supported"/"model not supported"/"not supported by this endpoint"（shopee 40403 形态）/"unknown model"/"no such model"/"not supported with this model"/正则 `not supported for <model> in <path>`（某特性对该模型在该路径不支持，如上面的 gpt-5.6 工具拒绝；v4 起不再匹配裸 "not supported for" 子串——它会误伤套餐层措辞），大小写不敏感）→no，其余 400→yes（形状争议反证该路由服务此模型，刻意粗粒度）；401/403/429→unknown（auth/quota 回答证明路由存在，但说明不了该模型；**例外**：429 携带**套餐权限类专属措辞**（`planPermissionPhrases`，如 BigModel 的 `[1311][当前订阅套餐暂未开放<model>权限]` 套餐权限拒录）→ no——否则永久 `? unknown` 无限重探。429 分支只扫这个专属列表，不复用 400 的通用拒绝措辞表：网关/CDN 的 429 错误页样板可能含 "does not exist" 类字样，而模型级 no 是 fingerprint 门控（无 TTL）的永久结论，一次误判即锁死该腿）；5xx/3xx/网络→unknown（与 provider 级 3xx→yes 不同）。unknown 腿在下一次探测 pass 重探；**新矩阵的 unknown 腿不覆盖同 fingerprint 下已存储的结论**（`MergeOnUnknown`，daemon `Put`/refresh `ReplaceProviderModels`/CLI `persistModelCaps` 三处同一规则）——瞬态 429/超时是「无信息」，不得把已结论的 yes 降级成 `? unknown`；已结论的 model 在 fingerprint 匹配时也不再作为同伴 unknown 腿的殉葬品重探（避免整 provider 重爆触发限流）。pass 是 single-flight（`wireProbeMu` + 至多一个合并后续 pass，`wireProbePending`），跑在 stop-aware 且带 4s wall-clock 预算的 context 上（取消/超预算的腿不落 verdict、下轮重探），单腿超时 30s。**operator disabled 的 model 不探测**（Manager 的 override 投影）：不发包、不参与 eligibility（全 disabled 的 provider 整体跳过）、已存 verdict 冻结不删（disable 是轮换选择不是能力事实；重新启用后按既定规则复用/重探）；`models refresh`（CLI 与 daemon 孪生）同样不探测 disabled model，且它们无条件留在 kept（探全失败的 safety net 只按被探测子集判定，disabled rider 不得掩盖探测中断）。模型级矩阵的生效规则（`runtimewire.ResolveModel`，先于 provider 级）：
 
 | 客户端协议 | 条件 | 后端协议 |
@@ -98,11 +109,19 @@ provider 级 wire verdict 由 `probeAllWireCaps` 在 boot/reload 时异步探测
 | openai(chat) | 其他 | 透传 |
 | 任意 | 模型无条目或相关腿未结论 | 回落 provider 级矩阵 |
 
+**取舍**（决策 29、31）：三条腿全 no 时**有意维持原协议透传/等效选择**，让上游错误经错误体
+降级干净浮现，而不是 proxy 侧凭空合成失败。分类口径与 provider 级刻意不同
+（401/403/429→unknown）：auth/quota 回答证明路由存在，但说明不了该模型是否被服务。400
+措辞嗅探刻意保守：裸的 "not supported for" 子串与裸的 "model" 词都不足以判 no——套餐层
+拒绝（"Streaming is not supported for this plan"）与形状争议（"… with this model"）会误伤，
+而模型级 no 无 TTL、误伤即锁腿；其余 400 判 yes 的粗粒度由运行时模型粒度的 404 纠正兜底
+（翻转模型级 responses verdict、不锁模型）。
+
 **运行时 404 纠正（模型粒度）**：因 verdict 转到 `/responses` 的请求若上游 404，说明 verdict 有误而非模型缺失——`proxyHealthGate.NoteWireResponsesMiss` 经 `targetexec` State/HealthGate 传导（executor 与 decisions selector leg 共用）：请求快照中该 model 在模型级矩阵有条目时**只翻转模型级** responses verdict 并持久化 model_caps.json（provider 级不动）；无模型条目（透传 target）才翻转 provider 级 verdict（legacy 路径）。两种情况都**跳过 recordModelFailure**（这是我们的协议选择失误，不是模型的失败），按正常失败走 failover；后续请求自动转 chat。非 verdict 驱动的 404 行为不变（模型锁）。decisions selector leg 共享同一纠正（`PlanTarget` 已算出 `viaResponsesVerdict`，见 observe.md）。
 
 provider 级 yes 结论永久信任（错误 yes 由上述运行时路径纠正）；**provider 级 no 结论有 24h TTL**（`wireCapNegativeTTL`），到期后下一次 boot/reload 探测 pass 重探——一次性错误 no（上游发布中临时 404 等）不会永久降级该 provider。模型级矩阵**无 TTL**：失效只由 config fingerprint（`providerbuild.ProtocolConfigFingerprint`）触发，fingerprint 匹配即复用结论（持久化格式与恢复门控见 `runtime-state.md`）。fingerprint 不覆盖 models 列表，因此每次探测 pass 还会把当前 config（models: ∪ 路由 target）不再服务的 model 条目从 store 剔除（`ModelStore.PruneModels`）——从 config 删掉的 model 不会留在矩阵和 /api/models 里。
 
-**判定的不对称兜底**：provider 级 `runtime/wirecap.ClassifyProviderStatus` 把 404 与「模型/工具拒绝」400 判 no，其余 4xx（含 401/403/405/429）一律判 yes，而运行时纠正只认 404。对 `/responses` 需要不同鉴权、或对未实现路径返 405 的网关会产生 wrong-yes 且不会被自动翻转——此时只能显式声明 `protocol:` 兜底，绕过 verdict。模型级的 400 措辞嗅探与 401/403/429→unknown 是有意的口径差异，见 `docs/decisions/intentional-behaviors.md`。
+**判定的不对称兜底**：provider 级 `runtime/wirecap.ClassifyProviderStatus` 把 404 与「模型/工具拒绝」400 判 no，其余 4xx（含 401/403/405/429）一律判 yes，而运行时纠正只认 404。对 `/responses` 需要不同鉴权、或对未实现路径返 405 的网关会产生 wrong-yes 且不会被自动翻转——此时只能显式声明 `protocol:` 兜底，绕过 verdict。模型级的 400 措辞嗅探与 401/403/429→unknown 是有意的口径差异（取舍见上文，决策 29）。锁定测试 `internal/runtime/wirecap/store_test.go`（`TestResolve`、`TestResolveModel` 的决策矩阵含 unknown/超时等价路径与 all-no 用例，`TestClassifyModelStatus`、`TestClassifyProviderStatus`）。
 
 运行态健康、模型锁和调度状态统一位于 `internal/runtime.Manager`。Manager 以
 单锁和 generation gate 保证健康 mutation、availability 过滤、schedule、
@@ -461,7 +480,7 @@ f78f2f4c、215bc282、3588991b），仓内没有哪一家 provider 的线录或�
 
 ## 429 分类
 
-429 分为：
+429 分为（决策 5：daily/quota 用长冷却，body reset hint 始终优先；`freeze`/`unfreeze` 的人工开关见 `runtime-state.md`「Freeze」「Unfreeze」）：
 
 | kind | 含义 | 无明确 reset 时的默认值 |
 |---|---|---|
@@ -601,14 +620,14 @@ selector 腿只打上调那一行；guard 判定 seam（`internal/app/model_call
 
 会记录模型锁的情况：
 
-- 任意 404；
+- 任意 404——proxy 只转发已知 LLM 路径，404 表示模型或上游路径不可用（决策 2）；
 - 400/403 且 `targetexec.IsModelDenied` 保守命中（措辞表 `modelDeniedMarkers` 与
   `missingModel`：`does not exist` 只在 `model <名字> does not exist` 形态下算，
   `not supported by this endpoint` 须带 `model ` 前缀——其余同名措辞是普通 4xx）；
-- `Content-Length: 0` 的成功响应；
+- `Content-Length: 0` 的成功响应——空成功按模型失败处理：LLM 端点没有合法的空成功响应，部分逆向网关会在过载时返回空 200（决策 1）；
 - 流式成功响应在 clean EOF、上游零字节（首个 `data:` 行前就结束）且客户端仍连接时；零字节按上游字节计，客户端此时收到的代理合成错误终帧不算应答内容（`docs/architecture/protocol-conversion.md`「同协议透传同样 fail-closed」，决策 72）。
 
-客户端断开、写错误、上游 read error 都不得学习为空响应。最后一个 target 的 404、模型拒绝的 400/403 仍原样 commit 给客户端，但模型锁继续记录，供后续请求跳过。
+客户端断开、写错误、上游 read error 都不得学习为空响应。最后一个 target 的 404、模型拒绝的 400/403 仍原样 commit 给客户端，但模型锁继续记录，供后续请求跳过——保留真实的 404/400 状态与错误信息，而不是统一改写成 502；跨协议时只把错误 envelope 翻译为客户端协议，学到的模型锁照旧（决策 7）。
 
 ## 上游伪成功（2xx HTML）
 
@@ -713,7 +732,7 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
 
 两条课程与剥参一样持久化在 `(provider, model)` 的 paramBlock 里，经 `applyParamBlock` 在后续请求上预先应用。
 
-以下字段永不自动剥离：
+以下字段永不自动剥离（never-strip 白名单；剥离只处理顶层字段、只重试一次——决策 4）：
 
 `model`、`messages`、`input`、`prompt`、`system`、`stream`、`tools`、`tool_choice`、`response_format`。
 
