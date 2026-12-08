@@ -611,6 +611,45 @@ func TestEditConfigDelete(t *testing.T) {
 	}
 }
 
+// TestEditConfigProviderDeleteKeyIsRejected: removing a provider belongs to
+// DELETE /api/providers/<name> alone — that path prunes the explicit routes
+// targeting the provider and refuses while it still has accounts. The
+// structured editor used to take data {delete:true} as a second way around
+// both; it must be refused and leave the store exactly as it was. (The route
+// kind's delete above is the editor's own surface and stays.)
+func TestEditConfigProviderDeleteKeyIsRejected(t *testing.T) {
+	path := writeTestConfig(t)
+	spy := &reloadSpy{}
+	service := editService(t, path, spy)
+	// Land the yaml fixture's provider in the store first, so "unchanged" is
+	// a statement about the store and not about an absorption that never ran.
+	if err := service.EditConfig(appapi.EditRequest{
+		Kind: "provider",
+		Name: "zhipu",
+		Data: map[string]any{"billing": "plan"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := service.EditConfig(appapi.EditRequest{
+		Kind: "provider",
+		Name: "zhipu",
+		Data: map[string]any{"delete": true},
+	})
+	if err == nil {
+		t.Fatal("delete through the editor succeeded; removing a provider must go through DELETE /api/providers/<name>")
+	}
+	if httpErrorStatus(t, err) != http.StatusBadRequest || !strings.Contains(err.Error(), "DELETE /api/providers/zhipu") {
+		t.Fatalf("err = %v, want 400 naming DELETE /api/providers/zhipu", err)
+	}
+	if zhipu, ok := readProviderStore(t, service)["zhipu"]; !ok || zhipu.Billing != "plan" {
+		t.Errorf("a refused delete must leave the provider in the store: %+v", readProviderStore(t, service))
+	}
+	if len(spy.calls) != 1 {
+		t.Errorf("reload calls = %v, want only the billing edit's reload", spy.calls)
+	}
+}
+
 func TestEditConfigUnknownKind(t *testing.T) {
 	service := New(Ports{ConfigFile: func() string { return "config.yaml" }})
 	err := service.EditConfig(appapi.EditRequest{Kind: "bogus"})

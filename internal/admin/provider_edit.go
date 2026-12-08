@@ -12,11 +12,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"strconv"
 
 	"gopkg.in/yaml.v3"
 
+	"model-proxy/internal/appapi"
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/configedit"
 	"model-proxy/internal/observe/logx"
@@ -131,15 +133,20 @@ func rewriteConfigYAML(configFile string, fn func(root *yaml.Node) (bool, error)
 
 // editProvider applies the structured editor's provider payload to the store:
 // the same field whitelist the yaml path exposed (provider_id, base URLs,
-// usage_url, billing, models, alias, catalog_alias) plus delete. Creating a
-// provider starts from an empty entry — the effective-config validation inside
-// the mutation rejects one without a base URL or provider_id.
+// usage_url, billing, models, alias, catalog_alias). Creating a provider
+// starts from an empty entry — the effective-config validation inside the
+// mutation rejects one without a base URL or provider_id. Deleting is NOT an
+// edit: it lives in DeleteProvider alone (DELETE /api/providers/<name>), which
+// prunes the routes targeting the provider and refuses while it has accounts.
 func (s *Service) editProvider(name string, data map[string]any) error {
+	if data["delete"] == true {
+		// Refused before the config lock: a removal from here would skip the
+		// route pruning and the zero-account guard, and an ignored delete would
+		// answer "reloaded" for a provider that is still there.
+		return appapi.NewHTTPError(http.StatusBadRequest,
+			"delete is not a provider edit — remove the provider with DELETE /api/providers/"+name)
+	}
 	return s.mutateProvidersAndReload(context.Background(), func(providers map[string]configdomain.Provider) error {
-		if data["delete"] == true {
-			delete(providers, name) // absent name: idempotent no-op, like the yaml path
-			return nil
-		}
 		entry, ok := providers[name]
 		if !ok {
 			// New provider: provider_id is an implementation detail the forms
