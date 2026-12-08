@@ -70,7 +70,7 @@ provider config 的 `capabilities: {model: [image, tools]}` 优先。某 model �
 2. 全部不匹配时进入跨 route pool；
 3. 跨 route pool 仍使用正常 schedule 排序（沿用该 route 声明的 `strategy:`，
    未声明即默认 quota）；
-4. 二次 schedule 返回空时回落原 ordered，宁可尝试不匹配目标，也不能零尝试直接 502；
+4. 二次 schedule 返回空时回落原 ordered，宁可尝试不匹配目标，也不能零尝试直接 502（决策 9）；
 5. pin 和 force-provider 禁止跨 route 改道。
 
 `CollectCrossRoute(expanded, nil)` 明确定义为“保留所有 concrete target”。去重 identity 是
@@ -148,7 +148,7 @@ provider config 的 `capabilities: {model: [image, tools]}` 优先。某 model �
     重发同一不可转换请求不会误升级 latch。规划级失败同口径：PlanTarget 失败（未知 provider
     配置）、缺 runtime provider implementation（未登录，fail-closed 跳过）、Responses state
     展开失败导致目标在上游接触前被丢弃，且整轮没有任何 target 被真正尝试时，同样不计入坏
-    运行（`serveResult.planningErr`）——配置/规划层缺口不是上游判决。
+    运行（`serveResult.planningErr`）——与客户端形状转换失败同口径：配置级缺口不该惩罚上游健康度（决策 47）。回归：`internal/forward/latch_test.go`。
   - `empty_ok`：请求 commit 为 200，但应答里没有一个**上游字节**——最终写回客户端的响应体字节数为 0，
     或者其中只有代理自己合成的错误终帧（上游在首个 `data:` 行前就结束、调用方仍连着时，
     `targetexec.Result.EmptyUpstreamBody` 报告这一情形；与模型锁、TTFT 同一个「代理终帧不算
@@ -193,7 +193,7 @@ provider config 的 `capabilities: {model: [image, tools]}` 优先。某 model �
   中缺席（如被冷却调度剔除）时保持当轮顺序，该轮 decision 降级为 fallback。graded route
   同一规则：缓存的 enforce 档位在新一轮过滤后没有任何代表目标时，`buildGradeOrdered`
   回落自然顺序，该轮 decision 同样如实降级为 fallback（selector choice 记录但不标
-  enforced），不把主响应归因到根本没被服务的 grade。
+  enforced），不把主响应归因到根本没被服务的 grade——后续配对分析的 primaryGrade 因此始终诚实（决策 47）。回归：`internal/forward/route_selector_test.go`。
 - **mode**：`shadow`（默认）只记录不行动；`enforce` 在 `confidence ≥ SelectorConfig.ConfidenceThreshold()`
   时前置选中目标。
 - **实现**：route selector 的请求画像构造位于 `internal/forward/selector.go`，decisions
