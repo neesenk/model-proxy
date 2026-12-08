@@ -31,7 +31,8 @@ model-proxy 是单进程模块化单体：根 `package main` 只负责进程入�
 | Web/API/UI | `docs/web-api.md`；前端硬规则另读 `internal/web/assets/AGENTS.md`，页面/组件实现细节见 `docs/frontend.md` |
 | CLI、serve、daemon、进程生命周期 | `CLI.md`、`docs/architecture/overview.md`、`docs/engineering/pitfalls.md` |
 | 测试、覆盖率、构建、架构 guard | `docs/engineering/testing.md` |
-| takeover、反直觉行为 | `docs/client-takeover.md`、`docs/decisions/intentional-behaviors.md` |
+| takeover | `docs/client-takeover.md` |
+| 有意行为的索引（规则与取舍在所属模块专题，编号不变） | `docs/decisions/intentional-behaviors.md` |
 
 `docs/superpowers/` 是历史设计档案，不是现状依据。
 
@@ -41,7 +42,7 @@ model-proxy 是单进程模块化单体：根 `package main` 只负责进程入�
 - 保留用户和其他任务的现有改动；未经要求不 commit、push、reset 或清理工作区。
 - 重启运行中的 `serve` 用 `scripts/restart_serve.sh`（`--build` 构建先行、快照 `model-proxy.old` 再切换；`serve stop` → 等端口释放 → `serve daemon` 拉起 → 失败先 stop 再回滚旧二进制，一次调用内原子完成），禁止把停/启拆到两次调用——中间的下线窗口会断连把它当 LLM 网关的工具链；陷阱背景见 `docs/engineering/pitfalls.md` 条目 24b，手动等价模板见 `CLI.md`「手动重启」。
 - 请求体、响应体、cookie、token、API key 等敏感数据只在必要范围内读取，不得写入日志、测试输出或文档示例。
-- 一个事实只保留一个权威定义：实现契约进对应 `docs/architecture/` 专题，跨模块陷阱进 `docs/engineering/pitfalls.md`，有意行为进 `docs/decisions/intentional-behaviors.md`。
+- 一个事实只保留一个权威定义：实现契约进对应 `docs/architecture/` 专题，跨模块陷阱进 `docs/engineering/pitfalls.md`；有意行为的规则与取舍归所属模块专题（段首标 `（决策 N）`），`docs/decisions/intentional-behaviors.md` 只留索引，新增决策的做法见该文件开头。
 
 ## 测试核心约定
 

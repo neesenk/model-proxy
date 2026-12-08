@@ -399,7 +399,7 @@ helper 在被触及时顺手替换。九个模式（每条带本仓真实范例�
 1. **黄金文件回放**（`internal/protocol/convert_golden_test.go` + `testdata/wire/<proto>_<provider|场景>.sse`）：目录下每个原始 SSE 流（按文件名前缀选源协议）喂给所有以该协议为源的转换器，断言不变量而非精确输出——不 panic、输出可解析为 SSE 帧、终态事件恰好一个、responses 目标 `output_item.added/done` 按 id+type 配对（failed 终态豁免）、无空 data 帧；以及**场景存活与语义断言**——输入流真实携带 tool call 或 reasoning 时，输出必须保留目标协议的对应形状；输入含非空正文或 reasoning 文本时，目标协议必须逐字保留；输入含正数 terminal usage 时，按各协议的 inclusive input/cache 口径归一后 input/output 必须精确相等，不允许按转换方向整体豁免。形状断言在压缩空白后匹配（zhipu 的 SSE JSON 带空格），标记精确化以防 `server_tool_use`、空 `tool_calls:[]` 误伤。种子为手写高保真流；真实上游流用 `model-proxy wire record <provider>` 录制进同一目录（每端点 text/_tool/_thinking 三场景；凭据来自 login，提交前人工审查脱敏，见 CLI.md §17）。
 2. **Fuzz**（`internal/protocol/convert_fuzz_test.go` + `internal/protocol/testdata/fuzz/`）：`FuzzConvertRequest`（12 个请求/响应 converter 不 panic）、`FuzzConvertSSE`（6 个流式 transformer 不 panic、输出有界 `128×len+16KiB`，且终态唯一、clean/error 不混发、Responses added/done 配对）、`FuzzParseToolArgs`（确定性）、`FuzzSanitizeToolUseID`（确定性 + 字符集 `^[a-zA-Z0-9_-]+$`；空 id 的计数器占位是设计例外）。普通 `go test` 跑种子语料；真 fuzz 见「Fuzz 目标清单」。
 
-3. **差分测试**（`internal/protocol/convert_differential_test.go` + `internal/protocol/testdata/differential/`）：输入流逐字取自 opencodex 测试（fixture 顶部注释注明来源文件），断言语义等价；有意分歧处（`docs/decisions/intentional-behaviors.md` 第 10、11 条）按本仓语义断言并引用条目编号。
+3. **差分测试**（`internal/protocol/convert_differential_test.go` + `internal/protocol/testdata/differential/`）：输入流逐字取自 opencodex 测试（fixture 顶部注释注明来源文件），断言语义等价；有意分歧处（决策 10、11，索引见 `docs/decisions/intentional-behaviors.md`）按本仓语义断言并引用条目编号。
 
 Fuzz 语料补充规则：`FuzzConvertSSE` 的 seed 阶段会从协议包读取模块根
 `testdata/wire/*.sse`（≤64KiB）并全部加入语料；目录不可读或没有 `.sse` 时测试
@@ -432,7 +432,7 @@ kimi/zhipu 的配额解析内嵌在带 I/O 的 `Usage()` 里尚未纯函数化�
 
 走完整 `proxy.Handler → forward → targetexec` 链路的端到端契约。命名一律
 `…E2E` 后缀；下表是这些行为的**权威清单**——修改行为必须同步更新本表、
-实现注释与 `docs/decisions/intentional-behaviors.md` 对应条目，并保持锁定
+实现注释、决策文档对应条目的索引行及其指向的专题，并保持锁定
 测试绿；新增同类行为时必须同时新增 E2E 用例并登记本表。
 
 | 契约 | 可观察行为 | 锁定测试（`internal/app/`） |

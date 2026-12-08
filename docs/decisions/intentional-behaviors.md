@@ -1,14 +1,20 @@
-# 有意的失败与路由行为
+# 有意的失败与路由行为（决策索引）
 
-这些行为容易在评审中被误认为 bug。修改前必须同时检查 `docs/architecture/routing-and-failure.md`、各条目指向的规则权威专题与锁定测试。
+这些行为容易在评审中被误认为 bug。**规则与取舍的权威定义在各条指向的模块专题里**（实现契约进 `docs/architecture/` 的对应专题，跨模块陷阱进 `docs/engineering/pitfalls.md`）；本文件只保留索引：每条一行，写明这条决策去了哪里。编号永不改变、不复用，历史「决策 N」引用照此解析；条目全文在 git 历史里。
 
 共同原则：客户端通常是无人值守 agent，明确失败并允许重试优于静默返回不可用结果。
+
+## 新增决策
+
+1. 把规则、取舍与锁定测试写进所属模块的专题（跨模块的决策归主要 owner 的专题，其他专题一句话指过去），段首标 `（决策 N）`。
+2. 在下表追加一行：`N. **一句话标题**（日期）—— \`专题路径\`「标签」`；标题写给想知道「这条在管什么」的读者，细节不进索引。
+3. 改变既有决策时同步专题、实现注释与回归测试，并改索引行的标题；不删行、不改编号。
 
 ## 决策
 
 1. **空 200 视为模型失败**—— `docs/architecture/routing-and-failure.md`「模型级失败」
 2. **404 failover 并锁模型**—— `docs/architecture/routing-and-failure.md`「模型级失败」
-3. **400/403 拒绝按证据归因**：模型权限只影响当前模型；普通转发的配额、账号停用、套餐订阅失效、网关挑战与未归因 403 的处理见 `docs/architecture/routing-and-failure.md`。
+3. **400/403 拒绝按证据归因**—— `docs/architecture/routing-and-failure.md`「错误翻译协议」「内容性拒绝不熔断」「模型级失败」
 4. **Unsupported parameter 自动剥离一次**—— `docs/architecture/routing-and-failure.md`「Unsupported parameter 学习」
 5. **daily/quota 429 使用长冷却**—— `docs/architecture/routing-and-failure.md`「429 分类」、`docs/architecture/runtime-state.md`「Freeze」「Unfreeze」
 6. **冻结态恢复需要 config fingerprint**—— `docs/architecture/runtime-state.md`「Freeze」
@@ -23,118 +29,30 @@
 15. **guard known-secret 凭据值进内存扫描器**—— `docs/architecture/guard.md`「known-secret 凭据值只进内存」
 16. **guard.paths 不支持 redact**—— `docs/architecture/guard.md`「路径不支持 redact」
 17. **guard 命中永不含匹配内容**—— `docs/architecture/guard.md`「命中永不含匹配内容」
-18. **（已退役，2026-11-26 随 `4528bb39` 移除响应缓存）cache key 基于 redact 后的 body**：原契约是 guard.secrets=redact 先把秘密替换为 `[REDACTED]`、响应缓存再对改写后的 body 取 key。缓存不存在后本条不再是现行契约，编号保留只为历史引用可解析。仍然成立的部分：redact 在转发前改写请求体，上游收到的是改写后的 body。
+18. **cache key 基于 redact 后的 body**（已退役，2026-11-26 随 `4528bb39` 移除响应缓存）—— 本条不再是现行契约，编号保留只为历史引用可解析；仍然成立的部分（redact 在转发前改写请求体，上游收到的是改写后的 body）见 `docs/architecture/guard.md`「动作评估（`internal/forward`）」
 19. **seclog 审计日志 reload 换代、换代瞬间允许丢尾记录**—— `docs/architecture/guard.md`「reload 换代」
 20. **guard 分片检测的会话窗口存 redact 前原文**—— `docs/architecture/guard.md`「分片检测」「会话身份」
 21. **guard 分片命中＝精确匹配拦截（决策 37 语义；历史上曾按 action 降级）**—— `docs/architecture/guard.md`「分片检测」
-22. **apikey 池 keychain 模式不可用时 fail-closed，不回落明文** —— `docs/architecture/provider-pools.md`「凭据文件」
+22. **apikey 池 keychain 模式不可用时 fail-closed，不回落明文**—— `docs/architecture/provider-pools.md`「凭据文件」
 23. **guard.paths strong 只算工具调用侧；weak（正文/工具结果侧提及）完全忽略（不计数、不 block、不发 live event、不落审计记录）**—— `docs/architecture/guard.md`「敏感路径：strong 与 weak」
-24. **凭据存储单一开关：`credentials:` 驱动池与 OAuth 两侧，env 只覆盖 OAuth** —— `docs/architecture/provider-pools.md`「凭据文件」
-25. **keychain→file 部分回迁：缺条目或身份不一致时保留元数据；显式 logout 跨模式清理** —— `docs/architecture/provider-pools.md`「凭据文件」「OAuth 账号池（aqp/codex）」
+24. **凭据存储单一开关：`credentials:` 驱动池与 OAuth 两侧，env 只覆盖 OAuth**—— `docs/architecture/provider-pools.md`「凭据文件」
+25. **keychain→file 部分回迁：缺条目或身份不一致时保留元数据；显式 logout 跨模式清理**—— `docs/architecture/provider-pools.md`「凭据文件」「OAuth 账号池（aqp/codex）」
 26. **guard 扫描按次预算：对抗性 body 有界降级为漏报，不再无界耗时或内存**—— `docs/architecture/guard.md`「按次预算」
-27. **keychain 条目超限（ErrEntryTooLarge）时懒迁移保留明文服务，不锁死账号** —— `docs/architecture/provider-pools.md`「OAuth 账号池（aqp/codex）」
+27. **keychain 条目超限（ErrEntryTooLarge）时懒迁移保留明文服务，不锁死账号**—— `docs/architecture/provider-pools.md`「OAuth 账号池（aqp/codex）」
 28. **guard scanner 构建失败：启动降级、换入侧一律拒绝（有意不对称）**—— `docs/architecture/guard.md`「构建与换代」
 29. **模型级探测的分类口径与 provider 级刻意不同**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 30. **anthropic 支持由 config 声明，不在 openai base 上探测或透传**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
-
-30b. **跨协议错误体降级不 fail-closed**：`convertErrorResponse` 对无法识别/无法解析的上游错误体（FastAPI `{"detail":...}`、HTML 错误页、空 body）**不**返回错误把 4xx 升级成 "response conversion failed" 502，而是合成携带截断原文（≤500 字节）的目标协议 envelope——客户端必须能看到上游的诊断原文。同协议（如 responses→responses）仍字节透传。锁定测试：`TestConvertErrorResponseDegradesUnrecognizedBodies`。
-
 31. **无 probed-yes 替代腿时的有意透传**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
-
-
 33. **响应 model 归一化以 calledModel 为唯一客户端可见名（含 `provider/model` 前缀形态）**—— `docs/architecture/protocol-conversion.md`「接线要求」
-
 34. **`/api/security/explain` 是决策 17 的显式例外边界，seclog 红线本身不变**—— `docs/architecture/guard.md`「explain 端点」
-
 35. **path 检测只做精确内容匹配能兜住的类别；`proxy_creds` 类别退役**—— `docs/architecture/guard.md`「路径类别表」
-
 36. **guard AI 二次判定（`guard.adjudicate`）：内容外发的显式 opt-in 例外 + 三级判定 + 全链 fail-open + 持久化拦截**—— `docs/architecture/guard.md`「AI 二次判定（`internal/adjudicate`）」
-
 37. **精确匹配拦截（known-secret 家族）＝记录 + 拦截请求 + 拉黑会话，无条件执行；携带凭据溯源**—— `docs/architecture/guard.md`「精确匹配拦截」
-
 38. **审计双层存储：SQLite 可查询库 + JSONL 全量留痕**—— `docs/architecture/guard.md`「双层存储」
-
-## qwen-plan：用量仅控制台、不轮询（有意为之）
-
-千问 Token Plan 个人版的 Credits 用量（5h/7d 窗口）**没有公开 API**（文档「以控制台订阅页用量明细为准」），且平台条款「严禁 API 调用」明确禁止自动化/批量调用（仅允许 Claude Code/Cursor 等交互式工具）。model-proxy 作为交互式开发工具的转发代理，转发本身合规；但**有意不实现**控制台 cookie 抓取或后台配额轮询——`Quota()` 返回 `BillingUnknown`，仅把控制台订阅页 URL（`https://platform.qianwenai.com/home/billing/subscription/token-plan-individual`）附在 CLI `usage` 与 Web UI（`/api/status.quota` → app.js 渲染 `snap.Notes`）里供人工查看。窗口耗尽由 429 `Allocated quota exceeded` 经 `internal/targetexec.ParseRateLimit` 分类为 `quota` 后反应式触发冷却与 failover，无需新增轮询。
-
-## step-plan：Credit 月池仅控制台、402 反应式冷却（有意为之）
-
-阶跃星辰 Step Plan 的 Credit 月池用量同样**没有公开 API**：`GET /v1/accounts` 读的是独立的 pay-as-you-go 余额，不是套餐 Credit。与 qwen-plan 同模式：`Quota()` 返回 `BillingUnknown` + 控制台订阅页 URL（`https://platform.stepfun.com/account-overview`），不轮询不抓控制台。额度耗尽上游报 **402 `quota_exceeded`**（非 429）：targetexec 的 body-proven quota-denied 判定因此覆盖 402/403 两档（kimi-code 的 403 模式扩展），命中 `quota_exceeded` 等 marker 后走 quota 冷却（默认 1h，无 reset hint）+ failover；无 quota 佐证的 402 仍按普通 4xx 提交，不臆断为额度耗尽。
-
-**订阅本身失效走账号归因而不是配额冷却**（2026-11-25）：账号没有有效订阅时上游答 **400 `request_params_invalid`**、message `you have no active step plan subscription`——无 quota marker、无 `error.code`，两条既有判据都接不住，此前按普通 4xx 原样提交，客户端把账号的失效当成自己的终态 400（当天 11 笔，同池另两个账号同时正常）。现按账号停用同一路径处理：认证失败记账 + failover、末候选回 502（判据边界与锁定测试见 `docs/architecture/routing-and-failure.md` 的「订阅失效归因」）。**不套 `quota_cooldown` 是有意的**：订阅失效没有可预期的恢复时刻，1h 冷却只是凭空造一个 horizon；熔断 + 半开探针让账号在订阅恢复后至多一个 `circuit_cooldown` 自动回归，代价是开路前先有 `circuit_threshold` 笔（且跨 `circuit_persist`）请求各多一跳 failover（请求本身成功）。判据只认 envelope 自身的 message 且只收实测到的这一句——其它 provider 的「无有效订阅」措辞待实测后再按证据扩展。
-
-## config `billing:` 是付费方式元数据，不门禁轮询/展示/调度（有意为之）
-
-`providers.<name>.billing`（`plan` | `pay-as-you-go`）只描述**上游怎么收费**。它曾以三种方式越界成"能否查询/展示配额"的开关，2026-09-24 全部移除：
-
-1. **quota tracker 跳过门**（`isPayAsYouGoQuota`：「pay-as-you-go 且无 usage_url」不轮询）→ 连带把 console-only provider 的控制台链接从 Web UI Accounts 页藏掉（`renderAccountUsage` 只在有 snapshot 时渲染 `snap.Notes`）。mimo 因此踩过：设了 `billing: pay-as-you-go` 后链接不显示。
-2. **live scheduler 的 `BillingOverride`**：config 标签覆盖实测 snapshot 的 BillingClass，把实测 plan 的 provider 贬为严格末位。
-3. **Web UI 的 Refresh-usage 按钮隐藏条件**（`billing === 'pay-as-you-go' && !usage_endpoint`；`usage_endpoint` 字段与隐藏逻辑均已删除，按钮现恒显示）。
-
-现行规则（替代上述三者）：
-
-- **轮询**：每个 provider 每 `quota_poll_interval` 都调 `Quota()`；由实现决定查什么——配了 `usage_url` 就查（deepseek/kimi-code），没配就返回实现自己的 console-only snapshot（mimo/qwen-plan/step-plan，零 HTTP）或空 snapshot（static，带说明 Note）。config 不参与该决定。
-- **展示**：CLI `usage` 与 Web UI 只渲染 snapshot 的内容（Windows + Notes）。查询/控制台 URL 由 provider 实现写进 Notes——这是"实现即权威"，config 无需知道。
-- **调度**：tier 只来自实测 snapshot（plan < unknown < pay-as-you-go）。`billing:` 标签不进 `Target`、不进 `DryRunOrder`；`doctor` 离线 dry-run 因此只按 priority 排序（无实测即无 tier），并在标题里说明真实 tier 需 `doctor --live`。`routes`/`doctor` 里的 billing 列改为 `billing=` 元数据展示，不再冒充 tier。
-
-`static` provider 的 `Quota()` 带一条自描述 Note（"no usage/quota surface"），所以空 snapshot 不会渲染成空白段落——同样是"实现说自己知道什么"，而不是让 config 标签代言。
-
-## pin 命中被禁目标回落调度（有意为之）
-
-`pin` 是硬选择：pinned provider 熔断或失败也不得 failover（红线 4）。**唯一例外**是
-operator 模型禁用：`decideOrder` 的禁用剔除先于 pin 收窄，pin 命中被禁目标时按无匹配
-处理、**回落正常调度**（其余目标照常服务），而 `x-mp-force-provider` 指向被禁目标则
-400 硬失败并明确报 "is disabled"。理由：禁用是比 pin 更强的 operator 意图（刚在 UI 上
-亲手关掉的东西，pin 不应绕过 resurrect）；对比之下熔断/失败是上游状态而非 operator
-意图，pin 排障时就是要穿透它。实现与权威描述见
-`docs/architecture/runtime-state.md` 的 Pin 与 Disabled models 节。
-
-## 有意的测试与观测行为
-
-- 生产包的 `_test.go` 不受 DAG import policy 检查（仅无生产文件的目录例外）：
-  测试依赖历来比生产宽（fixture 需要跨包构造），"依赖图闭合"只在生产维度成立。
-  若要收紧，先改 `architecture_dependency_dag_contract_test.go` 的分类逻辑并同步
-  本文件。
-- 登录交互式输入 API key 时终端明文回显：stdin 同时服务管道/脚本输入
-  （`echo key | model-proxy login ...`），`term.ReadPassword` 会破坏非终端输入。
-  凭据不会进入日志，回显只存在于用户自己的终端缓冲。
-- `observe/events` 每条事件对每个订阅者**恰好投递一次**：订阅注册、recent
-  快照复制与 publish 的订阅者快照加载全部串行化在同一把锁内——一条事件要么
-  出现在订阅者的 recent 快照里，要么出现在订阅流里，不会两者都出现（COW 化
-  时曾在 Unlock 后才加载快照，重新打开过双投递窗口）。锁定测试：
-  `TestHubPublishSubscribeExactlyOnce`。
-- 半开单飞（`halfOpenInFlight`）期间，并发请求把该 provider 视为不可用，若其余
-  target 也全灭则立即终局 502，不享有 retry_wait 等待——这是单飞探针语义的固有
-  代价（让一个请求独占探测权），与"短冷却等待优于立即报错"的整体取向的偏差是
-  已知且接受的。
-
-## 有意的 Web 与 guard 行为
-
-- `AddPreset` 落盘后 reload 失败**不回滚**（保留合并块、返回 `reload_warning`）：
-  preset wizard 流程要继续走 login，而 `saveAndReload` 路径 reload 失败会从备份恢复
-  原文件。同一 config.yaml 上两条 mutation 路径失败语义相反是有意的——wizard 的
-  合并块不含凭据、可幂等重试，回滚反而会丢掉用户刚确认的 provider 配置。
-- 分片外传检测（`known_secret_fragmented`）的会话键来自客户端可控的
-  `x-claude-code-session-id`：任一客户端可用随机 id 挤出 256 条 LRU 里的其他会话
-  窗口，使检测**有界漏检**（与 guard 扫描器各资源上限同向）。这是有界内存的
-  固有取舍，不是可修的缺陷。
-- admin 会话 cookie 直接承载 admin token 本身（base64，非一次性 session id）：
-  cookie 泄露等价于 token 泄露且无法单独吊销。已由 HttpOnly + SameSite=Strict +
-  强制 `Authorization: Bearer` 铸造（防 `x-api-key` 意外铸造）+ validate 层非回环
-  监听强制鉴权缓解；引入独立 session 存储前该取舍保持不变。
-
-## 修改要求
-
-- 改变任一决策必须同步更新本文件、实现注释和回归测试。
-- 扩大错误字符串匹配范围时必须增加至少一个正例和一个相邻语义负例。
-- 新的自动请求改写必须说明作用域、次数上限、never-mutate 字段和可见日志。
 39. **high 判定内容拦截缓存（repeat interception）**—— `docs/architecture/guard.md`「重复拦截」
 40. **unblock 留痕 + 请求行 guard 关联（查询时 join）**—— `docs/architecture/guard.md`「拉黑表、解除与豁免」「请求行的 guard 关联」
-
 41. **裁决入队在准入临界区读取配置**—— `docs/architecture/guard.md`「入队与去重」
 42. **adjudicationSink 在 verdict 时刻取当前代 seclog，而非命中时刻快照**—— `docs/architecture/guard.md`「判定记录取当前代」
-
 43. **同协议透传流截断时合成协议原生错误终态（不伪造成功终态）**—— `docs/architecture/protocol-conversion.md`「同协议透传同样 fail-closed」「提交后流中止的归因日志」
 44. **login 真实探测的三态判定**—— `docs/backend-contracts.md`「OpenCode Go 套餐契约」、`CLI.md` §4
 46. **models refresh 的 keep 规则按「确定性否定」收敛**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
@@ -142,15 +60,10 @@ operator 模型禁用：`decideOrder` 的禁用剔除先于 pin 收窄，pin 命
 48. **重复顶层键的 first/last-wins 分歧（流式快路径 vs 全量解析）**—— `docs/architecture/protocol-conversion.md`「边界」
 49. **对外网络的连接噪音容忍：快失败重派 + 熔断 streak 持续门槛**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 50. **全链失败终态落 request-log 行（`provider="(failover)"`），failover 链每一跳都落腿**—— `docs/architecture/routing-and-failure.md`「粘滞×可用性×配额 交互矩阵」
-
 51. **凭据告警的第二个数据源＝转发路径证实的账号归因；首击即记录、跨 reload 保留、不持久化**—— `docs/architecture/routing-and-failure.md`「基本路由语义」「订阅失效归因」，字段契约见 `docs/web-api.md`
-
 52. **MCP 网关自有应答的失败三面同源留证；子进程 stderr 只以脱敏形式进运维面、永不进 HTTP 应答**（2026-11-26）—— `docs/architecture/mcp.md`「网关自有应答的失败留证」、同文「stdio 后端」
-
 53. **并发上限按"可用性 + 在途账本"处理，不按时间冷却；明说的上限是事实，推断的只降不升并持续上探；全饱和等空位**（2026-11-26）—— `docs/architecture/routing-and-failure.md`「并发上限（在途门禁）」与 `docs/architecture/runtime-state.md`「账号并发账本」
-
 54. **legacy SSE 上游 `endpoint` 事件声明的 POST 目标不做同源复验**—— `docs/architecture/mcp.md`「legacy `sse` transport（pinned 专用）」
-
 55. **停止读取的对端：客户端写入受本请求 `upstream_timeout` 截止时刻加尾宽限约束，跨过即放弃该流**（2026-11-27）—— `docs/architecture/routing-and-failure.md`「客户端写入上限（停止读取的对端）」与 `docs/architecture/protocol-conversion.md`「提交后流中止的归因日志」⑤
 56. **网关拒绝不是凭据问题，但要有熔断**（2026-11-27，用户裁定）—— `docs/architecture/routing-and-failure.md`「普通转发的 403 归因」
 57. **定价目录的刷新不在请求路径上等网络**（2026-11-27）—— `docs/web-api.md`「Analytics 等价成本」
@@ -164,15 +77,29 @@ operator 模型禁用：`decideOrder` 的禁用剔除先于 pin 收窄，pin 命
 65. **MCP 交换被调用方终止不是网关失败：不答、不落行、不计错误，live 事件 499 + 一行归因**（2026-12-02，12-01 日检）—— `docs/architecture/mcp.md`「调用方终止的交换」
 66. **上游用非 429 状态 + 配额措辞拒绝的请求按配额冷却 + failover 处理，腿带观测状态码与证据体**（2026-12-02，12-01 日检；沿用既有 body-proven quota 规则）—— `docs/architecture/routing-and-failure.md`「基本路由语义」「错误翻译协议」
 67. **provider 的出站代理有正规的配置与清除入口；代理不可达只在展示层解释，错误串与 serve.log 原样保留**（2026-12-02）—— `CLI.md` §22、`docs/web-api.md` 的 `/api/config/edit` 行、`docs/frontend.md`「Provider settings」、`docs/architecture/runtime-state.md`「失败可见性」
-
 68. **调度粘滞的会话键接受请求体的 spec 会话字段；可信头优先，粗粒度标签靠后**（2026-12-03）—— `docs/architecture/routing-and-failure.md`「粘滞×可用性×配额 交互矩阵」
-
 69. **粘滞 dwell 计空闲时间（自上一个响应结束起算）；load_balance 用独立的更长 dwell**（2026-12-03）—— `docs/architecture/routing-and-failure.md`「基本路由语义」、`docs/architecture/runtime-state.md`「Sticky」
 70. **stdio 子进程的回收有界：包装进程的孙进程握着管道时，宽限一到就关本端管道返回，孙进程不杀**（2026-12-04，架构巡检）—— `docs/architecture/mcp.md`「回收有界」
 71. **已提交的一跳按整跳墙钟计时：同目标 in-place retry 的等待不丢**（2026-12-04，12-03 日检）—— `docs/architecture/routing-and-failure.md`「跳的计时起点是首次派发」
 72. **零字节的 2xx 流在调用方仍连着时同样合成协议原生错误终帧**（2026-12-04，12-03 日检，用户裁定「按 A 先做」）—— `docs/architecture/protocol-conversion.md`「同协议透传同样 fail-closed」与「提交后流中止的归因日志」
 73. **anthropic 流的其余帧不是 usage 帧：逐 delta 重复的占位 usage 两侧账本都不计，终帧前中止的流不取 interim 读数**（2026-12-06，12-05 日检）—— `docs/architecture/protocol-conversion.md`「Usage」
 74. **上游错误措辞各归其主：公共层只留共同语义，厂商方言由该厂商的翻译器翻成公共语义**（2026-12-07，12-06 日检；用户裁定「针对 provider 的特定的错误处理不应该放到公共的部分去做，而是由这个 provider 的实现来」「在公共层，只保留共同的语义和抽象」）—— `docs/architecture/routing-and-failure.md`「错误翻译协议」
-
 75. **饱和的兄弟目标就是等空位的理由，不要求全链都不可用；等待层看得见调度在排链时丢掉的兄弟**（2026-12-08，12-07 日检）—— `docs/architecture/routing-and-failure.md`「并发上限（在途门禁）」「等待层目标来源」，锁定测试见 `docs/engineering/testing.md`
 76. **全链失败在 serve.log 落一行收口：跳数与 pass 数都是整条请求的累计，状态就是客户端拿到的**（2026-12-08，12-07 日检）—— `docs/architecture/routing-and-failure.md`「跳过可观测」
+
+## 专题段落
+
+曾是本文件的独立小节，内容已归位：
+
+- **qwen-plan：用量仅控制台、不轮询**—— `docs/backend-contracts.md`「千问 Token Plan 个人版契约」
+- **step-plan：Credit 月池仅控制台、402 反应式冷却、订阅失效走账号归因**—— `docs/backend-contracts.md`「StepFun Step Plan 契约」、`docs/architecture/routing-and-failure.md`「订阅失效归因」
+- **config `billing:` 是付费方式元数据，不门禁轮询/展示/调度**—— `docs/architecture/runtime-state.md`「调度分」（tier 档位）与「配额归一化」（轮询范围）
+- **pin 命中被禁目标回落调度**—— `docs/architecture/runtime-state.md`「Pin」「Disabled models」
+- **测试与观测行为**（生产包测试文件不受 DAG 检查、登录明文回显、live event 恰好投递一次、半开单飞不等待）—— `docs/engineering/testing.md`「架构 DAG 与交互合同」、`CLI.md` §4、`docs/architecture/observe.md`「Live events」、`docs/architecture/routing-and-failure.md`「基本路由语义」
+- **Web 与 guard 行为**（AddPreset 落盘后 reload 失败不回滚、admin 会话 cookie 承载 token、分片检测会话键客户端可控）—— `docs/web-api.md` 的 `/api/presets/<name>` 与 `/api/auth/session` 行、`docs/architecture/guard.md`「分片检测」
+
+## 修改要求
+
+- 改变任一决策必须同步更新所属专题、本文件的索引行、实现注释和回归测试。
+- 扩大错误字符串匹配范围时必须增加至少一个正例和一个相邻语义负例。
+- 新的自动请求改写必须说明作用域、次数上限、never-mutate 字段和可见日志。
