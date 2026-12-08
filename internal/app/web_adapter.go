@@ -17,6 +17,7 @@ import (
 	"model-proxy/internal/observe/requestlog"
 	observestats "model-proxy/internal/observe/stats"
 	"model-proxy/internal/pricing"
+	"model-proxy/internal/probe"
 	"model-proxy/internal/provider"
 	"model-proxy/internal/providerbuild"
 	runtimewire "model-proxy/internal/runtime/wirecap"
@@ -563,7 +564,7 @@ func (p *Proxy) adminPorts(
 				// The probe legs resolve the provider's proxy_url like the forward
 				// path (same generation's cfg + parentOf); the process-global
 				// chain ignored it, unlike the fetch leg and the CLI twin.
-				Client: &http.Client{Timeout: cfg.Scheduling.Timeout(), Transport: p.transportFor(cfg, parentOf, name)},
+				Client: &http.Client{Timeout: probe.BoundModelProbeTimeout(cfg.Scheduling.Timeout()), Transport: p.transportFor(cfg, parentOf, name)},
 				// Operator disabled models (Manager-owned; read under the same
 				// p.mu → runtime.Manager lock order) are not probed by the
 				// refresh; their stored verdicts ride along via StoredModelCaps.
@@ -571,6 +572,7 @@ func (p *Proxy) adminPorts(
 				StoredModelCaps: func(model string) (runtimewire.ModelProtocols, bool) {
 					return p.modelCaps.Get(name, model)
 				},
+				Upstream: p.modelCaps.Upstream(name),
 			}
 		},
 		ModelCapsReplace: func(name, fingerprint string, models map[string]runtimewire.ModelProtocols) bool {
@@ -581,6 +583,18 @@ func (p *Proxy) adminPorts(
 				return false
 			}
 			p.modelCaps.ReplaceProviderModels(name, fingerprint, models, time.Now())
+			p.mu.RUnlock()
+			p.persistModelCaps()
+			return true
+		},
+		ModelUpstreamReplace: func(name, fingerprint string, upstream map[string]runtimewire.ModelUpstream) bool {
+			p.mu.RLock()
+			provCfg, ok := p.cfg.Providers[name]
+			if !ok || providerbuild.ProtocolConfigFingerprint(provCfg) != fingerprint {
+				p.mu.RUnlock()
+				return false
+			}
+			p.modelCaps.ReplaceUpstream(name, fingerprint, upstream)
 			p.mu.RUnlock()
 			p.persistModelCaps()
 			return true

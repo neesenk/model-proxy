@@ -11,9 +11,12 @@ import (
 // provider. A leg is No (never Unknown) when its base URL isn't configured —
 // unsupported by definition, not by observation.
 type ModelProtocols struct {
-	Chat      Verdict `json:"chat"`
-	Anthropic Verdict `json:"anthropic"`
-	Responses Verdict `json:"responses"`
+	Chat           Verdict       `json:"chat"`
+	Anthropic      Verdict       `json:"anthropic"`
+	Responses      Verdict       `json:"responses"`
+	ChatCause      ModelLegCause `json:"chat_cause,omitempty"`
+	AnthropicCause ModelLegCause `json:"anthropic_cause,omitempty"`
+	ResponsesCause ModelLegCause `json:"responses_cause,omitempty"`
 }
 
 // MergeOnUnknown combines a freshly probed matrix with the previously stored
@@ -26,16 +29,33 @@ type ModelProtocols struct {
 // next concluded everything.
 func MergeOnUnknown(old, next ModelProtocols) ModelProtocols {
 	merged := next
-	if next.Chat == Unknown {
-		merged.Chat = old.Chat
-	}
-	if next.Anthropic == Unknown {
-		merged.Anthropic = old.Anthropic
-	}
-	if next.Responses == Unknown {
-		merged.Responses = old.Responses
-	}
+	merged.Chat, merged.ChatCause = mergeModelLeg(old.Chat, next.Chat, old.ChatCause, next.ChatCause)
+	merged.Anthropic, merged.AnthropicCause = mergeModelLeg(old.Anthropic, next.Anthropic, old.AnthropicCause, next.AnthropicCause)
+	merged.Responses, merged.ResponsesCause = mergeModelLeg(old.Responses, next.Responses, old.ResponsesCause, next.ResponsesCause)
 	return merged
+}
+
+func mergeModelLeg(old, next Verdict, oldCause, nextCause ModelLegCause) (Verdict, ModelLegCause) {
+	if next == Unknown && old != Unknown {
+		return old, oldCause
+	}
+	return next, nextCause
+}
+
+// ProbePending reports whether any leg still needs an automatic probe. Legacy
+// unknowns have no recorded cause and remain retryable; quota and auth
+// unknowns are explicit account facts and wait for an operator refresh instead
+// of being retried on every pass.
+func (mp ModelProtocols) ProbePending() bool {
+	for _, leg := range []struct {
+		verdict Verdict
+		cause   ModelLegCause
+	}{{mp.Chat, mp.ChatCause}, {mp.Anthropic, mp.AnthropicCause}, {mp.Responses, mp.ResponsesCause}} {
+		if leg.verdict == Unknown && (leg.cause == "" || leg.cause == ModelLegTransient) {
+			return true
+		}
+	}
+	return false
 }
 
 // Concluded reports whether every leg reached a final verdict (yes or no).
@@ -53,6 +73,7 @@ type ProviderModelCaps struct {
 	Fingerprint string                    `json:"fingerprint"`
 	ProbedAt    time.Time                 `json:"probed_at"`
 	Models      map[string]ModelProtocols `json:"models"`
+	Upstream    map[string]ModelUpstream  `json:"upstream,omitempty"`
 }
 
 // ModelStore owns the leaf lock and the (provider-parent, model) keyed
@@ -232,6 +253,7 @@ func (store *ModelStore) ReplaceProviderModels(parent, fingerprint string, model
 		Fingerprint: fingerprint,
 		ProbedAt:    now,
 		Models:      copied,
+		Upstream:    maps.Clone(prev.Upstream),
 	}
 }
 
@@ -269,6 +291,40 @@ func (store *ModelStore) MarkResponsesUnsupported(parent, model, fingerprint str
 	store.caps[parent] = entry
 }
 
+// Upstream returns one provider's detached upstream listing ledger.
+func (store *ModelStore) Upstream(parent string) map[string]ModelUpstream {
+	if store == nil {
+		return nil
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	return maps.Clone(store.caps[parent].Upstream)
+}
+
+// ReplaceUpstream replaces only the upstream listing ledger, preserving the
+// protocol matrix. The same expected-fingerprint generation gate as Put keeps
+// a slow refresh from publishing a superseded config's list.
+func (store *ModelStore) ReplaceUpstream(parent, fingerprint string, upstream map[string]ModelUpstream) {
+	if store == nil {
+		return
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if want, ok := store.expected[parent]; store.expected != nil && (!ok || want != fingerprint) {
+		return
+	}
+	store.detachLocked()
+	if store.caps == nil {
+		store.caps = map[string]ProviderModelCaps{}
+	}
+	entry := store.caps[parent]
+	if entry.Fingerprint != fingerprint {
+		entry = ProviderModelCaps{Fingerprint: fingerprint}
+	}
+	entry.Upstream = maps.Clone(upstream)
+	store.caps[parent] = entry
+}
+
 // Snapshot returns a detached deep copy suitable for persistence or API
 // projection.
 func (store *ModelStore) Snapshot() map[string]ProviderModelCaps {
@@ -284,6 +340,7 @@ func cloneModelCaps(caps map[string]ProviderModelCaps) map[string]ProviderModelC
 	out := make(map[string]ProviderModelCaps, len(caps))
 	for parent, entry := range caps {
 		entry.Models = maps.Clone(entry.Models)
+		entry.Upstream = maps.Clone(entry.Upstream)
 		out[parent] = entry
 	}
 	return out
@@ -304,6 +361,7 @@ func (store *ModelStore) Restore(loaded map[string]ProviderModelCaps, fingerprin
 		fp, configured := fingerprints[parent]
 		if configured && fp == entry.Fingerprint {
 			entry.Models = maps.Clone(entry.Models)
+			entry.Upstream = maps.Clone(entry.Upstream)
 			next[parent] = entry
 		}
 	}

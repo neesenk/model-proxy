@@ -1,6 +1,8 @@
 package provider
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 )
@@ -48,6 +50,54 @@ func (AqpErrorTranslator) TranslateError(reply UpstreamReply) (Translation, bool
 		return Translation{Fault: FaultThinkingAdaptive}, true
 	}
 	return Translation{}, false
+}
+
+// ClassifyModelProbe adds compass-only model-routing and protocol-entitlement
+// facts to the probe classifier. TranslateError deliberately does NOT claim
+// them: the forward path's generic failure policy stays unchanged.
+func (translator AqpErrorTranslator) ClassifyModelProbe(reply UpstreamReply) (Translation, bool) {
+	if compassModelProbeNoBackend(reply) || compassModelProbeEntitlement(reply) {
+		return Translation{Fault: FaultModelDenied}, true
+	}
+	return translator.TranslateError(reply)
+}
+
+func compassModelProbeEntitlement(reply UpstreamReply) bool {
+	if !modelDeniedStatus(reply.Status) {
+		return false
+	}
+	envelope, ok := parseErrorEnvelope(reply.Body)
+	if !ok {
+		return false
+	}
+	message := strings.ToLower(envelope.Message + " " + envelope.Error.Message)
+	return strings.Contains(message, "does not have access to responses api") ||
+		strings.Contains(message, "not allowed to sample from this model")
+}
+
+func compassModelProbeNoBackend(reply UpstreamReply) bool {
+	if reply.Status != http.StatusBadGateway {
+		return false
+	}
+	envelope, ok := parseErrorEnvelope(reply.Body)
+	if !ok {
+		return false
+	}
+	if compassNoBackendEnvelope(envelope) {
+		return true
+	}
+	// The chat/responses form wraps the upstream JSON error in the outer
+	// message string; the anthropic form carries it directly.
+	var nested errorEnvelope
+	if json.Unmarshal([]byte(envelope.Message), &nested) != nil {
+		return false
+	}
+	return compassNoBackendEnvelope(nested)
+}
+
+func compassNoBackendEnvelope(envelope errorEnvelope) bool {
+	message := strings.ToLower(envelope.Message + " " + envelope.Error.Message)
+	return fmt.Sprint(envelope.Error.Code) == "502003" && strings.Contains(message, "no available service")
 }
 
 // thinkingAdaptiveWanted reads the 400 message (lowercased) of an anthropic

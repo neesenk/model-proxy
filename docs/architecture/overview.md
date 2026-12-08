@@ -284,8 +284,9 @@ guard 扫描、live 事件、Web 探测）与 `internal/cli/mcp`。设计见
 `models refresh` 共用）、探测模型选择 `PickModel`（provider models[0] → 显式
 route target → derived target）和 max_tokens→max_completion_tokens 改名重试。
 daemon 的 wirecap/modelcaps 探测 pass 与 `wire record`（`internal/cli/diag`，
-`Accept: text/event-stream` + 64MB BodyLimit）都经 `probe.Do` 发送。该包只执行
-交换并报告原始结果——verdict 分类与存储归 `internal/runtime/wirecap`，provider
+`Accept: text/event-stream` + 64MB BodyLimit）都经 `probe.Do` 发送。该包执行
+交换并报告原始结果；上游错误的厂商/公共语义经 `targetexec.ClassifyFailure`
+共享分类，模型协议 verdict、原因与重试策略归 `internal/runtime/wirecap`，provider
 构建与凭据绑定留在应用层。
 
 `internal/runtime/wirecap` 是端点协议能力包，拥有三态 verdict、两级并发 verdict
@@ -350,7 +351,9 @@ consumer-owned `ReadAPI` / `CommandAPI`，不 import 或持有 `*Proxy`。`inter
 拥有全部 Web/CLI 共享的 DTO 与端口契约（JSON-safe、不含凭据），不依赖任何应用运行时。`internal/admin`
 是这两个端口的唯一应用适配：它把组合根经 `internal/app/web_adapter.go` 注入的
 detached snapshot、mutation 与 active probe 能力投影到两个端口（端口闭包在 app 内捕获
-*Proxy 并持有锁纪律，admin 自身不触碰锁或 reload-owned 状态）；
+*Proxy 并持有锁纪律，admin 自身不触碰锁或 reload-owned 状态）；models refresh 的
+upstream diff 由 admin 同步准备，协议探测/重试由 `internal/web` task owner 执行，
+进度保存在 admin Ports 内的 per-Service 注册表并经 `/api/models` 投影；
 `internal/app/web_adapter.go` 只负责 composition 与
 mux 挂载。账号测活只捕获一次 runtime 快照（ProbeRuntime 端口），因此配置、路由与 provider
 implementation 始终来自同一 reload generation；网络 I/O 在快照完成、锁已释放后
@@ -439,7 +442,7 @@ stats flusher / admin read ports → internal/observe/stats
 observe/requestlog、observe/seclog 的持久化 → internal/observe/logfile（共享轮转 JSONL sink 叶子包：非阻塞队列、单 writer、按天命名+size 轮转、retention、owner-only 权限）
 target executor → internal/transport/bodycapture
 config / app / provider / providerbuild / login / pricing / CLI 出站调用 → internal/upstreamproxy（上游代理策略叶子包）
-probe 执行（daemon 探测 pass / CLI / Web 测活）→ internal/probe → config / provider
+probe 执行（daemon 探测 pass / CLI / Web 测活）→ internal/probe → config / provider / targetexec
 wire verdict / target plan → internal/runtime/wirecap（无仓库内依赖叶子包）
 schedule / health / resolver / quota adapter → internal/runtime
 target plan / target executor → internal/protocol
@@ -512,7 +515,7 @@ application → serveAssembly → applicationRuntime → Proxy
 - `observe/logfile → observe/logx`（共享轮转 JSONL sink 叶子包）；
 - `observe/stats → observe/counters, observe/logx`；
 - `presets → config, provider, providerstore`；
-- `probe → config, provider`；
+- `probe → config, provider, targetexec`（targetexec.ClassifyFailure 是上游错误语义的共享入口；wirecap 仍拥有模型协议 verdict 与重试策略）；
 - `protocol → observe/logx, protocol/wire`；
 - `pricing → upstreamproxy`；
 - `provider → credstore, display, upstreamproxy, protocol`（display 是终端着色/文本格式化叶子工具包；protocol 仅消费无状态的 body 会话 id 提取 `SessionIDFromBody`，供 session 亲和 header 镜像）；

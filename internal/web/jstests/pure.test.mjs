@@ -379,12 +379,27 @@ test('verdictBadge maps yes/no to concluded pills, everything else to unknown', 
   assert.equal(verdictBadge('YES').cls, 'muted');
 });
 
+test('verdictBadge explains transient, quota, auth and model-denied causes', () => {
+  assert.deepEqual(verdictBadge('unknown', 'transient'), {
+    cls: 'muted', glyph: '?', label: 'transient', title: 'transient upstream result — retry scheduled',
+  });
+  assert.deepEqual(verdictBadge('unknown', 'quota'), {
+    cls: 'muted', glyph: '?', label: 'quota', title: 'account quota exhausted — not retrying',
+  });
+  assert.deepEqual(verdictBadge('unknown', 'auth'), {
+    cls: 'muted', glyph: '?', label: 'auth', title: 'authentication or gateway refusal — not retrying',
+  });
+  assert.deepEqual(verdictBadge('no', 'model-denied'), {
+    cls: 'err', glyph: '✗', label: 'model denied', title: 'model is not callable on this protocol',
+  });
+});
+
 test('modelCapMatrix sorts providers and models, normalizing fields', () => {
   const matrix = modelCapMatrix({
     zeta: {
       fingerprint: 'fp-z', probed_at: '2026-09-01T10:00:00Z',
       models: {
-        'm-b': { chat: 'yes', anthropic: 'no', responses: 'unknown' },
+        'm-b': { chat: 'yes', anthropic: 'no', responses: 'unknown', responses_cause: 'transient' },
         'm-a': { chat: 'no', anthropic: 'no', responses: 'no' },
       },
     },
@@ -392,7 +407,7 @@ test('modelCapMatrix sorts providers and models, normalizing fields', () => {
   }, { zeta: ['m-b'] });
   assert.deepEqual(matrix.map((p) => p.name), ['alpha', 'zeta']);
   assert.deepEqual(matrix[1].models.map((m) => m.id), ['m-a', 'm-b']);
-  assert.deepEqual(matrix[1].models[1], { id: 'm-b', chat: 'yes', anthropic: 'no', responses: 'unknown', disabled: true });
+  assert.deepEqual(matrix[1].models[1], { id: 'm-b', chat: 'yes', anthropic: 'no', responses: 'unknown', responsesCause: 'transient', disabled: true });
   assert.deepEqual(matrix[1].models[0].disabled, false);
   assert.deepEqual(matrix[1].fingerprint, 'fp-z');
   assert.deepEqual(matrix[1].probedAt, '2026-09-01T10:00:00Z');
@@ -525,6 +540,21 @@ test('modelsRefreshResultHTML renders kept summary plus one line per change clas
   assert.match(html, /<div class="models-refresh-line warn">dropped: bad-m — HTTP 404<\/div>/);
   assert.match(html, /<div class="models-refresh-line warn">policy-filtered: pol-m<\/div>/);
   assert.match(html, /<div class="models-refresh-line warn">warning: probe timed out once<\/div>/);
+});
+
+test('modelsRefreshResultHTML renders immediate upstream diff and async progress', () => {
+  const html = modelsRefreshResultHTML({
+    probing: true,
+    total: 3,
+    upstream_added: ['new-m'],
+    upstream_delisted: ['old-m'],
+    pending: ['later-m'],
+  }, { completed: 1, total: 3 });
+  assert.match(html, /probing 1\/3 models in background/);
+  assert.match(html, /upstream added: new-m/);
+  assert.match(html, /upstream delisted: old-m/);
+  assert.match(html, /pending: later-m/);
+  assert.ok(!html.includes('0 models kept'));
 });
 
 test('modelsRefreshResultHTML escapes backend strings and normalizes missing fields', () => {

@@ -93,7 +93,7 @@ func CheckProviderModels(cfg *configdomain.Config, provName string, ids, disable
 	// the daemon forward path (a global `proxy: off` must not force a
 	// proxy-scoped provider's refresh probes to direct).
 	client := cliframework.ProviderClient(cfg, &provCfg)
-	client.Timeout = cfg.Scheduling.Timeout()
+	client.Timeout = probe.BoundModelProbeTimeout(cfg.Scheduling.Timeout())
 
 	// Decisions-protocol providers (typesafe): the hinted protocol has no leg
 	// in the chat matrix (and no chat bases to probe against) — the matrix
@@ -114,7 +114,7 @@ func CheckProviderModels(cfg *configdomain.Config, provName string, ids, disable
 		// same one, so the two paths cannot drift apart again.
 		var fold runtimewire.ModelLegFold
 		for _, leg := range r.Legs {
-			fold.Add(string(leg.Leg), leg.Probed, leg.Status, leg.Err, leg.Body)
+			fold.Add(string(leg.Leg), leg.Probed, leg.Status, leg.Err, leg.Body, leg)
 		}
 		// Only kept models enter protocols / model_caps.json: a dropped model
 		// is never written to provider.json, so persisting its verdict would
@@ -319,10 +319,15 @@ func persistModelCaps(provName string, provCfg configdomain.Provider, protocols 
 				}
 			}
 		}
+		upstream := loaded[provName].Upstream
+		if loaded[provName].Fingerprint != fingerprint {
+			upstream = nil
+		}
 		loaded[provName] = runtimewire.ProviderModelCaps{
 			Fingerprint: fingerprint,
 			ProbedAt:    time.Now(),
 			Models:      merged,
+			Upstream:    upstream,
 		}
 		if persistConflictSeam != nil {
 			persistConflictSeam(path)

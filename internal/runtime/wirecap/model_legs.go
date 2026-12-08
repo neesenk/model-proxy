@@ -6,6 +6,27 @@ package wirecap
 // (internal/cli/models/check.go) and the boot/reload probe pass
 // (internal/app/modelcaps.go) all read it from here.
 
+// ModelLegCause explains an inconclusive or provider-denied probe leg without
+// changing the three-valued routing verdict. Empty is a concluded callability
+// result (or a legacy entry with no recorded cause).
+type ModelLegCause string
+
+const (
+	ModelLegTransient ModelLegCause = "transient"
+	ModelLegQuota     ModelLegCause = "quota"
+	ModelLegAuth      ModelLegCause = "auth"
+	ModelLegDenied    ModelLegCause = "model-denied"
+)
+
+// ModelLegEvidence is the provider-owned meaning of one upstream answer. The
+// probe package implements it without importing wirecap, keeping this package
+// dependency-free while allowing vendor translators to refine bare status
+// semantics. rateLimit is empty, "transient", "concurrency", "quota" or
+// "daily".
+type ModelLegEvidence interface {
+	ModelFault() (modelDenied bool, rateLimit string, accountDenied bool)
+}
+
 // ModelLegFold accumulates the probed legs of ONE model: their protocol
 // matrix and the evidence for the models-refresh keep rule.
 type ModelLegFold struct {
@@ -17,15 +38,22 @@ type ModelLegFold struct {
 // in the matrix under its leg name and returns that verdict. leg is "chat",
 // "anthropic" or "responses" (probe.LegChat / LegAnthropic / LegResponses);
 // any other name is recorded nowhere.
-func (f *ModelLegFold) Add(leg string, probed bool, status int, err error, body []byte) Verdict {
-	v := ClassifyModelStatus(probed, status, err, body)
+func (f *ModelLegFold) Add(leg string, probed bool, status int, err error, body []byte, evidence ...ModelLegEvidence) Verdict {
+	var supplied ModelLegEvidence
+	if len(evidence) > 0 {
+		supplied = evidence[0]
+	}
+	v, cause := classifyModelLeg(probed, status, err, body, supplied)
 	switch leg {
 	case "chat":
 		f.matrix.Chat = v
+		f.matrix.ChatCause = cause
 	case "anthropic":
 		f.matrix.Anthropic = v
+		f.matrix.AnthropicCause = cause
 	case "responses":
 		f.matrix.Responses = v
+		f.matrix.ResponsesCause = cause
 	}
 	if v == Yes {
 		f.anyYes = true
@@ -41,6 +69,11 @@ func (f *ModelLegFold) Add(leg string, probed bool, status int, err error, body 
 
 // Matrix is the protocol matrix of the legs added so far.
 func (f *ModelLegFold) Matrix() ModelProtocols { return f.matrix }
+
+// Callable reports whether at least one leg proved the model callable. Unlike
+// Keep (which also retains configured models through an all-inconclusive
+// sweep), a brand-new model enters config only when Callable is true.
+func (f *ModelLegFold) Callable() bool { return f.anyYes }
 
 // Keep reports whether a models refresh keeps the model — the "definitive
 // negative" rule:

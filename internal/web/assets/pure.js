@@ -704,13 +704,18 @@ export function visibleYamlEditorHeight(viewportHeight, editorTop, spaceBelow) {
 }
 
 // verdictBadge maps one startup-probe verdict string ("yes"/"no"/"unknown",
-// GET /api/models) to its badge presentation: pill class + glyph + label.
-// unknown is deliberately distinct from no — no is a concluded negative (or
-// unsupported by definition, e.g. anthropic without anthropic_base_url), while
-// unknown means the probe has not concluded and will retry on the next pass.
-export function verdictBadge(v) {
+// GET /api/models) plus an optional leg cause to its badge presentation.
+// transient unknowns retry in the background; quota/auth unknowns do not;
+// model-denied is a concluded negative, distinct from an unprobed row.
+export function verdictBadge(v, cause) {
   if (v === 'yes') return { cls: 'ok', glyph: '✓', label: 'yes' };
-  if (v === 'no') return { cls: 'err', glyph: '✗', label: 'no' };
+  if (v === 'no') {
+    if (cause === 'model-denied') return { cls: 'err', glyph: '✗', label: 'model denied', title: 'model is not callable on this protocol' };
+    return { cls: 'err', glyph: '✗', label: 'no' };
+  }
+  if (cause === 'transient') return { cls: 'muted', glyph: '?', label: 'transient', title: 'transient upstream result — retry scheduled' };
+  if (cause === 'quota') return { cls: 'muted', glyph: '?', label: 'quota', title: 'account quota exhausted — not retrying' };
+  if (cause === 'auth') return { cls: 'muted', glyph: '?', label: 'auth', title: 'authentication or gateway refusal — not retrying' };
   return { cls: 'muted', glyph: '?', label: 'unknown' };
 }
 
@@ -752,7 +757,12 @@ export function modelCapMatrix(providers, disabled, unprobed) {
     };
     for (const id of Object.keys(caps.models || {}).sort()) {
       const mp = caps.models[id] || {};
-      push(id, { chat: mp.chat, anthropic: mp.anthropic, responses: mp.responses });
+      push(id, {
+        chat: mp.chat, anthropic: mp.anthropic, responses: mp.responses,
+        ...(mp.chat_cause ? { chatCause: mp.chat_cause } : {}),
+        ...(mp.anthropic_cause ? { anthropicCause: mp.anthropic_cause } : {}),
+        ...(mp.responses_cause ? { responsesCause: mp.responses_cause } : {}),
+      });
     }
     for (const id of [...(unprobedSets[name] || new Set())].sort()) {
       push(id, { unprobed: true });
@@ -781,22 +791,27 @@ export function visibleModelRows(models, showAll) {
   return { rows, hidden };
 }
 
-// modelsRefreshResultHTML renders the per-provider models refresh verdict
-// (POST /api/models/refresh — the web twin of `model-proxy models refresh
-// <provider>`) as lines for the popover floating under the provider card's
-// Refresh button: the kept summary (with the config_updated → reloaded
-// distinction) first, then one line per change class — added (ok), removed /
-// probe-dropped / policy-filtered / warning (warn). The popover is anchored
-// to the provider's own card, so the provider name is not repeated. All
-// backend strings are escaped; missing arrays normalize to empty.
-export function modelsRefreshResultHTML(r) {
+// modelsRefreshResultHTML renders the per-provider refresh diff/progress/final
+// verdict (POST /api/models/refresh plus GET /api/models refreshes): an
+// immediate upstream added/delisted diff first, completed/total while probing,
+// then kept/added/removed/dropped/pending/warning lines when done.
+export function modelsRefreshResultHTML(r, progress) {
   const res = r || {};
   const kept = (Array.isArray(res.kept) ? res.kept : []).length;
-  const lines = [`<div class="models-refresh-line">${kept} model${kept === 1 ? '' : 's'} kept · ${res.config_updated ? 'config updated, reloaded' : 'config unchanged'}</div>`];
+  const lines = [];
+  if (res.probing) {
+    const total = (progress && progress.total) || res.total || 0;
+    const completed = (progress && progress.completed) || 0;
+    lines.push(`<div class="models-refresh-line"><span class="spinner"></span>probing ${completed}/${total} models in background…</div>`);
+  } else {
+    lines.push(`<div class="models-refresh-line">${kept} model${kept === 1 ? '' : 's'} kept · ${res.config_updated ? 'config updated, reloaded' : 'config unchanged'}</div>`);
+  }
   const list = (cls, label, items) => {
     const arr = Array.isArray(items) ? items : [];
     if (arr.length) lines.push(`<div class="models-refresh-line ${cls}">${label}: ${esc(arr.join(', '))}</div>`);
   };
+  list('ok', 'upstream added', res.upstream_added);
+  list('warn', 'upstream delisted', res.upstream_delisted);
   list('ok', 'added', res.added);
   list('warn', 'removed', res.removed);
   for (const d of Array.isArray(res.probe_dropped) ? res.probe_dropped : []) {
@@ -804,6 +819,7 @@ export function modelsRefreshResultHTML(r) {
     lines.push(`<div class="models-refresh-line warn">dropped: ${esc(drop.model)} — ${esc(drop.reason)}</div>`);
   }
   list('warn', 'policy-filtered', res.policy_dropped);
+  list('warn', 'pending', res.pending);
   if (res.warning) lines.push(`<div class="models-refresh-line warn">warning: ${esc(res.warning)}</div>`);
   return lines.join('');
 }

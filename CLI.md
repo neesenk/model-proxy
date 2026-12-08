@@ -516,7 +516,7 @@ Provider:   <PROVNAME>
 
 ```
 models [provider]
-models refresh <provider>
+models refresh <provider> [--force]
 models pull
 ```
 
@@ -540,7 +540,7 @@ stdout：`models.dev catalog refreshed: <N> unique models, etag <ETAG>`。网络
 非 2xx、malformed 200 或无 cache 的异常 304：有旧 cache 时 stderr 告警并继续
 使用旧值；无可用 cache 时 stderr + exit 1（`log.Fatal`），且不会写入坏响应。
 
-### `models refresh <provider>`（`cmdModels` refresh 分支 + `probeAndWriteModels`）
+### `models refresh <provider> [--force]`（`cmdModels` refresh 分支 + `probeAndWriteModels`）
 
 写回目标：`~/.model-proxy/provider.json`（provider store，`WriteProviderModels` →
 `providerstore.Mutate`——锁内 RMW + 整体 effective 校验 fail-closed）。同一 mutation 会
@@ -548,6 +548,8 @@ stdout：`models.dev catalog refreshed: <N> unique models, etag <ETAG>`。网络
 `maybeReloadDaemon` 热重载。
 
 候选集：`FetchModels()` 成功 -> `mergeModelIDs(existing, fetched)`；**`FetchModels` 失败（无 `/models` 端点 / 未登录 / 网络错）-> fallback**：stderr 通知 + `mergeStringIDs(existing, routeModelsForProvider(cfg, prov))`。然后统一走 `probeAndWriteModels`。
+
+fetch 成功后先向 stderr 打印 `upstream: added N -> [...]` / `upstream: delisted N -> [...]`（首次以 config 为基线，之后以 `model_caps.json` 的 upstream 台账为基线），再做协议探测。默认跳过台账中已确定性淘汰且仍在上游列表的模型；`--force` 全量重检。已配置模型始终重验，新模型至少一腿 Yes 才写入 config，全 unknown 的新模型只打印 `config: pending ...`，不落 provider.json。已探到 Yes 但写配置失败的模型下一轮仍是候选。单腿超时取 `min(upstream_timeout,30s)`。
 
 **上游 display name（`provider.ModelInfoLister`，fetch 成功时）**：实现了该可选接口的 provider（kimi-code）会把上游自报的展示名逐行打到 stderr：
 ```
@@ -573,7 +575,7 @@ provider: <PROVNAME>: <N> models
 ```
 列宽：MODEL ID 26 / NAME 20 / CTX 10 / OUTPUT 8 / INPUT MODALITIES 18 / SRC 10 / PROTOCOLS 12。空集 -> stdout `(no models)`（黄）。`PROTOCOLS` 直接取本次探测刚算出的矩阵（不经文件往返），渲染规则同 `models` 列表。**NAME 列优先显示上游自报的 display name**（本次 fetch 的 live 数据，仅 ModelInfoLister provider 有），回落到 id——上游在稳定 id 背后换模型时，这里是唯一可见信号。
 
-**探测与 model_caps.json**：`checkProviderModels` 对每个候选 id 跑 3 协议矩阵探测（`probe.ProbeModelProtocols`：chat / anthropic / responses 腿，anthropic 腿仅在配置 `anthropic_base_url` 时探测），每腿经 `wirecap.ClassifyModelStatus` 归类 Yes/No/Unknown。**任一腿 Yes 即保留；没有任何被探测腿结论 No（全部被探测腿 Unknown——瞬态 429/5xx/auth）也保留**（无否定信息不得当成不可调用写回删除——allProbeFailed 兜底只在全部模型失败时触发，护不住单个被限流的模型；未配置 base 的腿是定义上 No，不算否定证据），其余 drop（operator disabled 的 model 不探测且无条件保留——disable 是轮换选择不是能力事实，其已存 verdict 原样保留在 model_caps.json；探全失败的 safety net 只按被探测子集判定，disabled rider 不掩盖探测中断）。decisions 协议的 provider（typesafe，无 chat base）不走矩阵：每个候选用实现自己的 System One 探测（`probe.CallableWithEvidence`），单个探测经同一个 `ClassifyModelStatus` 归类、适用同一条保留规则——只有 No（404 / 模型级拒绝措辞）才 drop，瞬态 429/5xx/auth 与网络错误都是 Unknown 而保留，且保留的模型照常进入返回矩阵与 model_caps.json（chat 三腿恒 No），不会因一次上游抖动从 `/api/models` 消失。探测成功后把该 provider 的新鲜矩阵写入 `~/.model-proxy/model_caps.json`（fingerprint = `providerbuild.ProtocolConfigFingerprint`，best-effort：失败仅 stderr 告警，不影响 refresh；`perr` 时不写；同 fingerprint 下未知腿合并回已存结论——`wirecap.MergeOnUnknown`，瞬态 429/超时不再把已结论腿降级为 `? unknown`；整文件读-改-写带 mtime 冲突守卫：写前发现文件被 daemon async persist 等并发写者改动时重新 Load 合并再写，不用旧快照覆盖别人的新 verdict），并在**模型集有变化或 verdict 已成功落盘时** SIGHUP 运行中的 daemon（daemon reload 从磁盘重读 model_caps.json，否则 CLI 写入对运行中 daemon 不可见；落盘失败仅 stderr 告警且不通知——通知只会让 daemon 重读旧文件）。
+**探测与 model_caps.json**：`checkProviderModels` 对每个候选 id 跑 3 协议矩阵探测（`probe.ProbeModelProtocols`：chat / anthropic / responses 腿，anthropic 腿仅在配置 `anthropic_base_url` 时探测），每腿经 `wirecap.ClassifyModelStatus` 归类 Yes/No/Unknown。**已配置模型任一腿 Yes 即保留；没有任何被探测腿结论 No（全部被探测腿 Unknown——瞬态 429/5xx/auth）也保留**（无否定信息不得当成不可调用写回删除——allProbeFailed 兜底只保护已配置模型，护不住单个被限流的模型；未配置 base 的腿是定义上 No，不算否定证据）；**新模型必须至少一腿 Yes 才写入**，其余 drop 或进入 pending（operator disabled 的 model 不探测且无条件保留——disable 是轮换选择不是能力事实，其已存 verdict 原样保留在 model_caps.json；探全失败的 safety net 只按被探测子集判定，disabled rider 不掩盖探测中断）。decisions 协议的 provider（typesafe，无 chat base）不走矩阵：每个候选用实现自己的 System One 探测（`probe.CallableWithEvidence`），单个探测经同一个 `ClassifyModelStatus` 归类、适用同一条保留规则——只有 No（404 / 模型级拒绝措辞）才 drop，已配置模型的瞬态 429/5xx/auth 与网络错误都是 Unknown 而保留，新模型仍须至少一次 Yes 才写入，且保留的模型照常进入返回矩阵与 model_caps.json（chat 三腿恒 No），不会因一次上游抖动从 `/api/models` 消失。探测成功后把该 provider 的新鲜矩阵写入 `~/.model-proxy/model_caps.json`（fingerprint = `providerbuild.ProtocolConfigFingerprint`，best-effort：失败仅 stderr 告警，不影响 refresh；`perr` 时不写；同 fingerprint 下未知腿合并回已存结论——`wirecap.MergeOnUnknown`，瞬态 429/超时不再把已结论腿降级为 `? unknown`；provider 条目另有 `upstream` 台账（每模型的 `first_seen`/`last_seen`/`present`/`callable`/`dropped`/`pending`），供下次 diff 与默认跳过使用，fingerprint 变化时与矩阵一起失效；整文件读-改-写带 mtime 冲突守卫：写前发现文件被 daemon async persist 等并发写者改动时重新 Load 合并再写，不用旧快照覆盖别人的新 verdict），并在**模型集有变化、verdict 或 upstream 台账已成功落盘时** SIGHUP 运行中的 daemon（daemon reload 从磁盘重读 model_caps.json，否则 CLI 写入对运行中 daemon 不可见；落盘失败仅 stderr 告警且不通知——通知只会让 daemon 重读旧文件）。
 
 **stderr 摘要（`printFilterSummary`，列表之后）**：先空行；有 drop 时：
 ```

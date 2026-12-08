@@ -161,6 +161,10 @@ type processServices struct {
 	// further dispatches return immediately instead of stacking a full pass
 	// per SIGHUP onto the quota poller WaitGroup.
 	wireProbePending atomic.Bool
+	// wireProbeRetryMu/Pending serialize the outer transient-retry chain with
+	// the same single-flight + one coalesced follower discipline as each pass.
+	wireProbeRetryMu      sync.Mutex
+	wireProbeRetryPending atomic.Bool
 	// Operator disabled-model override's persistence (disabled_models.json,
 	// same state directory as model_caps.json). The runtime Manager owns the
 	// live set; this path + mutex own the file rewrite after every toggle

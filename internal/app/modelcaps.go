@@ -4,7 +4,8 @@
 // model_caps.json. The cache is invalidated ONLY by the provider's
 // protocol-relevant config fingerprint (base urls / provider_id / headers) —
 // an unchanged fingerprint means no re-probe (no TTL); legs that concluded
-// Unknown (auth/quota/5xx/network) are re-probed on the next pass, and a
+// Unknown with no cause or the transient cause are re-probed by the bounded
+// retry chain, while quota/auth unknowns wait for an operator refresh. A
 // transient Unknown never overwrites a stored conclusion (wirecap
 // MergeOnUnknown — one rate-limited pass must not flap a known-good yes to
 // "? unknown"). Operator DISABLED models are never probed: their verdicts
@@ -199,7 +200,7 @@ func (p *Proxy) probeAllModelCaps(ctx context.Context) {
 			fpMatches = true
 			allConcluded := true
 			for _, m := range probeModels {
-				if mp, ok := p.modelCaps.Get(name, m); !ok || !mp.Concluded() {
+				if mp, ok := p.modelCaps.Get(name, m); !ok || mp.ProbePending() {
 					allConcluded = false
 					break
 				}
@@ -229,7 +230,7 @@ func (p *Proxy) probeAllModelCaps(ctx context.Context) {
 			// burst both wastes quota and risks downgrading verdicts that were
 			// fine (Put's merge-on-unknown is the second line of defense).
 			if fpMatches {
-				if mp, ok := p.modelCaps.Get(name, model); ok && mp.Concluded() {
+				if mp, ok := p.modelCaps.Get(name, model); ok && !mp.ProbePending() {
 					continue
 				}
 			}
@@ -254,14 +255,14 @@ func (p *Proxy) probeAllModelCaps(ctx context.Context) {
 				// model, so it does not ask Keep()).
 				var fold runtimewire.ModelLegFold
 				for _, leg := range legs {
-					v := fold.Add(string(leg.Leg), leg.Probed, leg.Status, leg.Err, leg.Body)
+					v := fold.Add(string(leg.Leg), leg.Probed, leg.Status, leg.Err, leg.Body, leg)
 					if v == runtimewire.Unknown {
 						// Unknown is the only verdict with no persisted cause —
 						// without this line a transient (upstream 429/5xx vs a
 						// proxy-side dial/timeout) is indistinguishable after
 						// the fact. Status/err only; the body may carry
 						// sensitive text.
-						logx.Warnf("[modelcaps] %s/%s leg %s inconclusive: status=%d err=%v (will re-probe next pass)",
+						logx.Warnf("[modelcaps] %s/%s leg %s inconclusive: status=%d err=%v",
 							name, model, leg.Leg, leg.Status, leg.Err)
 					}
 				}

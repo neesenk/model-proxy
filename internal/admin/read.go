@@ -809,7 +809,7 @@ func (s *Service) Pins() []appapi.Pin {
 // HydrateModels traversal also feeds the unprobed projection (see
 // unprobedProjection).
 func (s *Service) ModelsDocument() appapi.ModelsDocument {
-	document := appapi.ModelsDocument{Providers: map[string]appapi.ProviderModelCaps{}, Match: []appapi.ModelMatchEntry{}, Disabled: map[string][]string{}, Unprobed: map[string][]string{}}
+	document := appapi.ModelsDocument{Providers: map[string]appapi.ProviderModelCaps{}, Match: []appapi.ModelMatchEntry{}, Disabled: map[string][]string{}, Unprobed: map[string][]string{}, Refreshes: s.modelsRefreshStatuses()}
 	cat := s.modelsCatalogCache()
 	document.Catalog = modelsCatalogStatus(cat)
 	if s.ports.DisabledModels != nil {
@@ -846,9 +846,12 @@ func (s *Service) ModelsDocument() appapi.ModelsDocument {
 					}
 				}
 				models[model] = appapi.ModelProtocols{
-					Chat:      mp.Chat.String(),
-					Anthropic: mp.Anthropic.String(),
-					Responses: mp.Responses.String(),
+					Chat:           mp.Chat.String(),
+					Anthropic:      mp.Anthropic.String(),
+					Responses:      mp.Responses.String(),
+					ChatCause:      string(mp.ChatCause),
+					AnthropicCause: string(mp.AnthropicCause),
+					ResponsesCause: string(mp.ResponsesCause),
 				}
 			}
 			document.Providers[name] = appapi.ProviderModelCaps{

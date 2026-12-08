@@ -3,7 +3,6 @@ package models
 import (
 	"errors"
 	"reflect"
-	"sort"
 	"testing"
 
 	configdomain "model-proxy/internal/config"
@@ -80,7 +79,7 @@ func TestProbeAndWriteModelsProbeErrorKeepsAndWritesCandidates(t *testing.T) {
 	}
 }
 
-func TestProbeAndWriteModelsAllProbeFailedDoesNotWipe(t *testing.T) {
+func TestProbeAndWriteModelsAllProbeFailedRetainsOnlyConfigured(t *testing.T) {
 	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{
 		"aqp": {Models: []string{"old-model"}},
 	}}
@@ -117,7 +116,7 @@ func TestProbeAndWriteModelsAllProbeFailedDoesNotWipe(t *testing.T) {
 			if !reflect.DeepEqual(protocols, probeMatrix) {
 				t.Fatalf("display protocols = %#v, want %#v", protocols, probeMatrix)
 			}
-			if got := gotCfg.Providers[provider].Models; !reflect.DeepEqual(got, []string{"candidate-a", "candidate-b", "old-model"}) {
+			if got := gotCfg.Providers[provider].Models; !reflect.DeepEqual(got, []string{"old-model"}) {
 				t.Fatalf("display models = %v, want retained candidates", got)
 			}
 		},
@@ -132,8 +131,8 @@ func TestProbeAndWriteModelsAllProbeFailedDoesNotWipe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("probeAndWriteModels: %v", err)
 	}
-	if !reflect.DeepEqual(written, []string{"candidate-a", "candidate-b", "old-model"}) {
-		t.Fatalf("written models = %v, want retained candidates", written)
+	if len(written) != 0 {
+		t.Fatalf("config write = %v, want no write (only the pre-existing model survived)", written)
 	}
 	if reloadCalls != 1 {
 		t.Fatalf("reload calls = %d, want 1", reloadCalls)
@@ -152,7 +151,9 @@ func TestProbeAndWriteModelsWriteFailureDoesNotReload(t *testing.T) {
 		},
 		disabled: func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) { return ids, nil },
 		probe: func(_ *configdomain.Config, _ string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, bool, error) {
-			return []string{"new-model"}, nil, nil, true, nil
+			return []string{"new-model"}, nil, map[string]runtimewire.ModelProtocols{
+				"new-model": {Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.No},
+			}, true, nil
 		},
 		display: func(*configdomain.Config, string, []string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]string, error, bool) {
 		},
@@ -327,17 +328,16 @@ func TestProbeAndWriteModels_DisabledRideAlongUnprobed(t *testing.T) {
 		reload: func([]string, *configdomain.Config) { reloadCalls++ },
 	}
 
-	if err := probeAndWriteModels(cfg, "aqp", []string{"dead-a", "dead-b", "off-a"}, []string{"off-a"}, nil, nil, "config.yaml", ops); err != nil {
+	if err := probeAndWriteModels(cfg, "aqp", []string{"dead-a", "dead-b", "off-a"}, []string{"dead-a", "dead-b", "off-a"}, nil, nil, "config.yaml", ops); err != nil {
 		t.Fatalf("probeAndWriteModels: %v", err)
 	}
 	if !reflect.DeepEqual(probeInput, []string{"dead-a", "dead-b"}) {
 		t.Errorf("probe input = %v, want the disabled id excluded", probeInput)
 	}
-	// The outage fallback keeps the PROBED set unvalidated AND the disabled id
-	// rides along — nothing is wiped from config.
-	sort.Strings(written)
-	if !reflect.DeepEqual(written, []string{"dead-a", "dead-b", "off-a"}) {
-		t.Errorf("written = %v, want all three (outage fallback + disabled)", written)
+	// All three were already configured, so the outage fallback makes no
+	// config change; the fresh verdicts still trigger a daemon reload.
+	if len(written) != 0 {
+		t.Errorf("written = %v, want no config write", written)
 	}
 	if reloadCalls != 1 {
 		t.Errorf("reload calls = %d, want 1", reloadCalls)

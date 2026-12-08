@@ -89,6 +89,7 @@ var modelRejectionREs = []*regexp.Regexp{
 
 var modelRejectionPhrases = []string{
 	"model not found",
+	"model_not_found",
 	"does not exist",
 	"unsupported model",
 	"invalid model",
@@ -146,11 +147,31 @@ var planPermissionPhrases = []string{
 //     plan-permission wording (planPermissionPhrases, e.g. BigModel's
 //     "当前订阅套餐暂未开放<model>权限") → No.
 func ClassifyModelStatus(probed bool, status int, err error, body []byte) Verdict {
+	verdict, _ := classifyModelLeg(probed, status, err, body, nil)
+	return verdict
+}
+
+func classifyModelLeg(probed bool, status int, err error, body []byte, evidence ModelLegEvidence) (Verdict, ModelLegCause) {
 	if !probed {
-		return No
+		return No, ""
+	}
+	if evidence != nil {
+		denied, rateLimit, accountDenied := evidence.ModelFault()
+		if denied {
+			return No, ModelLegDenied
+		}
+		switch rateLimit {
+		case "quota", "daily":
+			return Unknown, ModelLegQuota
+		case "transient", "concurrency":
+			return Unknown, ModelLegTransient
+		}
+		if accountDenied {
+			return Unknown, ModelLegAuth
+		}
 	}
 	if err != nil {
-		return Unknown
+		return Unknown, ModelLegTransient
 	}
 	// modelRejectionWordings reports whether the body carries a per-model
 	// rejection wording (the 400 branch only — 429 scans the narrower
@@ -171,7 +192,7 @@ func ClassifyModelStatus(probed bool, status int, err error, body []byte) Verdic
 	}
 	switch status {
 	case 404:
-		return No
+		return No, ""
 	case 429:
 		// 429 is normally transient (auth/quota — the route exists but says
 		// nothing about THIS model) → unknown. EXCEPT when the body carries a
@@ -185,25 +206,50 @@ func ClassifyModelStatus(probed bool, status int, err error, body []byte) Verdic
 		lower := strings.ToLower(string(body))
 		for _, phrase := range planPermissionPhrases {
 			if strings.Contains(lower, phrase) {
-				return No
+				return No, ModelLegDenied
 			}
 		}
-		return Unknown
+		return Unknown, ModelLegTransient
 	case 401, 403:
-		return Unknown
+		if modelAccessDenialWordings(body) {
+			return No, ModelLegDenied
+		}
+		return Unknown, ModelLegAuth
 	case 400:
 		if modelRejectionWordings() {
-			return No
+			return No, ModelLegDenied
 		}
-		return Yes
+		return Yes, ""
 	}
 	if status >= 200 && status < 300 {
-		return Yes
+		return Yes, ""
 	}
 	if status > 400 && status < 500 {
-		return Yes
+		return Yes, ""
 	}
-	return Unknown
+	return Unknown, ModelLegTransient
+}
+
+// modelAccessDenialWordings is the narrow 401/403 model-entitlement list. The
+// broader 400 shape-dispute table is deliberately not reused here: gateway and
+// WAF pages can contain generic "does not exist" boilerplate.
+func modelAccessDenialWordings(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	for _, phrase := range []string{
+		"model_not_found",
+		"model not found",
+		"do not have access to model",
+		"not have access to the model",
+		"no access to model",
+		"not entitled to access model",
+		"无权限访问模型",
+		"没有该模型的访问权限",
+	} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // Resolve applies the wire-verdict fallback matrix after explicit protocol

@@ -406,9 +406,12 @@ type ConfigStats struct {
 // ModelProtocols is one model's three-protocol probe verdict matrix, with each
 // leg as the stable verdict string ("yes"/"no"/"unknown").
 type ModelProtocols struct {
-	Chat      string `json:"chat"`
-	Anthropic string `json:"anthropic"`
-	Responses string `json:"responses"`
+	Chat           string `json:"chat"`
+	Anthropic      string `json:"anthropic"`
+	Responses      string `json:"responses"`
+	ChatCause      string `json:"chat_cause,omitempty"`
+	AnthropicCause string `json:"anthropic_cause,omitempty"`
+	ResponsesCause string `json:"responses_cause,omitempty"`
 }
 
 // ProviderModelCaps is one provider's probed model-capability projection for
@@ -459,12 +462,13 @@ type ModelMatchEntry struct {
 // its first probe appears here and nowhere in Providers — the field lets the
 // UI reconcile its list with the configured set (provider.json).
 type ModelsDocument struct {
-	Providers  map[string]ProviderModelCaps `json:"providers"`
-	Catalog    ModelsCatalogStatus          `json:"catalog"`
-	Match      []ModelMatchEntry            `json:"match"`
-	CatalogIDs []string                     `json:"catalog_ids,omitempty"`
-	Disabled   map[string][]string          `json:"disabled"`
-	Unprobed   map[string][]string          `json:"unprobed"`
+	Providers  map[string]ProviderModelCaps   `json:"providers"`
+	Catalog    ModelsCatalogStatus            `json:"catalog"`
+	Match      []ModelMatchEntry              `json:"match"`
+	CatalogIDs []string                       `json:"catalog_ids,omitempty"`
+	Disabled   map[string][]string            `json:"disabled"`
+	Unprobed   map[string][]string            `json:"unprobed"`
+	Refreshes  map[string]ModelsRefreshStatus `json:"refreshes,omitempty"`
 }
 
 // ModelsRefreshDrop is one model dropped by the models-refresh endpoint probe,
@@ -474,19 +478,54 @@ type ModelsRefreshDrop struct {
 	Reason string `json:"reason"`
 }
 
-// ModelsRefreshResult is the outcome of POST /api/models/refresh (the daemon
-// twin of `model-proxy models refresh <provider>`): the validated model list,
-// the config diff it produced, and a warning when the list was written
-// unvalidated (fetch/probe infra down or an all-failed probe).
+// ModelsRefreshResult carries either the immediate upstream diff or the final
+// probe/config outcome of a models refresh. UpstreamAdded/UpstreamDelisted are
+// the listing changes; Probing/Total describe an accepted background job;
+// Pending lists new models with no positive protocol evidence yet. Legacy
+// synchronous responses omit the new optional fields.
 type ModelsRefreshResult struct {
-	Provider      string              `json:"provider"`
-	Kept          []string            `json:"kept"`
-	Added         []string            `json:"added"`
-	Removed       []string            `json:"removed"`
-	PolicyDropped []string            `json:"policy_dropped"`
-	ProbeDropped  []ModelsRefreshDrop `json:"probe_dropped"`
-	Warning       string              `json:"warning,omitempty"`
-	ConfigUpdated bool                `json:"config_updated"`
+	Provider         string              `json:"provider"`
+	Kept             []string            `json:"kept"`
+	Added            []string            `json:"added"`
+	Removed          []string            `json:"removed"`
+	PolicyDropped    []string            `json:"policy_dropped"`
+	ProbeDropped     []ModelsRefreshDrop `json:"probe_dropped"`
+	UpstreamAdded    []string            `json:"upstream_added,omitempty"`
+	UpstreamDelisted []string            `json:"upstream_delisted,omitempty"`
+	Pending          []string            `json:"pending,omitempty"`
+	Warning          string              `json:"warning,omitempty"`
+	ConfigUpdated    bool                `json:"config_updated"`
+	Probing          bool                `json:"probing,omitempty"`
+	Total            int                 `json:"total,omitempty"`
+	Force            bool                `json:"force,omitempty"`
+}
+
+// ModelsRefreshStatus is the server-owned progress of one provider's async
+// refresh. Result starts as the immediate upstream diff and is replaced by the
+// final probe/config outcome when the job finishes.
+type ModelsRefreshStatus struct {
+	State      string               `json:"state"`
+	StartedAt  time.Time            `json:"started_at"`
+	FinishedAt *time.Time           `json:"finished_at,omitempty"`
+	Total      int                  `json:"total"`
+	Completed  int                  `json:"completed"`
+	Result     *ModelsRefreshResult `json:"result,omitempty"`
+	Error      string               `json:"error,omitempty"`
+}
+
+// ModelsRefreshJob is the web-owned asynchronous half of a prepared refresh.
+// Run records progress and terminal state; Abort covers task-admission failure.
+type ModelsRefreshJob interface {
+	Run(context.Context) error
+	Result() ModelsRefreshResult
+	Abort(error)
+}
+
+// ModelsRefreshPrepareAPI is implemented by the admin service. The web
+// transport uses it instead of the legacy synchronous RefreshModels method so
+// the request returns the upstream diff before probing starts.
+type ModelsRefreshPrepareAPI interface {
+	PrepareModelsRefresh(ctx context.Context, provider string, force bool) (ModelsRefreshResult, ModelsRefreshJob, error)
 }
 
 // StatsQuery is the normalized query passed through the read port.

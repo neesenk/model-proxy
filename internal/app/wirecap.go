@@ -81,7 +81,7 @@ func wireLegFresh(v triState, probedAt time.Time) bool {
 // exceed 10s to first byte on a cold/queued request (observed on
 // glm-5.3-flash), and a pass is async — the longer cap trades a slower pass
 // for fewer timeout-unknown legs that need re-probing.
-var wireCapProbeTimeout = 30 * time.Second
+var wireCapProbeTimeout = probe.DefaultModelProbeTimeout
 
 // wireProbePassBudget bounds one whole probe pass (provider + model level)
 // wall-clock, far below the 8s graceful-shutdown drain: the pass runs on the
@@ -91,6 +91,11 @@ var wireCapProbeTimeout = 30 * time.Second
 // stop) cuts a pass short, the unconcluded legs simply stay unconcluded and
 // are re-probed on the next pass. A var so tests can shrink it.
 var wireProbePassBudget = 4 * time.Second
+
+// wireProbeRetryDelays bounds the asynchronous recovery of transient unknown
+// legs after a probe pass. Quota/auth outcomes are not transient and never
+// enter this chain. Tests replace the delays with millisecond values.
+var wireProbeRetryDelays = []time.Duration{15 * time.Second, 30 * time.Second, 60 * time.Second}
 
 // wireProbePassContext returns the context of one probe pass: bounded by
 // wireProbePassBudget and canceled EARLY when the quota tracker stops
@@ -255,7 +260,7 @@ func (p *Proxy) startWireCapProbe() {
 		if p.quota.Stopped() {
 			return
 		}
-		p.runWireProbePass()
+		p.runWireProbeRetryChain()
 	})
 }
 
@@ -289,4 +294,80 @@ func (p *Proxy) runWireProbePass() {
 	defer cancel()
 	p.probeAllWireCaps(ctx)
 	p.probeAllModelCaps(ctx)
+}
+
+// runWireProbeRetryChain runs one normal pass, then re-checks only while a
+// transient unknown remains. Each inner pass keeps its own 4s budget and
+// single-flight coalescing; the outer chain is also single-flight so reload
+// storms cannot stack timers or goroutines. Shutdown cancels the backoff wait.
+func (p *Proxy) runWireProbeRetryChain() {
+	if !p.wireProbeRetryMu.TryLock() {
+		if !p.wireProbeRetryPending.CompareAndSwap(false, true) {
+			return
+		}
+		p.wireProbeRetryMu.Lock()
+		p.wireProbeRetryPending.Store(false)
+	}
+	defer p.wireProbeRetryMu.Unlock()
+	p.runWireProbePass()
+	for _, delay := range wireProbeRetryDelays {
+		if !p.wireProbeRetryNeeded() {
+			return
+		}
+		timer := time.NewTimer(delay)
+		if p.quota != nil {
+			select {
+			case <-timer.C:
+			case <-p.quota.StopChannel():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return
+			}
+		} else {
+			<-timer.C
+		}
+		p.runWireProbePass()
+	}
+}
+
+// wireProbeRetryNeeded reports unresolved transient work from the latest
+// stored verdicts. A provider with no verdict at all also counts: its first
+// pass may have exhausted the 4s budget before publishing one.
+func (p *Proxy) wireProbeRetryNeeded() bool {
+	for _, caps := range p.wireCaps.Snapshot() {
+		if caps.Chat == triUnknown || caps.Responses == triUnknown {
+			return true
+		}
+	}
+	for _, entry := range p.modelCaps.Snapshot() {
+		for _, matrix := range entry.Models {
+			if matrix.ProbePending() {
+				return true
+			}
+		}
+	}
+	p.mu.RLock()
+	cfg := p.cfg
+	provs := p.providers
+	poolIndex := p.poolIndex
+	p.mu.RUnlock()
+	if cfg == nil {
+		return false
+	}
+	for name, provCfg := range cfg.Providers {
+		if provCfg.OpenAIBaseURL == "" || provider.ProtocolHint(provCfg.Provider, "") != "" {
+			continue
+		}
+		if implOrFirstPooled(provs, poolIndex, name) == nil {
+			continue // not logged in / not built — no probe to retry
+		}
+		if _, ok := p.wireVerdict(name); !ok {
+			return true
+		}
+	}
+	return false
 }

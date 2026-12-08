@@ -133,6 +133,15 @@ test('the Security and Accounts 30s ticks gate, guard and stop cleanly', () => {
   }
 });
 
+test('models refresh progress popups do not hold the Status tick', () => {
+  const blocked = fnBody(appJs, 'autoRefreshBlocked');
+  assert.ok(blocked.includes(':not([data-refresh-progress])'),
+    'busy models-refresh popups must be excluded from the popup hold (they carry no interactive controls and need the 5s progress tick)');
+  const card = fnBody(appJs, 'renderModelsCard');
+  assert.ok(card.includes('data-refresh-progress'), 'busy refresh markup must opt into the progress exemption');
+  assert.ok(card.includes('data-popup'), 'finished refresh popups must keep the ordinary popup contract');
+});
+
 test('every transient popup layer carries data-popup', () => {
   // .tr-popover: two pure.js builders own the popover markup —
   // `tokenRangePickerHTML` (tokens / analytics / accounts pickers) and

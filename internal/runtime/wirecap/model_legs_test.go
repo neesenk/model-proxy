@@ -43,7 +43,7 @@ func TestModelLegFold(t *testing.T) {
 		{
 			name: "all probed legs inconclusive keeps",
 			legs: []leg{swept("chat"), down("responses"), noBase("anthropic")},
-			want: ModelProtocols{Chat: Unknown, Anthropic: No, Responses: Unknown},
+			want: ModelProtocols{Chat: Unknown, ChatCause: ModelLegTransient, Anthropic: No, Responses: Unknown, ResponsesCause: ModelLegTransient},
 			keep: true,
 		},
 		{
@@ -55,7 +55,7 @@ func TestModelLegFold(t *testing.T) {
 		{
 			name: "a probed no next to an inconclusive leg drops",
 			legs: []leg{notFound("chat"), swept("responses")},
-			want: ModelProtocols{Chat: No, Responses: Unknown},
+			want: ModelProtocols{Chat: No, Responses: Unknown, ResponsesCause: ModelLegTransient},
 			keep: false,
 		},
 		{
@@ -73,7 +73,7 @@ func TestModelLegFold(t *testing.T) {
 		{
 			name: "an unreachable leg is inconclusive",
 			legs: []leg{unreachable("chat")},
-			want: ModelProtocols{Chat: Unknown},
+			want: ModelProtocols{Chat: Unknown, ChatCause: ModelLegTransient},
 			keep: true,
 		},
 		{

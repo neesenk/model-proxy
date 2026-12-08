@@ -1848,7 +1848,10 @@ function comboMenuOpenIn(rootEl) {
 function autoRefreshBlocked(rootEl) {
   if (!rootEl || !rootEl.isConnected) return null;
   return refreshHoldReason({
-    openPopup: !!rootEl.querySelector(POPUP_OPEN_SEL) || comboMenuOpenIn(rootEl),
+    // A busy models-refresh popover is read-only progress, not an
+    // interaction surface: it must not suppress the very Status tick that
+    // advances it. Finished popups and every other popup keep holding.
+    openPopup: !!rootEl.querySelector(POPUP_OPEN_SEL + ':not([data-refresh-progress])') || comboMenuOpenIn(rootEl),
     focusInteractive: focusInInteractive(rootEl),
     selection: textSelectionIn(rootEl),
   });
@@ -6444,7 +6447,7 @@ function renderModelsCard(target, providers) {
       // "not probed" must not read as the probe's "? unknown" (inconclusive).
       const verdictCells = m.unprobed
         ? '<td class="subdue" colspan="3">not probed</td>'
-        : `<td>${protoVerdictPill(m.chat)}</td><td>${protoVerdictPill(m.anthropic)}</td><td>${protoVerdictPill(m.responses)}</td>`;
+        : `<td>${protoVerdictPill(m.chat, m.chatCause)}</td><td>${protoVerdictPill(m.anthropic, m.anthropicCause)}</td><td>${protoVerdictPill(m.responses, m.responsesCause)}</td>`;
       rows += `<tr class="${m.disabled ? 'model-off' : ''}">
         <td class="mono">${esc(m.id)}</td>
         ${verdictCells}
@@ -6464,10 +6467,28 @@ function renderModelsCard(target, providers) {
     // this card, and the map is what carries the open popover (loading or
     // result) across that rebuild — same survival pattern as
     // routeTestResults on the Schedule card.
-    const refreshRes = modelsRefreshResults.get(p.name);
+    // Server-owned progress is authoritative while a refresh runs. The local
+    // map keeps the finished popover alive across renders; a page reload can
+    // reconstruct an in-flight popover from /api/models alone.
+    const serverRefresh = (modelsCache.refreshes || {})[p.name];
+    let refreshRes = modelsRefreshResults.get(p.name);
+    if (serverRefresh && (serverRefresh.state === 'running' || serverRefresh.state === 'retrying')) {
+      if (refreshRes && refreshRes.timer) clearTimeout(refreshRes.timer);
+      const progressResult = { ...(serverRefresh.result || {}), probing: true, total: serverRefresh.total };
+      refreshRes = { html: modelsRefreshResultHTML(progressResult, serverRefresh), busy: true, timer: null };
+      modelsRefreshResults.set(p.name, refreshRes);
+    } else if (serverRefresh && refreshRes && refreshRes.busy && (serverRefresh.state === 'done' || serverRefresh.state === 'error')) {
+      if (refreshRes.timer) clearTimeout(refreshRes.timer);
+      const html = serverRefresh.state === 'done'
+        ? modelsRefreshResultHTML(serverRefresh.result)
+        : `<div class="models-refresh-line err">models refresh failed: ${esc(serverRefresh.error || 'unknown error')}</div>`;
+      refreshRes = { html, busy: false, timer: null };
+      modelsRefreshResults.set(p.name, refreshRes);
+      armModelsRefreshDismiss(p.name);
+    }
     const refreshBtn = `<span class="models-refresh-wrap">` +
-      `<button class="btn small model-caps-refresh" data-models-refresh="${esc(p.name)}"${refreshRes && refreshRes.busy ? ' disabled' : ''}>${refreshRes && refreshRes.busy ? 'refreshing…' : 'Refresh'}</button>` +
-      `<div class="models-refresh-pop" data-popup data-models-refresh-pop="${esc(p.name)}"${refreshRes ? '' : ' hidden'}>${refreshRes ? refreshRes.html : ''}</div>` +
+      `<button class="btn small model-caps-refresh" data-models-refresh="${esc(p.name)}" title="Fetch the upstream list now and probe changed models in the background. Shift+click re-probes every known model."${refreshRes && refreshRes.busy ? ' disabled' : ''}>${refreshRes && refreshRes.busy ? 'refreshing…' : 'Refresh'}</button>` +
+      `<div class="models-refresh-pop" data-popup${refreshRes && refreshRes.busy ? ' data-refresh-progress' : ''} data-models-refresh-pop="${esc(p.name)}"${refreshRes ? '' : ' hidden'}>${refreshRes ? refreshRes.html : ''}</div>` +
       `</span>`;
     // Edit opens the provider models + alias editor (provider.json — the
     // structured replacement for hand-editing the store, the way the config
@@ -6485,7 +6506,7 @@ function renderModelsCard(target, providers) {
   }
   wireModelsRefreshPopGlobals();
   target.querySelectorAll('[data-models-refresh]').forEach((btn) => {
-    btn.addEventListener('click', () => refreshProviderModels(btn));
+    btn.addEventListener('click', (event) => refreshProviderModels(btn, event.shiftKey));
   });
   target.querySelectorAll('[data-models-visibility]').forEach((btn) => {
     // User-initiated re-render from the cached /api/models payload (no
@@ -6635,15 +6656,13 @@ function wireModelsRefreshPopGlobals() {
   });
 }
 
-// refreshProviderModels runs the daemon's models refresh (the web twin of
-// `model-proxy models refresh <provider>`) for one provider: fetch the live
-// list, probe every candidate, write the callable subset to config and
-// reload. Progress and the verdict (kept/added/removed/dropped lines built by
-// pure.js modelsRefreshResultHTML — the backend owns the verdicts) surface in
-// the popover under the card's Refresh button instead of a blocking alert;
-// the tab re-renders from fresh /api/models data afterwards and the popover
-// rides modelsRefreshResults across that rebuild.
-async function refreshProviderModels(btn) {
+// refreshProviderModels starts the daemon's models refresh for one provider.
+// The POST waits only for the live-list diff; protocol probing and the config
+// commit continue in a web-owned background job. The popover first shows the
+// upstream added/delisted diff, then follows server-owned progress from
+// /api/models refreshes. Shift+click sends force=true and re-probes every
+// known model, including previously dropped ones.
+async function refreshProviderModels(btn, force = false) {
   const provider = btn.getAttribute('data-models-refresh');
   const prev = modelsRefreshResults.get(provider);
   if (prev && prev.busy) return;
@@ -6658,7 +6677,7 @@ async function refreshProviderModels(btn) {
   paintModelsRefreshPop(provider);
   let r;
   try {
-    r = await apiPost('/api/models/refresh', { provider });
+    r = await apiPost('/api/models/refresh', { provider, force });
   } catch (e) {
     modelsRefreshResults.set(provider, {
       html: `<div class="models-refresh-line err">models refresh failed: ${esc((e && e.message) || String(e))}</div>`,
@@ -6674,11 +6693,12 @@ async function refreshProviderModels(btn) {
     armModelsRefreshDismiss(provider);
     return;
   }
-  modelsRefreshResults.set(provider, { html: modelsRefreshResultHTML(r), busy: false, timer: null });
-  armModelsRefreshDismiss(provider);
-  // The popover survives this re-render via modelsRefreshResults; a render
-  // failure after the committed refresh only leaves the popover showing the
-  // result on the stale view (the server already holds the new config).
+  const probing = !!r.probing;
+  modelsRefreshResults.set(provider, { html: modelsRefreshResultHTML(r), busy: probing, timer: null });
+  if (!probing) armModelsRefreshDismiss(provider);
+  // The popover survives this re-render via modelsRefreshResults. For an async
+  // refresh the 5s Status tick keeps reading server-owned progress; a render
+  // failure after the accepted job only leaves the immediate diff on screen.
   try {
     await renderStatusTab();
   } catch {
@@ -6933,9 +6953,9 @@ async function saveProviderModels(name, modal) {
 // yes → ok ✓, no → err ✗, unknown → muted ? (see verdictBadge in pure.js).
 // No leading dot — the glyph already encodes the verdict, and three dotted
 // pills per row read as noise.
-function protoVerdictPill(v) {
-  const b = verdictBadge(v);
-  return `<span class="pill ${esc(b.cls)}">${esc(b.glyph)} ${esc(b.label)}</span>`;
+function protoVerdictPill(v, cause) {
+  const b = verdictBadge(v, cause);
+  return `<span class="pill ${esc(b.cls)}"${b.title ? ` title="${esc(b.title)}"` : ''}>${esc(b.glyph)} ${esc(b.label)}</span>`;
 }
 
 // routeDownNodeHTML renders one unschedulable route target — the single

@@ -75,8 +75,12 @@ var prodModTimeAllowlist = map[string]map[string]int{
 		"(*Proxy).persistModelCapsNow":    1,
 		"(*Proxy).noteModelCapsFileState": 1,
 	},
-	"internal/catalog/disccache.go":              {"(*DiskCache).Load": 2},
-	"internal/cli/models/check.go":               {"persistModelCaps": 2},
+	"internal/catalog/disccache.go": {"(*DiskCache).Load": 2},
+	"internal/cli/models/check.go":  {"persistModelCaps": 2},
+	// refresh_upstream shares the same cross-process mtime conflict guard as
+	// persistModelCaps: re-stat before rename, merge onto a fresher file on
+	// conflict (observation, never a mutex or an ordering decision).
+	"internal/cli/models/refresh_upstream.go":    {"persistUpstreamLedger": 2},
 	"internal/accounts/store.go":                 {"Store.withLock": 1},
 	"internal/observe/requestlog/index_files.go": {"(*Indexer).listLogFiles": 1},
 	"internal/observe/stats/legacy.go":           {"(*Store).ImportLegacyTokens": 1},

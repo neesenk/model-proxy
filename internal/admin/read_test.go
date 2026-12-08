@@ -662,7 +662,7 @@ func TestModelsDocumentProjection(t *testing.T) {
 					Fingerprint: "0123456789abcdef",
 					ProbedAt:    probed,
 					Models: map[string]runtimewire.ModelProtocols{
-						"m1": {Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.Unknown},
+						"m1": {Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.Unknown, ResponsesCause: runtimewire.ModelLegQuota},
 					},
 				},
 				// Provider probed but with no recorded models keeps its
@@ -681,8 +681,8 @@ func TestModelsDocumentProjection(t *testing.T) {
 		t.Fatalf("providers[up] = %+v", document.Providers["up"])
 	}
 	m1 := up.Models["m1"]
-	if m1.Chat != "yes" || m1.Anthropic != "no" || m1.Responses != "unknown" {
-		t.Errorf("verdict strings = %+v, want yes/no/unknown", m1)
+	if m1.Chat != "yes" || m1.Anthropic != "no" || m1.Responses != "unknown" || m1.ResponsesCause != "quota" {
+		t.Errorf("verdict strings = %+v, want yes/no/unknown with quota cause", m1)
 	}
 	empty, ok := document.Providers["empty"]
 	if !ok || empty.Models == nil || len(empty.Models) != 0 {
@@ -699,9 +699,10 @@ func TestModelsDocumentProjection(t *testing.T) {
 			Fingerprint string `json:"fingerprint"`
 			ProbedAt    string `json:"probed_at"`
 			Models      map[string]struct {
-				Chat      string `json:"chat"`
-				Anthropic string `json:"anthropic"`
-				Responses string `json:"responses"`
+				Chat           string `json:"chat"`
+				Anthropic      string `json:"anthropic"`
+				Responses      string `json:"responses"`
+				ResponsesCause string `json:"responses_cause"`
 			} `json:"models"`
 		} `json:"providers"`
 	}
@@ -710,7 +711,8 @@ func TestModelsDocumentProjection(t *testing.T) {
 	}
 	wire := decoded.Providers["up"]
 	if wire.Fingerprint != "0123456789abcdef" || wire.ProbedAt != "2026-09-01T10:00:00Z" ||
-		wire.Models["m1"].Chat != "yes" || wire.Models["m1"].Anthropic != "no" || wire.Models["m1"].Responses != "unknown" {
+		wire.Models["m1"].Chat != "yes" || wire.Models["m1"].Anthropic != "no" || wire.Models["m1"].Responses != "unknown" ||
+		wire.Models["m1"].ResponsesCause != "quota" {
 		t.Errorf("wire projection = %+v (%s)", wire, data)
 	}
 }

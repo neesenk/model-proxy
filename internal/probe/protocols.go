@@ -44,12 +44,13 @@ var Legs = []Leg{LegChat, LegAnthropic, LegResponses}
 // it as definitionally unsupported. Status 0 with Err set means the request
 // never reached an HTTP exchange (build/auth/network).
 type LegResult struct {
-	Leg     Leg
-	Probed  bool
-	Status  int
-	Body    []byte
-	Err     error
-	Latency time.Duration
+	Leg         Leg
+	Probed      bool
+	Status      int
+	Body        []byte
+	Err         error
+	Latency     time.Duration
+	Translation provider.Translation
 }
 
 // ProbeModelProtocols probes the chat / anthropic / responses callability of
@@ -106,6 +107,7 @@ func probeLeg(ctx context.Context, client *http.Client, prov configdomain.Provid
 		Body:    body,
 	})
 	res.Status, res.Body, res.Err, res.Latency = rep.Status, rep.Body, err, rep.Latency
+	res.Translation = classifyProbeReply(impl, provider.UpstreamReply{Status: res.Status, Body: res.Body})
 	return res
 }
 
@@ -202,6 +204,13 @@ type ModelLegs struct {
 // POST /api/models/refresh so the fan-out discipline lives in exactly one
 // place; verdict classification of the legs stays with each caller.
 func ProbeModels(ctx context.Context, client *http.Client, prov configdomain.Provider, impl provider.Provider, ids []string, concurrency int) []ModelLegs {
+	return ProbeModelsWithCallback(ctx, client, prov, impl, ids, concurrency, nil)
+}
+
+// ProbeModelsWithCallback is ProbeModels with a per-model completion hook for
+// asynchronous progress reporting. The callback runs on probe goroutines and
+// must be concurrency-safe; results retain input order.
+func ProbeModelsWithCallback(ctx context.Context, client *http.Client, prov configdomain.Provider, impl provider.Provider, ids []string, concurrency int, onResult func(ModelLegs)) []ModelLegs {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -223,6 +232,9 @@ func ProbeModels(ctx context.Context, client *http.Client, prov configdomain.Pro
 				return
 			}
 			out[i] = ModelLegs{ID: id, Legs: ProbeModelProtocols(ctx, client, prov, impl, id)}
+			if onResult != nil {
+				onResult(out[i])
+			}
 		}(i, id)
 	}
 	wg.Wait()

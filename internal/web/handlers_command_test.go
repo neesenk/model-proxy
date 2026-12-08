@@ -226,7 +226,7 @@ func (fake *commandFake) PullModelsCatalog(ctx context.Context) (appapi.ModelsCa
 	return appapi.ModelsCatalogPull{}, nil
 }
 
-func newCommandTestServer(t *testing.T, commands *commandFake) *Server {
+func newCommandTestServer(t *testing.T, commands appapi.CommandAPI) *Server {
 	t.Helper()
 	server, err := New(Options{Reads: testReadAPI{}, Commands: commands})
 	if err != nil {

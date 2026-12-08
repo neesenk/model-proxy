@@ -32,6 +32,9 @@ import (
 // reload-owned state directly. Functions returning maps/slices derived from
 // reload-owned state must return copies — never live map references.
 type Ports struct {
+	// refreshJobs is the Service-owned async models-refresh registry. New
+	// initializes it per Service so tests and daemons never share job state.
+	refreshJobs *modelsRefreshJobs
 	// ConfigFile returns the daemon config path (flag-owned, not
 	// reload-owned). A nil func reports the empty path.
 	ConfigFile func() string
@@ -200,10 +203,12 @@ type Ports struct {
 	// AdjudicationEnabled reports whether guard.adjudicate is currently on
 	// (the current generation's switch; nil = off).
 	AdjudicationEnabled func() bool
-	// ModelRefreshRuntime captures config, pooled implementation and probe policy
-	// together. ModelCapsReplace only accepts the captured endpoint fingerprint.
-	ModelRefreshRuntime func(name string) ModelRefreshRuntime
-	ModelCapsReplace    func(name, fingerprint string, models map[string]runtimewire.ModelProtocols) bool
+	// ModelRefreshRuntime captures config, pooled implementation, probe policy
+	// and the upstream ledger together. ModelCapsReplace/ModelUpstreamReplace
+	// only accept the captured endpoint fingerprint.
+	ModelRefreshRuntime  func(name string) ModelRefreshRuntime
+	ModelCapsReplace     func(name, fingerprint string, models map[string]runtimewire.ModelProtocols) bool
+	ModelUpstreamReplace func(name, fingerprint string, upstream map[string]runtimewire.ModelUpstream) bool
 
 	// Login constructor seams. Production wires the login package defaults;
 	// tests point them at stub endpoints after construction.
@@ -244,6 +249,10 @@ type ModelRefreshRuntime struct {
 	// the cache-preservation seam for disabled models (not probed ≠ dropped).
 	// Nil-safe: a nil seam reports no entry.
 	StoredModelCaps func(model string) (runtimewire.ModelProtocols, bool)
+	// Upstream is the provider's upstream listing ledger captured in the same
+	// generation. The async job diffs and updates this snapshot without
+	// re-reading reload-owned runtime state.
+	Upstream map[string]runtimewire.ModelUpstream
 }
 
 // DashboardState is one generation-consistent capture behind Dashboard. Every
@@ -293,6 +302,9 @@ type Service struct {
 
 // New builds the admin service around the given composition-root ports.
 func New(ports Ports) *Service {
+	if ports.refreshJobs == nil {
+		ports.refreshJobs = newModelsRefreshJobs()
+	}
 	return &Service{ports: ports}
 }
 

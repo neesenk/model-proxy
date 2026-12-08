@@ -135,8 +135,8 @@ func TestArchitectureRootBoundaries(t *testing.T) {
 			"pricing": true, "pricingRefreshing": true, "pricingRetryAt": true, "pricingKey": true,
 			"proxyResolver": true, "transports": true, "transportsMu": true,
 			"wireCaps": true, "wireProbe": true, "wireProbeMu": true,
-			"wireProbePending": true,
-			"modelCaps":        true, "modelCapsPath": true, "modelCapsFileBaseline": true,
+			"wireProbePending": true, "wireProbeRetryMu": true, "wireProbeRetryPending": true,
+			"modelCaps": true, "modelCapsPath": true, "modelCapsFileBaseline": true,
 			"modelCapsPersistMu": true,
 			"disabledModelsPath": true, "disabledModelsMu": true,
 		}

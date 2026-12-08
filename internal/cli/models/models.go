@@ -10,6 +10,7 @@ import (
 
 	"model-proxy/internal/accounts"
 	"model-proxy/internal/catalog"
+	cliframework "model-proxy/internal/cli/framework"
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/provider"
 	"model-proxy/internal/providerbuild"
@@ -136,7 +137,21 @@ func CmdModels(args []string, cfg *configdomain.Config, configFile string) {
 				names[e.ID] = e.DisplayName
 			}
 		}
-		ProbeAndWriteModels(cfg, provName, merged, existing, names, args, configFile)
+		fetched := make([]string, len(entries))
+		for i, entry := range entries {
+			fetched[i] = entry.ID
+		}
+		liveList := err == nil
+		if liveList {
+			added, delisted := runtimewire.DiffUpstreamModels(loadUpstreamForRefresh(cfg, provName), existing, fetched)
+			if len(added) > 0 {
+				fmt.Fprintf(os.Stderr, "upstream: added %d -> %v\n", len(added), added)
+			}
+			if len(delisted) > 0 {
+				fmt.Fprintf(os.Stderr, "upstream: delisted %d -> %v\n", len(delisted), delisted)
+			}
+		}
+		ProbeAndWriteModelsWithUpstream(cfg, provName, merged, existing, names, args, configFile, fetched, liveList)
 		return
 	}
 	// models [provider] — config + models.dev supplement
@@ -264,6 +279,14 @@ func ProbeAndWriteModels(cfg *configdomain.Config, provName string, merged, exis
 	}
 }
 
+// ProbeAndWriteModelsWithUpstream is ProbeAndWriteModels with the successful
+// live-list evidence needed for the immediate diff and persistent ledger.
+func ProbeAndWriteModelsWithUpstream(cfg *configdomain.Config, provName string, merged, existing []string, upstreamNames map[string]string, args []string, configFile string, fetched []string, liveList bool) {
+	if err := probeAndWriteModelsWithUpstream(cfg, provName, merged, existing, upstreamNames, args, configFile, fetched, liveList, productionProbeAndWriteModelsOps()); err != nil {
+		log.Fatal(err)
+	}
+}
+
 // probeAndWriteModelsOps is deliberately package-private: the refresh state
 // machine can be tested with deterministic policy/probe/write collaborators
 // without exposing mutable production hooks or reaching a real provider.
@@ -301,6 +324,10 @@ func productionProbeAndWriteModelsOps() probeAndWriteModelsOps {
 }
 
 func probeAndWriteModels(cfg *configdomain.Config, provName string, merged, existing []string, upstreamNames map[string]string, args []string, configFile string, ops probeAndWriteModelsOps) error {
+	return probeAndWriteModelsWithUpstream(cfg, provName, merged, existing, upstreamNames, args, configFile, nil, false, ops)
+}
+
+func probeAndWriteModelsWithUpstream(cfg *configdomain.Config, provName string, merged, existing []string, upstreamNames map[string]string, args []string, configFile string, fetched []string, liveList bool, ops probeAndWriteModelsOps) error {
 	// Policy filter (provider-specific static rules via the provider impl's
 	// FilterModelIDs, applied to BOTH pre-existing config ids and freshly-fetched
 	// ones so a stale config is cleaned up too). Currently volcengine drops
@@ -313,6 +340,9 @@ func probeAndWriteModels(cfg *configdomain.Config, provName string, merged, exis
 	// and refresh must not fight it (or burn probe quota on models that are
 	// out of rotation).
 	probeIDs, disabledIDs := ops.disabled(cfg, provName, policyKept)
+	if liveList {
+		probeIDs = filterKnownDroppedProbeIDs(probeIDs, existing, loadUpstreamForRefresh(cfg, provName), cliframework.HasFlagValue(args, "--force"))
+	}
 	kept, dropped, protocols, capsPersisted, perr := ops.probe(cfg, provName, probeIDs, disabledIDs)
 	// allProbeFailed is judged on the PROBED outcome only (ops.probe returns
 	// kept WITHOUT the disabled ids) — disabled ids ride along
@@ -326,16 +356,21 @@ func probeAndWriteModels(cfg *configdomain.Config, provName string, merged, exis
 		dropped = nil
 	} else {
 		if allProbeFailed {
-			// Every probed model failed the probe. This usually means the
-			// provider is not logged in (auth fails on every request) or the
-			// network is down - not that all models are genuinely uncallable.
-			// Don't wipe config: fall back to the probed subset unvalidated.
-			// `dropped` is kept so printFilterSummary can surface the failures
-			// as a warning.
-			kept = append([]string(nil), probeIDs...)
+			// Every probed model failed the probe. Protect only the models
+			// already in config; a new id with no positive evidence must not
+			// enter through the outage safety net.
+			for _, id := range probeIDs {
+				if containsString(existing, id) {
+					kept = append(kept, id)
+				}
+			}
 		}
 		// Disabled ids ride along unvalidated in every non-error outcome.
 		kept = append(kept, disabledIDs...)
+	}
+	pending := []string{}
+	if perr == nil {
+		kept, pending = partitionNewUncalledModels(kept, protocols, existing)
 	}
 	sort.Strings(kept)
 
@@ -348,6 +383,13 @@ func probeAndWriteModels(cfg *configdomain.Config, provName string, merged, exis
 
 	// Output order: final list FIRST, then the filter summary with reasons.
 	ops.display(cfg, provName, policyDropped, dropped, protocols, upstreamNames, perr, allProbeFailed)
+	if len(pending) > 0 {
+		fmt.Fprintf(os.Stderr, "config: pending %d (no callable protocol yet) -> %v\n", len(pending), pending)
+	}
+	ledgerPersisted := false
+	if liveList {
+		ledgerPersisted = persistUpstreamLedger(provName, provCfg, existing, fetched, protocols, dropped, pending, policyDropped)
+	}
 
 	// Write the validated list (overwrite, not append-only). writeProviderModels
 	// re-encodes the whole models: sequence, so ids absent from `kept` (both
@@ -375,7 +417,7 @@ func probeAndWriteModels(cfg *configdomain.Config, provName string, merged, exis
 	// CLI's verdicts until restart, and its next async persist clobbers the
 	// file with the stale copy (the "? unknown" split-brain). No-op when no
 	// daemon runs. Mirrors login/logout.
-	if configChanged || (perr == nil && capsPersisted) {
+	if configChanged || (perr == nil && (capsPersisted || ledgerPersisted)) {
 		ops.reload(args, cfg)
 	}
 	return nil

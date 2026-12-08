@@ -65,7 +65,7 @@
 | 会话视图 | app.js `sessionViewHTML`+`wireSessionTimeline`，pure.js `sessionHealthSummary`（failover 判定的唯一实现是 pure.js `rowFailoverAttempt`，`sessionHealthSummary`/`sessionBarSummary`/`sessionTimeline` 都走它——已提交行的 attempt 是提交前失败跳数，全链失败终态行〔哨兵 `FAILOVER_PROVIDER`〕的是跳数，不得各处直接读 attempt） | Live 会话 / Requests 汇总 |
 | 时间线 tooltip | app.js `showTlTip`/`hideTlTip`，pure.js `sessionBarSummary` | 会话时间线 |
 | 大 body | app.js `chunkedBodyHTML` | raw body / 大 SSE |
-| 弹层 | `data-popup`+`hidden`；body 级走 app.js `comboInstances` | 日历 / combobox / 下拉 / models refresh 结果浮层（`.models-refresh-pop`，app.js `modelsRefreshResults` 回填存活） |
+| 弹层 | `data-popup`+`hidden`；body 级走 app.js `comboInstances` | 日历 / combobox / 下拉 / models refresh diff/后台进度/结果浮层（`.models-refresh-pop`，app.js `modelsRefreshResults` 回填存活，运行中以 `/api/models` 的 `refreshes` 为唯一事实源） |
 | 时间维度选择器 | pure.js `tokenRangePickerHTML`（`TOKEN_RANGES` 预设 + 双月日历；tr-* 样式）+ 各 tab wiring（Status tokens 区 / Analytics 工具栏 / Accounts Token usage 区块 / MCP Analytics 子标签）；Quota Window 预设跨 provider 语境复用 `quotaWindowFromSec`，provider 语境（Analytics）用 `quotaWindowForProvider` | jstests/pure.test.mjs（tokenRangePickerHTML 开/合两态 + quotaWindowFromSec/quotaWindowForProvider） |
 | 分钟级时间筛选（Requests log 页） | pure.js `requestTimePickerHTML`（同族 tr-* 单月日历 + Hour/Minute 级联下拉；`parseRequestTimeValue`/`requestTimeValue`/`requestTimeBounds` 编解码与 from/to 换算）+ app.js `renderRequestTimePicker`/`requestTimePickerClose`（级联单点语义、hash `time` 键；契约见 `docs/frontend.md` Requests 页段落）；新增性状类 `.tr-time-col`/`.tr-time-field`/`.tr-time-select` + `.req-controls` 下 popover 纵向布局覆盖（触发钮在工具行中部，横向双栏会顶出视口右缘） | jstests/pure.test.mjs（parse/value/bounds/label 级联语义 + codec time 键 + picker 开合/禁用态） |
 | 面板内子标签导航 | Status 同款左侧边栏 `.status-layout`/`.status-nav`/`.status-nav-item`（`data-mcp-tab` 驱动） | MCP tab 的 Servers/Routes/Analytics 子标签切换 |
@@ -117,7 +117,9 @@
   contenteditable/combobox —— 原生 `<select>` 或 datalist 弹层打开时控件持焦点，同一机制覆盖）、
   或存在文本选区时，刷新延后，交互结束约 400ms 后由 hold watcher 补一次新刷新。
 - 新增弹层（popover/日历/下拉菜单）一律加 `data-popup` 属性 + 关闭时用 `hidden` 属性；
-  挂在 `document.body` 的浮层走 `comboInstances` 注册（见 combobox）。
+  挂在 `document.body` 的浮层走 `comboInstances` 注册（见 combobox）。唯一进度豁免是
+  models refresh 的忙碌浮层：它另带 `data-refresh-progress`，因无任何交互控件而不持门，
+  让 5s Status tick 能持续更新服务端进度；完成态移除该标记、恢复普通弹层持门。
 - 不得在 `document.activeElement === select` 时重建该 `<select>` 的 `<option>`（会关掉
   OS 绘制的下拉框）；延后并在 blur 时重试。
 - 重渲染会折叠用户展开的 `<details>` 时必须先快照后恢复（见 renderLogsInto 的

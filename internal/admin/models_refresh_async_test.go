@@ -1,0 +1,185 @@
+package admin
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	runtimewire "model-proxy/internal/runtime/wirecap"
+)
+
+func TestPrepareModelsRefreshReturnsDiffBeforeProbe(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		once.Do(func() { close(started) })
+		<-release
+		if strings.Contains(string(body), "gone") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"model not found"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	configFile := writeRefreshConfig(t, srv.URL, "live, gone")
+	cfg := refreshTestConfig(srv.URL, []string{"live", "gone"})
+	h := newRefreshHarness(t, cfg, configFile, &refreshFakeProv{fetched: []string{"live", "new"}})
+
+	immediate, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", false)
+	if err != nil {
+		t.Fatalf("PrepareModelsRefresh: %v", err)
+	}
+	if job == nil {
+		t.Fatal("expected an async probe job")
+	}
+	if !reflect.DeepEqual(immediate.UpstreamAdded, []string{"new"}) || !reflect.DeepEqual(immediate.UpstreamDelisted, []string{"gone"}) {
+		t.Fatalf("immediate diff = added %v delisted %v", immediate.UpstreamAdded, immediate.UpstreamDelisted)
+	}
+	if !immediate.Probing || immediate.Total != 3 {
+		t.Fatalf("immediate = %+v, want probing with 3 candidates", immediate)
+	}
+	done := make(chan error, 1)
+	go func() { done <- job.Run(context.Background()) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("probe did not start")
+	}
+	status := h.service.ModelsDocument().Refreshes["zp"]
+	if status.State != "running" || status.Total != 3 {
+		t.Fatalf("running status = %+v", status)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("job.Run: %v", err)
+	}
+	final := job.Result()
+	if !reflect.DeepEqual(final.Added, []string{"new"}) || !reflect.DeepEqual(final.Removed, []string{"gone"}) {
+		t.Fatalf("final config diff = added %v removed %v", final.Added, final.Removed)
+	}
+	if got := h.configModels(t, "zp"); !reflect.DeepEqual(got, []string{"live", "new"}) {
+		t.Fatalf("config models = %v, want [live new]", got)
+	}
+	status = h.service.ModelsDocument().Refreshes["zp"]
+	if status.State != "done" || status.Result == nil || status.Result.ConfigUpdated != true {
+		t.Fatalf("done status = %+v", status)
+	}
+}
+
+func TestPrepareModelsRefreshSkipsKnownDroppedUnlessForced(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	configFile := writeRefreshConfig(t, srv.URL, "live")
+	cfg := refreshTestConfig(srv.URL, []string{"live"})
+	h := newRefreshHarness(t, cfg, configFile, &refreshFakeProv{fetched: []string{"live", "dead", "fresh", "accepted"}})
+	inner := h.service.ports.ModelRefreshRuntime
+	h.service.ports.ModelRefreshRuntime = func(name string) ModelRefreshRuntime {
+		runtime := inner(name)
+		runtime.Upstream = map[string]runtimewire.ModelUpstream{
+			"live":     {Present: true},
+			"dead":     {Present: true, Dropped: true},
+			"accepted": {Present: true, Callable: true},
+		}
+		return runtime
+	}
+
+	immediate, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if immediate.Total != 3 {
+		t.Fatalf("default candidates = %d, want 3 (live + fresh + accepted-but-uncommitted; known dropped skipped)", immediate.Total)
+	}
+	job.Abort(errors.New("test complete"))
+	immediate, forced, err := h.service.PrepareModelsRefresh(context.Background(), "zp", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forced.Abort(errors.New("test complete"))
+	if immediate.Total != 4 {
+		t.Fatalf("forced candidates = %d, want all 4", immediate.Total)
+	}
+}
+
+func TestModelsRefreshNewTransientModelStaysOutOfConfig(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"No available capacity was found for the model"}}`))
+	}))
+	defer srv.Close()
+	configFile := writeRefreshConfig(t, srv.URL, "")
+	cfg := refreshTestConfig(srv.URL, nil)
+	h := newRefreshHarness(t, cfg, configFile, &refreshFakeProv{fetched: []string{"mystery"}})
+	old := modelsRefreshRetryDelays
+	modelsRefreshRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	defer func() { modelsRefreshRetryDelays = old }()
+
+	_, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := job.Run(context.Background()); err != nil {
+		t.Fatalf("job.Run: %v", err)
+	}
+	final := job.Result()
+	if final.ConfigUpdated || len(final.Added) != 0 || !reflect.DeepEqual(final.Pending, []string{"mystery"}) {
+		t.Fatalf("final = %+v, want no config change and mystery pending", final)
+	}
+	if got := h.configModels(t, "zp"); len(got) != 0 {
+		t.Fatalf("transient new model entered config: %v", got)
+	}
+}
+
+func TestModelsRefreshRetriesConfiguredTransientWithoutConfigChange(t *testing.T) {
+	var chatHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			if chatHits.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"No available capacity was found for the model"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	configFile := writeRefreshConfig(t, srv.URL, "live")
+	cfg := refreshTestConfig(srv.URL, []string{"live"})
+	h := newRefreshHarness(t, cfg, configFile, &refreshFakeProv{fetched: []string{"live"}})
+	old := modelsRefreshRetryDelays
+	modelsRefreshRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	defer func() { modelsRefreshRetryDelays = old }()
+
+	_, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := job.Run(context.Background()); err != nil {
+		t.Fatalf("job.Run: %v", err)
+	}
+	if got := chatHits.Load(); got != 2 {
+		t.Fatalf("configured transient chat hits = %d, want 2", got)
+	}
+	matrix, _ := h.replacedMatrix()
+	if got := matrix["live"].Chat; got != runtimewire.Yes {
+		t.Fatalf("final configured chat verdict = %s, want yes", got)
+	}
+	if job.Result().ConfigUpdated {
+		t.Fatal("transient retry unexpectedly rewrote an unchanged config")
+	}
+}

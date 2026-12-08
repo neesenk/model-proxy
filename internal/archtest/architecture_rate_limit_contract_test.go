@@ -8,8 +8,8 @@ import (
 
 // TestRateLimitPolicyArchitecture keeps upstream-failure classification and
 // horizon policy leaf-owned, behind ONE entry: every path that calls an
-// upstream (the executor, BufferedLeg, the decisions selector leg and the
-// guard adjudication exchange) reads a failed answer through
+// upstream (the executor, BufferedLeg, the decisions selector leg, the guard
+// adjudication exchange and model-protocol probes) reads a failed answer through
 // targetexec.ClassifyFailure — the vendor's translator first, then the rules
 // that name no vendor — and nowhere else. The composition root (internal/app,
 // the forward pipeline in internal/forward, plus the thin root package) may
@@ -88,15 +88,20 @@ func TestRateLimitPolicyArchitecture(t *testing.T) {
 			}
 		}
 	}
-	// And those two are the only callers outside the leaf: a new path that
-	// reads an upstream answer classifies through the entry or not at all.
+	// And the decisions/guard seams plus model probes are the only callers
+	// outside the leaf: every path that reads an upstream answer classifies
+	// through the entry or not at all.
 	for _, entry := range []string{"ClassifyFailure", "DecideRateLimit"} {
 		calls := importedFunctionCallSitesAcrossProduction(t, "model-proxy/internal/targetexec", entry)
-		if len(calls) != 2 {
-			t.Errorf("production %s call sites outside internal/targetexec = %v, want exactly the two seams", entry, calls)
+		want := 2
+		if entry == "ClassifyFailure" {
+			want = 3 // decisions + guard + model-protocol probes
+		}
+		if len(calls) != want {
+			t.Errorf("production %s call sites outside internal/targetexec = %v, want exactly the registered seams (%d)", entry, calls, want)
 		}
 		for _, call := range calls {
-			if call.file != "internal/forward/decisions.go" && call.file != "internal/app/model_call.go" {
+			if call.file != "internal/forward/decisions.go" && call.file != "internal/app/model_call.go" && !(entry == "ClassifyFailure" && call.file == "internal/probe/leg_semantics.go") {
 				t.Errorf("%s is called at %s: classify through the owning seam instead", entry, call)
 			}
 		}

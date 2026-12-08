@@ -89,15 +89,21 @@ unavailable` 删除线。`routeDownNodeHTML` 带 health map 才取得到在途�
 （匹配判定 + 编辑器的 catalog_ids 候选）必须立刻反映新缓存。
 
 **Models 区每 provider 卡的 Refresh 浮层**（`refreshProviderModels`，`models refresh
-<provider>` 的 Web 版）：点击卡头 Refresh 后在按钮下方弹出浮层
-（`.models-refresh-pop`，`data-popup`+`hidden` 契约——打开时 5s Status tick 被交互门
-拦住），刷新期间显示 spinner + “refreshing models…”，完成后原地显示结果行
-（kept 摘要 + added/removed/dropped/policy-filtered/warning 各一行，markup 由
-pure.js `modelsRefreshResultHTML` 生成），失败显示后端 message，不再用 alert。
-状态存模块级 `modelsRefreshResults` map（provider → {html, busy, timer}）：成功后的
-`renderStatusTab()` 重建本区，浮层靠该 map 在每次渲染时回填（同 Schedule 卡
-`routeTestResults` 的存活模式）；进行中（busy）的浮层不可关闭，结果浮层点击外部、
-Esc 或 20s 自动关闭。浮层打开时 provider 卡允许溢出并提升层级，避免模型较少时被卡片边界裁切或被后续卡片遮挡；长结果在浮层内有界滚动。
+<provider>` 的 Web 版）：点击卡头 Refresh 后同步 POST 只等待 upstream 列表与 diff，
+浮层立即显示 `upstream added` / `upstream delisted` 和后台探测进度；协议探测不阻塞 POST。
+`probing:true` 时按钮保持 disabled，pure.js `modelsRefreshResultHTML` 显示
+`completed/total`；随后 5s Status tick 从 GET `/api/models` 的 `refreshes[provider]`
+读取服务端状态并更新浮层，完成后显示 kept + added/removed/dropped/pending/warning，
+失败显示后端 message，不再用 alert。忙碌浮层同时带 `data-refresh-progress`，
+作为**无交互控件的进度面**豁免自动刷新交互门（其他弹层与完成态仍持门）；
+否则它会把驱动自身进度的 5s tick 永久挡住。Shift+点击带 `force:true`，全量重检已知 dropped 模型。
+进行中浮层不可关闭，结果浮层点击外部、Esc 或 20s 自动关闭；长结果在浮层内有界滚动。
+
+浮层本地状态存模块级 `modelsRefreshResults` map（provider → {html, busy, timer}），
+但**运行中以服务端 `refreshes` 为唯一事实源**：每次 `renderModelsCard` 都用它重建进度；
+只有本地 busy 的浮层遇到 done/error 时才落地最终结果并启动 20s dismiss timer。
+因此 `renderStatusTab()` 重建本区或浏览器整页刷新都不会丢在途任务；没有本地浮层时，
+已完成的旧状态不会自动弹出。浮层打开时 provider 卡允许溢出并提升层级，避免被卡片边界裁切。
 
 **Models 区每 provider 卡的模型行状态开关**（`toggleModel`）：每行末列是一个
 `input[type=checkbox].switch` 状态开关（macOS 风格：勾选 = 蓝色轨道+白色滑块靠右，

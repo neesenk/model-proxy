@@ -124,7 +124,7 @@ func internalRepositoryImportPolicy() map[string]map[string]bool {
 		"model-proxy/internal/observe/seclog":        {"model-proxy/internal/observe/logfile": true, "model-proxy/internal/observe/logx": true},
 		"model-proxy/internal/observe/stats":         {"model-proxy/internal/observe/counters": true, "model-proxy/internal/observe/logx": true},
 		"model-proxy/internal/pricing":               {"model-proxy/internal/upstreamproxy": true},
-		"model-proxy/internal/probe":                 {"model-proxy/internal/config": true, "model-proxy/internal/provider": true},
+		"model-proxy/internal/probe":                 {"model-proxy/internal/config": true, "model-proxy/internal/provider": true, "model-proxy/internal/targetexec": true},
 		"model-proxy/internal/protocol":              {"model-proxy/internal/observe/logx": true, "model-proxy/internal/protocol/wire": true},
 		"model-proxy/internal/protocol/wire":         nil,
 		"model-proxy/internal/presets":               {"model-proxy/internal/config": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerstore": true},

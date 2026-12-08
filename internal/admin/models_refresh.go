@@ -210,10 +210,7 @@ func probeRefreshModels(ctx context.Context, client *http.Client, provCfg config
 	for _, o := range outcomes {
 		// One owner for the fold and the keep rule (wirecap.ModelLegFold):
 		// the CLI's CheckProviderModels reads the same one.
-		var fold runtimewire.ModelLegFold
-		for _, leg := range o.Legs {
-			fold.Add(string(leg.Leg), leg.Probed, leg.Status, leg.Err, leg.Body)
-		}
+		fold := foldRefreshModel(o)
 		// Only kept models enter the matrix: a dropped model is never
 		// written to provider.json, so persisting its verdict would surface
 		// an unconfigured ghost row in /api/models that cannot be edited or
@@ -226,6 +223,16 @@ func probeRefreshModels(ctx context.Context, client *http.Client, provCfg config
 		}
 	}
 	return kept, dropped, matrix
+}
+
+// foldRefreshModel classifies one model's raw probe legs through the shared
+// keep/verdict owner. Both synchronous and asynchronous refreshes use it.
+func foldRefreshModel(outcome probe.ModelLegs) runtimewire.ModelLegFold {
+	var fold runtimewire.ModelLegFold
+	for _, leg := range outcome.Legs {
+		fold.Add(string(leg.Leg), leg.Probed, leg.Status, leg.Err, leg.Body, leg)
+	}
+	return fold
 }
 
 // writeProviderModelsAndReload rewrites the provider's models list in the

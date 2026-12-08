@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"model-proxy/internal/appapi"
 	"net/http"
@@ -18,14 +19,16 @@ func (s *Server) handleTokensReset(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "reset"})
 }
 
-// handleModelsRefresh serves POST /api/models/refresh: the daemon twin of
-// `model-proxy models refresh <provider>` (fetch live list → 3-protocol probe
-// → write the callable subset to config → hot-reload → replace cached
-// verdicts). The result carries the kept list, the config diff, and any
-// unvalidated-write warning for the UI to surface.
+// handleModelsRefresh serves POST /api/models/refresh. Production commands
+// implement ModelsRefreshPrepareAPI: the request returns the upstream
+// added/delisted diff immediately, then a web task probes protocols and commits
+// config in the background. force revalidates known-dropped models. The legacy
+// synchronous command port remains as a compatibility fallback for test/other
+// consumers.
 func (s *Server) handleModelsRefresh(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Provider string `json:"provider"`
+		Force    bool   `json:"force"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONErr(w, http.StatusBadRequest, "malformed JSON body: "+err.Error())
@@ -33,6 +36,23 @@ func (s *Server) handleModelsRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Provider == "" {
 		writeJSONErr(w, http.StatusBadRequest, "provider is required")
+		return
+	}
+	if preparer, ok := s.commands.(appapi.ModelsRefreshPrepareAPI); ok {
+		result, job, err := preparer.PrepareModelsRefresh(r.Context(), req.Provider, req.Force)
+		if err != nil {
+			writePortErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if job != nil {
+			if !s.tasks.Run(func(ctx context.Context) { _ = job.Run(ctx) }) {
+				err := errors.New("server is shutting down")
+				job.Abort(err)
+				writeJSONErr(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, result)
 		return
 	}
 	result, err := s.commands.RefreshModels(r.Context(), req.Provider)
