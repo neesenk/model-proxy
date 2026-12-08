@@ -205,84 +205,46 @@ web 读路径经 `appapi.RequestLogQueries` 端口消费，索引不可用由 ad
 继续由应用层编排。列表必须调用强制丢弃 body/header 的 metadata API，
 detail/replay 才能查询完整 Record。
 
-`internal/observe/seclog` 通过 modernc 纯 Go 驱动写 SQLite，与 stats store 和 requestlog 索引采用相同的 WAL、busy_timeout 和单连接策略。它拥有审计事件 Record schema（kind: secret/path/drift/unblock）与
-**双层存储**：全量 JSONL 留痕（非阻塞队列、按大小+按天轮转、retention sweep、
-owner-only 权限与单 writer 由共享 `observe/logfile` sink 拥有；每条记录都落盘，包括被
-忽略档的 low verdict，但不再被任何查询面读取，仅供 tail）与可查询 SQLite 库
-（`security.db`，与 JSONL 同目录；精确匹配、drift、medium/high verdict 与 fail-open 的
-error/skipped 落库，low 按设计排除——"忽略"意味着无查询面，不是无痕迹）。两层共享同一
-retention 窗口（`Retention`/`DefaultRetention` 30 天，0＝两层都永久保留）：JSONL 按轮转文件
-mtime sweep，SQLite 按行 `ts` 删除（同一 sweep 节奏：启动、写入路径上每小时、Shutdown
-drain 后各一次），两层同步过期。写入路径在
-logfile 的 writer goroutine 内双写（队列满统一丢弃计数；store 打不开降级为 JSONL-only 并
-告警）；查询是纯 SQL（newest-first、kind/from/to/limit/request_id，Truncated 由同谓词
-COUNT 精确判定）；`AppendSync` 供 CLI 绕开 daemon 同步双写（doctor drift 去重依赖库里的
-行）。daemon 与 CLI 争用写锁时，store 对 SQLite 的 BUSY 错误做有限次退避重试；
-重试用尽后保留错误，JSONL 每条只追加一次。旧 JSONL 历史不迁移（文件原地保留）。红线：`Record.Names` 只含
-模式类型名/路径类别名，秘密值永不进入 Record；drift 记录的 detail 只含客户端名与
-指针 host。应用层只注入纯值（命中名、动作、路由元数据），扫描、阈值与派发决策
-不进本包。Logger 是 reload-owned：`internal/app/observe_adapters.go` 的
-`reconcileSecLog` 在启动与每次 reload 按当前代调和（`guard.audit` off→on 当场建
-logger、on→off 置 nil、`audit_path` 变更换新目录），构建与 goroutine admission 在
-`p.mu` 外、换代后 drain 关停旧 logger；forward 经 `RuntimeSnapshot.SecLog` 写请求
-自己代的 logger，换代瞬间旧快照的迟到 enqueue 允许丢弃（见
-`docs/decisions/intentional-behaviors.md` 条目 19）。
+`internal/observe/seclog` 是安全审计日志的叶子包：通过 modernc 纯 Go 驱动写 SQLite（与 stats
+store 和 requestlog 索引采用相同的 WAL、busy_timeout 和单连接策略），拥有审计事件 Record
+schema（kind: secret/path/drift/unblock）与**双层存储**（全量 JSONL 留痕由共享 `observe/logfile`
+sink 拥有，可查询 SQLite 库 `security.db`）。红线：`Record.Names` 只含模式类型名/路径类别名，
+秘密值永不进入 Record；应用层只注入纯值（命中名、动作、路由元数据），扫描、阈值与派发决策
+不进本包。Logger 是 reload-owned：`internal/app/observe_adapters.go` 的 `reconcileSecLog` 在
+启动与每次 reload 按当前代调和，forward 经 `RuntimeSnapshot.SecLog` 写请求自己代的 logger。
+存储、换代与取舍的权威定义见 `guard.md`「安全审计日志（seclog）」。
 
-`internal/guard` 负责出站请求体安全扫描，拥有嵌入式规则表
-`rules.json`（53 条高置信秘密模式，46 条精选自 gitleaks v8.28.0 并保留溯源与熵
-阈值，7 条本仓自有）、按生成期构建的不可变 `Scanner`（Aho-Corasick 字面量预过滤
-+ 命中才精读的两阶段管线、known-secret 精确值变体集、规则前缀的 base64/hex 编码
-通道、敏感路径类别表——路径字面量同为自动机 needle、span 去重的
-Scan/ScanPaths/Redact，以及双通道同体的 `ScanSecretsAndPaths`：live 请求路径用它让
-路径 gate 判定搭 secrets 扫描的同一趟自动机 pass，standalone 的 ScanPaths/
-ScanPathsContext 保留 per-literal memchr gate——单独立趟时 memchr 每字节便宜约 25 倍、
-字面量只有约 10 个，专用自动机 pass 反而更慢）。Scanner 以
-`RuntimeSnapshot.Guard` 随 generation 原子交换；known-secret 凭据值只以内存形式
-存在，永不落盘/序列化/进事件。codex/aqp 在 serve 期间原地轮转 OAuth token，因此
-Proxy 另有一个 lifecycle 循环按 `scheduling.quota_poll_interval` 节拍重收 OAuth
-auth 文件、并收集 provider 经 `provider.SecretReporter` 上报的内存凭据（aqp 的
-minted managed key 只存在于内存、codex 的缓存 access_token 可能比文件新——
-provider 凭据的首次接口级暴露，只读内存、只为扫描，见
-`docs/decisions/intentional-behaviors.md` 条目 15），以当前代的池秘密基重建
-scanner 并在 `p.mu` 下换代指针（文件 I/O 与构建
-在锁外；I/O 期间发生的 reload 由代检查判废，绝不跨代混用）。
-`internal/forward/forward.go` 在请求体完整读取后、
-请求画像计算与所有 forward 分支之前对共享 body 扫描一次，按 `guard.secrets`
-（log/redact/block/off）与 `guard.paths`（log/block/off，不支持 redact）放行、
-替换 `[REDACTED]` 或 400 拒绝；secrets/paths 两类扫描都完成后才统一评估响应动作
-（secrets=block 不短路 paths 的计数/事件/审计，响应动作 secrets 优先），命中只以
-模式类型名/路径类别名进入 live event、
-`("guard", <名>)` 计数器与 seclog 审计记录，命中内容永不落日志或事件。
-Scanner 另导出 `Locate`/`RuleInfo`（`internal/guard/locate.go`）供 admin
-security-explain 表面按需重扫已持久化的请求 body 定位命中（span +
-path strong/weak + 规则 regex/source）；admin 不 import guard，经
-`admin.Ports.LocateGuardHits` 端口由 `internal/app/security_explain.go`
-注入（密钥 snippet 掩码、路径原文；例外边界与红线见
-`docs/decisions/intentional-behaviors.md` 条目 17/34）。
+`internal/guard` 负责出站请求体安全扫描，拥有嵌入式规则表 `rules.json` 与按生成期构建的
+不可变 `Scanner`（规则表与自定义模式、编码通道、known-secret 精确值变体集、敏感路径类别表）。
+Scanner 以 `RuntimeSnapshot.Guard` 随 generation 原子交换；known-secret 凭据值只以内存形式
+存在，永不落盘/序列化/进事件。codex/aqp 在 serve 期间原地轮转 OAuth token，因此 Proxy 另有
+一个 lifecycle 循环按 `scheduling.quota_poll_interval` 节拍重收凭据并重建 scanner
+（`provider.SecretReporter` 是 provider 凭据值的只读内存接口，只为出站扫描）。
+`internal/forward/forward.go` 在请求体完整读取后、请求画像计算与所有 forward 分支之前对共享
+body 扫描一次，按 `guard.secrets` 与 `guard.paths` 放行、替换 `[REDACTED]` 或 400 拒绝，
+命中只以模式类型名/路径类别名进入 live event、`("guard", <名>)` 计数器与 seclog 审计记录。
+Scanner 另导出 `Locate`/`RuleInfo`（`internal/guard/locate.go`）供 admin security-explain
+表面按需重扫已持久化的请求 body 定位命中；admin 不 import guard，经
+`admin.Ports.LocateGuardHits` 端口由 `internal/app/security_explain.go` 注入。扫描器构建、
+预算、动作评估与各检测通道的契约和取舍见 `guard.md`「扫描器（`internal/guard`）」
+与「动作评估（`internal/forward`）」。
 
-`internal/guard/session` 拥有分片外传检测的会话窗口
-Store：按 `x-claude-code-session-id` 的有界 LRU（256 会话 × 32KiB 尾窗），保存
-redact 前请求体尾部与跨请求分片进度。窗口可能含凭据，只活在进程内存，永不日志/
-序列化/落盘/API；它是进程生命期的跨代观察态（不进 RuntimeSnapshot，reload 不清空），
-红线与启发式边界见 `docs/decisions/intentional-behaviors.md` 条目 20/21。
+`internal/guard/session` 拥有分片外传检测的会话窗口 Store：按 `x-claude-code-session-id` 的
+有界 LRU，保存 redact 前请求体尾部与跨请求分片进度。窗口可能含凭据，只活在进程内存，
+永不日志/序列化/落盘/API；它是进程生命期的跨代观察态（不进 RuntimeSnapshot，reload 不清空）。
+契约与启发式边界见 `guard.md`「分片检测」与「会话身份」。
 
-`internal/adjudicate` 负责 AI 二次判定（`guard.adjudicate`），拥有判定 Job/Result 模型（三级 verdict：high=记录+拉黑会话、medium=只记录、
-low=忽略档——仅 JSONL 留痕，reason=判定逻辑 + evidence=事实依据均经 scrub+限长）、
-Caller/Sink/RuntimeConfig 端口、有界任务队列 + worker + 在途去重、verdict LRU 缓存
-（持久化 `guard_verdicts.json`，只存 hash→verdict；缓存重放不重复触发 sink，high 仍刷新
-拦截表）、会话拦截表（持久化 `guard_blocks.json`，high verdict 与精确匹配拦截共用，
-直至显式解除）、high 判定 repeat 拦截索引（持久化 `guard_blocked.json`，只存命中字节
-sha256 与判定归属，path 命中不进索引，见
-`docs/decisions/intentional-behaviors.md` 条目 39）与最近判定 ring。
-匹配内容（Job.Hit）只在内存中流转，永不持久化/序列化/进 DTO；模型调用与观测
-副作用分别经 Caller/Sink 端口由 `internal/app` 注入：模型调用经共享调度 seam
-`modelExchange`（`internal/app/model_call.go`——与 forward 同一条 Manager.DecideOrder
-排序 + 冷却/熔断跳过 + pin 生效，per-attempt 预算切片，成败/429 回写共享健康状态；
-传输仍 probe.Do），不进 forward transport 层（guard 自递归 / request log、
-forward 统计污染，见 `internal/app/guard_adjudication.go`）；判定用量累计持久化
-（`guard_stats.json`，重启不清零）。关闭时先停止接单并排空队列；宽限期届满后取消在途模型调用、丢弃待派发任务。
-入队时登记的去重键随任务入队，worker 在所有退出路径释放该键。执行时按当时的启用状态、模型及拦截策略工作，verdict 缓存键使用实际执行的模型。
-`Service.Close` 等待 worker 与缓存重放的落盘和审计回调全部结束，之后 app 才排空审计日志。
+`internal/adjudicate` 负责 AI 二次判定（`guard.adjudicate`），拥有判定 Job/Result 模型、
+Caller/Sink/RuntimeConfig 端口、有界任务队列 + worker + 在途去重、verdict 缓存、会话拦截表、
+high 判定 repeat 拦截索引与最近判定 ring（持久化文件只存 hash→verdict、会话→归属、命中
+字节 sha256，绝不存命中内容）。匹配内容（`Job.Hit`）只在内存中流转，永不持久化/序列化/
+进 DTO；模型调用与观测副作用分别经 Caller/Sink 端口由 `internal/app` 注入：模型调用经共享
+调度 seam `modelExchange`（`internal/app/model_call.go`——与 forward 同一条
+Manager.DecideOrder 排序 + 冷却/熔断跳过 + pin 生效），传输仍 probe.Do，不进 forward
+transport 层（guard 自递归 / request log、forward 统计污染，见
+`internal/app/guard_adjudication.go`）。服务是进程生命期的：关闭时先 drain，之后 app 才
+排空审计日志。判定语义、fail-open、拦截与解除的契约见 `guard.md`
+「AI 二次判定（`internal/adjudicate`）」。
 
 `internal/forward` 是请求转发管线包：从「snapshot + HTTP 请求」到「响应 commit 或终态错误」
 的全部编排归它——body 读取与上限、route 解析、pin/force-provider 硬选择、
@@ -647,6 +609,7 @@ type alias 和 method expression 都会被守卫计为新的引用点并判定�
 - 协议转换：`protocol-conversion.md`
 - Request log 与实时观测：`observe.md`
 - MCP 网关：`mcp.md`
+- 出站安全扫描、AI 二次判定与安全审计日志：`guard.md`
 - Web/API：`../web-api.md`
 
 `internal/archtest` 从生产源码检查 Web 与应用层的端口、包依赖和构造入口。DAG 检查覆盖所有生产包，并与本页的依赖清单逐项对照。

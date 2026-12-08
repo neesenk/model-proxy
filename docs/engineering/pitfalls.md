@@ -138,7 +138,7 @@
     对不上：拉黑/分片检测拿不到会话键（不拉黑、不跨请求重组），但 Live/Requests
     页照常按会话聚合——排查"为什么没拉黑"先查客户端发的是不是 claude-code 头。
     统一成单一解析点是长期方向；短期改动 guard 域会话键时必须同步
-    decision 20/36 的"无头不拉黑"约束。
+    `docs/architecture/guard.md`「会话身份」的"无头不拉黑"约束。
 33. `model_caps.json` 有**两个无协调的写进程**（CLI `models refresh` 与 daemon 的
     async persist，各自原子 rename）：CLI 写文件 → SIGHUP 的窗口内，daemon 一个早先
     触发的 async persist 若抢在 reload 重读前执行，会用较旧的内存快照覆盖 CLI 的结论。

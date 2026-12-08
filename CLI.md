@@ -1204,7 +1204,7 @@ guard disallow <content-hash> [--config PATH]
 - `guard allowed`：GET `/api/security/allowed`，列出操作员内容豁免（hash、rule、kind、source、ts、撤销命令提示）；空表输出 `• no operator content overrides`。`--json` 原样输出数组。
 - `guard disallow <content-hash>`：DELETE `/api/security/allowed/<hash>`，撤销一条豁免——后续同字节回归逐次新判；未知 hash 404（exit 1）。
 - 错误路径：daemon 不可达 / HTTP 非 200 → `✗ <message>` exit 1；无子命令或未知子命令 → usage exit 1。
-- 实现与锁定测试：`internal/cli/guard/guard.go`、`guard_cli_test.go`；判定链路本体见 `internal/adjudicate` 与 README「出站安全扫描与审计」。
+- 实现与锁定测试：`internal/cli/guard/guard.go`、`guard_cli_test.go`；判定链路本体见 `internal/adjudicate`，契约见 `docs/architecture/guard.md`「AI 二次判定（`internal/adjudicate`）」，用法见 README「出站安全扫描与审计」。
 
 ---
 
