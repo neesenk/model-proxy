@@ -412,7 +412,8 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 //     failure, missing runtime provider implementation, Responses state
 //     expansion failure) when no target was ever tried — a config-level gap
 //     must not count as an upstream bad run either;
-//   - empty_ok: committed 200 whose final client-facing response body is zero bytes;
+//   - empty_ok: committed 200 whose body carried no upstream byte — a zero-byte
+//     client-facing body, or one holding only the proxy's synthesized terminal;
 //   - repeat_turn: the current TurnKey was recently seen for this session+route,
 //     meaning the client resent the same conversational turn and the previous
 //     answer was unsatisfactory.
@@ -463,8 +464,12 @@ func (p pipeline) recordLatchOutcome(req serveRequest, res serveResult) {
 	// The predicate is intentionally conservative: it only counts when the bytes
 	// actually written back to the client total zero. Non-empty JSON that happens
 	// to contain empty content/tool_use is NOT flagged, because it still carries
-	// framing and structure.
-	if res.committed && !res.clientGone && signalSet["empty_ok"] && res.committedBodyBytes == 0 {
+	// framing and structure. One non-empty client body is empty all the same:
+	// the proxy's own synthesized terminal. On a stream the upstream ended
+	// before its first data line it is the only byte the client got, so that
+	// answer is judged by its upstream bytes (emptyUpstreamBody), not by the
+	// terminal.
+	if res.committed && !res.clientGone && signalSet["empty_ok"] && (res.committedBodyBytes == 0 || res.emptyUpstreamBody) {
 		badCount++
 	}
 
@@ -869,6 +874,11 @@ type serveResult struct {
 	// writer by the committed pass. It is filled in by forward() after serveOnce
 	// returns and is used by recordLatchOutcome to evaluate the empty_ok signal.
 	committedBodyBytes int64
+	// emptyUpstreamBody marks a committed 2xx whose body carried no upstream
+	// byte (targetexec.Result.EmptyUpstreamBody). The proxy's own synthesized
+	// terminal makes committedBodyBytes non-zero for exactly that answer, so
+	// recordLatchOutcome reads the two together.
+	emptyUpstreamBody bool
 	// effectiveTargets is the target set serveOnce actually considered this pass
 	// (after scheduling drops cooling targets, request-aware routing narrows, or a
 	// context-overflow retry replaces it) — NOT necessarily the original route
@@ -1175,6 +1185,7 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 		}
 		if result.Committed {
 			res.committed = true
+			res.emptyUpstreamBody = result.EmptyUpstreamBody
 			return res // committed: response written to the client
 		}
 		if result.Retried != nil {

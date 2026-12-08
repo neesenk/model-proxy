@@ -149,8 +149,13 @@ provider config 的 `capabilities: {model: [image, tools]}` 优先。某 model �
     配置）、缺 runtime provider implementation（未登录，fail-closed 跳过）、Responses state
     展开失败导致目标在上游接触前被丢弃，且整轮没有任何 target 被真正尝试时，同样不计入坏
     运行（`serveResult.planningErr`）——配置/规划层缺口不是上游判决。
-  - `empty_ok`：请求 commit 为 200，但最终写回客户端的响应体字节数为 0。该谓词是保守的：
-    只按最终客户端字节计数，不误判带空 `content` 或纯 `tool_use` 的合法 JSON/JSON 帧。
+  - `empty_ok`：请求 commit 为 200，但应答里没有一个**上游字节**——最终写回客户端的响应体字节数为 0，
+    或者其中只有代理自己合成的错误终帧（上游在首个 `data:` 行前就结束、调用方仍连着时，
+    `targetexec.Result.EmptyUpstreamBody` 报告这一情形；与模型锁、TTFT 同一个「代理终帧不算
+    应答内容」的口径，见 `protocol-conversion.md`「同协议透传同样 fail-closed」与决策 72）。
+    只数客户端字节会把这种应答记成清零计数的好运行。谓词仍是保守的：只看字节，不误判带空
+    `content` 或纯 `tool_use` 的合法 JSON/JSON 帧。回归：`internal/app` 的
+    `TestForward_ZeroByteStreamCountsAsEmptyOKBadRun`、`internal/forward` 的 `TestServeEmptyOK*`。
   - `repeat_turn`：同一 `TurnKey`（`requestlog.ComputeTurnKey`，request log 与该信号的唯一权威来源）
     在同一 session+route 的 `escalation.dwell` 滑窗内再次出现，说明客户端在重发同一轮。
     指纹取自**收到时**（guard 改写前）的 body，但只在 outcome 时、且仅当该 route 的 escalation

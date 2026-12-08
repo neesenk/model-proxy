@@ -163,4 +163,11 @@ type Result struct {
 	// locked", "circuit open (no half-open probe slot)"). It rides the leg's
 	// serve.log line and request-log evidence body; empty for other outcomes.
 	SkipReason string
+	// EmptyUpstreamBody: a committed 2xx whose body carried no upstream byte —
+	// a stream the upstream ended before its first data line (the caller was
+	// still connected, so the proxy appended its own error terminal) or a
+	// zero-byte buffered body. The pipeline's empty_ok signal reads it: the
+	// terminal the proxy wrote is not an answer, and the client-facing byte
+	// count alone records such a request as a good run.
+	EmptyUpstreamBody bool
 }

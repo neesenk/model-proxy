@@ -458,6 +458,8 @@ kimi/zhipu 的配额解析内嵌在带 I/O 的 `Usage()` 里尚未纯函数化�
 | 腿选择（unknown 优先于死腿） | 模型级当前腿 no 且存在 probed-yes/unknown 替代腿 → 请求实际打到替代腿的 wire 路径；全 no 维持原协议让错误浮现 | `TestModelCaps_Forward_UnknownLegBeatsDeadLegE2E` |
 | 响应 model 归一化（alias） | alias 路由请求体 model 改写为上游名；响应 model 在 buffered 与 SSE 客户端路径上归一回 calledModel，上游名不泄漏 | `TestForward_AliasResponseModelNormalizationE2E` |
 | 跨层一致性 | forward 与 takeover 在全部 verdict 叉积上都不使用 probed-no 腿（all-no 例外见条目 31） | `internal/takeover` 的 `TestProtocolLayersNeverPassThroughProbedNoLegs` |
+| 零字节 2xx 流 fail-closed | 同协议透传的上游回了 200 流式响应头却在首个 data 行前结束：调用方仍连着时客户端收到代理合成的协议原生错误终帧（不是「200 + 空 body」）；该终帧不是首 token——不进 `first_byte_count`、TTFT 与调度质量分，请求日志 `ttft_ms = 0`；模型锁照记（决策 72） | `TestForward_ZeroByteStreamDeliversErrorTerminal`、`TestForward_ZeroByteStreamDoesNotRecordFirstByteOrQualitySample` |
+| `empty_ok` 按上游字节计 | 上一行的零字节应答在 route 的 escalation 监听 `empty_ok` 时照记坏运行（代理终帧不算应答内容），不被记成清零计数的好运行 | `TestForward_ZeroByteStreamCountsAsEmptyOKBadRun` |
 
 真实上游维度的对应验证由 `tools/agenttest` 承担（`sweep.mjs` 参数矩阵、
 `codews.mjs` 编码工程、`compare.mjs` 原生/转换对比），发现的上游措辞回归

@@ -995,7 +995,10 @@ func (executor Executor) commit(
 	if executor.Effects != nil {
 		executor.Effects.Committed(dto)
 	}
-	return Result{Committed: true}
+	// The same upstream-byte verdict the model lock uses (zeroUpstreamBody) is
+	// the pipeline's empty_ok evidence: the recording chain above the watcher
+	// carries the synthesized terminal, so it cannot see that nobody answered.
+	return Result{Committed: true, EmptyUpstreamBody: response.StatusCode < 300 && zeroUpstreamBody}
 }
 
 // ServerCloseCause reports the explicit cause with which the SERVER side
