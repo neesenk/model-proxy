@@ -205,7 +205,16 @@ exited (exit status 127)`；被信号杀死时是 `signal: <name>`），随客�
 环境变量里，除 PATH/HOME/TMPDIR/LANG 等继承名之外长度 ≥8 字节的值——即凭据注入通道——替换为
 `<redacted:NAME>`）追加在 serve.log 的失败行与 `mcp test` 的 stderr 上（`CLI.md` §13b）。
 stdio 交换同样受 `timeout:` 约束：`StdioConn.Call(ctx, ...)` 监听 ctx，挂起的子进程
-不再永久阻塞调用方（pinned 转发/握手、路由子会话、probe、CLI 全接线）。
+不再永久阻塞调用方（pinned 转发/握手、路由子会话、probe、CLI 全接线）。**写 stdin 同样有界**：
+子进程活着但不再读输入时（事件循环卡在同步工具调用里），一帧大过管道缓冲的写会停在
+`Write` 里——ctx 只约束等回包的那一段，管不到阻塞的写。`Call` 把本笔调用的 deadline 设成
+stdin 管道的写 deadline，到期按调用超时返回 `context.DeadlineExceeded`，调用方照服务端
+`timeout:` 到期的既有路径回收子进程、丢会话、回 502。写帧由独立的 `writeMu` 串行化，不持有
+pending 表的锁：读循环交付回包只需要后者，一笔停住的写挡不住子进程已经给出的应答。deadline
+只属于带来它的那笔调用，写完即清除；ctx 没有 deadline 的写不受约束（生产调用方一律带
+`timeout:`）。回归 `internal/mcp` 的 `TestStdioConn_StalledStdinWriteEndsAtTheCallDeadline`、
+`TestStdioConn_StalledStdinWriteDoesNotParkOtherCallers`、
+`TestStdioConn_StdinWriteDeadlineBelongsToItsCall`。
 
 **回收有界**：`Close` 与读循环的退出路径都要等 `cmd.Wait`，而它要到子进程管道的全部
 持有者关闭才返回（`WaitDelay` 为零时 `os/exec` 读管道到 EOF）。包装命令（`npx -y

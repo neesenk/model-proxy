@@ -334,6 +334,17 @@
     （`docs/architecture/routing-and-failure.md`「错误翻译协议」）；词表是只缩不涨的白名单。
     遇到词表认不出的新形态，先查它属于哪家，再给那家补翻译器和它的边界测试。
 
+51. **往子进程管道写帧是阻塞调用：不得握着状态锁写，ctx 也管不到阻塞的 `Write`**（2026-12-08 架构巡检）：
+    `StdioConn.Call` 曾在既串行化写、又守护 pending 表的 `c.mu` 下写子进程 stdin。子进程活着但不再读输入时
+    （事件循环卡在同步工具调用里），一帧大过管道缓冲（至多 64KiB）的写永远停在 `Write` 里：ctx 只约束
+    后面的 `select`，这笔调用到不了超时分支——而超时后该杀子进程、拆会话的正是它。锁被握住期间读循环
+    也交付不了回包，同一连接上的调用一起卡死（修复前回归
+    `TestStdioConn_StalledStdinWriteEndsAtTheCallDeadline` 10 秒不返回）；既有夹具的假子进程始终在读
+    输入，这条路径没有测试。**做法**：可能阻塞的写放在状态锁之外（写者之间用独立的锁串行化），并给它
+    上界——`os.File` 支持的管道用 `SetWriteDeadline`（取本笔调用的 deadline，用完清除）；被 deadline
+    打断的写按调用超时上报，让调用方走已有的回收路径。新增子进程/管道 owner 时两样都要有。契约见
+    `docs/architecture/mcp.md`「stdio 后端」。
+
 ## 回归要求
 
 - 每个陷阱应有测试或明确的测试缺口。

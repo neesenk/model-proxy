@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -111,11 +112,16 @@ func redactTail(stderr string, env []string) string {
 // kills and reaps it. A dead read loop fails every pending and future Call
 // (no implicit restart: the session layer re-spawns on re-initialize).
 type StdioConn struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stderr *ringBuffer
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+	// setWriteDeadline bounds a stdin write by the caller's deadline. stdin is
+	// the parent's end of a pipe, which takes deadlines wherever os.File
+	// supports them; nil leaves the write unbounded (see StdioConn.write).
+	setWriteDeadline func(time.Time) error
+	stderr           *ringBuffer
 
-	mu      sync.Mutex // serializes writes and guards pending
+	mu      sync.Mutex // guards pending; never held across a stdin write
+	writeMu sync.Mutex // serializes stdin writes (one whole frame at a time)
 	pending map[string]chan []byte
 
 	readDone chan struct{}
@@ -195,6 +201,9 @@ func StartStdio(command []string, env []string) (*StdioConn, error) {
 		pending:  map[string]chan []byte{},
 		readDone: make(chan struct{}),
 	}
+	if deadline, ok := stdin.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		c.setWriteDeadline = deadline.SetWriteDeadline
+	}
 	go c.readLoop(stdout)
 	return c, nil
 }
@@ -252,10 +261,46 @@ func (c *StdioConn) readLoop(stdout io.Reader) {
 	close(c.readDone)
 }
 
+// write sends one frame to the child's stdin. The writers serialize among
+// themselves and hold no other lock: the read loop delivers a response under
+// mu, so a stalled write must not stand between the child's answer and the
+// caller waiting for it. ctx bounds the write the way it bounds the response
+// wait — its deadline becomes the pipe's write deadline — because a child
+// that is alive but has stopped reading its input parks a frame larger than
+// the pipe buffer in Write, and the caller that would tear that wedged
+// session down is this very call.
+func (c *StdioConn) write(ctx context.Context, body []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	bounded := false
+	if c.setWriteDeadline != nil {
+		if deadline, ok := ctx.Deadline(); ok && c.setWriteDeadline(deadline) == nil {
+			bounded = true
+		}
+	}
+	_, err := c.stdin.Write(append(body, '\n'))
+	if bounded {
+		// The deadline belongs to the pipe, not to this call: left in place,
+		// every later write on the conn would inherit it.
+		_ = c.setWriteDeadline(time.Time{})
+	}
+	if err != nil && bounded && errors.Is(err, os.ErrDeadlineExceeded) {
+		// The pipe's write deadline is the call's own: the write ran out of the
+		// caller's time. Reported as the call's timeout, so the caller handles
+		// it like a hung response wait (reap the child, drop the session).
+		return fmt.Errorf("stdio: write: %w", context.DeadlineExceeded)
+	}
+	if err != nil {
+		return fmt.Errorf("stdio: write: %w", err)
+	}
+	return nil
+}
+
 // Call sends one JSON-RPC message and waits for its response. Notifications
 // (no id) return nil immediately after the write. A closed/dead conn errors.
-// ctx bounds the wait: cancellation aborts the pending entry and returns —
-// a hung child can never park a caller forever.
+// ctx bounds the whole call, the stdin write included: a child that hangs —
+// or one that stops reading its input — parks a caller at most until the
+// deadline; cancellation aborts the pending entry and returns.
 func (c *StdioConn) Call(ctx context.Context, body []byte) ([]byte, error) {
 	if c.closed.Load() {
 		return nil, fmt.Errorf("stdio: conn closed")
@@ -263,10 +308,8 @@ func (c *StdioConn) Call(ctx context.Context, body []byte) ([]byte, error) {
 	frame := ParseFrame(body)
 	if !frame.HasID || frame.IsResponse {
 		// Notification semantics: write and done.
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if _, err := c.stdin.Write(append(body, '\n')); err != nil {
-			return nil, fmt.Errorf("stdio: write: %w", err)
+		if err := c.write(ctx, body); err != nil {
+			return nil, err
 		}
 		return nil, nil
 	}
@@ -278,13 +321,12 @@ func (c *StdioConn) Call(ctx context.Context, body []byte) ([]byte, error) {
 		return nil, fmt.Errorf("stdio: duplicate in-flight id %s", key)
 	}
 	c.pending[key] = ch
-	_, err := c.stdin.Write(append(body, '\n'))
 	c.mu.Unlock()
-	if err != nil {
+	if err := c.write(ctx, body); err != nil {
 		c.mu.Lock()
 		delete(c.pending, key)
 		c.mu.Unlock()
-		return nil, fmt.Errorf("stdio: write: %w", err)
+		return nil, err
 	}
 	select {
 	case payload, ok := <-ch:
