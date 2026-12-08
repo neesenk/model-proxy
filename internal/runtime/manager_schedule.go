@@ -383,12 +383,14 @@ func (input ScheduleInput) dwellForKey(key string) time.Duration {
 // (session, route) — StickyKey — exactly like quota mode, so a session's
 // binding on one route never drags another. SessionKey here is forward's
 // affinity key (trusted header, else the body's spec session fields, else the
-// other session headers). Sessionless clients cannot be affinitized and
+// other session headers, else the body's end-user label — forward.affinityKey
+// owns the precedence). Sessionless clients cannot be affinitized and
 // rotate per request instead (the counter then advances per commit and no
 // sticky is written — quota mode's route-keyed sticky fallback would park ALL
-// anonymous traffic on one provider, defeating the strategy). In both modes the failover chain is the remaining rotation,
-// and tier/priority/surplus ranking is deliberately absent: the strategy
-// exists to spread load, not to chase quota surplus. Previews (commit=false)
+// anonymous traffic on one provider, defeating the strategy). In both modes
+// the failover chain is the remaining rotation, and tier/priority/surplus
+// ranking is deliberately absent: the strategy exists to spread load, not to
+// chase quota surplus. Previews (commit=false)
 // observe the next rotation without consuming it.
 func decideOrderLoadBalance(
 	input ScheduleInput,

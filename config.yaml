@@ -66,10 +66,11 @@ proxy: off
 # for load_balance_dwell of idle time (prompt cache stays warm within a
 # conversation). The session is taken from x-claude-code-session-id, else the
 # request body's client_metadata.session_id / prompt_cache_key (what OpenAI SDK
-# clients send), else another session header; requests carrying none of these
-# rotate per request. Availability gating is unchanged (circuit/rate-limit/
-# quota-exhausted targets are skipped; pin / disabled-model overrides still
-# apply), e.g.:
+# clients send), else another session header, else the body's metadata.user_id
+# (a per-user label: such sessions park per user); requests carrying none of
+# these rotate per request. Availability gating is unchanged (circuit/
+# rate-limit/quota-exhausted targets are skipped; pin / disabled-model
+# overrides still apply), e.g.:
 # routes:
 #   glm-5.3:
 #     strategy: load_balance

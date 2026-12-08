@@ -1,6 +1,6 @@
 # 有意的失败与路由行为
 
-这些行为容易在评审中被误认为 bug。修改前必须同时检查实现中的 `INTENTIONAL` 注释和 `docs/architecture/routing-and-failure.md`。
+这些行为容易在评审中被误认为 bug。修改前必须同时检查 `docs/architecture/routing-and-failure.md`、各条目指向的规则权威专题与锁定测试。
 
 共同原则：客户端通常是无人值守 agent，明确失败并允许重试优于静默返回不可用结果。
 

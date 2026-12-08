@@ -796,7 +796,7 @@ provider         model               <day|month>     reqs      input    output  
 agent / model            reqs     input     output  cache_create  cache_read     total      lat     fail
 ```
 
-每行 = `<AGENT(24)> <reqs(8)> <input(10)> <output(10)> <cache_create(12)> <cache_read(11)> <total(10)> <lat(8)> <fail(8)>`（`compactNum`；`lat` 为流式应答的平均延迟，÷ `first_byte_count`），每个 agent 行下按 token 降序缩进列出其 per-(provider, model) 分解行。`--from`/`--to`/`--bucket` 仍适用；`--provider`/`--model`/`--agent` 过滤在此模式同样生效（作为 query 参数传给 `/api/agents` 由服务端过滤）。`--json` -> stdout 原始 `/api/agents` 响应（`AgentResp`）。agent 识别见 `DetectAgent`（claude-cli/x-claude-code-session-id -> `claude-code`，`codex` -> `codex`，`opencode` -> `opencode`，`pi/` -> `pi`，无 UA -> `unknown`，其余 -> UA 派生标签（产品 token，如 `curl`），纯空白 UA 才是 `other`）。
+每行 = `<AGENT(24)> <reqs(8)> <input(10)> <output(10)> <cache_create(12)> <cache_read(11)> <total(10)> <lat(8)> <fail(8)>`（`compactNum`；`lat` 为流式应答的平均延迟，÷ `first_byte_count`），每个 agent 行下按 token 降序缩进列出其 per-(provider, model) 分解行。`--from`/`--to`/`--bucket` 仍适用；`--provider`/`--model`/`--agent` 过滤在此模式同样生效（作为 query 参数传给 `/api/agents` 由服务端过滤）。`--json` -> stdout 原始 `/api/agents` 响应（`AgentResp`）。agent 识别见 `DetectAgent`——按 `User-Agent`：`claude-cli`/`claude-code` -> `claude-code`，`codex` -> `codex`，`opencode` -> `opencode`，`pi/` -> `pi`；完全没有 UA 时才看 `x-claude-code-session-id`（带该头记 `claude-code`，否则 `unknown`）；其余 -> UA 派生标签（产品 token，如 `curl`），纯空白 UA 才是 `other`（权威定义见 `docs/web-api.md`「agent 维度」）。
 
 > 解析失败时，analytics 路径的报错为 `parse analytics response: <ERR>`（与 `/api/stats` 路径的 `parse stats response: <ERR>` 对应，见下节）。
 

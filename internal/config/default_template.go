@@ -382,8 +382,9 @@ providers:
 #     new session takes the next available target round-robin and parks on it
 #     for load_balance_dwell of idle time (prompt-cache friendly). The session
 #     is x-claude-code-session-id, else the body's client_metadata.session_id /
-#     prompt_cache_key (OpenAI SDK clients), else another session header;
-#     requests carrying none rotate per request, e.g.:
+#     prompt_cache_key (OpenAI SDK clients), else another session header, else
+#     the body's metadata.user_id (a per-user label); requests carrying none
+#     rotate per request, e.g.:
 #     glm-5.3:
 #       strategy: load_balance
 #       targets: [zhipu/glm-5.3, aqp/glm-5.3]

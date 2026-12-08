@@ -97,7 +97,7 @@ provider config 的 `capabilities: {model: [image, tools]}` 优先。某 model �
    命中目标不在（能力过滤已剔除或本就不在该 route）时返回原顺序——策略不得造成零尝试。
 4. **硬选择优先**：pin（`force`）或 force-provider 生效时整条策略跳过，与「硬选择不进入
    请求感知改道」同一规则。
-6. **校验分层**：`internal/config` 只校验本地不变量（route 名存在、provider/recipe 存在、
+5. **校验分层**：`internal/config` 只校验本地不变量（route 名存在、provider/recipe 存在、
    协议归属、min ≤ max、`when` 非空、band 目标不得自带 `protocol:`——协议要写在 route
    target 上）；「band 目标是否真的被该 route 服务」由 `internal/routing.ConfigRoutingWarnings`
    在启动/doctor/config check 出告警（跨层事实归 routing owner，config 不能反向依赖）。

@@ -273,7 +273,7 @@
 
 45. **夹在连接与 executor 之间的 `http.ResponseWriter` wrapper 必须实现 `Unwrap()`**：
     executor 用 `http.ResponseController` 在连接上设客户端写 deadline——不读取的对端
-    不得把 handler 占过 `upstream_timeout`（规则见 `routing-and-failure.md`「客户端写入上限」）。
+    不得把 handler 占过 `upstream_timeout`（规则见 `docs/architecture/routing-and-failure.md`「客户端写入上限」）。
     控制器只穿过实现了 `Unwrap` 的 wrapper：`forward.countingResponseWriter` 与
     `targetexec.timingResponseWriter` 任一丢掉它，deadline 就设不到连接上、上限静默失效，
     而两个包各自的单元测试全绿——只有穿过组合根的集成测试（`internal/app` 的
