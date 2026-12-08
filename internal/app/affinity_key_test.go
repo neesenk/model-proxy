@@ -35,6 +35,14 @@ type holdGate struct {
 // holding).
 func bodySessionFixture(t *testing.T, hold *holdGate) (*Proxy, string) {
 	t.Helper()
+	return stickyFixture(t, hold, map[string]string{"m": configdomain.RouteStrategyLoadBalance})
+}
+
+// stickyFixture is bodySessionFixture with the route's strategy chosen by the
+// caller (nil = the default quota ranking, where a sessionless request parks
+// on the bare route key).
+func stickyFixture(t *testing.T, hold *holdGate, strategies map[string]string) (*Proxy, string) {
+	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if hold != nil {
 			raw, _ := io.ReadAll(r.Body)
@@ -58,7 +66,7 @@ func bodySessionFixture(t *testing.T, hold *holdGate) (*Proxy, string) {
 		Routes: map[string][]configdomain.RouteTarget{
 			"m": {{Provider: "a", Model: "m"}, {Provider: "b", Model: "m"}, {Provider: "c", Model: "m"}},
 		},
-		RouteStrategies: map[string]string{"m": configdomain.RouteStrategyLoadBalance},
+		RouteStrategies: strategies,
 	}
 	p := newTestProxy(t, cfg)
 	p.providers["a"] = &testProv{key: "ka"}
@@ -75,11 +83,15 @@ func bodySessionFixture(t *testing.T, hold *holdGate) (*Proxy, string) {
 	return p, px.URL
 }
 
-// postBodySessionErr posts one chat request carrying the marker and
-// prompt_cache_key, with no session header at all. It is the goroutine-safe
-// form (no testing.T use) for requests driven from a goroutine.
+// postBodySessionErr posts one chat request carrying the marker and, when key
+// is non-empty, prompt_cache_key — with no session header at all (an empty key
+// sends no body session field either: a sessionless request). It is the
+// goroutine-safe form (no testing.T use) for requests driven from a goroutine.
 func postBodySessionErr(base, marker, key string) error {
-	body := fmt.Sprintf(`{"model":"m","prompt_cache_key":%q,"messages":[{"role":"user","content":%q}]}`, key, marker)
+	body := fmt.Sprintf(`{"model":"m","messages":[{"role":"user","content":%q}]}`, marker)
+	if key != "" {
+		body = fmt.Sprintf(`{"model":"m","prompt_cache_key":%q,"messages":[{"role":"user","content":%q}]}`, key, marker)
+	}
 	resp, err := http.Post(base+"/v1/chat/completions", "application/json", strings.NewReader(body))
 	if err != nil {
 		return err
@@ -198,5 +210,50 @@ func TestStickyDwellStartsAtResponseEnd(t *testing.T) {
 	rec := recordContaining(t, allRecords(t, p.reqLog.Directory()), "dwell-after-long-response")
 	if rec.Schedule == nil || rec.Schedule.Source != "sticky" || rec.Provider != parked.Provider {
 		t.Fatalf("turn after the long response: schedule=%+v provider=%q, want sticky on %q", rec.Schedule, rec.Provider, parked.Provider)
+	}
+}
+
+// TestStickyDwellRouteKeyedBindingStampedAtResponseEnd: a request with no
+// session key binds the bare route key. Only the request that (re)selects
+// that binding writes it, and its dwell then counts from THAT response's end —
+// the same idle-time clock as a session binding — while the requests that
+// merely keep the binding never move it.
+func TestStickyDwellRouteKeyedBindingStampedAtResponseEnd(t *testing.T) {
+	hold := &holdGate{hit: make(chan struct{}, 1), release: make(chan struct{})}
+	// Quota ranking: sessionless traffic parks on the route key (load_balance
+	// rotates sessionless requests instead and writes no binding).
+	p, base := stickyFixture(t, hold, nil)
+
+	// The binding request is mid-response on the provider it just bound.
+	done := make(chan error, 1)
+	go func() { done <- postBodySessionErr(base, "dwell-hold-route-key", "") }()
+	<-hold.hit
+	parked, ok := p.runtimeState.Sticky("m")
+	if !ok || parked.Provider == "" {
+		t.Fatalf("route-keyed binding while the binding request is in flight = %+v (ok=%v)", parked, ok)
+	}
+	// The binding's stamp is two days old while the response is still running.
+	stale := time.Now().Add(-48 * time.Hour)
+	p.runtimeState.SetSticky("m", runtimestate.Sticky{Provider: parked.Provider, Since: stale}, 1)
+	close(hold.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	awaitRecordCount(t, p.reqLog.Directory(), 1)
+	stamped, ok := p.runtimeState.Sticky("m")
+	if !ok || stamped.Provider != parked.Provider || !stamped.Since.After(stale.Add(47*time.Hour)) {
+		t.Fatalf("route-keyed binding after the response = %+v (ok=%v), want its stamp moved to the response's end", stamped, ok)
+	}
+
+	// A request that merely keeps the binding writes nothing and moves nothing.
+	postBodySession(t, base, "route-key-kept-turn", "")
+	awaitRecordCount(t, p.reqLog.Directory(), 2)
+	kept, ok := p.runtimeState.Sticky("m")
+	if !ok || !kept.Since.Equal(stamped.Since) {
+		t.Fatalf("route-keyed binding after a kept request = %+v (ok=%v), want the stamp unchanged at %v", kept, ok, stamped.Since)
+	}
+	rec := recordContaining(t, allRecords(t, p.reqLog.Directory()), "route-key-kept-turn")
+	if rec.Schedule == nil || rec.Schedule.Source != "sticky" || rec.Provider != parked.Provider {
+		t.Fatalf("kept turn: schedule=%+v provider=%q, want sticky on %q", rec.Schedule, rec.Provider, parked.Provider)
 	}
 }
