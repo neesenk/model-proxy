@@ -347,7 +347,7 @@ provider（连带把 console-only snapshot 从 Web UI 藏掉），2026-09-24 移
 后来补上「声明仅补位、永不覆盖」的回退语义（`Target.Billing` +
 `effectiveBilling`）。轮询/展示规则：配了 `usage_url` → 查询；没配但实现
 自带查询/控制台 URL → 由 `Quota()` 的 Notes 呈现（CLI `usage` 与 Web UI
-都渲染）。
+都渲染）。展示层只渲染 snapshot 的内容（窗口 + Notes），查询/控制台 URL 由 provider 实现写进 Notes——「实现即权威」，config 无需知道；`static` provider 的 `Quota()` 带一条自描述 Note（"no usage/quota surface"），所以空 snapshot 不会渲染成空白段落。`doctor` 离线 dry-run 没有测量，路由行不带 tier 列（config `billing` 标签不得冒充测量，真实 tier 看 `doctor --live`），`routes`/`doctor` 里的 billing 列是 `billing=` 元数据展示；Web UI 因此恒显示 Refresh usage 按钮（`docs/web-api.md`）。
 
 只有 `Commit=true` 且 generation 匹配时，才允许清理陈旧 sticky 或推进 pool
 spread。请求路径不深拷贝 quota 的 Notes/Windows/Details，也不为 projection
@@ -438,7 +438,9 @@ session sticky 的会话键按 `forward.AffinityKey` 取（`x-claude-code-sessio
 - 在 availability 过滤之前收窄目标；
 - pinned provider 熔断或失败也不得 failover——即使 pinned provider 已熔断仍按失败返回，不自动逃到其他 provider（决策 8）；
 - **唯一例外**：pin 命中被 operator 禁用的目标时按无匹配处理、回落正常调度
-  （禁用是更强的 operator 意图，见下文 Disabled models 节）；
+  （禁用是更强的 operator 意图——刚在 UI 上亲手关掉的东西，pin 不应绕过 resurrect；相比之下熔断/失败是
+  上游状态而非 operator 意图，pin 排障时就是要穿透它。`x-mp-force-provider` 指向被禁目标则 400 硬失败并
+  明确报 `is disabled`，不回落；见下文 Disabled models 节）；
 - pin 池化父名等于 pin 全部虚拟账号；
 - `x-mp-force-provider` 是单请求覆盖；
 - pin 仅在内存中，reload 不清，重启清除。

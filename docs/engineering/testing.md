@@ -175,6 +175,10 @@ Provider 的 `Usage`、`Quota`、fetch/parse、认证和显示格式测试直接
 隐式空规则形成假绿，也不得使用 dot/blank repository import 绕过 matcher。依赖变更
 应缩小或保持边界；确需扩大时先更新权威架构契约并说明 owner 关系。
 
+生产包的 `_test.go` 不受 DAG import policy 检查（只有测试文件、没有生产文件的目录是例外，其测试文件
+照查）：测试依赖历来比生产宽（fixture 需要跨包构造），「依赖图闭合」只在生产维度成立。要收紧，先改
+`architecture_dependency_dag_contract_test.go` 的分类逻辑并同步本节。
+
 外部依赖契约（`internal/archtest/architecture_external_imports_contract_test.go`）补上
 DAG 之外的两条边：`internal/` 下所有 `.go` 文件（含测试）的外部 import 必须命中
 闭合的 `externalImportAllowlist`（逐前缀带理由注释——depguard 的角色，仓内实现，

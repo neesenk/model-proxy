@@ -190,7 +190,9 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   熔断状态与请求 metric 是不同语义，普通执行器和 decisions selector leg 必须保持一致。
 - 429 进入 provider 限频冷却，不计熔断；**非 429 的状态被翻译成限频**也同路：厂商翻译器认领的（step-plan 的 402 `insufficient_credit` / `quota_exceeded`）或不点名厂商的 body-proven 规则（402/403 且 body 命中公共词表 `quotaExhaustedMarkers`，各上游形态见 `docs/backend-contracts.md`）——记限频冷却 + failover，终局按限频类分类；腿带观测到的状态码与上游错误体（与 429 同形——该分支此前不带证据，腿行读作「502, 0 bytes」）；末候选回代理自己的 429 限频终局而不透传上游的 402。**取舍**（决策 66）：一例瞬时 402 也会让该账号冷却一个 `quota_cooldown`——这是该规则对所有 provider 既有的取舍（deepseek「余额不足」的瞬时 402 同此），换来的是预算真耗尽时不再有请求直透终态 402；冷却到期后第一个请求重新探它。契约见 `docs/backend-contracts.md` compass 节；锁定测试 `internal/targetexec` 的 `TestExecutor402AqpBudgetBodyRateLimits`、`TestClassify429` 与 `internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`。
 - 404、model-denied、空 200 只锁 `(provider, model)`。
-- 半开状态使用 `halfOpenInFlight` 单飞。
+- 半开状态使用 `halfOpenInFlight` 单飞：单飞期间并发请求把该 provider 视为不可用，若其余 target 也全灭
+  则立即终局 502，不享有 retry_wait 等待——这是单飞探针语义的固有代价（让一个请求独占探测权），与
+  「短冷却等待优于立即报错」的整体取向的偏差是已知且接受的。
 - 普通 4xx commit 必须释放半开槽，但不得清除失败历史。
 - runtime provider implementation 缺失时必须 fail-closed，禁止发送无认证请求。
 

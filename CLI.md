@@ -328,7 +328,7 @@ login <provider> [--label <name>] [--replace]
 
 逻辑（`internal/cli/login/login.go` 的 `CmdLogin`）：经 `RunProviderLogin` 按 `provider_id` 分派。aqp=SSO、codex=OAuth device flow、static/zhipu/deepseek/kimi-code/mimo/qwen-plan/step-plan/typesafe/openrouter/opencode-go=apikey 池、volcengine=apikey+AK/SK 三元组池。成功后 `MaybeReloadDaemon`（热重载运行中的 serve，无 daemon 时静默 no-op）。`add` 命令复用同一分派。
 
-包切分：`internal/cli/login` 只是交互 shell（命令编排、flag 解析、stdin 提示、终端输出、loopback 回调页、daemon nudge）；传输中立核心在 `internal/login`（codex device flow、AQP SSO 客户端、apikey/volcengine 池的校验/去重/写入/删除），Web 层（`internal/app`）与 shell 驱动同一核心。
+包切分：`internal/cli/login` 只是交互 shell（命令编排、flag 解析、stdin 提示、终端输出、loopback 回调页、daemon nudge）；传输中立核心在 `internal/login`（codex device flow、AQP SSO 客户端、apikey/volcengine 池的校验/去重/写入/删除），Web 层（`internal/app`）与 shell 驱动同一核心。交互式输入 API key 时终端**明文回显**是有意的：stdin 同时服务管道/脚本输入（`echo key | model-proxy login …`），`term.ReadPassword` 会破坏非终端输入；凭据不会进入日志，回显只存在于用户自己的终端缓冲。
 
 ### 凭据存储后端（config `credentials:` 统一开关 + env override）
 

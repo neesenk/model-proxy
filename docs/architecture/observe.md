@@ -8,7 +8,10 @@
 ## Live events
 
 `internal/observe/events.Hub` 保存最近事件并做非阻塞 fan-out。慢订阅者
-丢事件，不能反压请求路径；`/api/events` 的 SSE/keepalive 由应用层
+丢事件，不能反压请求路径；每条事件对每个订阅者**恰好投递一次**——订阅注册、recent
+快照复制与 publish 的订阅者快照加载全部串行化在同一把锁内，一条事件要么出现在订阅者的
+recent 快照里，要么出现在订阅流里，不会两者都出现（COW 化时曾在 Unlock 后才加载快照，
+重新打开过双投递窗口；锁定测试 `TestHubPublishSubscribeExactlyOnce`）；`/api/events` 的 SSE/keepalive 由应用层
 `internal/app/proxy_http.go` 与 `internal/web/server.go` 服务（events 包只提供
 `ServeEvents` handler，不拥有 HTTP 路由）。
 
