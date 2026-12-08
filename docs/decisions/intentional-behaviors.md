@@ -141,9 +141,9 @@ operator 模型禁用：`decideOrder` 的禁用剔除先于 pin 收窄，pin 命
 47. **规划级失败不计 escalation 坏运行；selector 决策按实际服务如实归因**—— `docs/architecture/request-routing.md`「会话内升级（escalation）」「判定选择器（selector）」
 48. **重复顶层键的 first/last-wins 分歧（流式快路径 vs 全量解析）**—— `docs/architecture/protocol-conversion.md`「边界」
 49. **对外网络的连接噪音容忍：快失败重派 + 熔断 streak 持续门槛**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
-50. **全链失败终态落 request-log 行（`provider="(failover)"`），failover 链每一跳都落腿**：此前全链失败（代理回 502/429）不落任何非腿行，且腿只在「其后还有下一跳」时才写——已被应答的请求在列表里以一条孤立的 `failover leg` 行出现，像是客户端断开；最后一跳（终态失败的直接原因）的上游证据不落盘；Keys 用量、会话聚合、replay 这些排除 `attempt_only` 的面对它不可见。现状：终态应答另落一行普通行，`provider` 标 `(failover)` 表明它由代理产生、不对应任何上游，status/body/headers 是客户端实际收到的字节，请求体照常落盘使失败的请求仍可 replay；腿对每一跳都写并折入终态行。**有意承认的连带**：这些请求从此计入 Keys 用量与会话聚合的失败数（token 为 0），usage ledger 重建多出 `(failover)` 的零 token 桶。client 断开（499）与「无目标可试的转换错误 400」仍不落行。规则权威在 `docs/architecture/routing-and-failure.md` 的 attempt 行语义。锁定测试：`internal/forward/terminal_row_test.go`、`internal/app` 的 `TestForward_AllTargetsFailedFoldsLegsIntoTerminalRow`。
+50. **全链失败终态落 request-log 行（`provider="(failover)"`），failover 链每一跳都落腿**—— `docs/architecture/routing-and-failure.md`「粘滞×可用性×配额 交互矩阵」
 
-51. **凭据告警的第二个数据源＝转发路径证实的账号归因；首击即记录、跨 reload 保留、不持久化**：全局凭据横幅、Accounts 标记与 Schedule 徽标此前只读配额轮询的失败记录（`QuotaSyncErrs`），而控制台型 provider（step-plan / qwen-plan / mimo / static）的 `Quota()` 零 HTTP、永远成功——2026-11-25 step-plan 一个账号订阅失效，转发路径每笔都拿到证据并 failover，页面上却什么都没有。现状：executor 的三处账号归因（刷新后仍 401、账号停用码、订阅失效 message）各上报一条凭据拒绝（`runtime.Manager` 的 denials），admin 投影把它并入 `credential_alerts`、`quota[name].denial` 与 Schedule `credential` 徽标。几处有意的取舍：① **首次命中即记录**，不等熔断开路——与轮询路径「首次失败即记录」同口径，账号归因的证据（停用码、订阅 message、刷新后仍 401）本身是确定性的；② **该账号下一次 2xx 才清除**，reload 只按存活账号剪枝、unfreeze 不清——凭据不会因为别的东西 reload 了或操作员点了重试而恢复（health 是 config 耦合的调度态所以整表清空，这条是凭据的观测事实，刻意不同）；③ **不持久化**（同 syncErrs）：重启后由下一次命中或半开探针重新点亮；④ 同一账号两个来源都有时**轮询记录优先**（它带 provider 自己的错误文本），非凭据类的同步失败不遮蔽拒绝；⑤ **不记的**：`not-logged-in`（沿用横幅的既有裁定）、Auth 层失败（aqp mint 等，由轮询报告）、模型拒绝 / 配额冷却 / 网关拒绝 / 5xx；decisions selector 腿与 guard 判定 seam 不接入。曾否决的做法：把拒绝伪装成一次配额同步失败——step-plan 的轮询每 5 分钟成功一次，会把记录清掉，横幅最多亮 5 分钟并在熔断后闪烁。锁定测试：`internal/runtime` 的 `TestRecordCredentialDenial*`、`internal/targetexec` 的 `TestExecutorRecordsCredentialDenialOnlyForAccountAttributions`、`internal/admin` 的 `TestDashboardForwardCredentialDenials`、`internal/app` 的 `TestForward_CredentialDenialSurfacesInStatusE2E`、`internal/web/jstests`（pure 文案与优先级、uie2e 横幅族）。规则权威在 `docs/architecture/routing-and-failure.md` 的「凭据拒绝记录」、`docs/architecture/runtime-state.md` 与 `docs/web-api.md`。
+51. **凭据告警的第二个数据源＝转发路径证实的账号归因；首击即记录、跨 reload 保留、不持久化**—— `docs/architecture/routing-and-failure.md`「基本路由语义」「订阅失效归因」，字段契约见 `docs/web-api.md`
 
 52. **MCP 网关自有应答的失败三面同源留证；子进程 stderr 只以脱敏形式进运维面、永不进 HTTP 应答**（2026-11-26）—— `docs/architecture/mcp.md`「网关自有应答的失败留证」、同文「stdio 后端」
 
@@ -153,7 +153,7 @@ operator 模型禁用：`decideOrder` 的禁用剔除先于 pin 收窄，pin 命
 
 55. **停止读取的对端：客户端写入受本请求 `upstream_timeout` 截止时刻加尾宽限约束，跨过即放弃该流**（2026-11-27）—— `docs/architecture/routing-and-failure.md`「客户端写入上限（停止读取的对端）」与 `docs/architecture/protocol-conversion.md`「提交后流中止的归因日志」⑤
 56. **网关拒绝不是凭据问题，但要有熔断**（2026-11-27，用户裁定）—— `docs/architecture/routing-and-failure.md`「普通转发的 403 归因」
-57. **定价目录的刷新不在请求路径上等网络**（2026-11-27）：`/api/analytics` 与 `/api/sessions` 只读内存快照（上次刷新结果 → 启动时读入的磁盘缓存 → 空目录）；快照缺失或超过 TTL 时发起一次后台刷新（单飞、`p.lifecycle` 接纳、关停可中止），失败或刷新后仍陈旧则 1 分钟内不再重试，reload 换源即作废旧退避。**取舍**：刷新落地前的最初几个请求可能用陈旧价格（或尚未定价）计算成本，换取请求路径永不等待——此前 `pricingSnapshot` 在 `pricingMu` 下同步 `EnsureFresh`，缓存陈旧且源不可达时每个这样的请求都等完 fetch 超时（沙箱实测 5s/请求、上限 10s），UI 浏览器 e2e 的六个用例因此全红。与 models.dev 目录的 `initCatalog` / `refreshCatalogAsync` 是同一形状。锁定测试与规则权威见 `docs/web-api.md`「价格」一节。
+57. **定价目录的刷新不在请求路径上等网络**（2026-11-27）—— `docs/web-api.md`「Analytics 等价成本」
 58. **daemon 关停向 Web 端宣布重启，页面把它当状态而不是错误**（2026-11-27，用户裁定）—— `docs/frontend.md`「自动刷新 tick 盘点」与 `docs/web-api.md` 的 `/api/events` 行
 59. **调度质量分的 TTFT 只取流式到达的应答，缓冲到达的应答不采样**（2026-11-28，11-27 日检）—— `docs/architecture/runtime-state.md`「Quality 打分」
 60. **MCP 2026-07-28 版客户端的 `server/discover` 探测得到「无会话 400」，不实现该方法**（2026-11-28，11-27 日检）—— `docs/architecture/mcp.md`「聚合路由」
