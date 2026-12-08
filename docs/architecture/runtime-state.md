@@ -85,7 +85,14 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
   归为 `proxy` 类——Web 药丸 `Proxy unreachable` + `proxyFailureHint` 说明行（哪个代理、原因、
   是否该 provider 自己的 `proxy_url`、去 ⚙ 里改），CLI `status`/`usage` 给说明与
   `provider set <name> --proxy-url <URL|off|inherit>` 修法；原始错误串一律保留为证据，
-  serve.log 的行与节奏不变（决策 67）。
+  serve.log 的行与节奏不变（用户裁定）。动机与取舍（决策 67）：起因是 codex 的 `proxy_url` 指向一个
+  停掉的本机代理——配额同步连续失败，界面上只见笼统的「Sync error」（实为被误标成 `auth`），而要
+  去掉这个代理只能手改 `~/.model-proxy/provider.json`。现在 provider 的出站代理有正规的配置与清除
+  入口（`provider set <name> --proxy-url <URL|off|inherit>` 与 Accounts 页 ⚙ 设置浮层，都走既有的
+  store mutation，不新增命令或端点）；凭据横幅与 Schedule 的 `credential` 徽标不接代理不可达这一类。
+  带 userinfo 的代理 URL 在一切展示面去掉 userinfo（`upstreamproxy.Redact`：`/api/config` 的
+  `provider_meta`、`/api/accounts`、CLI 回显、浮层预填）；浮层只提交改过的键，所以存储里的账号密码
+  不会被一个「看起来没变」的保存覆盖掉。归属判定与表单形态的取舍见 `docs/frontend.md`「Provider settings」。
 - **转发路径的凭据拒绝（Manager 侧 denials）**：轮询只看得到 `Quota()` 的成败，
   控制台型实现（step-plan / qwen-plan / mimo / static）零 HTTP、永远成功，所以订阅
   失效或 key 被吊销不会留下 syncErrs。executor 在账号归因处（刷新后仍 401、账号停用

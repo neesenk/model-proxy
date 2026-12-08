@@ -184,8 +184,7 @@ frozen/cooldown；离线 CLI `mcp test` 不经 daemon，看不到运行时 freez
 流，`internal/mcp.EndpointRewriter` 把首个 `endpoint` 事件的 POST URL 改写回
 `/mcp/<name>?mps=<本地会话>`（逐行流式，绝不填满缓冲——SSE 流可在事件间空挂数分钟）；
 会话表项的 UpstreamID 存**完整上游 POST URL**，POST 按 `?mps=` 还原并粘到 GET 时的账号
-（上游 `endpoint` 事件声明的目标按声明使用、不做同源复验——有意信任，见
-`docs/decisions/intentional-behaviors.md` 第 54 条）。
+（上游 `endpoint` 事件声明的目标按声明使用、不做同源复验——决策 54：`mcp.ResolveEndpointURL` 只按 SSE 流自身的 URL 解析该事件里的引用（相对或绝对），不比对 scheme/host，此后每笔 POST 携带该上游的凭据头发往声明目标。与「跟随 3xx 到外域即拒绝」（`CheckNoCrossOriginRedirect`）是两条不同的信任判定：重定向把**已注入的**凭据带向第三方，任何一跳外域都是泄露；endpoint 事件来自刚完成握手、本就持有同一凭据的上游，被指向的第三方收到的只会是本该发给该上游的帧，边际泄露≈0。强制同源会让「消息通道在独立域名」的合规 SSE 上游（GET 与 POST 拆在负载均衡/区域网关两侧）整体不可用，故有意信任；若上游生态出现借 endpoint 事件外泄流量的实例，再改为同源校验并登记兼容性影响）。
 GET 流结束即删会话（相关性随流消亡）。路由 target 引用 sse 后端在 config 校验期拒绝。
 
 ### stdio 后端（`transport: stdio`）
