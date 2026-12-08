@@ -136,7 +136,7 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   `circuit_cooldown` 与半开探针；一次成功清掉两条计数。两条计数互不叠加：5 次拒绝不会让 1 次
   失败变成「差一点开路」。
 - **连接类快失败先重派再计数**（`targetexec.IsFastFailConnError`）：`unexpected EOF`/`EOF`/`ECONNRESET`/`EPIPE`/`ECONNREFUSED`/`EADDRNOTAVAIL` 这类错误先在同一 target 上重派一次（新连接）；判据只看错误种类、不看耗时——等首字节数十秒后连接才被对端关闭同样重派（12-03 全日 169 次，重派前的等待样本 6–65s），那段等待留在本跳的计时里（见「跳的计时起点是首次派发」）。`EADDRNOTAVAIL` 是**本端**杀死已建立连接的形态：macOS 在连接的本地地址离开接口时（默认网卡切换、DHCP 换址、TUN 适配器重建）让它的 read 返回 `can't assign requested address`——12-04 18:08–18:22 的本机网络链事故里 92 条腿属此类，其中 18:18:43/18:20:04 两波落在网络恢复之后、新连接立即可用；它与对端 RST/EOF 同属"外部路径抖动杀死旧连接、新连接能通"，不该按上游硬失败计熔断。重派成功记 success、首跳**不**记失败。对外网络（代理链回收、LB 滚动）一次事件杀 N 条在途连接是常态噪音，重派把它从熔断视野里滤掉；超时不重派（时间预算已烧掉，重试等于翻倍等待），客户端断开照旧 `OutcomeClientGone`。重派不占 401 refresh 的 retry slot。**服务端主动 GOAWAY 同属快失败**：HTTP/2 网关按 stream 预算优雅回收连接（实测 compass 周期性 `LastStreamID≈2000, ErrCode=NO_ERROR`），`http.Client.Do` 层面浮出的 GOAWAY 意味着本 stream id 已过 LastStreamID——服务端从未处理该请求，同 target 重派不是重复请求（net/http 的 goAwayError 未导出，按稳定错误文案识别）。**本端传输强制关闭 HTTP/2 连接同属快失败**：同一连接上另一个流的请求体写失败（死连接上的 `broken pipe`）会让 net/http 关掉整条 ClientConn，其余在途流在收到响应头之前以 `http2: client connection force closed via ClientConn.Close` 失败——它们是同一条死连接的连带，不是各自独立的 provider 失败（12-07 12:35:09：一条 broken pipe 旁的 7 条腿曾被各记一次熔断并各付一跳 failover）；错误值同样未导出，按稳定文案识别。已 commit 的响应 body 中途断流不在此列（commit 后无法重派）。decisions selector 调用经 `targetexec.BufferedLeg` 同样重派一次（边界同上；`BufferedLeg.OnRedispatch` 通知调用方记与执行器同文案的日志）。
-- **跳的计时起点是首次派发**（`targetexec.AttemptDTO.Started`，2026-12-04）：同一 target 内的 in-place retry——连接快失败重派、401 刷新、剥参/缩图/developer-role 改写/thinking 自适应——不另起一跳，调用方等过了每一次尝试。已提交行的 `latency_ms`/`ttft_ms`、serve.log 请求行的耗时、stats 的 LAT（上游响应头到达）/TTFT/duration 样本与调度质量分的 TTFT 样本都从本跳**首次**派发起算，与失败腿「该跳的墙钟耗时」同一口径（此前 `Started` 在 executor 每次循环重置：12-03 一笔首跳停顿 60s 后 `unexpected EOF`、重派成功的 aqp 请求落档 51s / TTFT 30s，首跳停顿不进任何时延与质量分；全日 169 次重派）。唯一按**最后**一次派发计的是客户端写入的尾宽限预算（`clientWriteDeadline`：配置的超时减去重试已花的时间）。锁定测试：`internal/targetexec/executor_hop_clock_test.go`、`internal/app/forward_hop_clock_test.go`。
+- **跳的计时起点是首次派发**（`targetexec.AttemptDTO.Started`，2026-12-04）：同一 target 内的 in-place retry——连接快失败重派、401 刷新、剥参/缩图/developer-role 改写/thinking 自适应——不另起一跳，调用方等过了每一次尝试。已提交行的 `latency_ms`/`ttft_ms`、serve.log 请求行的耗时、stats 的 LAT（上游响应头到达）/TTFT/duration 样本与调度质量分的 TTFT 样本都从本跳**首次**派发起算，与失败腿「该跳的墙钟耗时」同一口径（此前 `Started` 在 executor 每次循环重置：12-03 一笔首跳停顿 60s 后 `unexpected EOF`、重派成功的 aqp 请求落档 51s / TTFT 30s，首跳停顿不进任何时延与质量分；全日 169 次重派）。唯一按**最后**一次派发计的是客户端写入的尾宽限预算（`clientWriteDeadline`：配置的超时减去重试已花的时间）。**取舍**（决策 71）：质量分因此看到的是调用方真实等到的首 token 时间，而快失败本身仍不记失败、不进熔断（决策 49 不变）；LAT（上游响应头到达）与 TTFT 同源起算，两条均值在重试请求上仍可比；不回填历史——旧行的 `latency_ms`/`ttft_ms` 与旧桶保持原样。此前失败腿早已按整跳墙钟落档（forward 在 Execute 之前记 `hopStarted`），成功的一跳却不是，同一事件两处口径不同。锁定测试：`internal/targetexec/executor_hop_clock_test.go`、`internal/app/forward_hop_clock_test.go`。
 - **熔断需要 streak 持续**（`circuit_persist`，默认 6s，`"0"` 关闭）：连续失败除了达到 `circuit_threshold`，还必须**跨至少 persist 窗口**才开熔断——"N 连败"从"N 次尝试碰噪音"升级为"N 次新鲜连接确认不可达持续了一段时间"。persist 只延迟**新请求**不再考虑该 provider 的时刻；单个请求的 failover 照旧立即发生，重派后的失败也照常计数。成功重置 streak 起点与计数。
 - **客户端取消不计熔断**：调用方断开（`exchange.Request.Context()` 取消，
   含调用方自身 deadline）不是上游判决——不记 `RecordFailure`、不计
@@ -636,7 +636,7 @@ attempt 腿的诊断只带状态与页面标题（`upstream answered <status> wi
 腿记录 403 和固定原因；最后一个候选保留原始 403。每次拒绝（末候选那次也算）给该账号的网关拒绝
 连续计数加一（`runtime.RecordGatewayRefusal`，门槛 6，见上文熔断清单）：开路后请求在调度层就
 不再考虑该账号，不再为它付一次失败腿——那四小时里 188 个请求共付了 479 条失败腿，因为此前
-拒绝零记账、熔断永不开路。**Auth 层的同一种拒绝**（aqp mint 的 403，错误文本带着同一张页面
+拒绝零记账、熔断永不开路。**取舍**（决策 56，用户裁定的两条约束：**不判成 token 的问题**、**要熔断**——否则路由到这些账号的请求每个都先付几条失败腿）：门槛取 6 而不是 failure 的 3，因为一条 WAF 规则可以只拒单个请求；恢复节奏取标准熔断的 10 分钟半开，而非 60 秒短冷却。这改写了 11-22 评审的「单次网关拒绝不累计账号或模型失败」：单次仍然什么都不计，持续拒绝则开路。**Auth 层的同一种拒绝**（aqp mint 的 403，错误文本带着同一张页面
 的截断摘录——`provider.GatewayRefusalText`）同此：日志行是 `gateway refused at the auth layer`，
 计拒绝、不计凭据；其它 auth 层失败保持原义（会话过期是操作者的事，由轮询路径报告）。**配额轮询
 侧**（`runtime.CredentialErrClass` / 前端 `quotaErrKind`）读同一词表：带这张页面的同步错误不属于任何
@@ -757,11 +757,12 @@ request-aware 过滤的目标照旧不参与——它们在排链结果里，不
 
 ## 客户端写入上限（停止读取的对端）
 
-`scheduling.upstream_timeout` 的 ctx 约束的是上游 Read。对端保持连接却不再读取（卡死的 worker、被遗弃未关闭的流式应答）时，内核缓冲填满后拷贝循环停在面向客户端的 `Write`/`Flush` 上，该 ctx 到期对它无效——2026-11-26 两个 handler 因此各被占住 8 小时以上，直到重启强关；期间的 goroutine、已捕获的应答体和账号的在途并发位一直被占着。现状（决策见 `intentional-behaviors.md` 55）：
+`scheduling.upstream_timeout` 的 ctx 约束的是上游 Read。对端保持连接却不再读取（卡死的 worker、被遗弃未关闭的流式应答）时，内核缓冲填满后拷贝循环停在面向客户端的 `Write`/`Flush` 上，该 ctx 到期对它无效——2026-11-26 两个 handler 因此各被占住 8 小时以上，直到重启强关；期间的 goroutine、已捕获的应答体和账号的在途并发位一直被占着。现状（决策 55）：
 
 - `commit` 把本请求的截止时刻加尾宽限（`targetexec.clientWriteDeadline`：`min(5s, 预算)`）作为本应答**全部**客户端写的连接写 deadline——数据写、其后的 flush、keepalive 心跳，流式与非流式应答同此。deadline 经 `http.ResponseController` 抵达连接，前提是 `forward.countingResponseWriter` 与 `targetexec.timingResponseWriter` 都实现 `Unwrap`（两者还实现 `FlushError`：`http.Flusher.Flush` 报不出的小写入的失败其实发生在 flush 上）；任一 wrapper 丢掉 `Unwrap`，上限就静默失效，单元测试看不到——由 `internal/app` 的 `TestForward_ClientStopsReadingIsBoundedByUpstreamTimeout` 钉住。
 - 跨过该时刻的写以 deadline 错误失败（`errors.Is(err, os.ErrDeadlineExceeded)`），拷贝循环以 `streamWriteStalled` 返回：handler 退栈、在途并发位释放、上游 body 关闭，不计熔断，账号保持可调度；serve.log 落 Warn `client stopped reading — a client write blocked past the upstream timeout; stream abandoned; not an upstream fault`（归因契约见 `protocol-conversion.md`「提交后流中止的归因日志」⑤）。连接由 net/http 在请求结束时关闭，不做 keep-alive 复用。
 - **尾宽限**：调度超时后上游在途的最后一块与 watcher 合成的错误终态要交付给**正常读取**的客户端，严格的同一截止会把这段尾巴连同错误终态一起切掉；对端确实停止读取时，宽限耗尽即放弃。短 `upstream_timeout` 下宽限不超过预算本身，上限等比例收紧。
+- **为什么不做成独立的失速检测**：对端是否「读得慢」代理无从判断（内核缓冲、自动调优、零窗口探测退避都是平台状态），而「请求不得超出自己的时间预算」是 `upstream_timeout` 已有的语义——这里补的只是它在客户端写一侧的执行缺口，不是新策略。
 - 已提交的 200 头无法收回：被放弃的应答在 request log 里是普通 status 200（与 client 断开同形），上述 Warn 行是唯一的失败证据。
 
 ## 回归测试
