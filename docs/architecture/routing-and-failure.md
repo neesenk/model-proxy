@@ -279,7 +279,7 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   attempt 序号，跨全部 pass 累计），pass 数是 `serveOnce` 的轮数（一跳未派的那几轮也算：调度器
   丢掉全部饱和候选的请求读作 `0 hop(s) tried across 3 pass(es)`），状态即客户端拿到的 502/429；
   不依赖 request log 是否开启（12-07：按状态扫 serve.log 读到 0×502，而当天 277 笔 `all targets
-  failed` 只留在 `(failover)` 行与 stats 计数里）。
+  failed` 只留在 `(failover)` 行与 stats 计数里）。（决策 76）**取舍**：跳数取 `serveState.attempt`（终态请求行的 attempt 序号）——每个到达执行器的 hop 恰好让它 +1、又恰好打开一行，派发前被闸门跳过的 hop 同样计入，所以收口行的跳数恒等于它上方的 hop 行数；级别取 Warn，与它收口的 hop 行同级，按 warn 过滤的日志扫描看得到链的结局；不挂在 request log 上，request log 关闭时这行照落；客户端可见面零变化（应答体、状态、终态请求行、live 事件都照旧）。非代理作答的两个终局不落这行：调用方中途离开是决策 64 的 `failover abandoned`，无目标可试的转换错误 400 在到达终局之前就返回。锁定测试 `internal/forward/failover_closing_line_test.go`（owner 行为：单轮即终局 / 冷却等待后跨轮累计 / 每跳被闸门跳过）与 `internal/app/forward_terminal_line_test.go`（真实调度器：饱和候选被丢 → 0 跳 3 轮）。
   serve.log 单文件即可回答"这一跳为何失败/为何没派发/这条链为何没有下文"，无需 join 索引。存储语义之外的**查询折叠**：`/api/requests` 列表把已配对腿折入其已提交行的 `failed_hops`（未应答请求的最新一腿独立成行），status/errors 过滤看存活行终态、facets 排除腿——索引与扫描两路逐字段一致（见 `docs/web-api.md`）。
 - **绑定粒度 (会话, 路由)**：sticky 键是 `runtime.StickyKey(sessionKey, exposed)`
   ——一个会话在每个路由上持有**独立绑定**（同会话换模型 = 新绑定，不把旧路由选中的
@@ -336,7 +336,7 @@ Claude Code server-side thread、Responses 加密 reasoning 项（`rs_*`）这�
 ## 错误翻译协议
 
 上游失败应答的**含义**只在一处判定，**措辞**各归其主（2026-12-07 用户裁定：provider 特定的错误
-处理不进公共层，公共层只留共同语义和抽象；`docs/decisions/intentional-behaviors.md` 决策 74）。
+处理不进公共层，公共层只留共同语义和抽象；决策 74）。
 例：429 的冷却与放开是公共逻辑；step-plan 用 402 `insufficient_credit` 表达同一件事，由 step-plan
 的翻译器把它翻成限频，公共层照常冷却、failover、放开。
 
@@ -363,6 +363,7 @@ Claude Code server-side thread、Responses 加密 reasoning 项（`rs_*`）这�
 - **收窄是有意的**：一句厂商措辞只在它的厂商身上生效；同一份字节出现在不翻译的 provider 上就是
   一个普通应答（step-plan 的 402 `insufficient_credit` 在别的 provider 上原样 402 提交）。往公共
   层加厂商措辞前先问——已有先例不等于方向认可（`docs/engineering/pitfalls.md` 条目 50）。
+- **已有特例逐个迁移**：step-plan 先行，其余按出处逐厂商一个提交。
 
 ### 公共词表
 
@@ -547,7 +548,7 @@ body hint 支持 `retry after N s/m/h/d`、`reset after 2h5m`、`Resets in 164h`
 | 未明说，派发时没有其他在途 | 不是并发证据，沿用 transient 冷却 |
 
 推断出的上限会被持续**往上探**：连续 20 次「满载成功」（该请求占位时账号已有 ≥ 上限−1 个在途）
-后上限 +1；低占用时的成功既不计入也不打断；上限封顶 64。
+后上限 +1；低占用时的成功既不计入也不打断；上限封顶 64。取 20 是因为探测要在上限处足够稀疏——429 率 10% 时八次探测只有一次能连过 20——又能在一两分钟满载内爬回。
 **只有上游判词才动 streak**。释放占位时带一个结局（`runtime.InflightOutcome`）：
 派发后未获 2xx（任何非 2xx 应答、传输错误）与并发型 429 清零；**没有判词的占位**——派发前
 被门禁拒绝（并发门禁或半开探针门禁，含发送前的本地构造/鉴权失败）与调用方取消（客户端
@@ -558,6 +559,8 @@ streak 每次释放都清零，「持续上探」恰好只在账号过载、最�
 并发型 429 **不**记时间冷却（账号已有的更长冷却保持不变）。依据是 11-22 起的请求日志：
 step-plan 两个账号的 429 率在在途数达到文案上限时从 0–2% 跳到 40–44%；zcode（1302，无数字）
 的 429 率随在途数平滑上升（4→3%、5→10%、6→20%、9→45%），推断上限会稳定在 5–6。
+
+**曾否决**（决策 53）：执行器内原地排队——有空闲兄弟账号时也要先等，等待与换目标的语义缠绕；只把并发型 429 改成短冷却——饱和时探针变多，且不解决派发侧的浪费；并发型 429 同时记时间冷却——与「只采用更晚的 horizon」互相遮蔽，且无必要。
 
 **全部候选饱和**：`SlotWaitTargets` 报告出「仅因并发占满而不可用」的目标时，
 `routing.DecideFailure` 返回带 `WaitForSlot` 的 `FailureWait`——forward 等空位
@@ -575,7 +578,7 @@ step-plan 两个账号的 429 率在在途数达到文案上限时从 0–2% 跳
 与 ≤2 轮预算），醒来后重新排链。等待只停在 `SlotWaitTargets` 报出的那些目标上：已失败的
 那个有空位，留在等待集合里会让 `WaitInflightSlot` 立刻返回、把轮次预算空转掉；全down 时
 每个目标都被阻塞，仍按整个候选集合等待（冷却到期的恢复也能在唤醒时被复核）。预算用尽
-仍无位：出现过硬失败回 502，否则同上 429。
+仍无位：出现过硬失败回 502，否则同上 429。**带回的边界**：只限本请求本来可用的目标——pin 之外的不算（pin 的收窄不是可用性）、须通过与 `ApplyWithProfile` 同一个适配谓词（`routing.Planner.FittingTargets`）、带 grades 的 route_policy 不带回、context overflow 替换链后清空；被 request-aware 过滤的目标照旧不参与。兄弟不可用是排链那一刻的状态：一个跑了 100–180 秒的 pass 不能停在链对兄弟的旧视图上，兄弟中途腾出空位即零等待重排。**取舍**：醒来后的重排仍按调度顺序，链首若还健康会再被试一次（慢形态下可能再等一拍），没有为了绕开它去改调度顺序。
 
 **生命周期**：在途计数跨 reload 保留；`ReplaceGeneration` 按存活账号剪枝（存活账号保留上限与
 在途请求，被移除账号的在途请求释放时落到空处）；`unfreeze` / `POST /api/health/reset` 清除学到的
@@ -768,8 +771,14 @@ request-aware 过滤的目标照旧不参与——它们在排链结果里，不
 ## 回归测试
 
 - half-open 的成功、5xx、429、普通 4xx 生命周期。
-- 并发上限（在途门禁）：账本、门禁与两个 seam 见 `docs/engineering/testing.md` 的对应行与
-  `docs/decisions/intentional-behaviors.md` 决策 53；链首已试失败、兄弟饱和时等空位，以及
+- 并发上限（在途门禁）：账本、门禁与两个 seam 见 `docs/engineering/testing.md` 的对应行；锁定测试
+  `internal/runtime` 的 `TestTakeInflightSlotGatesOnLearnedCap`、`TestConcurrencyCapProbesUpAfterFullOccupancySuccesses`、
+  `TestReleaseInflightSlotNoVerdictLeavesProbeStreak`、`TestWaitInflightSlotWakesWhenASlotFrees`、
+  `TestInflightOutcomeMapsOntoTheLedger`，`internal/targetexec` 的 `TestExecutorSkipsSaturatedAccountBeforeDispatch`、
+  `TestExecutorConcurrency429TeachesLimitInsteadOfCooldown`，`internal/routing` 的 `TestDecideFailureSaturation`，
+  `internal/forward` 的 `TestServeAllSaturatedWaitsForASlotThenCommits`，`internal/app` 的
+  `TestForward_SaturatedAccountIsSkippedWithoutUpstreamCall`、`TestForward_AllTargetsSaturatedWaitsForASlot`、
+  `TestForward_PinDispatchesIntoASaturatedAccount`、`TestForward_PinnedHopFailureWaitsForASlotLikeAnyOtherRequest`（决策 53）；链首已试失败、兄弟饱和时等空位，以及
   调度留下的兄弟进入等待层（`internal/forward` 的 `forward_wait_targets_test.go`、
   `internal/app` 的 `forward_saturated_sibling_test.go`，决策 75）；全链失败的收口行（`internal/forward` 的
   `failover_closing_line_test.go`、`internal/app` 的 `forward_terminal_line_test.go`，决策 76）：一行即终局，
