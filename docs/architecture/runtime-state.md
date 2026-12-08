@@ -390,8 +390,14 @@ Dashboard 复用同一预投影与指针复核流程。
   参考值封顶）。TTFT 只在首 token 可观测时有意义：缓冲到达的应答——非流式上游的完整
   JSON、JSON 展开成 SSE 给流式调用方、流折叠成 JSON 给非流式调用方——首字节即整答，
   TTFT 等于生成时长而不是「多快开始应答」，不采样、不推进锚点（执行器按 `upstreamStream
-  && clientStream` 判定，经 `targetexec.AttemptDTO.Streamed` 交给 Committed；依据见
-  `docs/decisions/intentional-behaviors.md` 条目 59）。
+  && clientStream` 判定，经 `targetexec.AttemptDTO.Streamed` 交给 Committed；决策 59）。**取舍**：TTFT 不可观测时按「无证据」处理，
+  而不是按上游响应头时间或整通时长估算——只发非流式调用的账号因此没有 TTFT 罚分，
+  这与从未被采样过的账号一致；上游把 SSE 整体缓冲到结束才吐（调用方确实到最后一刻
+  才收到首字节）仍算流式到达、照常采样。看板的 LAT/TTFT 均值同一口径，见 `docs/web-api.md`
+  「延迟与失败口径」。锁定测试 `internal/targetexec/executor_test.go` 的
+  `TestExecutorCommittedStreamedFlag`（五种到达形态的真值表）、`internal/app/target_test.go`
+  的 `TestCommittedBufferedTTFTIsNotQualityEvidence`、`internal/app/forward_quality_ttft_test.go`
+  的 `TestForward_QualityTTFTOnlyFromStreamedAnswers`（转发管线端到端）。
   两个信号各自持有独立的采样锚点时间——错误样本只推进错误率锚点，TTFT 样本只推进
   TTFT 锚点：共享锚点会让持续失败期把旧 TTFT 罚分"保鲜"，且恢复后的首个 TTFT 样本
   以 dt≈0 混入而几乎不动陈旧罚分。模型级失败（RecordModelFailure）、429 冷却与网关拒绝
