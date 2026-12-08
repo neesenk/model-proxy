@@ -142,8 +142,14 @@ func CheckProviderModels(cfg *configdomain.Config, provName string, ids, disable
 
 // checkDecisionsProviderModels is CheckProviderModels for decisions-protocol
 // providers (typesafe): each candidate is probed with the provider's own
-// System One probe (probe.Callable) instead of the chat matrix. The returned
-// protocols matrix records explicit No on every chat leg — decisions has no
+// System One probe (probe.CallableWithEvidence) instead of the chat matrix.
+// The keep rule is the chat matrix's (wirecap.ModelLegFold.Keep), applied to
+// the single probe through the same classifier: only a DEFINITIVE negative
+// (ClassifyModelStatus = No: a 404, a per-model rejection wording) drops the
+// model; a transient 429/5xx/auth answer or a network error is inconclusive
+// and keeps it — one upstream hiccup must not be written back as a config
+// deletion. The returned protocols matrix records explicit No on every chat
+// leg for every KEPT model (answered or inconclusive alike): decisions has no
 // leg there, and the hint resolves the backend protocol before the matrix is
 // ever consulted. Disabled ids are kept without probing (same rule as the
 // chat matrix) and their stored verdicts are preserved by the persist.
@@ -160,14 +166,17 @@ func checkDecisionsProviderModels(
 		if disabled[id] {
 			continue // kept below, unprobed
 		}
-		ok, status, reason := probe.Callable(context.Background(), client, provCfg, impl, id)
-		if ok {
-			kept = append(kept, id)
-			protocols[id] = runtimewire.ModelProtocols{
-				Chat: runtimewire.No, Anthropic: runtimewire.No, Responses: runtimewire.No,
-			}
-		} else {
-			dropped = append(dropped, DropReason{Model: id, Status: status, Reason: "decisions " + reason})
+		res := probe.CallableWithEvidence(context.Background(), client, provCfg, impl, id)
+		// Same verdict fold as the chat matrix, one leg: the classifier owns
+		// which answers are definitive (wirecap.ClassifyModelStatus), so the
+		// decisions path cannot drift into dropping on a transient sweep.
+		if runtimewire.ClassifyModelStatus(true, res.Status, res.Err, res.Body) == runtimewire.No {
+			dropped = append(dropped, DropReason{Model: id, Status: res.Status, Reason: "decisions " + res.Reason})
+			continue
+		}
+		kept = append(kept, id)
+		protocols[id] = runtimewire.ModelProtocols{
+			Chat: runtimewire.No, Anthropic: runtimewire.No, Responses: runtimewire.No,
 		}
 	}
 	capsPersisted = persistModelCaps(provName, provCfg, protocols, disabled)

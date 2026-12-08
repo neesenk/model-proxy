@@ -462,6 +462,77 @@ func TestCheckProviderModels_DecisionsProviderKeepsOnlyCallableModels(t *testing
 	}
 }
 
+// TestCheckProviderModels_DecisionsProviderKeepsInconclusiveModels pins the
+// decisions provider's keep rule to the chat matrix's (wirecap.ModelLegFold.Keep):
+// only a DEFINITIVE negative (a 404, a per-model rejection wording) drops the
+// model. A transient sweep — 5xx, 401/403 auth, 429 rate limit, or a network
+// error that never produced an HTTP answer — is inconclusive: it says nothing
+// about THIS model, and dropping on it writes one upstream hiccup back as a
+// config deletion. Inconclusive models stay in the returned matrix too (every
+// chat leg No, exactly like an answered one), so they remain editable and
+// disableable in /api/models instead of vanishing from the page.
+func TestCheckProviderModels_DecisionsProviderKeepsInconclusiveModels(t *testing.T) {
+	dir := t.TempDir()
+	clitest.SetPoolHome(t, dir)
+	clitest.WritePoolFile(t, "jev", "typesafe", "KEY")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		model := protocol.ExtractModel(readAll(r.Body))
+		switch model {
+		case "hold-net":
+			// The connection dies without an HTTP answer: no status at all.
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+			return
+		case "keep-200":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			code := map[string]int{
+				"drop-404": http.StatusNotFound,
+				"hold-500": http.StatusInternalServerError,
+				"hold-401": http.StatusUnauthorized,
+				"hold-429": http.StatusTooManyRequests,
+			}[model]
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(`{"error":{"code":"SomeError","message":"nope"}}`))
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{
+			"jev": {Provider: "typesafe", DecisionsBaseURL: srv.URL},
+		},
+	}
+	ids := []string{"keep-200", "drop-404", "hold-500", "hold-401", "hold-429", "hold-net"}
+	kept, dropped, protocols, _, err := CheckProviderModels(cfg, "jev", ids, nil)
+	if err != nil {
+		t.Fatalf("CheckProviderModels: %v", err)
+	}
+	wantKept := []string{"keep-200", "hold-500", "hold-401", "hold-429", "hold-net"}
+	if !reflect.DeepEqual(kept, wantKept) {
+		t.Errorf("kept = %v, want %v (a transient 5xx/auth/429/network sweep is inconclusive, not a deletion)", kept, wantKept)
+	}
+	if len(dropped) != 1 || dropped[0].Model != "drop-404" || dropped[0].Status != 404 ||
+		!strings.HasPrefix(dropped[0].Reason, "decisions ") {
+		t.Errorf("dropped = %+v, want only drop-404 with its status and a decisions reason", dropped)
+	}
+	if len(protocols) != len(wantKept) {
+		t.Fatalf("returned matrix = %v, want every kept model (inconclusive ones included)", protocols)
+	}
+	for _, id := range wantKept {
+		mp, ok := protocols[id]
+		if !ok || mp.Chat != runtimewire.No || mp.Anthropic != runtimewire.No || mp.Responses != runtimewire.No {
+			t.Errorf("matrix[%s] = %+v (present %t), want the decisions no/no/no row", id, mp, ok)
+		}
+	}
+	if _, leaked := protocols["drop-404"]; leaked {
+		t.Errorf("probe-dropped model drop-404 leaked into the returned matrix: %+v", protocols["drop-404"])
+	}
+}
+
 // --- checkProviderModels: not logged in -> every leg inconclusive, model kept ---
 //
 // buildProviders always builds a file-backed zhipu impl (ApiKeyBase reads the

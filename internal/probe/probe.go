@@ -28,6 +28,20 @@ type Result struct {
 	Latency time.Duration
 }
 
+// Callability is one callability probe's outcome with the raw evidence kept:
+// Err is the build/auth/network error when no HTTP exchange completed (Status
+// is 0 then), Body the upstream's answer otherwise. Callable flattens this to
+// (ok, status, reason); callers that must tell a DEFINITIVE model rejection
+// apart from a transient failure (wirecap.ClassifyModelStatus) need Err and
+// Body, not just the flattened text.
+type Callability struct {
+	OK     bool
+	Status int
+	Reason string
+	Err    error
+	Body   []byte
+}
+
 // Callable sends a minimal request for modelID to the provider's configured
 // base_url, using that provider's call rules (protocol/path/auth/rewrite/
 // extra-headers via the provider implementation), and returns whether the
@@ -36,9 +50,10 @@ type Result struct {
 // AuthHeaders, ExtraHeaders). A non-2xx that rejects `max_tokens` in favor of
 // `max_completion_tokens` (newer OpenAI-shaped models) triggers ONE retry with
 // the renamed parameter before the model is judged uncallable. A
-// build/auth/network error is reported as
-// ok=false with reason set (status 0) — such a model is conservatively
-// dropped by callers that filter model lists.
+// build/auth/network error is reported as ok=false with reason set (status 0).
+// How callers read a non-2xx is their policy: wirecap.ClassifyModelStatus
+// keeps an inconclusive (transient 429/5xx/auth/network) model rather than
+// dropping it on one hiccup.
 //
 // Legs: the FIRST leg mirrors forward's base selection — the anthropic base
 // + /v1/messages when configured (the Claude Code path), else the impl's own
@@ -52,6 +67,12 @@ type Result struct {
 // limit, other 4xx, 5xx, network) keeps the single-probe semantics: no
 // fallback, the failed leg's outcome is reported.
 func Callable(ctx context.Context, client *http.Client, prov configdomain.Provider, impl provider.Provider, modelID string) (ok bool, status int, reason string) {
+	res := CallableWithEvidence(ctx, client, prov, impl, modelID)
+	return res.OK, res.Status, res.Reason
+}
+
+// CallableWithEvidence is Callable with the outcome's evidence intact.
+func CallableWithEvidence(ctx context.Context, client *http.Client, prov configdomain.Provider, impl provider.Provider, modelID string) Callability {
 	// Ask the provider implementation for its probe request shape (path + body).
 	// Each provider owns its probe path/body in its own file.
 	pr := impl.ProbeRequest(modelID)
@@ -109,17 +130,17 @@ func Callable(ctx context.Context, client *http.Client, prov configdomain.Provid
 			Body:    leg.body,
 		})
 		if err != nil {
-			return false, 0, err.Error()
+			return Callability{Reason: err.Error(), Err: err}
 		}
 		if rep.Status >= 200 && rep.Status < 300 {
-			return true, rep.Status, ""
+			return Callability{OK: true, Status: rep.Status}
 		}
 		if rep.Status != http.StatusBadRequest || !modelProtocolUnsupported(rep.Body) {
 			break
 		}
 		// Per-model protocol rejection: the model lives on another leg — try it.
 	}
-	return false, rep.Status, reasonForBody(rep.Body)
+	return Callability{Status: rep.Status, Reason: reasonForBody(rep.Body), Body: rep.Body}
 }
 
 // Exchange is the latency-timed form of Callable.
