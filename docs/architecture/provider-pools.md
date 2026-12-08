@@ -17,6 +17,17 @@ keychain/原子文件能力。该包暴露 `HomeDir()`（`os.UserHomeDir()`）�
 其余存储 API 接收已解析的 home directory、不隐式读取 HOME，
 也不得依赖 Config、Provider、Proxy、Web/CLI 或执行网络验证。
 
+**开关语义**（决策 24）：`credentials:` 是凭据存储的单一开关，同时驱动 apikey 池后端与
+credstore 的 OAuth 模式（config 加载点统一调 `accounts.SetProcessCredentialsMode`）。优先级为
+**env `MP_CRED_STORE` 非空 > config `credentials:` > 默认 file**；env 保留为已发布的显式 override，
+只作用于 OAuth 侧（`auto` 收敛为 opt-in 的探测语义，不再是默认）。env 与 config 不一致是唯一
+可能的分歧，`config check` 与启动/reload 日志各打一行说明两侧生效值与来源。此前池后端走 config
+`credentials:`、OAuth blob 走 env，两套开关语义割裂；收敛的代价是行为变更——此前未设开关、靠
+auto 默认进 keychain 的 OAuth blob，升级后默认按 file 读取，需显式设 `credentials: keychain`
+（或 env）继续读原条目。锁定测试 `internal/credstore/credstore_test.go`
+（`TestResolveModePriorityMatrix`、`TestConfigMismatchNote`）、`internal/cli/config/config_cmd_test.go`
+（`TestCLI_ConfigCheckCredentialsSummary`）。
+
 存储后端由 config `credentials:` 选择（`accounts.Backend`）：`file`（默认）把
 秘密值内联在 0600 pool JSON；`keychain` 经 credstore 把 api_key/access_key/
 secret_key 写入 OS keychain（service "model-proxy"），pool 文件只含 metadata
@@ -25,12 +36,22 @@ secret_key 写入 OS keychain（service "model-proxy"），pool 文件只含 met
 无法推导出原 metadata namespace 时 fail-closed，不能在内存中静默换 ID；这也禁止
 Volcengine AK-bound 账号因两个 AK/SK 条目同时丢失而降级成 API-only。
 keychain→file 切回有反向回迁（`restoreFromKeychain`）：file 模式读到纯 metadata
-池时按条目从 keychain 读回秘密并原子重写明文池，缺条目的账号保留 metadata 并经
-`Snapshot.ReloginNeeded` 报出需重新 login。只有全部账号都恢复成功、且秘密推导出的
+池时按条目从 keychain 读回秘密并原子重写明文池，缺条目（或后端不可达）的账号保留
+metadata 并经 `Snapshot.ReloginNeeded` 报出需重新 login，部分回迁不让整个池失败。只有全部账号都恢复成功、且秘密推导出的
 canonical ID 与原 metadata/keychain namespace 完全一致时，才允许写明文池；
 Volcengine 的非 API-only 身份必须同时恢复 AK/SK 并复核同一 ID，缺任一字段不得
 降级成 API-only。部分恢复或非 canonical ID 均保持原 metadata 文件不变，也不生成
 完整恢复标记。
+混合池仍按 validate 报错。
+
+**取舍**（决策 22）：`credentials: keychain` 是用户显式的安全选择——后端不可达（headless Linux
+无 Secret Service、钥匙串被锁）或元数据账户的 keychain 条目丢失时，`accounts.Store` 的读写直接
+报错（`credstore.ErrUnavailable`/`ErrNotFound`），而不是悄悄退回读取明文池文件：回落会让「秘密
+已进钥匙串」的预期在故障时无声失效，且明文文件可能正是用户想摆脱的东西。代价是 keychain 故障
+期间该 provider 整体不可用，需要修复后端，或把 `credentials:` 改回 `file` 走回迁（决策 25）。
+删除语义同样偏向不留孤儿：先删 keychain 条目成功才落元数据文件（删除失败则整个保存报错），
+宁可保留可重试的元数据，也不留「元数据没了、秘密还挂钥匙串」的孤儿条目。锁定测试
+`internal/accounts/store_keychain_test.go`（`TestKeychainUnavailableFailsClosed` 等）。
 
 完整回迁在写明文前先原子写入 0600 的 `<pool>.keychain-origin`：marker 只含
 `version=1` 和 canonical account IDs，不含任何凭据值。读取回迁不会删除 keychain
@@ -121,6 +142,22 @@ SourcePlural 权威、虚拟键展开、spread/sticky、用量归属、键迁移
   "oauth"` 标记形态（metadata-only 时仍可辨识），与 api_key/access/secret 互斥。
   keychain 模式下 blob 为每账号一个 keychain 条目（`<name>/<id>/oauth`），超
   平台上限时按 codex 单文件先例显式回落 inline（0600 池文件）。
+- **条目超限**（决策 27）：OS 钥串后端有物理条目上限（darwin 命令行预算 ~3000 原始字节、
+  windows 凭据 blob 2560 字节；codex OAuth 档案典型 2.6-3.6KB，常超限）。credstore `Ref.Load`
+  的懒迁移写入被拒时**返回明文数据**：尺寸超限是 blob+后端的确定性属性，不是可用性或降级
+  问题，明文权威副本完好、后续每次 Load 都会重试并落回同处；此前一律 fail-closed 会让进程
+  明明读得到的凭据变得不可读。写入路径（`Save`/`KeychainSet`）按平台预检尺寸、提前返回
+  `ErrEntryTooLarge`（darwin 超限命令会在进程已启动后才被拒、搁置子进程）；错误类别与
+  `ErrUnavailable` 分开，排障与修复路径不同：前者改回 `credentials: file`，后者修后端。这与
+  决策 22 的「不可用 fail-closed」不冲突：可用性故障仍原样报错。锁定测试
+  `internal/credstore/credstore_test.go`（`TestRefLoadOversizedBlobKeepsServingPlaintext`、
+  `TestMapKeyringErrPreservesSizeClass`）。
+- **OAuth blob 的回迁与跨模式清理**（决策 25）：OAuth blob 不自动回迁，切回 file 需重新 login；
+  但 keychain Save/Load 会写无秘密的 `<authfile>.keychain-origin`（legacy keychain-only 首次
+  Load 补写），`Ref.Delete` 在当前 keychain 模式或 `.keychain-origin` / `.migrated.bak` 表明曾
+  使用 keychain 时一并删 keychain 条目；删除失败保留 origin marker 以便跨模式重试；纯 file 历史
+  无 marker/档案时永不触碰后端。锁定测试 `internal/accounts/store_restore_test.go`、
+  `internal/credstore/credstore_test.go`。
 - **id 锚定**：`OAuthAccountID(upstream)` = sha256(上游账号身份)[:16]——aqp 用
   employee email、codex 用 chatgpt_account_id（缺失时回落 refresh_token 哈希）。
   id 在添加时一次性锚定，**token 轮换不重算**（normalizePool 跳过 OAuth 条目）。
