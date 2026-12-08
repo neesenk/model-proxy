@@ -322,8 +322,7 @@
     `StdioConn.Close` 与读循环的回收都卡在 `Wait` 上，`closeRuntimeServices` 第一步的 `killAll` 因此不返回，排在后面的
     request log drain、`lifecycle.Wait`、stats final flush、quota final persist 全部不执行，supervisor 10 秒后 SIGKILL
     （2026-12-04 架构巡检；修复前回归 `TestStdioConn_CloseIsBoundedWhenAGrandchildHoldsThePipes` 7 秒不返回）。新增任何
-    子进程 owner 时同样要给回收加上界；契约见 `docs/architecture/mcp.md`「stdio 后端」，取舍见
-    `docs/decisions/intentional-behaviors.md` 条目 70。
+    子进程 owner 时同样要给回收加上界；契约与取舍见 `docs/architecture/mcp.md`「回收有界」（决策 70）。
 
 50. **厂商的错误措辞不进公共词表：加词前先问，已有先例不等于方向认可**（2026-12-07，12-06 日检，**公共词表只能减少、不能增加**（用户同日复核时定）：冻结守卫覆盖规则文件里的表、正则与内联比较，以及 `internal/targetexec` 其他文件里的表——往公共层加措辞会直接红；它管不到别的文件函数体里直接写死的比较，那种靠评审。
     用户裁定）：`internal/targetexec` 的公共词表（`quotaExhaustedMarkers` 等）靠 substring 认措辞，

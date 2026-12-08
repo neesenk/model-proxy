@@ -126,15 +126,19 @@ frozen/cooldown；离线 CLI `mcp test` 不经 daemon，看不到运行时 freez
   `model-proxy route <name>`），铸造路由会话（`SessionTable.PutRoute`）。其余方法必须
   带路由会话：无会话 400、未知/过期/pinned 会话 404；GET 一律 405（聚合面无单一上游可流）。
 - **2026-07-28 版协议客户端的 `server/discover` 探测拿到的就是上面的「无会话 400」**：
-  Claude Code 2.1.332（线上 11-26/11-27 实测版本）每次连接先发一个无会话的
-  `server/discover`，路由面回 `-32600 session required — POST initialize first`，stdio 面
+  网关实现的是 2025-11-25 及更早的会话式协议；Claude Code 2.1.332（线上 11-26/11-27 实测版本）
+  每次连接先发一个无会话的 `server/discover`（`_meta` 里声明
+  `io.modelcontextprotocol/protocolVersion: 2026-07-28`），路由面回 `-32600 session required — POST initialize first`，stdio 面
   同理——这恰是规范给双时代客户端定义的 legacy 服务器识别信号：Streamable HTTP 上「4xx 且
   应答体不是现代 JSON-RPC 错误（`UnsupportedProtocolVersionError` /
   `MissingRequiredClientCapabilityError` / `HeaderMismatch`）」、stdio 上「任何非现代
   错误」→ 回退 `initialize`，兼容矩阵里这一格是 Works。不要改成 200 或现代错误码：那等于
-  宣告自己是 modern 服务器，客户端会跳过 `initialize`。pinned 透传面把探测当普通无会话
+  宣告自己是 modern 服务器，客户端会跳过 `initialize`——而网关并不提供无会话的每请求元数据协议。pinned 透传面把探测当普通无会话
   请求转给上游，由上游应答。代价是每次握手多一个往返，MCP 面板的 errors（status ≥ 400）
-  多计一条（`docs/decisions/intentional-behaviors.md` 条目 60）。
+  多计一条——日检看到 `/mcp/<route>` 上方法为 `server/discover` 的 400 时按此定性，不要当
+  故障排查。原生实现 `server/discover`（dual-era 服务器）是另一项功能，需要单独设计。锁定
+  测试 `internal/app/proxy_mcp_route_test.go` 的 `TestMCPRoute_DiscoverProbeSignalsLegacyEra`
+  （决策 60）。
 - **子会话懒建**（`mcpRouteEnsureSub`）：首个需要某后端的调用才对其 initialize +
   notifications/initialized，各自独立选账号（池内 RR）、记录上游 session id 与**该后端
   协商的协议版本**（后续子会话请求以 `protoOverride` 覆盖 `MCP-Protocol-Version`，
@@ -221,12 +225,17 @@ pending 表的锁：读循环交付回包只需要后者，一笔停住的写挡
 <server>`，本仓示例 `vision` 即是）的真实 server 是继承 stdio 的孙进程：子进程被 Kill 后
 它照样握着三个管道——忙于一次调用时要到调用结束才退，留着定时器或未完成 I/O 的则可能一直不退。`StdioConn` 以
 `WaitDelay`（`stdioReapGrace`，2s）封顶：宽限一到就关闭本进程端的管道并返回，孙进程不杀
-（它不是本进程的子进程，也没有进程组），靠 Close 先行送出的 stdin EOF 自行退出。会话驱逐、
+（它不是本进程的子进程，也没有进程组：`Setpgid` 不跨平台，且 daemon 化的后端会换组），靠
+Close 先行送出的 stdin EOF 自行退出——宽限只是不再等它。会话驱逐、
 调用失败后的拆会话、握手失败与 `Proxy.Close` 的 `killAll` 因此都不会无限期阻塞——`killAll`
 排在 request log drain、stats final flush、quota final persist 之前，supervisor 等 10 秒即
-SIGKILL，无界等待等于跳过全部 final flush（红线 2）。已知限制：直接子进程自己退出而孙进程
+SIGKILL，无界等待等于跳过全部 final flush（红线 2）。**取舍**（决策 70）：宽限 2s 是「规范的
+孙进程自行退出所需时间」与「关停延迟」之间的折中，只在孙进程确实滞留时才付这段等待；
+`killAll` 保持串行，每个滞留的孙进程至多占一个宽限——同一 server 8 个子进程全部滞留是最坏
+情形 16s，不为它并发化（那需要每个会话都在调用中途关停）。已知限制：直接子进程自己退出而孙进程
 仍握着 stdout 时读循环看不到 EOF，该 conn 上的调用要等各自的 `timeout:` 才触发（现在有界的）
-回收。取舍见 `docs/decisions/intentional-behaviors.md` 条目 70；回归 `internal/mcp` 的
+回收；要修它得让 `Wait` 脱离读循环独立运行并自管 stdout 管道，等真出现再动。回归
+`internal/mcp` 的
 `TestStdioConn_CloseIsBoundedWhenAGrandchildHoldsThePipes`、
 `TestStdioConn_DeadChildIsReportedWhileAGrandchildHoldsStderr`。
 **帧上界**：`internal/mcp.MaxFrameBytes`（16MiB）是父侧读循环的帧上界，可接受的最长帧为
@@ -343,7 +352,7 @@ server 子进程上限、握手期会话过期、路由全部后端失败。被*
   HTTP 应答里。
 
 **调用方终止的交换**（2026-12-02，12-01 日检；决策 65）：后端尚未应答时调用方的请求 ctx 被取消
-——对端断开，或服务端 drain 强关（决策 63 的 cause 约定）——四个面（pinned HTTP、聚合路由、stdio、
+——对端断开，或服务端 drain 强关（决策 63 的 cause 约定：drain 的 handler 计数要能对回逐请求行）——四个面（pinned HTTP、聚合路由、stdio、
 legacy SSE 的 GET 建流）一律经 `mcpCallerGone` 归因，而不是 `mcpFail`：不向客户端应答、不落请求日志
 行、不计 MCP stats（没有状态到达客户端）；live 事件对以 499 收尾（与 LLM 面同义，前端
 `CLIENT_GONE_STATUS`）。serve.log：对端离开是一行 Info `[mcp <name>] <method> abandoned — the
@@ -357,13 +366,26 @@ closed the client connection before <…> answered (<cause>)`。后端与会话�
 是把调用方离开记成 502：Warn 行 `… failed (status 502): … context canceled`、502 请求日志行、stats
 记一次错误——2026-12-01 22:35 pi 并发初始化四个 MCP 端点后同秒拆除，`/mcp/vision` 的 stdio 握手被
 取消即如此留证，而那个 502 没有任何客户端收到过；`tools/call` 被取消时还会把活着的子进程当成死掉
-的 child 杀掉并删会话，客户端同一会话的下一次调用变成 404「re-initialize」。锁定测试：
-`internal/app/proxy_mcp_cancel_test.go`。
+的 child 杀掉并删会话，客户端同一会话的下一次调用变成 404「re-initialize」。**取舍**：(a) 不写
+request-log 行——与 LLM 面「未提交的 client-gone 不落终态行」一致，MCP 的记录契约本来就是
+「客户端得到的状态」，这里没有；(b) 不计入 MCP stats 的 calls/errors——没有应答的交换不是一次
+调用，此前它让 MCP 面板把客户端取消读成该 server 的错误率；(c) 判据取「错误是 ctx 取消」而
+不是「请求 ctx 已结束」——同一瞬间子进程真的死了（ExitError）仍按失败处理并拆会话，不会被
+调用方的离开掩盖；(d) 服务端 `timeout` 到期（DeadlineExceeded）不是调用方终止，仍是 502 +
+回收子进程；(e) 只在后端调用出错时判定，不为「取消恰好落在两个后端之间」另加循环顶部守卫
+——下一步后端调用带着已死的 ctx 立刻出错，在同一出口被接住。锁定测试：
+`internal/app/proxy_mcp_cancel_test.go`（四个面 × 对端离开 / 服务端强关 / 超时边界）。
 
 2026-11-25 的三笔 `/mcp/vision` initialize 502 是反面案例：原因（`npx` 不在守护进程的
 PATH）只出现在发给客户端的 HTTP 应答里，serve.log 零行、请求日志行是空体，事后只能靠
 Homebrew 符号链接的 mtime 反推。成功交换与上游**已提交**的非 2xx（如上游 401/429 的
-JSON-RPC 应答，响应体原样落 request log）仍不写 serve.log。锁定测试：
+JSON-RPC 应答，响应体原样落 request log）仍不写 serve.log。**取舍**（决策 52）：不逐交换写
+serve.log 是因为 MCP 握手噪音大（客户端每 thread 对全部 server 重握手）；request log 行只记
+客户端实际字节，脱敏 stderr 不塞进 `response_body`，Detail 里不会出现客户端没收到的文本；
+脱敏范围只覆盖子进程拿到的非继承环境变量值——≥8 字符，短于它是开关量，掩掉会把普通词也
+抹掉——子进程自行翻找出来的凭据不在掩码范围内，接受：持有用户权限的子进程另有无数外泄
+途径，写进本机 serve.log 不是升格；曾否决加载期对 stdio `command` 做 `LookPath` 校验：一个
+可选 server 缺可执行文件不该让整份 config 的 reload 失败。锁定测试：
 `internal/app` 的 `TestMCPGateway_FailureLeavesEvidence`、`internal/mcp` 的
 `TestStdioConn_ExitErrorCarriesStatusAndRedactedStderr`、`internal/cli/mcp` 的
 `TestMCPTestStdioChildDiesReportsRedactedStderr`。
