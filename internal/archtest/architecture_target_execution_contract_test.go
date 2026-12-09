@@ -381,9 +381,11 @@ func committedCounterOrderViolations(fset *token.FileSet, fn *ast.FuncDecl) []st
 // last leg and the next hop) and the executor's OutcomeClientGone. Both are
 // `res.clientGone = true` followed by a break; the closing line is what keeps
 // serve.log from ending an answered-nowhere chain at "trying next" (the
-// 2026-11-30 daily check found three). The behavior tests reach only the
-// executor exit — the loop-top window is microseconds wide and cannot be
-// driven from outside — so the two call sites are pinned here.
+// 2026-11-30 daily check found three). Within one pass the loop-top window is
+// microseconds wide and cannot be driven from outside, so the two call sites
+// are pinned here; across passes the caller can leave between a failed pass
+// and the next one's scheduling, which is how internal/forward's
+// failover_abandoned_multipass_test.go reaches the guard in behavior.
 func TestServeOnceClosesEveryAbandonedChain(t *testing.T) {
 	// clientGoneExitsWithoutClosingLine reports every `res.clientGone = true`
 	// statement that is not immediately followed by a noteAbandonedChain call.

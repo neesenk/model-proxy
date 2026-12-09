@@ -163,16 +163,18 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   failover 链（不再把剩余 target 在死掉的 ctx 上各烧一次）并以 499 结束
   live 事件。执行器自身 upstream timeout 触发的
   `DeadlineExceeded`（父 ctx 仍存活）照常计入熔断。链的收口行
-  （`forward.noteAbandonedChain`）：本 pass 已写过腿的链被调用方 ctx 终止时
-  落一行 `[proto=… model=…] failover abandoned after N failed hop(s): …`——
+  （`forward.noteAbandonedChain`）：已写过腿的链被调用方 ctx 终止时
+  落一行 `[proto=… model=…] failover abandoned after N failed hop(s): …`（N 是该请求
+  跨 pass 写下的腿数，`serveState.legs`）——
   serveOnce 的两个出口（循环顶部守卫、executor 返回 client-gone）与 forward 的
   两处等待中止（冷却等待、并发等位等待）同一处理，否则 serve.log 里这条链停在
   `trying next`、读起来像丢了（2026-11-30 三例：
-  compass 路径停顿，旧连接被 PROTOCOL_ERROR 打死、重派等新连接时客户端离开）。
+  compass 路径停顿，旧连接被 PROTOCOL_ERROR 打死、重派等新连接时客户端离开；
+  2026-12-09 07:28:00 的 65 例是腿写在早先 pass、调用方在后续 pass 离开）。
   归因沿用决策 63 的 cause 约定（`targetexec.ServerCloseCause`）：对端离开是
   Info `… the client disconnected before the next attempt answered — the last leg
   stays as an unanswered request's row`；没有 executor 行的站点（循环顶部守卫、
-  冷却等待与并发等位等待的两种中止——腿数经 `serveResult.legs` 跨 pass 累加）
+  冷却等待与并发等位等待的两种中止）
   拦下的服务端关闭是 Warn
   `… server closed the client connection before the next attempt answered (<cause>)`
   ——hop 已在 executor 里跑过的服务端关闭已有 executor 自己的

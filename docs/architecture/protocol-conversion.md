@@ -157,10 +157,10 @@ Responses → {anthropic, chat}（`responsesSSETo*`，读 `response.*` 事件）
 - **约定而非共享符号**：`cli/serve` 的直接依赖被 archtest 闭合契约钉在 `config`/`logx`，生产方与消费方无法共享 sentinel，契约是「非 stdlib 默认 cause ⇒ 服务端关闭」；`internal/cli/serve/shutdown_inflight_test.go` 用真实连接钉住前提（对端断连经 gate 仍是裸 `context.Canceled`）——Go 升级若改了 net/http 的 cause 会先在测试里红。
 - 门禁行 `[shutdown] HTTP drain exceeded … (in-flight handlers: N)` 保留：N 是 deadline 时刻的在途 handler 数（含非流式在途请求与 `/api/events` 订阅），仍是重启影响面的上界，不等于被截断的流数；关停顺序见 `runtime-state.md`「HTTP transport 关闭」。
 
-**被调用方 ctx 终止的 failover 链落一行收口**（2026-12-01，11-30 日检，决策 64）：腿失败会打 `target N (…) failed (status <code>); trying next` 并写 attempt 行，之后调用方离开（对端断开或服务端强关）时链以 `OutcomeClientGone` 终止——无终态行、最后一腿留作未应答请求的独立行、live 事件 499；没有收口行时 serve.log 里这条链的最后一句是 `trying next`，后面既没有 commit 行也没有失败行，日检只能靠索引里「有腿无已提交行」反推。`forward.noteAbandonedChain` 在本 pass 已写过腿时落一行 `failover abandoned after N failed hop(s)`，归因沿用决策 63 的 cause 约定（对端离开 Info；没有 executor 行的站点上的服务端关闭 Warn；hop 已执行的服务端关闭已有 executor 自己的行，不重复）。
+**被调用方 ctx 终止的 failover 链落一行收口**（2026-12-01，11-30 日检，决策 64）：腿失败会打 `target N (…) failed (status <code>); trying next` 并写 attempt 行，之后调用方离开（对端断开或服务端强关）时链以 `OutcomeClientGone` 终止——无终态行、最后一腿留作未应答请求的独立行、live 事件 499；没有收口行时 serve.log 里这条链的最后一句是 `trying next`，后面既没有 commit 行也没有失败行，日检只能靠索引里「有腿无已提交行」反推。`forward.noteAbandonedChain` 在链已写过腿时落一行 `failover abandoned after N failed hop(s)`，N 是**该请求跨 pass 写下的腿数**（`serveState.legs`），归因沿用决策 63 的 cause 约定（对端离开 Info；没有 executor 行的站点上的服务端关闭 Warn；hop 已执行的服务端关闭已有 executor 自己的行，不重复）。
 
 - 没有任何 hop 失败就离开的调用方照旧不打行——没有打开的叙事需要收口，扇出型客户端的日常取消量级很大。
-- 终止点共四处：serveOnce 的两个出口（循环顶部守卫、executor 结果）与 forward 的两处等待中止（冷却等待、并发等位等待，腿数经 `serveResult.legs` 跨 pass 累加）；serveOnce 的两个出口统一成「置位 → 收口 → break」同一形状，由 archtest `TestServeOnceClosesEveryAbandonedChain` 钉住——循环顶部那个窗口只有微秒宽，行为测试驱动不到。
+- 终止点共四处：serveOnce 的两个出口（循环顶部守卫、executor 结果）与 forward 的两处等待中止（冷却等待、并发等位等待），四处读同一个请求级计数 `serveState.legs`。serveOnce 的两个出口统一成「置位 → 收口 → break」同一形状，由 archtest `TestServeOnceClosesEveryAbandonedChain` 钉住——单个 pass 内循环顶部那个窗口只有微秒宽，行为测试驱动不到；跨 pass 的形状则可以（调用方在失败 pass 之后、下一 pass 排链之前离开，`failover_abandoned_multipass_test.go` 两个出口各一条）。**腿数必须跨 pass**（2026-12-10，12-09 日检）：此前 serveOnce 的两个出口只数本 pass 的腿、两处等待中止才数跨 pass 的总数，于是腿全部写在早先 pass 里的链在后续 pass 被终止时一行都不打——12-09 07:28:00，76 个在途的 aqp 请求在 2 毫秒内一起 `unexpected EOF`，11 条链随后应答，另外 65 条只剩一腿、没有终态行：65 个只有腿的请求、0 行收口，serve.log 里 65 条链都停在 `trying next`（两处等待中止当时就按跨 pass 计数、会打行，所以这 65 条只能是从 serveOnce 的两个出口离开的）。
 - 不写 request-log 行：未应答请求「保留最新一腿独立成行」的查询契约不变，变的只有运行日志。
 
 **锁定测试**：
@@ -171,7 +171,7 @@ Responses → {anthropic, chat}（`responsesSSETo*`，读 `response.*` 事件）
 - `internal/targetexec/executor_converted_stream_abort_test.go`（转换流上游断连 / 客户端取消 / keepalive 取消 / 调度超时 / 完整对照）。
 - `internal/targetexec/executor_stream_cancel_test.go`、`internal/targetexec/executor_server_close_test.go`（进程关闭强关：①③④ 含 keepalive 拷贝路径、提交前，以及调用方 deadline 与对端离开两个对照）。
 - `internal/cli/serve/shutdown_inflight_test.go`（gate 两条关闭路径的 cause、StopAccepting 不取消在途、对端断连保持默认 cause）。
-- `internal/protocol/stream_terminal_watch_test.go`（`TestTerminalWatcher_SynthesizedTerminalStartsOnItsOwnLine`：合成终态自成一行、一事件）与 `internal/app/stream_terminal_test.go`（`TestForward_ChatPassthroughTruncationAfterUnterminatedLineKeepsErrorChunkFramed`：同协议透传截断端到端）与 `internal/forward/failover_abandoned_test.go`、`internal/forward/failover_abandoned_wait_test.go`（决策 64 的收口行：四类终止点 × 两类 cause）。
+- `internal/protocol/stream_terminal_watch_test.go`（`TestTerminalWatcher_SynthesizedTerminalStartsOnItsOwnLine`：合成终态自成一行、一事件）与 `internal/app/stream_terminal_test.go`（`TestForward_ChatPassthroughTruncationAfterUnterminatedLineKeepsErrorChunkFramed`：同协议透传截断端到端）与 `internal/forward/failover_abandoned_test.go`、`internal/forward/failover_abandoned_wait_test.go`（决策 64 的收口行：四类终止点 × 两类 cause）与 `internal/forward/failover_abandoned_multipass_test.go`（腿写在早先 pass、调用方在后续 pass 离开：serveOnce 两个出口各收口一行且计数跨 pass，服务端强关不重复打行）。
 - `internal/protocol/stream_terminal_watch_evidence_test.go`（三协议判定访问器 + 摘录边界）、`internal/protocol/stream_terminal_observe_test.go`（只观察 watcher 三协议只报告不追加）。
 ## 请求映射（anthropic ↔ openai-chat，既有不变）
 
