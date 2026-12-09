@@ -15,8 +15,11 @@ const credentialDenialErrMaxRunes = 200
 // account-disablement code, a lapsed plan subscription (the account
 // attributions of docs/architecture/routing-and-failure.md). The quota poll
 // cannot see these for providers whose Quota() never contacts the upstream
-// (step-plan, qwen-plan, mimo, static), so without this record a dead account
-// only ever shows as failover legs while its siblings carry the traffic.
+// (qwen-plan, mimo, static), so without this record a dead account only ever
+// shows as failover legs while its siblings carry the traffic. A polled
+// provider (step-plan reads /usage) gets no denial from its poll either: a
+// successful measurement — even an allowed=false one — is not a credential
+// verdict, and no sync raises or clears this record.
 //
 // Lifecycle: the record lives until the account's next successful request
 // (RecordSuccess) or until the account leaves the config (ReplaceGeneration

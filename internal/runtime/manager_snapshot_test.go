@@ -120,6 +120,8 @@ func TestDashboardPreviewMatchesNonCommittingDecisionAndIsFullyDetached(t *testi
 			Details: []provider.QuotaDetail{{Label: "nested", Used: 1}},
 		}},
 	}
+	allowed := true
+	quota.Allowed = &allowed
 	if !m.SetQuota("pool#a", quota, 13) || !m.SetQuota("pool#b", quota, 13) {
 		t.Fatal("failed to seed quotas")
 	}
@@ -148,6 +150,7 @@ func TestDashboardPreviewMatchesNonCommittingDecisionAndIsFullyDetached(t *testi
 	snapshot.Quotas["pool#a"].Notes[0] = "mutated"
 	snapshot.Quotas["pool#a"].Windows[0].Details[0].Label = "mutated"
 	snapshot.Quotas["pool#a"].Windows[0].Details[0].Used = 99
+	*snapshot.Quotas["pool#a"].Allowed = false
 	snapshot.Sticky["session"] = Sticky{Provider: "mutated"}
 
 	again := m.Dashboard(now)
@@ -156,5 +159,8 @@ func TestDashboardPreviewMatchesNonCommittingDecisionAndIsFullyDetached(t *testi
 		again.Quotas["pool#a"].Windows[0].Details[0].Used != 1 ||
 		again.Sticky["session"].Provider != "pool#b" {
 		t.Fatalf("dashboard snapshot aliases manager state: %+v", again)
+	}
+	if again.Quotas["pool#a"].Allowed == nil || !*again.Quotas["pool#a"].Allowed {
+		t.Fatal("dashboard Allowed pointer aliases manager state")
 	}
 }

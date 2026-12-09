@@ -86,13 +86,14 @@
 74. **上游错误措辞各归其主：公共层只留共同语义，厂商方言由该厂商的翻译器翻成公共语义**（2026-12-07，12-06 日检；用户裁定「针对 provider 的特定的错误处理不应该放到公共的部分去做，而是由这个 provider 的实现来」「在公共层，只保留共同的语义和抽象」）—— `docs/architecture/routing-and-failure.md`「错误翻译协议」
 75. **饱和的兄弟目标就是等空位的理由，不要求全链都不可用；等待层看得见调度在排链时丢掉的兄弟**（2026-12-08，12-07 日检）—— `docs/architecture/routing-and-failure.md`「并发上限（在途门禁）」「等待层目标来源」，锁定测试见 `docs/engineering/testing.md`
 76. **全链失败在 serve.log 落一行收口：跳数与 pass 数都是整条请求的累计，状态就是客户端拿到的**（2026-12-08，12-07 日检）—— `docs/architecture/routing-and-failure.md`「跳过可观测」
+77. **Step Plan 官方 Credit/allowed 快照参与统一可用性，显式拒绝不伪造零余额**（2026-12-09）—— `docs/backend-contracts.md`「StepFun Step Plan 契约」、`docs/architecture/runtime-state.md`「配额归一化」「Sticky」
 
 ## 专题段落
 
 曾是本文件的独立小节，内容已归位：
 
 - **qwen-plan：用量仅控制台、不轮询**—— `docs/backend-contracts.md`「千问 Token Plan 个人版契约」
-- **step-plan：Credit 月池仅控制台、402 反应式冷却、订阅失效走账号归因**—— `docs/backend-contracts.md`「StepFun Step Plan 契约」、`docs/architecture/routing-and-failure.md`「订阅失效归因」
+- **step-plan：Credit/调用资格经官方 `/usage` 测量并参与统一可用性（决策 77）、402 反应式冷却、订阅失效走账号归因**—— `docs/backend-contracts.md`「StepFun Step Plan 契约」、`docs/architecture/routing-and-failure.md`「订阅失效归因」
 - **config `billing:` 是付费方式元数据，不门禁轮询/展示/调度**—— `docs/architecture/runtime-state.md`「调度分」（tier 档位）与「配额归一化」（轮询范围）
 - **pin 命中被禁目标回落调度**—— `docs/architecture/runtime-state.md`「Pin」「Disabled models」
 - **测试与观测行为**（生产包测试文件不受 DAG 检查、登录明文回显、live event 恰好投递一次、半开单飞不等待）—— `docs/engineering/testing.md`「架构 DAG 与交互合同」、`CLI.md` §4、`docs/architecture/observe.md`「Live events」、`docs/architecture/routing-and-failure.md`「基本路由语义」

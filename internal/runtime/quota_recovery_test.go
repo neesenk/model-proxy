@@ -68,6 +68,27 @@ func TestQuotaRecoveredClearCooldownRequiresPositiveEvidence(t *testing.T) {
 	}
 }
 
+// TestAllowedVerdictDoesNotProveRecoveryWithExhaustedWindow: the recovery-side
+// twin of "Allowed=true never overrides an exhausted window" — an explicit
+// allowance is still only one necessary condition, so every window must carry
+// budget before a 429 cooldown is lifted.
+func TestAllowedVerdictDoesNotProveRecoveryWithExhaustedWindow(t *testing.T) {
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	m := newTestManager(0)
+	m.RecordRateLimit("step-plan#a", now.Add(time.Hour), Quota, 0)
+	s := recoveredSnapshot(now, 0.99, 0) // weekly at zero
+	allowed := true
+	s.Allowed = &allowed
+	m.SetQuota("step-plan#a", s, 0)
+
+	if cleared := m.QuotaRecoveredClearCooldown([]string{"step-plan#a"}, now, time.Hour, 0); len(cleared) != 0 {
+		t.Fatalf("cleared = %v, want none: Allowed=true must not override an exhausted window", cleared)
+	}
+	if m.TargetHealthy("step-plan#a", "m", now) {
+		t.Fatal("cooldown must survive: an explicit allowance beside a zero window is not recovery evidence")
+	}
+}
+
 func TestQuotaRecoveredClearCooldownSparesFrozenAndCircuit(t *testing.T) {
 	now := time.Now()
 	// Operator freeze + a hot circuit stay even with recovered quota: they
@@ -75,7 +96,10 @@ func TestQuotaRecoveredClearCooldownSparesFrozenAndCircuit(t *testing.T) {
 	m := newTestManager(0)
 	m.FreezeHealth("zhipu", nil, []string{"zhipu"})
 	m.RecordFailure("zhipu", 1, time.Hour, 0, 0) // threshold 1 → circuit open
-	m.SetQuota("zhipu", recoveredSnapshot(now, 1), 0)
+	recovered := recoveredSnapshot(now, 1)
+	allowed := true
+	recovered.Allowed = &allowed
+	m.SetQuota("zhipu", recovered, 0)
 
 	if cleared := m.QuotaRecoveredClearCooldown([]string{"zhipu"}, now, time.Minute, 0); len(cleared) != 0 {
 		t.Fatalf("cleared = %v, want none (no rate-limit cooldown was set)", cleared)
@@ -159,6 +183,37 @@ func TestQuotaTrackerPollAllClearsCooldownWithRecoveredQuota(t *testing.T) {
 	}
 	if m.TargetHealthy("aqp", "m", time.Now()) {
 		t.Fatal("PollAll must NOT clear aqp's cooldown — its window shows an exhausted budget")
+	}
+}
+
+// TestQuotaTrackerPollAllKeepsCooldownForExplicitlyDeniedAccount: an explicit
+// Allowed=false is a SUCCESSFUL measurement — the periodic poll commits it and
+// records no sync error — and it is negative recovery evidence: the 429
+// cooldown stands although the windows still show budget.
+func TestQuotaTrackerPollAllKeepsCooldownForExplicitlyDeniedAccount(t *testing.T) {
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	cfg := &configdomain.Config{Scheduling: configdomain.Scheduling{QuotaPollInterval: "60s"}}
+	m := newTestManager(0)
+	denied := recoveredSnapshot(now, 0.99, 0.57)
+	allowed := false
+	denied.Allowed = &allowed
+	tr := NewQuotaTracker("", func() *configdomain.Config { return cfg },
+		func() map[string]provider.Provider {
+			return map[string]provider.Provider{"step-plan#a": fixedQuota(denied)}
+		}, m)
+	m.RecordRateLimit("step-plan#a", now.Add(80*time.Minute), Transient, 0)
+
+	tr.PollAll(now)
+
+	stored := m.Quota("step-plan#a")
+	if stored == nil || stored.Err != "" || stored.Allowed == nil || *stored.Allowed {
+		t.Fatalf("a denied measurement must be committed as a successful sync: %+v", stored)
+	}
+	if errs := tr.SyncErrors(); len(errs) != 0 {
+		t.Fatalf("a denied measurement is not a sync error: %+v", errs)
+	}
+	if m.TargetHealthy("step-plan#a", "m", now) {
+		t.Fatal("PollAll must NOT clear the cooldown of an explicitly denied account")
 	}
 }
 

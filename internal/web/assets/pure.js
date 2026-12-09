@@ -554,7 +554,7 @@ export function accountRemainingLabel(snap) {
 //     open (accountRemainingLabel owns the precedence against sync errors)
 //   - empty Windows + Notes, no Err   -> hint 'console only', OPEN — the notes
 //     (the provider's own console/usage URL) are the section's entire content
-//     for console-only providers (mimo/qwen-plan/step-plan/static), so hiding
+//     for console-only providers (mimo/qwen-plan/static), so hiding
 //     them behind a collapsed header would bury the only pointer the user has
 //   - empty Windows, no Notes, no Err -> hint 'unmeasured',  collapsed
 //   - non-empty Windows               -> hint by window/plan, open

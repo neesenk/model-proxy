@@ -400,12 +400,37 @@ func (p *QwenPlanProvider) Usage() error {
 	return nil
 }
 
+// Usage renders the live official Step Plan measurement — plan, the Credit
+// window(s) and the usage notes (Credit buckets, subscription expiry, call
+// eligibility, console link) — through the shared quota display. When the
+// measurement is unavailable (auth, HTTP, transport, non-usage body) it falls
+// back to the failure reason, the console link and the config models, and
+// still returns nil: like every Usage(), a failed read is reported inline.
 func (p *StepPlanProvider) Usage() error {
 	fmt.Printf("%s %s\n", display.Dim("Provider:  "), display.Bold(display.Blue(p.providerName)))
-	fmt.Printf("%s Credit 月池 (monthly pool + 30d booster packs; 1M Credit = ¥1; month-end reset)\n", display.Dim("Billing:    "))
-	fmt.Printf("%s %s\n", display.Dim("Usage:      "), display.Gray("(console-only; no public Credit API — /v1/accounts reads the pay-as-you-go balance)"))
-	fmt.Printf("%s %s\n", display.Dim("Details:    "), display.Cyan(stepPlanConsoleURL))
-	listConfigModels(p.cfg.Models)
+	s, err := p.Quota()
+	if err != nil || s == nil || s.Err != "" || s.Billing != BillingPlan {
+		why := "unavailable"
+		if err != nil {
+			why = err.Error()
+		} else if s != nil && s.Err != "" {
+			why = s.Err
+		}
+		fmt.Printf("%s %s\n", display.Dim("Usage:      "), display.Red("("+why+")"))
+		fmt.Printf("%s %s\n", display.Dim("Details:    "), display.Cyan(stepPlanConsoleURL))
+		listConfigModels(p.cfg.Models)
+		return nil
+	}
+	if s.Plan != "" {
+		fmt.Printf("%s %s\n", display.Dim("Plan:       "), display.Magenta(s.Plan))
+	}
+	// The daemon stamps its persisted snapshots with the LOCAL poll time, so
+	// the live reading must be read on the same clock. The parser sets AsOf to
+	// the upstream's observed_at_ms: an observation lagging behind the last
+	// poll would shrink the prediction, or erase it once it predates it.
+	s.AsOf = time.Now()
+	DecorateExhaustionEta(p.providerName, s)
+	printQuotaSnapshot(s)
 	return nil
 }
 

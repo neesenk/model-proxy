@@ -46,13 +46,17 @@ type QuotaWindow struct {
 type QuotaSnapshot struct {
 	Billing      BillingClass
 	RemainingPct float64 // ultimate (total-budget) window remaining; -1 if unknown
-	Account      string
-	Plan         string
-	Level        string
-	Windows      []QuotaWindow
-	Notes        []string // provider-specific status lines for display
-	AsOf         time.Time
-	Err          string
+	// Allowed is the upstream's explicit call-eligibility verdict.
+	// nil means not reported; false is a measured denial; true does not
+	// override an exhausted window.
+	Allowed *bool
+	Account string
+	Plan    string
+	Level   string
+	Windows []QuotaWindow
+	Notes   []string // provider-specific status lines for display
+	AsOf    time.Time
+	Err     string
 	// ExhaustionEta is the predicted ultimate-window exhaustion time, derived
 	// from the burn rate (Δused/Δt) between the previous and this snapshot —
 	// see EstimateExhaustionEta. Zero when there is no valid prediction (first

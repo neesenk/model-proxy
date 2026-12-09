@@ -302,7 +302,7 @@ func (p *Proxy) snapshotPersistedState() runtimestate.PersistedFullSnapshot {
 	providers := make(map[string]runtimestate.PersistedQuotaSnapshot, len(RuntimeSnapshot.Quotas))
 	for k, v := range RuntimeSnapshot.Quotas {
 		providers[k] = runtimestate.PersistedQuotaSnapshot{
-			Billing: v.Billing, RemainingPct: v.RemainingPct,
+			Billing: v.Billing, RemainingPct: v.RemainingPct, Allowed: v.Allowed,
 			Windows: v.Windows, Notes: v.Notes, AsOf: v.AsOf, Err: v.Err,
 		}
 	}

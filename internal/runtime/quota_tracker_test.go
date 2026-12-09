@@ -228,7 +228,7 @@ func TestLoadRestoresEveryLiveProviderSnapshot(t *testing.T) {
 
 // Notes (the provider implementation's console/usage URLs) must survive a
 // persist → load cycle: they are the only usage surface for console-only
-// providers (mimo/qwen-plan/step-plan), and dropping them on restart would
+// providers (mimo/qwen-plan), and dropping them on restart would
 // blank the CLI/Web UI link until the next poll.
 func TestPersistLoadRoundTripsNotes(t *testing.T) {
 	cfg := &configdomain.Config{
@@ -257,6 +257,118 @@ func TestPersistLoadRoundTripsNotes(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got.Notes, notes) {
 		t.Fatalf("reloaded Notes = %q, want %q (console link must survive restart)", got.Notes, notes)
+	}
+}
+
+// An explicit upstream call-eligibility denial (Allowed=false) must survive the
+// standalone tracker's persist → load cycle: a denied Step Plan account that
+// comes back as "not reported" (nil) after a restart is fail-open until the
+// next poll. A state file written before the field existed carries no
+// "allowed" key and must restore as nil — the pre-existing providers' reading.
+func TestPersistLoadRoundTripsAllowedAndLegacyNil(t *testing.T) {
+	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"step-plan": {}}}
+	path := filepath.Join(t.TempDir(), "q.json")
+	newTracker := func() *QuotaTracker {
+		return NewQuotaTracker(path, func() *configdomain.Config { return cfg },
+			func() map[string]provider.Provider { return map[string]provider.Provider{"step-plan": planQuota(0.5)} }, newTestManager(0))
+	}
+	tr := newTracker()
+	allowed := false
+	tr.SetSnapshot("step-plan", &provider.QuotaSnapshot{
+		Billing: provider.BillingPlan, RemainingPct: 0.5, Allowed: &allowed, AsOf: time.Now(),
+	})
+	if err := tr.Persist(); err != nil {
+		t.Fatal(err)
+	}
+	fresh := newTracker()
+	fresh.Load()
+	got := fresh.Snapshot("step-plan")
+	if got == nil || got.Allowed == nil || *got.Allowed {
+		t.Fatalf("restored Allowed = %+v", got)
+	}
+
+	legacyPath := filepath.Join(t.TempDir(), "legacy.json")
+	legacy := `{"providers":{"step-plan":{"billing":1,"remaining_pct":0.5,"windows":[],"as_of":"2026-12-09T00:00:00Z"}}}`
+	if err := os.WriteFile(legacyPath, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyTracker := NewQuotaTracker(legacyPath, func() *configdomain.Config { return cfg },
+		func() map[string]provider.Provider { return map[string]provider.Provider{"step-plan": planQuota(0.5)} }, newTestManager(0))
+	legacyTracker.Load()
+	if got := legacyTracker.Snapshot("step-plan"); got == nil || got.Allowed != nil {
+		t.Fatalf("legacy Allowed must restore as nil: %+v", got)
+	}
+}
+
+// The verdict's on-disk shape is a durable contract: the key is exactly
+// "allowed", written only when the upstream reported a verdict. An unreported
+// verdict must add nothing to the file — every pre-existing provider's state
+// file stays what it was — while false and true both come back from a
+// restart with their value intact. Driven through the production chain of the
+// standalone tracker: a poll commits the provider's measurement and persists.
+func TestPollPersistLoadAllowedOnDiskShape(t *testing.T) {
+	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"step-plan": {}}}
+	cases := []struct {
+		name     string
+		reported bool
+		allowed  bool
+		// wantKey is the raw JSON under "allowed"; "" means the key is absent.
+		wantKey string
+	}{
+		{name: "not reported"},
+		{name: "denied", reported: true, wantKey: "false"},
+		{name: "allowed", reported: true, allowed: true, wantKey: "true"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "q.json")
+			newTracker := func(p provider.Provider) *QuotaTracker {
+				return NewQuotaTracker(path, func() *configdomain.Config { return cfg },
+					func() map[string]provider.Provider { return map[string]provider.Provider{"step-plan": p} }, newTestManager(0))
+			}
+			measured := &provider.QuotaSnapshot{Billing: provider.BillingPlan, RemainingPct: 0.5}
+			if tc.reported {
+				allowed := tc.allowed
+				measured.Allowed = &allowed
+			}
+			newTracker(fixedQuota(measured)).PollAll(time.Now())
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("the poll did not persist the measurement: %v", err)
+			}
+			var onDisk struct {
+				Providers map[string]map[string]json.RawMessage `json:"providers"`
+			}
+			if err := json.Unmarshal(raw, &onDisk); err != nil {
+				t.Fatalf("state file is not valid JSON: %v\n%s", err, raw)
+			}
+			entry := onDisk.Providers["step-plan"]
+			if entry == nil {
+				t.Fatalf("persisted providers missing step-plan:\n%s", raw)
+			}
+			key := ""
+			if value, present := entry["allowed"]; present {
+				key = string(value)
+			}
+			if key != tc.wantKey {
+				t.Fatalf("on-disk allowed = %q, want %q (\"\" = key absent)\n%s", key, tc.wantKey, raw)
+			}
+
+			fresh := newTracker(planQuota(0.5))
+			fresh.Load()
+			got := fresh.Snapshot("step-plan")
+			if got == nil || got.Billing != provider.BillingPlan || got.RemainingPct != 0.5 {
+				t.Fatalf("reloaded snapshot = %+v, want the persisted plan measurement", got)
+			}
+			switch {
+			case !tc.reported && got.Allowed != nil:
+				t.Fatalf("an unreported verdict restored as %v, want nil", *got.Allowed)
+			case tc.reported && got.Allowed == nil:
+				t.Fatalf("the reported verdict %v restored as nil", tc.allowed)
+			case tc.reported && *got.Allowed != tc.allowed:
+				t.Fatalf("restored Allowed = %v, want %v", *got.Allowed, tc.allowed)
+			}
+		})
 	}
 }
 

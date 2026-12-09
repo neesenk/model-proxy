@@ -605,28 +605,40 @@ func (m *Manager) Dashboard(now time.Time) DashboardSnapshot {
 	return snapshot
 }
 
-// quotaExhausted reports whether a FRESH plan snapshot's ultimate budget
-// window is measured to exactly zero. Such a target is skipped BEFORE session
-// sticky is honored: sticking to a known-exhausted account just eats a
-// guaranteed 429 before failing over. The check reads the ultimate WINDOW
-// (never the snapshot's top-level RemainingPct): a plan snapshot without a
-// measured ultimate window — RemainingPct unset/-1 — proves nothing and must
-// fail open to the reactive 429 cooldown, as must a stale or errored
-// snapshot. PayG/unknown billing has no window to exhaust.
+// quotaExhausted reports whether a fresh, error-free plan snapshot proves the
+// target cannot be called right now: either its ultimate budget window is
+// measured to exactly zero, or the upstream's explicit verdict denies calls
+// (Allowed=false) — budget still showing notwithstanding. Such a target is
+// skipped BEFORE session sticky is honored: sticking to a known-unavailable
+// account just eats a guaranteed 429 before failing over. The budget half
+// reads the ultimate WINDOW (never the snapshot's top-level RemainingPct): a
+// plan snapshot without a measured ultimate window — RemainingPct unset/-1 —
+// proves nothing and must fail open to the reactive 429 cooldown, as must a
+// stale or errored snapshot (a denial carried by one fails open too).
+// PayG/unknown billing has no window to exhaust and no verdict to honor. An
+// explicit Allowed=true never overrides an exhausted window.
 func quotaExhausted(snapshot *provider.QuotaSnapshot, now time.Time, maxAge time.Duration) bool {
 	return !QuotaExhaustedUntil(snapshot, now, maxAge).IsZero()
 }
 
 // QuotaExhaustedUntil reports when a freshly quota-exhausted target becomes
 // schedulable again, or the zero time when the target is not (provably)
-// exhausted. The recovery bound is the EARLIER of the ultimate window's
-// measured reset and the snapshot's staleness horizon (AsOf+maxAge): past the
-// horizon the snapshot proves nothing and the reactive 429 cooldown takes
-// over, so clients are told to re-probe rather than wait out a possibly
-// far-future reset on stale data. Like quotaExhausted, this reads only the
-// ultimate window (never the snapshot's top-level RemainingPct): a plan
-// snapshot without a measured ultimate window fails open, as do stale or
-// errored snapshots and non-plan billing.
+// exhausted — exhausted meaning an ultimate window measured to exactly zero or
+// an explicit upstream denial (Allowed=false; see quotaExhausted). The
+// pre-verdict rule runs first and unchanged: the FIRST ultimate window
+// measured to exactly zero is the exhaustion, and only ITS reset bounds
+// recovery — a sibling ultimate window's earlier reset never shortens that
+// bound. The denial is consulted only when no ultimate window is at zero; it
+// is not attributed to any one window, so any VALID ultimate reset may end it.
+// Either way the recovery bound is the EARLIER of that reset and the
+// snapshot's staleness horizon (AsOf+maxAge): past the horizon the snapshot
+// proves nothing and the reactive 429 cooldown takes over, so clients are
+// told to re-probe rather than wait out a possibly far-future reset on stale
+// data. A denial without a usable ultimate reset waits for the horizon alone.
+// Like quotaExhausted, this reads only the ultimate windows (never the
+// snapshot's top-level RemainingPct): a plan snapshot without a zero ultimate
+// window fails open unless explicitly denied, as do stale or errored snapshots
+// and non-plan billing.
 func QuotaExhaustedUntil(snapshot *provider.QuotaSnapshot, now time.Time, maxAge time.Duration) time.Time {
 	if snapshot == nil || snapshot.Billing != provider.BillingPlan || snapshot.Err != "" {
 		return time.Time{}
@@ -646,7 +658,21 @@ func QuotaExhaustedUntil(snapshot *provider.QuotaSnapshot, now time.Time, maxAge
 			return until
 		}
 	}
-	return time.Time{}
+	// No ultimate window is measured to zero: only an explicit upstream
+	// denial still proves the target cannot be called. The freshness gate
+	// keeps AsOf+maxAge at or after now and only future resets fold in, so
+	// the bound is never in the past.
+	if snapshot.Allowed == nil || *snapshot.Allowed || now.Sub(snapshot.AsOf) > maxAge {
+		return time.Time{}
+	}
+	until := snapshot.AsOf.Add(maxAge)
+	for i := range snapshot.Windows {
+		if window := &snapshot.Windows[i]; window.Ultimate &&
+			window.ResetsAt.After(now) && window.ResetsAt.Before(until) {
+			until = window.ResetsAt
+		}
+	}
+	return until
 }
 
 // PreviewOrder derives a read-only schedule from this exact detached

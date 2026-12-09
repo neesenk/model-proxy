@@ -9,12 +9,14 @@ import (
 
 // QuotaRecoveredClearCooldown clears a provider's 429 rate-limit cooldown when
 // a freshly committed quota snapshot is POSITIVE evidence that its budget is
-// available: error-free, plan-billed, inside the freshness window, and with
-// remaining budget in every window. A 429 cooldown is a PREDICTION of when the
-// budget recovers (reset hint / Retry-After / kind default); the quota poll is
-// the MEASUREMENT — when the measurement contradicts the prediction, the
-// prediction must not keep the provider frozen (the bug: zhipu's 5h window
-// reset while a stale 429 hint kept it "limited" for 80+ more minutes).
+// available: error-free, plan-billed, inside the freshness window, with
+// remaining budget in every window, and not explicitly denied by the upstream
+// (quotaProvesBudgetAvailable owns the rule). A 429 cooldown is a PREDICTION
+// of when the budget recovers (reset hint / Retry-After / kind default); the
+// quota poll is the MEASUREMENT — when the measurement contradicts the
+// prediction, the prediction must not keep the provider frozen (the bug:
+// zhipu's 5h window reset while a stale 429 hint kept it "limited" for 80+
+// more minutes).
 //
 // Scope is deliberately narrow: only rateLimitedUntil is cleared — the
 // operator freeze (frozen) and the failure-count circuit (circuitOpenUntil)
@@ -52,15 +54,23 @@ func (m *Manager) QuotaRecoveredClearCooldown(names []string, now time.Time, max
 
 // quotaProvesBudgetAvailable reports whether a quota snapshot positively
 // proves the provider's budget is usable right now: plan billing, no fetch
-// error, fresh inside the freshness window, and no exhausted window (every
+// error, fresh inside the freshness window, no exhausted window (every
 // window carries remaining budget — an exhausted 5h or weekly window would
-// keep the 429 prediction alive). Absence of proof (stale, errored, unknown
-// billing) is NOT proof of recovery and must not clear anything.
+// keep the 429 prediction alive), and no explicit upstream denial. An
+// Allowed=false verdict is negative recovery evidence even beside windows
+// with budget: the upstream measured that calls are not allowed, so the 429
+// prediction must stand. Allowed=nil keeps the window-only reading and
+// Allowed=true still needs every window with budget (true never overrides an
+// exhausted window). Absence of proof (stale, errored, unknown billing) is
+// NOT proof of recovery and must not clear anything.
 func quotaProvesBudgetAvailable(snapshot *provider.QuotaSnapshot, now time.Time, maxAge time.Duration) bool {
 	if snapshot == nil || snapshot.Err != "" || snapshot.Billing != provider.BillingPlan {
 		return false
 	}
 	if maxAge > 0 && now.Sub(snapshot.AsOf) > maxAge {
+		return false
+	}
+	if snapshot.Allowed != nil && !*snapshot.Allowed {
 		return false
 	}
 	if len(snapshot.Windows) == 0 {
@@ -182,6 +192,10 @@ func cloneQuota(in *provider.QuotaSnapshot) *provider.QuotaSnapshot {
 		return nil
 	}
 	out := *in
+	if in.Allowed != nil {
+		allowed := *in.Allowed
+		out.Allowed = &allowed
+	}
 	out.Notes = append([]string(nil), in.Notes...)
 	out.Windows = append([]provider.QuotaWindow(nil), in.Windows...)
 	for i := range out.Windows {

@@ -30,7 +30,7 @@ import (
 // "GET /api/v1/balance with Bearer" recipe therefore does not work for API
 // keys (cc-switch issue #2488 reaches the same conclusion). Quota() therefore
 // returns BillingUnknown carrying the console URL in Notes — the
-// qwen-plan/step-plan pattern — and exhaustion surfaces reactively as the
+// qwen-plan pattern — and exhaustion surfaces reactively as the
 // upstream 402 (see the Quota comment). The console is deliberately NOT
 // scraped for cookies (same decision as qwen-plan, see
 // docs/decisions/intentional-behaviors.md).
@@ -119,7 +119,7 @@ func (p *MiMoProvider) ExtraHeaders(req *http.Request, _ []byte, _ string, path 
 // console-only (browser SSO cookie, not the API key — see the type comment),
 // so there is nothing an API key can poll. The console URL rides in Notes so
 // both the CLI `usage` command and the Web UI (app.js renders snap.Notes) can
-// link to the real numbers (qwen-plan/step-plan pattern). BillingUnknown →
+// link to the real numbers (qwen-plan pattern). BillingUnknown →
 // the surplus scheduler ranks MiMo by priority (neutral); exhaustion is
 // handled reactively: the upstream answers 402 "Insufficient Balance", which
 // MiMoErrorTranslator (mimo_errors.go) translates into a spent quota → quota
@@ -136,8 +136,8 @@ func (p *MiMoProvider) Quota() (*QuotaSnapshot, error) {
 	}, nil
 }
 
-// Usage prints the console pointer and the config model list (qwen-plan/
-// step-plan pattern) so `usage mimo` is never mute.
+// Usage prints the console pointer and the config model list (qwen-plan
+// pattern) so `usage mimo` is never mute.
 func (p *MiMoProvider) Usage() error {
 	fmt.Printf("%s %s\n", display.Dim("Provider:  "), display.Bold(display.Blue(p.providerName)))
 	fmt.Printf("%s pay-as-you-go (no API-key billing endpoint)\n", display.Dim("Billing:    "))

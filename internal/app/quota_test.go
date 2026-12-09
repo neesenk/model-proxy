@@ -6,6 +6,7 @@ import (
 	"model-proxy/internal/provider"
 	runtimestate "model-proxy/internal/runtime"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -259,6 +260,147 @@ func TestQuotaPersist_DaemonNotesRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(s.Notes, notes) {
 		t.Fatalf("restored notes = %q, want %q (console link must survive restart)", s.Notes, notes)
+	}
+}
+
+// TestQuotaPersist_DaemonAllowedRoundTrip: the daemon persists quotas through
+// snapshotPersistedState (the FullSnapshot branch), a different mapping from
+// the standalone tracker's fallback. An explicit upstream denial
+// (Allowed=false) must reach quota_state.json on that path too and come back
+// on a restart — otherwise a denied account is schedulable again after every
+// restart until the next poll.
+func TestQuotaPersist_DaemonAllowedRoundTrip(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{"step-plan": {OpenAIBaseURL: "http://x", Provider: testProviderID}},
+		Routes:    map[string][]configdomain.RouteTarget{},
+	}
+	statePath := filepath.Join(t.TempDir(), "quota_state.json")
+	p1 := newTestProxyAt(t, cfg, statePath)
+	allowed := false
+	p1.quota.SetSnapshot("step-plan", &provider.QuotaSnapshot{
+		Billing: provider.BillingPlan, RemainingPct: 0.5, Allowed: &allowed, AsOf: time.Now(),
+	})
+	if err := p1.quota.Persist(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk struct {
+		Providers map[string]runtimestate.PersistedQuotaSnapshot `json:"providers"`
+	}
+	if err := json.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatal(err)
+	}
+	persisted := onDisk.Providers["step-plan"]
+	if persisted.Allowed == nil || *persisted.Allowed {
+		t.Fatalf("daemon persisted Allowed = %+v", persisted.Allowed)
+	}
+	p2 := newTestProxyAt(t, cfg, statePath)
+	restored := p2.quota.Snapshot("step-plan")
+	if restored == nil || restored.Allowed == nil || *restored.Allowed {
+		t.Fatalf("daemon restored Allowed = %+v", restored)
+	}
+}
+
+// TestQuotaPersist_DaemonAllowedVerdictsOnDisk completes the daemon path for
+// all three verdict states and follows the restored state to its reader. On
+// disk the "allowed" key is written only for a reported verdict (an
+// unreported one leaves pre-existing providers' state files as they were);
+// false and true keep their value across the restart; and the restarted
+// proxy's /api/status carries each verdict in its quota entry — read through
+// the real chain (restored Manager snapshot → admin projection → web
+// transport), not a hand-built DashboardState.
+func TestQuotaPersist_DaemonAllowedVerdictsOnDisk(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	no, yes := false, true
+	verdicts := []struct {
+		name    string
+		allowed *bool
+		// diskKey is the raw JSON under "allowed" in quota_state.json; "" = absent.
+		diskKey string
+	}{
+		{"unreported", nil, ""},
+		{"denied", &no, "false"},
+		{"allowed", &yes, "true"},
+	}
+	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{}, Routes: map[string][]configdomain.RouteTarget{}}
+	for _, v := range verdicts {
+		cfg.Providers[v.name] = configdomain.Provider{OpenAIBaseURL: "http://x", Provider: testProviderID}
+	}
+	statePath := filepath.Join(t.TempDir(), "quota_state.json")
+	p1 := newTestProxyAt(t, cfg, statePath)
+	for _, v := range verdicts {
+		p1.quota.SetSnapshot(v.name, &provider.QuotaSnapshot{
+			Billing: provider.BillingPlan, RemainingPct: 0.5, Allowed: v.allowed, AsOf: time.Now(),
+		})
+	}
+	if err := p1.quota.Persist(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk struct {
+		Providers map[string]map[string]json.RawMessage `json:"providers"`
+	}
+	if err := json.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatalf("state file is not valid JSON: %v\n%s", err, raw)
+	}
+	for _, v := range verdicts {
+		key := ""
+		if value, present := onDisk.Providers[v.name]["allowed"]; present {
+			key = string(value)
+		}
+		if key != v.diskKey {
+			t.Fatalf("daemon persisted %s allowed = %q, want %q (\"\" = key absent)\n%s", v.name, key, v.diskKey, raw)
+		}
+	}
+
+	// Restart on the same file.
+	p2 := newTestProxyAt(t, cfg, statePath)
+	for _, v := range verdicts {
+		got := p2.quota.Snapshot(v.name)
+		if got == nil {
+			t.Fatalf("daemon restart lost the %s quota snapshot", v.name)
+		}
+		switch {
+		case v.allowed == nil && got.Allowed != nil:
+			t.Fatalf("daemon restored %s Allowed = %v, want nil", v.name, *got.Allowed)
+		case v.allowed != nil && got.Allowed == nil:
+			t.Fatalf("daemon restored %s Allowed = nil, want %v", v.name, *v.allowed)
+		case v.allowed != nil && *got.Allowed != *v.allowed:
+			t.Fatalf("daemon restored %s Allowed = %v, want %v", v.name, *got.Allowed, *v.allowed)
+		}
+	}
+
+	// What /api/status serves from the restarted proxy. The quota entry is a
+	// provider.QuotaSnapshot: every field is present, so an unreported verdict
+	// reads as JSON null there (the key is absent only on disk).
+	mux := http.NewServeMux()
+	NewWebServer(p2, "test-config.yaml").Register(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var status struct {
+		Quota map[string]map[string]json.RawMessage `json:"quota"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatalf("status body is not a JSON object: %v: %s", err, rec.Body.String())
+	}
+	for _, v := range verdicts {
+		want := v.diskKey
+		if want == "" {
+			want = "null"
+		}
+		if got := string(status.Quota[v.name]["Allowed"]); got != want {
+			t.Fatalf("/api/status quota[%s].Allowed = %s, want %s", v.name, got, want)
+		}
 	}
 }
 

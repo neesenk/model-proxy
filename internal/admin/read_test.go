@@ -59,6 +59,10 @@ func TestDashboardProjection(t *testing.T) {
 		},
 		Schedule: []byte(`{"models":{}}`),
 	}
+	// A measured upstream denial: /api/status must carry the verdict verbatim
+	// (PascalCase, like every QuotaSnapshot field — no json tags upstream).
+	allowed := false
+	state.Runtime.Quotas["up"].Allowed = &allowed
 	service := New(Ports{
 		DashboardState: func(got time.Time) DashboardState {
 			if !got.Equal(now) {
@@ -69,6 +73,18 @@ func TestDashboardProjection(t *testing.T) {
 	})
 
 	dashboard := service.Dashboard(now)
+
+	encodedQuota, err := json.Marshal(dashboard.Quota["up"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var quotaFields map[string]any
+	if err := json.Unmarshal(encodedQuota, &quotaFields); err != nil {
+		t.Fatal(err)
+	}
+	if value, present := quotaFields["Allowed"]; !present || value != false {
+		t.Fatalf("/api/status quota Allowed = %v, present=%v; JSON=%s", value, present, encodedQuota)
+	}
 
 	if dashboard.Listen != "127.0.0.1:8080" {
 		t.Errorf("listen = %q", dashboard.Listen)
@@ -1726,8 +1742,9 @@ func TestDashboardCredentialAlerts(t *testing.T) {
 }
 
 // TestDashboardForwardCredentialDenials pins the forwarding-path source of
-// the credential surfaces. The quota poll never sees a lapsed step-plan
-// subscription or a revoked console-only key (Quota() succeeds), so the
+// the credential surfaces. The quota poll never records a lapsed step-plan
+// subscription or a revoked console-only key (a console-only Quota() always
+// succeeds; a polled one's sync neither raises nor clears a denial), so the
 // account attributions the executor proves arrive as runtime
 // CredentialDenials: each one raises a banner alert and attaches a `denial`
 // to the account's quota entry (what the Accounts pill reads). When the poll

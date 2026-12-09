@@ -698,13 +698,19 @@ func CredentialAlertClass(errStr string) string {
 }
 
 type PersistedQuotaSnapshot struct {
-	Billing      provider.BillingClass  `json:"billing"`
-	RemainingPct float64                `json:"remaining_pct"`
-	Windows      []provider.QuotaWindow `json:"windows"`
+	Billing      provider.BillingClass `json:"billing"`
+	RemainingPct float64               `json:"remaining_pct"`
+	// Allowed is the upstream's explicit call-eligibility verdict (nil = not
+	// reported). omitempty keeps every pre-existing provider's state file
+	// unchanged; a file written before the field existed restores as nil.
+	Allowed *bool                  `json:"allowed,omitempty"`
+	Windows []provider.QuotaWindow `json:"windows"`
 	// Notes carry the provider implementation's own display knowledge — the
 	// console/usage URLs for providers whose quota is console-only (mimo,
-	// qwen-plan, step-plan). They are persisted so a restart does not blank the
-	// CLI/Web UI link until the next poll (≤ quota_poll_interval).
+	// qwen-plan) and, for Step Plan, its official usage lines (Credit buckets,
+	// subscription expiry, call-eligibility reason). They are persisted so a
+	// restart does not blank the CLI/Web UI link until the next poll (≤
+	// quota_poll_interval).
 	Notes []string  `json:"notes,omitempty"`
 	AsOf  time.Time `json:"as_of"`
 	Err   string    `json:"err,omitempty"`
@@ -739,7 +745,7 @@ func (t *QuotaTracker) Persist() error {
 		out := make(map[string]PersistedQuotaSnapshot, len(snapshots))
 		for k, v := range snapshots {
 			out[k] = PersistedQuotaSnapshot{
-				Billing: v.Billing, RemainingPct: v.RemainingPct,
+				Billing: v.Billing, RemainingPct: v.RemainingPct, Allowed: v.Allowed,
 				Windows: v.Windows, Notes: v.Notes, AsOf: v.AsOf, Err: v.Err,
 			}
 		}
@@ -824,7 +830,7 @@ func (t *QuotaTracker) Load() {
 			continue
 		}
 		quota[k] = &provider.QuotaSnapshot{
-			Billing: v.Billing, RemainingPct: v.RemainingPct,
+			Billing: v.Billing, RemainingPct: v.RemainingPct, Allowed: v.Allowed,
 			Windows: v.Windows, Notes: v.Notes, AsOf: v.AsOf, Err: v.Err,
 		}
 	}

@@ -7,11 +7,14 @@ import (
 	"unicode/utf8"
 )
 
-// The forwarding path proves some credential failures the quota poll never
-// sees: step-plan's Quota() always succeeds, so a lapsed plan subscription or a
-// revoked key leaves no sync-error record for the credential banner. Those
-// account attributions land here instead — one record per account, shown by
-// the operator surfaces until the account's next success.
+// The forwarding path proves some credential failures independently of the
+// quota poll: a console-only provider's Quota() (qwen-plan, mimo, static)
+// always succeeds, so a lapsed plan subscription or a revoked key leaves no
+// sync-error record for the credential banner. Those account attributions
+// land here instead — one record per account, shown by the operator surfaces
+// until the account's next success. (The step-plan account below is only the
+// record's fixture key: a polled provider's sync neither raises nor clears a
+// denial.)
 
 func newCredentialDenialManager(generation uint64, at time.Time) (*Manager, *time.Time) {
 	t := &at

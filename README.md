@@ -244,7 +244,7 @@ model-proxy usage zhipu            # 5h/周/月配额 + token 消耗（池化时
 model-proxy usage deepseek         # 账户余额（is_available + 各币种）
 model-proxy usage volcengine       # Agent Plan 5h/日/周/月额度（需 AK/SK；否则列 config 模型）
 model-proxy usage qwen-plan        # 个人版 Credits 仅控制台可见（输出订阅页 URL + 列模型）
-model-proxy usage step-plan        # Step Plan Credit 月池仅控制台可见（输出订阅页 URL + 列模型）
+model-proxy usage step-plan        # 查询官方 Step Plan Credit/资格状态（失败时输出订阅页 URL + 列模型）
 model-proxy usage mimo             # 余额仅控制台可见（无 API key 计费接口；输出控制台 URL + 列模型）
 model-proxy usage openrouter       # GET /key：日/周/月花费 + 可选 per-key credit cap + free-model 每日请求数
 model-proxy usage opencode-go      # GET <openai_base_url>/usage：5h/周/月已用百分比（5h=20%/周=50%/月=100% 月度美元限额；失败回退控制台 URL + 列模型）
@@ -597,7 +597,7 @@ scheduling:
 - **三层 tier**：`plan`（按 surplus 排）< `unknown`（按 priority 排）< `pay-as-you-go`（严格兜底，仅当所有 plan provider 都不可用）。设 `billing: pay-as-you-go` 即兜底（如 DeepSeek）。排序 `(tier, priority asc, surplus desc)` —— **priority 压过 surplus，surplus 只在同 priority 间决定**。
 - **peak 只烧短窗口**：`peak_hours` 的 multiplier 只折算 provider 的短 rate-cap 窗口（5h 等）；没有短窗口的 provider（codex/aqp、未轮询的）高峰不打折。`peak_hours` 支持多段、每段独立 multiplier；multiplier=1 关闭。
 - **粘性切换**：路由停在一个 provider 至少 `sticky_dwell`（保 prompt cache；空闲时间自上一个响应结束起算）；到期后仅当另一 provider 在 **tier / priority / surplus 边际（`quota_switch_margin`，默认 15 pts）** 任一更优时才换 —— 既能短暂抖动后回首选，也能在他人明显领先时切换。
-- **质量打分**：每个 provider 的错误率与 TTFT（只取流式到达的应答）各维护一条 2m 半衰期 EWMA，折算成罚分从 surplus 中扣除（`quality_error_weight` 默认 100、`quality_ttft_weight` 默认 20，0 关闭）——持续报错/变慢的账号自动下沉，粘性账号恶化时经同一个 switch margin 逃逸；配额快照显示 ultimate 窗口已耗尽的 plan target 在粘性判定之前就被跳过（不再白挨一轮确定性 429）。
+- **质量打分**：每个 provider 的错误率与 TTFT（只取流式到达的应答）各维护一条 2m 半衰期 EWMA，折算成罚分从 surplus 中扣除（`quality_error_weight` 默认 100、`quality_ttft_weight` 默认 20，0 关闭）——持续报错/变慢的账号自动下沉，粘性账号恶化时经同一个 switch margin 逃逸；配额快照显示 ultimate 窗口已耗尽、**或**被上游显式拒绝调用（Step Plan `allowed=false`，Credit 余量仍大于 0 也照常排除）的 plan target 在粘性判定之前就被跳过（不再白挨一轮确定性 429）；路由目标全部不可用时沿用现有终局——配额不可用按限频类参与跨轮失败分类：纯限频 → 429 + `Retry-After`（与跳过之前客户端拿到的退避信号一致）。
 
 ### 负载均衡策略（`strategy: load_balance`）
 
@@ -614,7 +614,7 @@ routes:
 
 - **按会话均摊（保 prompt cache）**：均摊发生在**会话**粒度，不是请求粒度——新会话从轮转计数器取下一个可用目标（round-robin，计数器随 reload 重置），之后整个会话粘在该 provider 上：绑定在每个响应结束时刷新，空闲超过 `load_balance_dwell`（默认 30m）被逐出、回来重新轮转；provider 不可用时 failover 到下一槽位。会话键与 quota 模式同一个取法：`x-claude-code-session-id` → 请求体的 `client_metadata.session_id` / `prompt_cache_key`（OpenAI SDK 客户端）→ 其他会话头 → `metadata.user_id`。对话内上游 prompt cache 亲和与 quota 模式完全一致，新会话则均匀分摊到各目标。无会话键的客户端退化为逐请求轮转（quota 模式会把全部匿名流量停在同一个 provider 上，那会完全破坏均摊）。**为什么是独立的 dwell**：quota 到期只是重新评估（差距不够不换），load_balance 到期直接换到下一槽位——共用一个 1 分钟的 `sticky_dwell` 会让会话每次停顿都换 provider，所以 load_balance 的驻留由 `load_balance_dwell` 单独配置。
 - **不排序**：忽略 tier/priority/surplus 排序（这正是声明 load_balance 的意义）；失败沿轮转链 failover。会话粘滞优先于配额择优：粘在配额最差的目标上也保持（除非它不可用）。
-- **可用性门控不变**：熔断/限频/模型锁/配额已耗尽/并发占满的目标照旧跳过；pin、`x-mp-force-provider`、禁用模型覆盖照先生效；请求感知改道（跨 route pool）沿用该 route 的 strategy。
+- **可用性门控不变**：熔断/限频/模型锁/配额已耗尽或上游显式拒绝调用（Step Plan `allowed=false`）/并发占满的目标照旧跳过；pin、`x-mp-force-provider`、禁用模型覆盖照先生效；请求感知改道（跨 route pool）沿用该 route 的 strategy。
 - 未声明的路由、以及 `strategy: quota`，行为与今天完全一致（零变化）。
 
 设置/查看：Web UI Config 页 Routes 表单的 strategy 下拉（改完即存即 reload），或直接写 YAML；Status→Schedule 卡与 `model-proxy schedule` 对声明了策略的路由标注 `strategy: load_balance`。

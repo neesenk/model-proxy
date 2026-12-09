@@ -182,8 +182,10 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
 - **凭据拒绝记录**：上述三处账号归因（刷新后仍 401、账号停用 403、订阅失效）在记账之外各留一条
   凭据拒绝（`targetexec.CredentialDenialKind`：`auth` / `account-disabled` / `plan-inactive`，
   经 `State.RecordCredentialDenied` 上报）——这是凭据横幅、Accounts 标记与 Schedule 徽标在
-  配额轮询之外的数据源：控制台型 provider（step-plan / qwen-plan / mimo / static）的
-  `Quota()` 永远成功，轮询看不到它们的订阅失效或 key 被吊销。首次命中即记录，该账号下一次
+  配额轮询之外的**独立**数据源：控制台型 provider（qwen-plan / mimo / static）的
+  `Quota()` 永远成功，轮询看不到它们的订阅失效或 key 被吊销；实测型 provider（step-plan
+  查官方 `/usage`，2026-12-09 起）的同步成败同样不记录凭据拒绝——用量端点答了测量
+  （包括如实报告 `allowed=false`）不等于凭据在推理端点可用。首次命中即记录，该账号下一次
   2xx 清除，reload 按存活账号剪枝；状态归 `internal/runtime`（`runtime-state.md`），字段契约见
   `docs/web-api.md`。其它失败类别不记：模型拒绝、配额冷却、网关拒绝、5xx、派发前跳过，以及
   Auth 层失败（如 aqp mint 失败——由轮询路径报告）。取舍（决策 51）：① 首次命中即记录、不等熔断开路——与轮询路径「首次失败即记录」同口径，账号归因的证据本身是确定性的；② 该账号下一次 2xx 才清除，reload 只按存活账号剪枝、unfreeze 不清——凭据不会因为 reload 了或操作员点了重试而恢复（health 是 config 耦合的调度态所以整表清空，这条是凭据的观测事实，刻意不同）；③ 不持久化（同 syncErrs）：重启后由下一次命中或半开探针重新点亮；④ 同一账号两个来源都有时轮询记录优先（它带 provider 自己的错误文本），非凭据类的同步失败不遮蔽拒绝；⑤ `not-logged-in` 不记（沿用横幅的既有裁定）。曾否决的做法：把拒绝伪装成一次配额同步失败——轮询每次成功都会把记录清掉，横幅只能亮到下一次轮询并在熔断后闪烁。锁定测试 `internal/runtime` 的 `TestRecordCredentialDenial*`、`internal/targetexec` 的 `TestExecutorRecordsCredentialDenialOnlyForAccountAttributions`、`internal/admin` 的 `TestDashboardForwardCredentialDenials`、`internal/app` 的 `TestForward_CredentialDenialSurfacesInStatusE2E`、`internal/web/jstests`（pure 文案与优先级、uie2e 横幅族）。
@@ -214,6 +216,8 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
 以下交互语义是路由正确性契约（回归锚点：`internal/runtime` 的
 `TestDecideOrderStickyHealthExclusionAndRecoverReturn`、
 `TestDecideOrderSkipsQuotaExhaustedStickyAccount`、
+`TestExplicitQuotaDenialSkipsStickyAndPreview`、`TestOperatorPinOutranksExplicitDenial`、
+`TestLoadBalanceDropsExplicitlyDeniedStickyAccount`（显式拒绝走同一过滤，决策 77）、
 `TestDecideOrderStickyPerRouteBinding`、`TestDecideOrderIgnoreSticky`、
 `TestDecideOrderSources`、load_balance 对应用例，以及
 `internal/app` 的 `TestScheduleStatus_SkippedReasonsOnPartialChain`、
@@ -225,13 +229,14 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
 | 熔断（circuit open） | 否 | 否，按排序取次优 | 是，会话回归（recover-and-return） |
 | 限频冷却（429/quota/daily） | 否 | 否，同上 | 是，同上 |
 | 模型锁（仅该 (provider, model)） | 该 target 否 | 否，同上 | 锁过期后回归 |
-| 配额已知耗尽（新鲜 plan 快照 ultimate=0） | 否 | 否，同上 | 快照转好/失鲜后回归 |
+| 配额已知不可用（新鲜 plan 快照 ultimate 窗口=0 **或** 显式 `Allowed=false`） | 否 | 否，同上 | 快照转好/失鲜后回归（拒绝不需要 ultimate 窗口，失鲜即回归） |
 | 并发占满（已学到上限且在途已满） | 否（operator pin 例外：照常派发并占位） | 否，同上 | 空位腾出后回归 |
 | operator disabled | 否（candidate 集整体剔除，先于 pin） | 否 | 重新启用后回归 |
 | operator frozen | 否 | 否 | unfreeze 后回归 |
 | 健康但 dwell 已过期且次优优势 < margin | 是 | 是（sub-margin 不切换） | — |
 
-- **失败绑定不复活**：availability 过滤（熔断/限频/模型锁/配额已知耗尽/并发占满）先于
+- **失败绑定不复活**：availability 过滤（熔断/限频/模型锁/配额已知不可用——ultimate=0 或
+  显式拒绝/并发占满）先于
   sticky 判定执行，`keepSticky` 只在粘滞目标仍处 available 集时成立——down 信号
   存续期间，任何排序/粘滞逻辑都不得把该目标放回链中。
 - **recover-and-return 是有意语义**：sticky 条目在目标失败时**不删除**（仅由
@@ -243,8 +248,12 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   不再回到原账号；`RefreshSticky` 的「更晚的重新绑定不动」保护的正是这一次
   重绑。
 - **failover 复核配额**：ordered 链整体（而非仅首选）过同一 availability 过滤，
-  配额已知耗尽的账号不会出现在链的任何位置——failover 不可能把请求打进已知
-  耗尽的账号（LiteLLM「budgets re-checked on fallback targets」的等价语义在此
+  配额已知不可用的账号不会出现在链的任何位置——「不可用」= ultimate 窗口余量=0，
+  **或**新鲜 plan 快照被上游显式拒绝（`Allowed=false`，决策 77）。拒绝走的是同一条过滤，
+  但不合成零余量：账号的真实 Credit 数字、`Allowed` 判词与 `quota.reason`（落 Notes）
+  原样保留，供 `/api/status`、CLI 与恢复判定读取；它不需要 ultimate 窗口，余量仍大于 0
+  也照常排除，失鲜后 fail-open 回到反应式 429 冷却。failover 不可能把请求打进已知
+  不可用的账号（LiteLLM「budgets re-checked on fallback targets」的等价语义在此
   是结构性成立，不是事后补丁）。
 - **路由时刻解析**：routes 每个 config generation 从 config 重新展开，健康/粘滞/
   模型锁按 generation 门控——reload/重启后不存在「引用已新增 provider 的失效
@@ -534,7 +543,7 @@ body hint 支持 `retry after N s/m/h/d`、`reset after 2h5m`、`Resets in 164h`
 
 ### 冷却被配额测量推翻
 
-429 冷却是预算恢复时间的**预测**（reset hint / Retry-After / 分类默认），周期配额 poll 是**测量**；测量与预测矛盾时预测必须让位。`Manager.QuotaRecoveredClearCooldown`（由周期 `PollAll` 与手动 `PollOne`（Web UI 的 Refresh usage）提交快照后调用）：快照满足正面预算证据（`Err` 为空、`BillingPlan`、在新鲜度窗口内、**每个**窗口 `RemainingPct > 0`）时，清除该 provider 的 `rateLimitedUntil`（任意 kind——zhipu 的 429 文案「并发限制/余额不足」无法可靠分类，实际配额耗尽也会归为 transient（有同伴在途时会被当成并发证据，见「并发上限（在途门禁）」）；transient 默认 backoff 很短，真 RPS 限速被清后代价只是一次重新学习的 429）。不碰 `frozen`（operator 冻结）与 `circuitOpenUntil`（失败计数熔断）——它们是与预算无关的独立信号。缺失证明不是恢复证明：stale/errored/非 plan 快照一律不清。429 触发的 `RefreshOne` **不**参与清除，避免 RPS 限速与配额刷新互搏。
+429 冷却是预算恢复时间的**预测**（reset hint / Retry-After / 分类默认），周期配额 poll 是**测量**；测量与预测矛盾时预测必须让位。`Manager.QuotaRecoveredClearCooldown`（由周期 `PollAll` 与手动 `PollOne`（Web UI 的 Refresh usage）提交快照后调用）：快照满足正面预算证据（`Err` 为空、`BillingPlan`、在新鲜度窗口内（距上次成功同步，见 `runtime-state.md`）、**每个**窗口 `RemainingPct > 0`、且上游没有显式拒绝——`Allowed` 不是 `false`，决策 77）时，清除该 provider 的 `rateLimitedUntil`（任意 kind——zhipu 的 429 文案「并发限制/余额不足」无法可靠分类，实际配额耗尽也会归为 transient（有同伴在途时会被当成并发证据，见「并发上限（在途门禁）」）；transient 默认 backoff 很短，真 RPS 限速被清后代价只是一次重新学习的 429）。不碰 `frozen`（operator 冻结）与 `circuitOpenUntil`（失败计数熔断）——它们是与预算无关的独立信号。缺失证明不是恢复证明：stale/errored/非 plan 快照一律不清；上游显式 `Allowed=false` 更是**反面**的恢复证据——窗口仍显示有余量也一样，上游实测的是「现在不允许调用」，429 预测必须保留（`Allowed=true` 仍须每个窗口有余量，true 从不覆盖耗尽的窗口；`Allowed=nil` 保持只看窗口的原规则。被拒的快照是一次成功同步——提交、落盘、不记 syncErr——只是清不动冷却：`TestQuotaRecoveryRequiresExplicitAllowedWhenReported`、`TestAllowedVerdictDoesNotProveRecoveryWithExhaustedWindow`、`TestQuotaTrackerPollAllKeepsCooldownForExplicitlyDeniedAccount`）。429 触发的 `RefreshOne` **不**参与清除，避免 RPS 限速与配额刷新互搏。
 
 ## 并发上限（在途门禁）
 
@@ -750,9 +759,9 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
 - 重试轮共享首轮的 per-request 缓存：请求画像（rawProfile）与 route_policy selector 的
   decisions 结果都按「每请求至多计算一次」缓存在 `serveState`，后续轮复用而非重新付费
   （见 `docs/architecture/request-routing.md` 的 selector 一节）；
-- 已恢复但本轮未尝试的目标应零等待重新调度（配额已知耗尽、被 skip 的目标**不算**已恢复）；
+- 已恢复但本轮未尝试的目标应零等待重新调度（配额已知不可用——ultimate=0 或显式拒绝——与被 skip 的目标**不算**已恢复）；
 - `x-mp-force-provider` 和已断开的客户端不等待；
-- 终局分类应基于跨轮实际失败类别：纯限频返回 429 和 `Retry-After`，出现硬失败返回 502。配额已知耗尽（新鲜 plan 快照 ultimate RemainingPct==0）按限频类参与分类——全耗尽 route 终局 429，`Retry-After` 取窗口 reset 与快照失鲜边界的较早者（详见 `runtime-state.md` 的 Sticky/availability 一节）。
+- 终局分类应基于跨轮实际失败类别：纯限频返回 429 和 `Retry-After`，出现硬失败返回 502。配额已知不可用（新鲜 plan 快照 ultimate 窗口余量==0 **或** 显式 `Allowed=false`，决策 77）按限频类参与分类——全不可用 route 终局 429，`Retry-After` 取窗口 reset 与快照失鲜边界的较早者（没有 ultimate 窗口的拒绝只等失鲜边界；零 ultimate 窗口与拒绝并存时仍由**第一个**零窗口的 reset 界定；详见 `runtime-state.md` 的 Sticky/availability 一节）。
 
 ### 等待层目标来源
 

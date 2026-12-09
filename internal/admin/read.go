@@ -43,10 +43,11 @@ type quotaSnapshotWithSyncErr struct {
 }
 
 // quotaSnapshotWithDenial is the sibling for an account whose latest sync
-// SUCCEEDED but whose credential the forwarding path proved dead — the
-// console-only providers (step-plan, qwen-plan, mimo, static), whose poll
-// never fails: the plain snapshot fields plus the denial, and no
-// SyncErr/SyncErrAt, because the sync did not fail.
+// SUCCEEDED but whose credential the forwarding path proved dead — always
+// the console-only providers (qwen-plan, mimo, static), whose poll never
+// fails, and a polled provider whenever its sync went through: the plain
+// snapshot fields plus the denial, and no SyncErr/SyncErrAt, because the sync
+// did not fail.
 type quotaSnapshotWithDenial struct {
 	provider.QuotaSnapshot
 	Denial appapi.CredentialDenial `json:"denial"`
@@ -126,9 +127,11 @@ func (s *Service) Dashboard(now time.Time) appapi.Dashboard {
 				// failure serialize exactly as before.
 				//
 				// A forwarding-path credential denial (runtime.CredentialDenials)
-				// attaches alongside: it is the only credential signal for
-				// providers whose poll never contacts the upstream, so the
-				// Accounts pill must not need a failed sync to show it.
+				// attaches alongside as a signal independent of the poll: it is
+				// the only credential signal for providers whose poll never
+				// contacts the upstream, and a polled provider's sync outcome
+				// neither raises nor replaces it, so the Accounts pill must not
+				// need a failed sync to show it.
 				denial, denied := runtimeSnapshot.CredentialDenials[key]
 				if syncErr, failed := state.QuotaSyncErrs[key]; failed && syncErr.Err != "" {
 					projection := quotaSnapshotWithSyncErr{QuotaSnapshot: cp, SyncErr: syncErr.Err, SyncErrAt: syncErr.At}
@@ -153,10 +156,11 @@ func (s *Service) Dashboard(now time.Time) appapi.Dashboard {
 	// records, session-expired / auth only: a successful sync clears the
 	// record there, so this source self-clears on recovery with no extra
 	// state. (2) The forwarding-path credential denials the executor proved
-	// for an account — the only source for providers whose Quota() never
-	// contacts the upstream; the account's next 2xx clears those. When both
-	// exist for one key the poll's record wins: it carries the provider's own
-	// error text and already sorted the account into session-expired vs auth.
+	// for an account — a source independent of the poll, and the only one for
+	// providers whose Quota() never contacts the upstream; the account's next
+	// 2xx clears those. When both exist for one key the poll's record wins: it
+	// carries the provider's own error text and already sorted the account into
+	// session-expired vs auth.
 	// A non-banner sync failure (network blip) never masks a denial.
 	credentialAlerts := make([]appapi.CredentialAlert, 0, len(state.QuotaSyncErrs)+len(runtimeSnapshot.CredentialDenials))
 	bannerSyncKeys := make(map[string]bool, len(state.QuotaSyncErrs))

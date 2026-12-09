@@ -225,8 +225,9 @@ providers:
   # pay-as-you-go 开放平台 channel). API key via 'login step-plan' (from
   # https://platform.stepfun.com/interface-key). Two protocol bases: openai_base_url
   # = .../step_plan/v1, anthropic_base_url = .../step_plan (no /v1; proxy keeps
-  # /v1/messages). No usage_url — Credit usage is console-only (/v1/accounts reads
-  # the SEPARATE pay-as-you-go balance); 'login step-plan' validates the key by
+  # /v1/messages). Quota() derives /usage from openai_base_url for the official
+  # Credit/eligibility query; no usage_url override is needed. /v1/accounts reads
+  # the SEPARATE pay-as-you-go balance; 'login step-plan' still validates the key by
   # probing openai_base_url/models. stepaudio-* voice models use separate audio
   # endpoints and stay out of the chat models: list. Poolable (repeat 'login').
   step-plan:
@@ -249,7 +250,7 @@ providers:
   # /v1/messages path). No usage_url: MiMo's balance endpoint is gated on the
   # console's browser SSO cookie, NOT the API key (verified 2026-09), so the
   # key is validated against openai_base_url/models and quota stays
-  # console-only (BillingUnknown + console URL, like qwen-plan/step-plan).
+  # console-only (BillingUnknown + console URL, like qwen-plan).
   # billing: pay-as-you-go is METADATA (the upstream's payment method) — it
   # gates nothing: quota polling follows the provider implementation (a
   # configured usage_url, else its own console-only snapshot). Scheduling

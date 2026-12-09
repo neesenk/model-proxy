@@ -1,9 +1,6 @@
 package provider
 
-import (
-	"net/http"
-	"time"
-)
+import "net/http"
 
 // StepPlanProvider implements StepFun Step Plan (阶跃星辰 Step Plan): the
 // subscription Credit-月池 coding-plan gateway at api.stepfun.com, distinct
@@ -16,15 +13,18 @@ import (
 //     /v1/messages — Claude Code reaches it via ANTHROPIC_AUTH_TOKEN (Bearer).
 //
 // The proxy selects the upstream base by protocol (proxy.forward); requests
-// are byte-level passthrough (RewriteRequest no-op). Quota has NO public API:
-// the Credit 月池 (monthly pool + 30d booster packs, 1M Credit = ¥1) is
-// console-only — /v1/accounts reads the SEPARATE pay-as-you-go balance — so
-// Quota() returns BillingUnknown carrying the console URL in Notes (qwen-plan
-// pattern), so a spent Credit 月池 surfaces only reactively: the upstream's
-// 402 "insufficient_credit" and a lapsed subscription's 400 "you have no
-// active step plan subscription" are this vendor's dialect, rendered into the
-// common faults by StepPlanErrorTranslator — the forward path then applies
-// the rate-limit cooldown + failover and the account-denial circuit.
+// are byte-level passthrough (RewriteRequest no-op). Quota reads the official
+// usage endpoint — GET <openai_base_url>/usage
+// (https://api.stepfun.com/step_plan/v1/usage, Bearer) — for the Credit 月池
+// (monthly pool + 30d booster packs, 1M Credit = ¥1) and the upstream's
+// call-eligibility verdict (QuotaSnapshot.Allowed); the query and parser live
+// in step_plan_quota.go. /v1/accounts reads the SEPARATE pay-as-you-go
+// balance, not the plan 月池. The upstream's 402 "insufficient_credit" and a
+// lapsed subscription's 400 "you have no active step plan subscription" remain
+// the reactive safeguards for a spend or lapse that outruns the poll: this
+// vendor's dialect, rendered into the common faults by
+// StepPlanErrorTranslator — the forward path then applies the rate-limit
+// cooldown + failover and the account-denial circuit.
 type StepPlanProvider struct {
 	*ApiKeyBase
 	// anthropic_base_url is the primary path for Claude Code — anthropic probe
@@ -37,9 +37,9 @@ type StepPlanProvider struct {
 
 // stepPlanConsoleURL is the Step Plan account usage/subscription page (Credit
 // 月池 + booster packs; account-overview is where the platform surfaces
-// per-account usage). Shown in the CLI `usage` output and the Web UI
-// (QuotaSnapshot.Notes → app.js renders snap.Notes) because Credit numbers
-// have no public API.
+// per-account usage). A supplemental link beside the official /usage numbers:
+// every Step Plan quota snapshot carries it in Notes (QuotaSnapshot.Notes →
+// app.js renders snap.Notes; the CLI `usage` output prints Notes).
 const stepPlanConsoleURL = "https://platform.stepfun.com/account-overview"
 
 func init() {
@@ -83,23 +83,4 @@ func (p *StepPlanProvider) Logout() error { return p.DeleteKey() }
 // pattern).
 func (p *StepPlanProvider) FetchModels() ([]string, error) {
 	return fetchModelsBearer(p.cfg, p.AuthHeaders)
-}
-
-// Quota returns an unmeasured snapshot (no public Credit API — /v1/accounts
-// reads the independent pay-as-you-go balance, NOT the plan 月池). The console
-// subscription URL rides in Notes so both the CLI `usage` command and the Web
-// UI (app.js renders snap.Notes) can link to the real Credit numbers.
-// BillingUnknown → the surplus scheduler ranks step-plan by priority
-// (neutral); exhaustion is handled reactively via 402 quota_exceeded →
-// quota cooldown → failover.
-func (p *StepPlanProvider) Quota() (*QuotaSnapshot, error) {
-	return &QuotaSnapshot{
-		Billing:      BillingUnknown,
-		RemainingPct: -1, // the documented "unknown" sentinel — 0 would read as "exhausted"
-		Notes: []string{
-			"Step Plan Credit usage (月池 + booster packs) is viewable only in the console",
-			"Usage & subscription: " + stepPlanConsoleURL,
-		},
-		AsOf: time.Now(),
-	}, nil
 }

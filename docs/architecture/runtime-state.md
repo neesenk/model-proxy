@@ -6,7 +6,7 @@
 
 ## 配额归一化
 
-`Provider.Quota()` 返回 `provider.QuotaSnapshot{Billing, RemainingPct, Windows, ...}`。
+`Provider.Quota()` 返回 `provider.QuotaSnapshot{Billing, RemainingPct, Allowed, Windows, ...}`。
 
 | provider | 来源 | Billing |
 |---|---|---|
@@ -15,6 +15,7 @@
 | volcengine | `GetAFPUsage`，需要 AK/SK | plan |
 | aqp | `monthly_usage` | plan |
 | kimi-code | `/usages` | plan |
+| step-plan | `GET <openai_base_url>/usage`（官方 `/step_plan/v1/usage`，Bearer；2026-12-09 起） | plan |
 | deepseek | `/user/balance` | pay-as-you-go |
 | mimo | 无（控制台 cookie 鉴权，非 API key） | pay-as-you-go（BillingUnknown）|
 | openrouter | `api/v1/key`（花费窗口 + 可选 per-key cap） | pay-as-you-go |
@@ -22,7 +23,15 @@
 
 最长周期窗口标记为 `Ultimate`，作为调度总预算和节奏基准；更短窗口标记为 `Short`，表示短期 rate-cap。短窗口不直接参与最终 `RemainingPct` 的 min。
 
-kimi-code 根据 Duration 自动选择最长窗口；zhipu 通过 unit 映射 5h/weekly。`TIME_LIMIT` 和 booster wallet 只展示，不参与调度。
+kimi-code 根据 Duration 自动选择最长窗口；zhipu 通过 unit 映射 5h/weekly。`TIME_LIMIT` 和 booster wallet 只展示，不参与调度。step-plan 把响应里的**全部 Credit 桶聚合成一个 ultimate "money" 窗口**（总量/余量取各桶之和）——订阅桶见底而加油包仍有余量不构成耗尽，只有聚合余量为 0 才是；`quota.windows` 无文档化的元素形状，不解析（契约见 `docs/backend-contracts.md`「StepFun Step Plan 契约」）。
+
+**调用资格 `QuotaSnapshot.Allowed`（`*bool`）是上游对「现在是否允许调用」的显式判词，独立于窗口余量**（决策 77）：
+
+- `nil` = 未报告。其它 provider 与该字段出现前写入的旧状态文件都是这一档，既有行为逐字不变。
+- `false` = 实测拒绝。窗口与 Credit 数字照常保留（拒绝不伪写成零余量），新鲜快照据此把账号移出调度（规则见下文「Sticky」）。
+- `true` = 实测允许。它**不覆盖**任何窗口自身的余量：ultimate=0 仍算耗尽，恢复证明仍要求每个窗口有余量。
+
+`Allowed` 是观测事实，不是 operator freeze、凭据拒绝或熔断状态，也不替代这些独立信号（一个 `allowed=false` 的账号不会因此得到凭据横幅——那是转发路径证实的拒绝，见下文）。当前只有 step-plan 报告它。所有权与拷贝：内存权威值属于 Manager，`cloneQuota` 对指针做深拷贝，Dashboard/预览/持久化快照因此保持 detached；落盘键为 `allowed,omitempty`（未报告时不写键，旧文件读回 `nil`）；组合根的全量持久化快照（`internal/app` 的 `snapshotPersistedState`）与 tracker 的 `Persist`/`Load` 三处映射同步带它。
 
 ## runtime Manager 与 quotaTracker
 
@@ -62,7 +71,12 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
   吞掉下一次可能学到东西的 refresh。
 - 副作用侧：失败的同步不参与 `QuotaRecoveredClearCooldown`（pollAll 的 `polled`
   集与 PollOne 的判定都以 `Err == ""` 为前提）——no-op 同步不得用陈旧观测推翻
-  新鲜的 429 预测。
+  新鲜的 429 预测。正面预算证据（`quotaProvesBudgetAvailable`）另有一项必要条件
+  （决策 77）：上游显式 `Allowed=false` 的快照**不是**恢复证明——窗口仍显示有余量
+  也一样，429 预测必须保留；`Allowed=true` 仍须每个窗口有余量（不覆盖零窗口），
+  `Allowed=nil` 保持只看窗口的原规则。被拒的快照是一次成功同步（提交、落盘、不记
+  syncErr），只是清不动冷却。完整说明见 `docs/architecture/routing-and-failure.md`
+  「冷却被配额测量推翻」。
 - **失败可见性（tracker 侧 syncErrs）**：kept-last-known-good 会把失败从数据面
   完全抹掉（存量快照无 Err，Accounts 药丸继续显示老数字），因此 tracker 在
   `recordSyncOutcome`（pollAll/PollOne/RefreshOne 的共同咽喉，兼打上文的 warn 日志）
@@ -93,9 +107,11 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
   带 userinfo 的代理 URL 在一切展示面去掉 userinfo（`upstreamproxy.Redact`：`/api/config` 的
   `provider_meta`、`/api/accounts`、CLI 回显、浮层预填）；浮层只提交改过的键，所以存储里的账号密码
   不会被一个「看起来没变」的保存覆盖掉。归属判定与表单形态的取舍见 `docs/frontend.md`「Provider settings」。
-- **转发路径的凭据拒绝（Manager 侧 denials）**：轮询只看得到 `Quota()` 的成败，
-  控制台型实现（step-plan / qwen-plan / mimo / static）零 HTTP、永远成功，所以订阅
-  失效或 key 被吊销不会留下 syncErrs。executor 在账号归因处（刷新后仍 401、账号停用
+- **转发路径的凭据拒绝（Manager 侧 denials）**：轮询只记录 `Quota()` 同步的成败，
+  从不记录凭据拒绝——两者是独立信号。控制台型实现（qwen-plan / mimo / static）零 HTTP、
+  永远成功，订阅失效或 key 被吊销不会留下 syncErrs；实测型实现（step-plan 自 2026-12-09
+  起查官方 `/usage`）的一次成功同步只说明用量端点答了测量（被拒的 `allowed=false` 也是
+  不带 `Err` 的成功测量），并不证明凭据在推理端点可用。所以 executor 在账号归因处（刷新后仍 401、账号停用
   码、订阅失效 message，见 `docs/architecture/routing-and-failure.md`）经
   `State.RecordCredentialDenied` 上报，Manager 以 `RecordCredentialDenial(name, class,
   err, generation)` 记入 `denials`（每账号一条 `{Class, Err, Since}`；class 即
@@ -120,7 +136,7 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
   `Dashboard` 把在途数与上限放进各账号的 `ProviderStatus` 行（只有并发状态的账号也有
   closed/available 行），经 `/api/status` 的 health 条目暴露。
 - **失败文本即证据**：用量端点答 200 但 body 不是该 provider 的格式时（kimi-code
-  `/usages`、opencode-go `/usage`、zhipu 配额），错误串为
+  `/usages`、opencode-go `/usage`、zhipu 配额、step-plan `/usage`），错误串为
   `not <provider> <endpoint> format: <片段>`——`provider.quotaFormatSnapshot` 取响应 body
   的前 120 字节并折成单行，空 body 写 `empty body`。该串进 `[quota] … sync failed`
   日志、`/api/status` 的 `SyncErr` 与 `usage` 输出；此前没有存量快照时它就是该账号的
@@ -130,6 +146,7 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
    里的词同样参与分类。解析失败类同样带证据（同一 120 字节、折单行口径；证据本体是
    `provider.quotaBodyEvidence`，`quotaFormatSnapshot` 在其上构造快照）：codex
    `parse wham/usage: <json 错误>: <片段>`、deepseek `parse user/balance: <json 错误>: <片段>`、
+   step-plan `not step-plan usage format: <原因>: <片段>`（schema/`quota.state`/时间/Credit 校验失败同一前缀）、
    aqp `monthly usage response parse failed` / `monthly usage data parse failed: <json 错误>: <片段>`。
    aqp 非 200 的证据为信封 `message`（否则 body）；其 `session` 探测只读展示出来的证据
    （证据里看不到该词就不会判会话过期），`retcode≠0` 的 `message` 同样折单行、120 字节上限。
@@ -149,8 +166,9 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
 
 轮询范围 = **全部已构建 provider**（含池化虚拟账号 `name#<accountID>`）。`Quota()`
 能服务什么由 provider 实现决定：配了 `usage_url` 的做 HTTP 查询（deepseek 的
-`/user/balance` 余额即其 quota 窗口）；console-only 实现（qwen-plan 模式）零 HTTP、
-返回本地 Notes snapshot。config 的 `billing:` 标签**不**门禁轮询/展示/调度（2026-09-24
+`/user/balance` 余额即其 quota 窗口）；step-plan 不配 `usage_url` 也做 HTTP 查询——端点由
+`openai_base_url` 派生（`usage_url` 非空时是显式覆盖）；console-only 实现（qwen-plan / mimo /
+static）零 HTTP、返回本地 Notes snapshot。config 的 `billing:` 标签**不**门禁轮询/展示/调度（2026-09-24
 移除，历史见下文「tier 档位」段），它只作为无实测快照时的显式声明档位回退。
 
 状态文件包含：
@@ -169,7 +187,9 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
 
 陈旧超过 `3 × quota_poll_interval` 或带错误的 quota snapshot 视为 `BillingUnknown`，不得误当 pay-as-you-go。
 
-tracker 在每次 commit 新快照（pollAll/pollOne/429 refresh）时，以**上一次已 commit 快照**为基线计算 ultimate 窗口的耗尽预测：`rate = Δused/Δt`，`ExhaustionEta = as_of + remaining/rate`，挂到 `QuotaSnapshot.ExhaustionEta` 后进 Manager。以下情况不预测（零值）：首个快照无基线、任一侧带错误、速率 ≤0（空闲或窗口已 reset）、`Δt > 3 × quota_poll_interval`（轮询断档，基线陈旧）、窗口已耗尽或未测量。预测**仅展示用**（`usage` CLI 窗口行尾、Web Status 配额卡），调度不读，不落盘；重启后首轮 poll 可用从 quota_state.json 恢复的上一快照作基线（断档超界则不预测）。`usage` CLI 是独立进程、单次 live fetch，其基线是经 `provider.DecorateExhaustionEta` 读取的持久化快照（按普通 provider 名 keyed；池化虚拟账号 key 无 CLI 预测）。
+**新鲜度 = 距上次成功同步的时间**，不是上游观测本身的年龄：tracker 的 `FetchQuota`（`PollAll`/`PollOne`/`RefreshOne` 的共同取数口）把每个返回快照的 `AsOf` 规范化为该次**本地 poll 时刻**，provider 解析器写进 `AsOf` 的上游观测时间（如 step-plan 的 `observed_at_ms`）到不了 runtime 的 aging 判定。因此下文所有 `AsOf+maxAge` 边界（tier 档位、配额耗尽跳过与恢复上界、冷却恢复证明）量的都是「这份测量是多久前成功同步来的」——一份较旧但刚成功取得的观测不会仅因上游时间戳陈旧而 fail-open；反过来，同步持续失败时存量快照按本地时间自然失鲜。上游时间戳只在校验层起作用（step-plan：必须为正、且不得比本地时钟晚超过 1 分钟）。
+
+tracker 在每次 commit 新快照（pollAll/pollOne/429 refresh）时，以**上一次已 commit 快照**为基线计算 ultimate 窗口的耗尽预测：`rate = Δused/Δt`，`ExhaustionEta = as_of + remaining/rate`，挂到 `QuotaSnapshot.ExhaustionEta` 后进 Manager。以下情况不预测（零值）：首个快照无基线、任一侧带错误、速率 ≤0（空闲或窗口已 reset）、`Δt > 3 × quota_poll_interval`（轮询断档，基线陈旧）、窗口已耗尽或未测量。预测**仅展示用**（`usage` CLI 窗口行尾、Web Status 配额卡），调度不读，不落盘；重启后首轮 poll 可用从 quota_state.json 恢复的上一快照作基线（断档超界则不预测）。`usage` CLI 是独立进程、单次 live fetch，其基线是经 `provider.DecorateExhaustionEta` 读取的持久化快照（按普通 provider 名 keyed；池化虚拟账号 key 无 CLI 预测）。provider 若把上游观测时间写进 `AsOf`（step-plan 的 `observed_at_ms`），`Usage()` 先把它换成本地查询时间再算 ETA：落盘基线盖的是本地 poll 时间戳，两侧必须同一时钟，否则一次落后于上次 poll 的观测会缩小甚至抹掉预测。
 
 当前实现使用 tracker 实例内的 `persistMu` 串行化 snapshot → **唯一同目录临时文件** → rename（每次写一个唯一 `.tmp`，多个 tracker/process 或 tracker 与同步调用者不再争用同名，rename 不会再 ENOENT），rename 后再 best-effort fsync 父目录（否则 crash+reboot 可能丢掉目录项本身；部分平台/文件系统不支持目录 fsync，仅记 debug），启动期 quota_state.json 键迁移（`renameQuotaStateProviderKeys`）同样在 rename 后经 `wirecap.SyncParentDir` 做 best-effort 父目录 fsync，并在 quota poll、manual refresh、部分 429 refresh 和 unfreeze/freeze 时写盘。`Proxy.Close` 先通过 lifecycle gate 停止接收新任务，再等待 poller goroutine（含 reload 的 `pollAsync` 与 429 的 `refreshAsync`）后做 final flush；dispatch 的 accepting 检查与 `WaitGroup.Add` 在同一把锁内，不得与 shutdown 的 `Wait` 竞争。
 
@@ -425,11 +445,23 @@ Dashboard 复用同一预投影与指针复核流程。
 
 route sticky 记录 current provider 和 since。在 `sticky_dwell` 内优先当前 provider；驻留期结束后，只有 tier、priority 或 surplus margin 足够更优才切换。
 
-availability 过滤（发生在 sticky 判定之前）除了熔断/限频/模型锁，还排除**配额已知耗尽**的 plan target 和**并发占满**（已学到上限且在途已满）的账号：新鲜快照（`quota_poll_interval` 的 maxAge 内、无错误）的 ultimate RemainingPct==0 视为耗尽——粘住已知耗尽的账号只会白挨一轮确定性 429。快照过期或出错时 fail-open，退回反应式 429 冷却兜底；PayG/unknown 无窗口可耗尽，永不被此规则排除。PreviewOrder 走同一判定（含并发饱和），Web 预览与真实调度一致。
+availability 过滤（发生在 sticky 判定之前）除了熔断/限频/模型锁，还排除**配额已知不可用**的 plan target 和**并发占满**（已学到上限且在途已满）的账号。判定只有一处：`runtime.QuotaExhaustedUntil`（`quotaExhausted` 是它的非零判定），新鲜（距上次成功同步不超过 maxAge = `3 × quota_poll_interval`）、无错误的 plan 快照满足以下**任一**即排除（决策 77）：
 
-**耗尽信号必须传导到失败分类**（`Manager.CooldownState`/`HasRecoveredUntried` 消费同一 quotaExhaustedUntil 判定）：skip 意味着耗尽 target 永远收不到那记教会 health 的上游 429，若分类只看 health，全耗尽 route 会读成"全部可用"→ 终局 502 无 `Retry-After`，且 `hasRecoveredUntried` 空转重排。正确语义：quota 耗尽在分类中是 **rate-limit 类 down 原因**，恢复时间取 ultimate 窗口 `ResetsAt` 与快照失鲜边界（`AsOf+maxAge`）的**较早者**（失鲜后 fail-open 回落反应式 429 冷却，客户端按短周期回来重探而不是对着陈旧数据等一个可能很远的 reset）；与 health 限频/熔断并存时取较晚者（两因皆清才可用）。全耗尽 route 因此终局 **429 + `Retry-After`**，与 skip 之前客户端拿到的退避信号一致。
+- **ultimate 窗口余量 = 0**——读 ultimate **窗口**，不读快照顶层 `RemainingPct`；没有零 ultimate 窗口时，预算这一半不证明任何事。
+- **上游显式拒绝 `Allowed=false`**——不需要存在 ultimate 窗口，Credit 余量仍大于 0 也照常排除；判词原样保留（`Allowed`、窗口数字与 Notes 的原因），不合成一个零余量。显式 `Allowed=true` 不覆盖已耗尽的窗口；`Allowed=nil` 保持只看窗口的原规则。
 
-session sticky 的会话键按 `forward.AffinityKey` 取（`x-claude-code-session-id` → body 的 `client_metadata.session_id` / `prompt_cache_key` → 其他允许列表会话头 → `metadata.user_id`；取法与边界的权威定义在 `routing-and-failure.md`「会话键的取法」）；没有会话键才退回 route key。session-keyed sticky 不落盘，route-keyed sticky 可落盘。session sticky 的 dwell 计的是**空闲时间**：绑定在 `schedule()` 提交引擎决策时写入、在该请求的响应结束时由 `Manager.RefreshSticky` 重新盖章（`Schedule` 端口的第三个返回值报告调度器写了哪个绑定，forward 在每轮 serveOnce 返回后逐个刷新；中途被清扫掉的条目写回，同会话更晚的重新绑定不动，按 generation 门控），因此连续活跃的会话会一直停留在当前 provider，直到闲置超过 dwell（quota 路由 `sticky_dwell`、load_balance 路由 `load_balance_dwell`，由 `ScheduleInput.DwellForRoute` 按每条绑定自己的路由解析）或其失败熔断——"会话中不得仅因 quota surplus 边际变化迁移账号"（见 provider-pools.md）。route-keyed sticky 只在（重新）选中它的那一笔上写入：`schedule()` 落槽、同一笔的响应结束时盖一次章，之后保持粘滞的请求既不写也不刷新——连续流量下 dwell 到期照常重估。`x-mp-sticky: off` 与 forward 层的 force-provider 收窄（一次性意图，非引擎决策）都不写槽也不刷新——后者若写入会把被 force 的提供方钉进共享槽，拖累全部共用该槽的客户端。sticky 与熔断/限频/模型锁/配额耗尽/并发饱和/operator 开关的完整交互矩阵（失败绑定不复活、recover-and-return、failover 复核配额）是路由正确性契约，权威定义在 `docs/architecture/routing-and-failure.md` 的「粘滞×可用性×配额 交互矩阵」一节。
+粘住已知不可用的账号只会白挨一轮确定性 429。快照过期或出错时 fail-open（携带拒绝的快照失鲜后同样 fail-open），退回反应式 429 冷却兜底；PayG/unknown 无窗口可耗尽、也没有判词可循，永不被此规则排除。PreviewOrder 走同一判定（含并发饱和），Web 预览与真实调度一致；`/api/status.schedule` 的 `blocked`/`skipped` 归因里两种原因同为 `quota-exhausted`，`until` 即下一段的恢复上界。pin/force-provider 的硬选择语义不变：pin 收窄先于 availability 过滤，被 pin 的账号即使显式被拒也照旧留在链上、不 failover，与被 pin 的已知耗尽账号同一处理。
+
+**取舍**（决策 77）：拒绝不伪写成 ultimate 余量 0——那会破坏真实展示，并把「没有余额」和「上游不允许调用」混为一谈；也不设 Step Plan 专用调度门禁——那会复制 availability、cooldown、PreviewOrder 与持久化逻辑，违反单一 owner。普通调度、failover、sticky 前过滤、load_balance、Dashboard PreviewOrder、`CooldownState` 与 `HasRecoveredUntried` 都继续消费上述同一处定义，没有任何 provider 分支。provider 侧的契约（端点、解析、`allowed` 三态映射）归 `docs/backend-contracts.md`「StepFun Step Plan 契约」。
+
+**耗尽信号必须传导到失败分类**（`Manager.CooldownState`/`HasRecoveredUntried` 消费同一 `QuotaExhaustedUntil` 判定）：skip 意味着不可用的 target 永远收不到那记教会 health 的上游 429，若分类只看 health，全不可用的 route 会读成"全部可用"→ 终局 502 无 `Retry-After`，且 `hasRecoveredUntried` 空转重排。正确语义：配额不可用在分类中是 **rate-limit 类 down 原因**，恢复时间取 reset 与快照失鲜边界（`AsOf+maxAge`）的**较早者**（失鲜后 fail-open 回落反应式 429 冷却，客户端按短周期回来重探而不是对着陈旧数据等一个可能很远的 reset）；与 health 限频/熔断并存时取较晚者（两因皆清才可用）。全不可用 route 因此终局 **429 + `Retry-After`**，与 skip 之前客户端拿到的退避信号一致。两条路径的 reset 来源：
+
+- **预算 = 0**（原规则，判词不参与）：**第一个**余量精确为 0 的 ultimate 窗口就是耗尽，只有它的 `ResetsAt` 界定恢复——兄弟 ultimate 窗口更早的 reset、或排在后面的零窗口都不缩短这个上界。
+- **显式拒绝**（仅当没有任何 ultimate 窗口为 0 时才问判词）：拒绝不归属某个窗口，任何**未来且在失鲜边界之内**的 ultimate `ResetsAt` 都可以结束它（短窗口的 reset 不算）；没有 ultimate 窗口或没有有效 reset 时只等失鲜边界 `AsOf+maxAge`。
+- **零 ultimate 与拒绝并存**：走上面的 first-zero 旧边界——`Allowed=false` 不改写它。
+- 失鲜边界按「距上次成功同步」计（见上文 quotaTracker 节），恢复上界永不在过去。
+
+session sticky 的会话键按 `forward.AffinityKey` 取（`x-claude-code-session-id` → body 的 `client_metadata.session_id` / `prompt_cache_key` → 其他允许列表会话头 → `metadata.user_id`；取法与边界的权威定义在 `routing-and-failure.md`「会话键的取法」）；没有会话键才退回 route key。session-keyed sticky 不落盘，route-keyed sticky 可落盘。session sticky 的 dwell 计的是**空闲时间**：绑定在 `schedule()` 提交引擎决策时写入、在该请求的响应结束时由 `Manager.RefreshSticky` 重新盖章（`Schedule` 端口的第三个返回值报告调度器写了哪个绑定，forward 在每轮 serveOnce 返回后逐个刷新；中途被清扫掉的条目写回，同会话更晚的重新绑定不动，按 generation 门控），因此连续活跃的会话会一直停留在当前 provider，直到闲置超过 dwell（quota 路由 `sticky_dwell`、load_balance 路由 `load_balance_dwell`，由 `ScheduleInput.DwellForRoute` 按每条绑定自己的路由解析）或其失败熔断——"会话中不得仅因 quota surplus 边际变化迁移账号"（见 provider-pools.md）。route-keyed sticky 只在（重新）选中它的那一笔上写入：`schedule()` 落槽、同一笔的响应结束时盖一次章，之后保持粘滞的请求既不写也不刷新——连续流量下 dwell 到期照常重估。`x-mp-sticky: off` 与 forward 层的 force-provider 收窄（一次性意图，非引擎决策）都不写槽也不刷新——后者若写入会把被 force 的提供方钉进共享槽，拖累全部共用该槽的客户端。sticky 与熔断/限频/模型锁/配额不可用（ultimate=0 或显式拒绝）/并发饱和/operator 开关的完整交互矩阵（失败绑定不复活、recover-and-return、failover 复核配额）是路由正确性契约，权威定义在 `docs/architecture/routing-and-failure.md` 的「粘滞×可用性×配额 交互矩阵」一节。
 
 ## Pin
 
@@ -551,6 +583,24 @@ Disable/Enable）是 (provider, model) 粒度的 operator 覆盖，状态归
   commit gate、单锁 quota+health+pin+sticky+spread 决策、PreviewOrder parity、
   atomic persist/dashboard snapshot 与 detached map/slice。
 - stale/error quota 的 unknown 降级。
+- 调用资格判词（决策 77）：显式拒绝在 sticky 之前与 PreviewOrder 里被排除、无 ultimate
+  窗口的拒绝驱动限频类冷却状态、`Allowed=true` 不覆盖零 ultimate 窗口、冷却恢复证明
+  要求未被拒、`QuotaExhaustedUntil` 真值表（`nil` 只看窗口、拒绝的恢复上界取 reset 与
+  失鲜边界的较早者、失鲜/出错/非 plan 快照携带的拒绝 fail-open）、first-zero 边界不被
+  判词改写、pin 压过显式拒绝、load_balance 把停在被拒账号上的会话重绑、被拒快照是
+  成功同步但清不动 429 冷却、`allowed` 的持久化 round-trip 与旧文件缺键读回 `nil`
+  （`TestExplicitQuotaDenialSkipsStickyAndPreview`、
+  `TestExplicitQuotaDenialWithoutWindowDrivesRateLimitState`、
+  `TestAllowedTrueDoesNotOverrideZeroUltimate`、
+  `TestQuotaRecoveryRequiresExplicitAllowedWhenReported`、
+  `TestQuotaExhaustedUntilExplicitVerdictMatrix`、
+  `TestQuotaExhaustedUntilFirstZeroUltimateBoundsRecovery`、
+  `TestOperatorPinOutranksExplicitDenial`、
+  `TestLoadBalanceDropsExplicitlyDeniedStickyAccount`、
+  `TestAllowedVerdictDoesNotProveRecoveryWithExhaustedWindow`、
+  `TestQuotaTrackerPollAllKeepsCooldownForExplicitlyDeniedAccount`、
+  `TestPersistLoadRoundTripsAllowedAndLegacyNil`、
+  `TestPollPersistLoadAllowedOnDiskShape`）。
 - quota 提交三态信号：CommitQuota 的 applied/kept/rejected；失败同步不 Persist、
   PollOne 报 false、RefreshOne 不记 debounce。
 - latch/repeat-turn 的同 route 过期清扫（map 界于 dwell 窗口内活跃 session）、

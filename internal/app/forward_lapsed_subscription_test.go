@@ -192,13 +192,15 @@ func TestForward_LapsedPlanSubscriptionFailsOverE2E(t *testing.T) {
 // TestForward_CredentialDenialSurfacesInStatusE2E pins the second source of
 // the credential surfaces end to end through the real handler (contract:
 // docs/web-api.md `credential_alerts` / `quota[name].denial`, docs/frontend.md
-// 「全局凭据横幅」). The quota poll never sees these failures — step-plan's
-// Quota() succeeds while its plan subscription is lapsed, and a console-only
-// key can be revoked without the poll noticing — so the account attributions
-// the executor proves must reach /api/status on their own: the global
-// banner's alert list, the Accounts pill's per-account `denial`, and the
-// schedule node's credential badge (which explains why the node keeps failing
-// over). All three clear on the account's next 2xx.
+// 「全局凭据横幅」). The quota poll never records these failures — a
+// console-only key can be revoked without the poll noticing, and step-plan's
+// measured /usage poll is no credential verdict either (a successful
+// measurement, even an allowed=false one, neither raises nor clears a
+// denial) — so the account attributions the executor proves must reach
+// /api/status on their own: the global banner's alert list, the Accounts
+// pill's per-account `denial`, and the schedule node's credential badge
+// (which explains why the node keeps failing over). All three clear on the
+// account's next 2xx.
 func TestForward_CredentialDenialSurfacesInStatusE2E(t *testing.T) {
 	const (
 		lapsed   = `{"error":{"message":"you have no active step plan subscription","type":"request_params_invalid"}}`
