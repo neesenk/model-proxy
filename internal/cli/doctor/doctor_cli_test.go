@@ -3,6 +3,7 @@ package doctor
 import (
 	"model-proxy/internal/accounts"
 	"model-proxy/internal/cli/clitest"
+	configdomain "model-proxy/internal/config"
 	"os"
 	"strings"
 	"testing"
@@ -104,6 +105,33 @@ routes:
 	}
 	if out := run("pay-as-you-go"); !strings.Contains(out, "no plan provider — only pay-as-you-go") {
 		t.Errorf("pay-as-you-go: missing 'no plan provider' warning:\n%s", out)
+	}
+}
+
+// TestDoctorWithCfg_SwitchMarginIsEffectiveValue: the Scheduling line reports
+// the margin the scheduler runs with. An unset quota_switch_margin means the
+// default — like every other field on the line, it must print through the
+// effective value, never the raw config integer (0 reads as "switch on any
+// difference").
+func TestDoctorWithCfg_SwitchMarginIsEffectiveValue(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	os.MkdirAll(home+"/.model-proxy", 0o700)
+	run := func(margin int) string {
+		cfg := &configdomain.Config{Scheduling: configdomain.Scheduling{QuotaSwitchMargin: margin}}
+		return clitest.GrabStdout(t, func() { DoctorWithCfg(cfg) })
+	}
+	for _, tc := range []struct {
+		margin int
+		want   string
+	}{
+		{0, "quota_switch_margin=15 pts"},
+		{25, "quota_switch_margin=25 pts"},
+	} {
+		out := run(tc.margin)
+		if !strings.Contains(out, tc.want) {
+			t.Errorf("quota_switch_margin=%d: Scheduling line lacks %q:\n%s", tc.margin, tc.want, out)
+		}
 	}
 }
 

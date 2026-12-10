@@ -904,6 +904,7 @@ Scheduling
 <⚠ N warning(s) | ✓ no warnings>
 ```
 - `<TIER>` = `plan` / `pay-as-you-go`。路由行**没有** tier 列：离线没有测量，config billing 标签不得冒充测量（tier 看 `doctor --live`）。
+- `quota_switch_margin=<N> pts` 是生效值：未配置时为默认 15（与调度器读到的 `SwitchMargin()` 一致），不显示配置里的原始整数。
 - `<SOURCE>` = `quotaSourceLabel(provider_id)`：aqp=`monthly_usage`、codex=`wham/usage`、zhipu=`quota/limit`、volcengine=`GetAFPUsage (AK/SK)`、deepseek=`user/balance`、kimi-code=`usages`、openrouter=`api/v1/key`、其他=`(none → unknown at runtime)`。
 - `<PEAK>` = `peakSummary`：`09:00-12:00(×2), 14:00-18:00(×2)` 或 `-`。
 - 末行：`⚠ <N> warning(s)`（黄）或 `✓ no warnings`（绿）。返回值 = warning 数。
