@@ -46,7 +46,7 @@ import {
   parseRequestTimeValue, requestTimeValue, requestTimeBounds, requestTimePickerHTML,
   fmtGuardDetail, fmtProgressBytes, mergeLiveAndPersistedRow, shouldFetchDetail,
   detailFetchState, detailReopenState, notLoggedHint, quotaErrKind, accountUsageState,
-  accountRemainingLabel, accountDenialLabel, scheduleTierLabel, scheduleTierTitle, scheduleRouteStickyMeta,
+  accountRemainingLabel, accountDenialLabel, callsDeniedLabel, scheduleTierLabel, scheduleTierTitle, scheduleRouteStickyMeta,
   scheduleCredentialLabel, syncErrLabel,
   keysTableHTML, keyUsageTableHTML, keyCreatedBannerHTML, keyRelTime,
   pathStrengthFromAction, securityLegendHTML, securityExplainHTML, securityKpisHTML, mergeSecurityFeed, securitySegmentsHTML,
@@ -6176,6 +6176,9 @@ function healthPill(h) {
 // snapshot — the "remaining amount" surfacing the old Quota card's data inline
 // per account. Mirrors the Accounts tab's collapsed hint:
 //   session-expired / not-logged-in / error  → err pill
+//   upstream call-eligibility denial         → err pill "Calls denied" (the
+//                                               budget beside the verdict is
+//                                               real; the verdict wins)
 //   ultimate window RemainingPct             → "X% left" (ok/warn/err by threshold)
 //   otherwise (plan / no ultimate window)    → muted plan / "available"
 // `snap` is a raw provider.QuotaSnapshot (PascalCase) from /api/status.quota,
@@ -6184,6 +6187,12 @@ function accountRemainingPill(snap) {
   const label = accountRemainingLabel(snap);
   if (label === 'No data') return `<span class="pill muted">No data</span>`;
   if (snap && snap.Err) return `<span class="pill err">${esc(label)}</span>`;
+  // The as-of rides the title: the scheduler skips the account only while the
+  // verdict is fresh, so a dated verdict never reads as an undated fact.
+  if (label === 'Calls denied') {
+    const asOf = snap && snap.AsOf ? ` Verdict as of ${esc(fmtReset(snap.AsOf))}.` : '';
+    return `<span class="pill err" title="Upstream does not allow calls on this account — scheduling skips it while this verdict is fresh.${asOf}">Calls denied</span>`;
+  }
   const pct = /% left$/.test(label) ? parseFloat(label) : null;
   if (pct != null) {
     const cls = pct > 30 ? 'ok' : (pct > 10 ? 'warn' : 'err');
@@ -9604,6 +9613,16 @@ function renderAccountUsage(p, snap) {
   const denialBanner = denialLabel
     ? `<div class="acct-empty acct-err"${snap.denial.err ? ` title="${esc(snap.denial.err)}"` : ''}>${esc(denialLabel)}</div>`
     : '';
+  // An upstream call-eligibility denial (snap.Allowed === false — the
+  // provider's usage endpoint says this account may not be called) heads the
+  // section the same way, minus the re-login story: the windows below are
+  // real, but nothing is routed here while the verdict is fresh, so the line
+  // is dated like the sync banner. callsDeniedLabel (pure.js) owns when it
+  // prints; the upstream reason stays in the Notes lines further down.
+  const eligibilityLabel = callsDeniedLabel(snap);
+  const eligibilityBanner = eligibilityLabel
+    ? `<div class="acct-empty acct-err">${esc(eligibilityLabel)} — upstream does not allow calls on this account; skipped by scheduling while this verdict is fresh${snap.AsOf ? ` · verdict as of ${esc(fmtReset(snap.AsOf))}` : ''}</div>`
+    : '';
   for (const w of windows) {
     const p = (w.RemainingPct != null && w.RemainingPct >= 0) ? w.RemainingPct : null;
     const fillCls = p == null ? '' : (p > 0.3 ? 'ok' : (p > 0.1 ? 'warn' : 'err'));
@@ -9631,7 +9650,7 @@ function renderAccountUsage(p, snap) {
     }
   }
   if (!bars) bars = `<div class="acct-empty">no quota windows</div>`;
-  return denialBanner + syncBanner + head + notes + bars;
+  return denialBanner + eligibilityBanner + syncBanner + head + notes + bars;
 }
 
 // renderAccountTokens renders the per-account token table (sorted by model)

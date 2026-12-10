@@ -498,6 +498,23 @@ export function accountDenialLabel(snap) {
   return syncErrLabel(snap.denial.class) || 'Credential error';
 }
 
+// callsDeniedLabel is the label for an upstream call-eligibility denial
+// (snap.Allowed === false, quota[name].Allowed): the provider's own usage
+// endpoint reported that this account may not be called now, whatever budget
+// its windows still show. The scheduler skips the account while the verdict is
+// fresh, so without this state the pill reads as a healthy "X% left" for an
+// account nothing is routed to. Unlike snap.denial it is not a credential
+// failure — nothing to re-login — so it never feeds the credential banner.
+// Precedence mirrors accountDenialLabel: a forwarding-path credential denial
+// is the more specific story, and a credential-class sync error keeps its own
+// wording. A failed first observation (Err) carries no verdict to show.
+export function callsDeniedLabel(snap) {
+  if (!snap || snap.Err || snap.Allowed !== false) return '';
+  const kind = quotaErrKind(snap);
+  if (kind === 'session-expired' || kind === 'not-logged-in' || kind === 'auth') return '';
+  return 'Calls denied';
+}
+
 // accountRemainingLabel is the Status-page per-account pill label for one quota
 // snapshot (app.js wraps it in the pill + color class). Pure so the
 // measurement-honesty rule is unit-tested:
@@ -510,6 +527,8 @@ export function accountDenialLabel(snap) {
 //                                   is dead (the pill says why; the Usage
 //                                   section below still shows the stale windows)
 //   - denial (see below)         -> by its class
+//   - Allowed === false          -> 'Calls denied' (callsDeniedLabel — the
+//                                   upstream's verdict outranks any budget)
 //   - ultimate window measured   -> 'X% left'
 //   - Plan label                 -> the plan name
 //   - windows but none ultimate  -> 'Available' (a pay-as-you-go balance IS the
@@ -527,8 +546,8 @@ export function accountDenialLabel(snap) {
 // healthy numbers while the account cannot serve a single request.
 export function accountRemainingLabel(snap) {
   if (!snap) return 'No data';
-  if (snap.Err || snap.SyncErr || snap.denial) {
-    return accountDenialLabel(snap) || syncErrLabel(quotaErrKind(snap)) || 'Error';
+  if (snap.Err || snap.SyncErr || snap.denial || snap.Allowed === false) {
+    return accountDenialLabel(snap) || callsDeniedLabel(snap) || syncErrLabel(quotaErrKind(snap)) || 'Error';
   }
   const windows = snap.Windows || [];
   const ult = windows.find((w) => w.Ultimate);
@@ -552,6 +571,8 @@ export function accountRemainingLabel(snap) {
 //     banner (the stale windows below carry their own as-of)
 //   - snap.denial (forwarding-path credential failure) -> hint by its class,
 //     open (accountRemainingLabel owns the precedence against sync errors)
+//   - snap.Allowed === false (upstream call-eligibility denial) -> hint
+//     'Calls denied', open — the verdict line heads the section
 //   - empty Windows + Notes, no Err   -> hint 'console only', OPEN — the notes
 //     (the provider's own console/usage URL) are the section's entire content
 //     for console-only providers (mimo/qwen-plan/static), so hiding
@@ -562,7 +583,7 @@ export function accountUsageState(snap) {
   if (!snap) {
     return { hint: 'No data', open: false };
   }
-  if (snap.Err || snap.SyncErr || snap.denial) {
+  if (snap.Err || snap.SyncErr || snap.denial || snap.Allowed === false) {
     return { hint: accountRemainingLabel(snap), open: true };
   }
   const windows = snap.Windows || [];

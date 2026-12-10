@@ -34,7 +34,7 @@ import {
   fmtCompact,
   mergeLiveAndPersistedRow, shouldFetchDetail, detailFetchState,
   CLIENT_GONE_STATUS, notLoggedHint, detailReopenState, FAILOVER_PROVIDER, rowFailoverAttempt,
-  quotaErrKind, isGatewayRefusalText, accountUsageState, accountRemainingLabel, accountDenialLabel, scheduleTierLabel, scheduleTierTitle, scheduleRouteStickyMeta, scheduleCredentialLabel, syncErrLabel, keysTableHTML, keyUsageTableHTML, keyCreatedBannerHTML, keyRelTime,
+  quotaErrKind, isGatewayRefusalText, accountUsageState, accountRemainingLabel, accountDenialLabel, callsDeniedLabel, scheduleTierLabel, scheduleTierTitle, scheduleRouteStickyMeta, scheduleCredentialLabel, syncErrLabel, keysTableHTML, keyUsageTableHTML, keyCreatedBannerHTML, keyRelTime,
   parseModelLines, mergeFetchedModels, providerDeleteSummary, mutationWarningMessage,
   pathStrengthFromAction, securityLegendHTML, securityExplainHTML, SECURITY_EXPLAIN_STATUS_NOTES,
   securityKpisHTML, mergeSecurityFeed, securitySegmentsHTML, SECURITY_RANGES, securityRangeFromSecs,
@@ -2328,6 +2328,41 @@ test('accountUsageState: snapshots with windows default open', () => {
     Windows: [{ Label: 'Daily', RemainingPct: 0.5 }],
   };
   assert.deepEqual(accountUsageState(noPlan), { hint: 'Available', open: true });
+});
+
+test('accountRemainingLabel + accountUsageState: an upstream call-eligibility denial outranks the budget', () => {
+  // Allowed=false is the upstream's explicit verdict that this account may not
+  // be called now. The scheduler skips the account while the verdict is fresh,
+  // so a healthy percentage beside it would read as an account in rotation.
+  const denied = {
+    Allowed: false,
+    Windows: [{ Ultimate: true, RemainingPct: 0.614 }],
+    Notes: ['Call eligibility: plan does not include this model'],
+  };
+  assert.equal(accountRemainingLabel(denied), 'Calls denied');
+  assert.deepEqual(accountUsageState(denied), { hint: 'Calls denied', open: true });
+  // Control: the same budget with the verdict Allowed, unreported or absent is
+  // an ordinary measurement.
+  assert.equal(accountRemainingLabel({ ...denied, Allowed: true }), '61.4% left');
+  assert.equal(accountRemainingLabel({ ...denied, Allowed: null }), '61.4% left');
+  const { Allowed, ...unreported } = denied;
+  assert.equal(accountRemainingLabel(unreported), '61.4% left');
+  // A credential-class sync error keeps its own wording (the fix is the
+  // login); a non-credential one defers to the denial.
+  assert.equal(accountRemainingLabel({ ...denied, SyncErr: 'usage HTTP 401: denied' }), 'Auth error');
+  assert.equal(accountRemainingLabel({ ...denied, SyncErr: 'usage HTTP 500: boom' }), 'Calls denied');
+  // A forwarding-path credential denial is the more specific story.
+  assert.equal(accountRemainingLabel({ ...denied, denial: { class: 'plan-inactive' } }), 'No active plan');
+  // Only an explicit false is a verdict: absent, true, null, 0 and the string
+  // 'false' are not, and a failed first observation carries none.
+  assert.equal(callsDeniedLabel(denied), 'Calls denied');
+  assert.equal(callsDeniedLabel(null), '');
+  assert.equal(callsDeniedLabel({}), '');
+  assert.equal(callsDeniedLabel({ ...denied, Allowed: true }), '');
+  assert.equal(callsDeniedLabel({ ...denied, Allowed: null }), '');
+  assert.equal(callsDeniedLabel({ ...denied, Allowed: 0 }), '');
+  assert.equal(callsDeniedLabel({ ...denied, Allowed: 'false' }), '');
+  assert.equal(callsDeniedLabel({ ...denied, Err: 'usage HTTP 500' }), '');
 });
 
 test('pathStrengthFromAction maps log-weak to weak, configured actions to strong', () => {

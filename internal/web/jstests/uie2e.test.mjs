@@ -3172,6 +3172,98 @@ test('订阅失效账号：横幅点明处置、Accounts 页 Usage 提示 No act
   }
 });
 
+// 上游调用资格判词（quota[key].allowed=false）不是凭据拒绝：不点亮凭据横幅，但调度在
+// 判词新鲜期间跳过该账号——Status 页 Providers 卡的额度药丸与 Accounts 页 Usage 的
+// 摘要/正文必须说出这件事，否则一笔真实余量会读作「在轮转中」。与横幅族同一套
+// window.fetch 打桩手法：只替换 /api/status 一个面。
+test('调用资格被拒账号：额度药丸与 Usage 都说 Calls denied，不点亮凭据横幅', async (t) => {
+  if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
+  const accounts = await fetch(`${ctx.baseUrl}/api/accounts`).then((r) => r.json());
+  const dummy = (accounts.providers || []).find((p) => p.name === 'dummy');
+  const quotaKey = dummy && dummy.pooled && dummy.accounts && dummy.accounts[0]
+    ? `dummy#${dummy.accounts[0].id}` : 'dummy';
+  await ctx.ev(`(() => {
+    window.__quotaKey = ${JSON.stringify(quotaKey)};
+    const resetsAt = new Date(Date.now() + 3600e3).toISOString();
+    window.__eligibility = {
+      Billing: 'plan',
+      RemainingPct: 0.614,
+      Allowed: false,
+      AsOf: new Date().toISOString(),
+      Windows: [{ Label: 'Credit', Ultimate: true, RemainingPct: 0.614, Total: 1000, ResetsAt: resetsAt }],
+      Notes: ['Call eligibility: plan does not include this model'],
+    };
+    window.__origFetchElig = window.fetch;
+    window.fetch = (url, ...rest) => {
+      if (!String(url).endsWith('/api/status')) return window.__origFetchElig(url, ...rest);
+      return window.__origFetchElig('/api/status', ...rest).then((r) => r.json()).then((body) => {
+        if (window.__eligibility) {
+          body.quota = body.quota || {};
+          body.quota[window.__quotaKey] = window.__eligibility;
+        }
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+      });
+    };
+  })()`);
+  try {
+    await ctx.ev(`document.querySelector('[data-tab="status"]').click()`);
+    await ctx.waitFor('status nav', () => ctx.ev(`!!document.querySelector('[data-section="providers"]')`));
+    await ctx.ev(`document.querySelector('[data-section="providers"]').click()`);
+    // 药丸说的是判词，不是余量；判词时间进 title（调度只在判词新鲜期间跳过）。
+    await ctx.waitFor('providers pill says Calls denied', () => ctx.ev(
+      `(() => {
+        const pill = [...document.querySelectorAll('#tab-status .prov-account .pill')]
+          .find((el) => el.textContent === 'Calls denied');
+        if (!pill) return false;
+        const title = pill.getAttribute('title') || '';
+        return pill.classList.contains('err')
+          && title.includes('Upstream does not allow calls on this account')
+          && /Verdict as of \\d\\d:\\d\\d/.test(title)
+          && !pill.closest('.prov-account').textContent.includes('% left');
+      })()`));
+    // 不是凭据拒绝：横幅保持收起。
+    assert.equal(await ctx.ev(`document.getElementById('cred-banner').hidden`), true,
+      '调用资格被拒不得点亮凭据横幅');
+    await ctx.ev(`document.querySelector('[data-tab="accounts"]').click()`);
+    await ctx.waitFor('accounts active', () => ctx.ev(
+      `document.getElementById('tab-accounts').classList.contains('active')`));
+    await ctx.waitFor('provider nav', () => ctx.ev(
+      `[...document.querySelectorAll('.acct-nav-item')].some(b => b.innerText.includes('dummy'))`));
+    await ctx.ev(`[...document.querySelectorAll('.acct-nav-item')]
+      .find(b => b.innerText.includes('dummy')).click()`);
+    // Usage 区块默认展开；摘要说判词，正文首行解释并带判词时间，窗口仍是真实余量。
+    await ctx.waitFor('usage section says Calls denied', () => ctx.ev(
+      `(() => {
+        const sec = document.querySelector('.acct-main details[data-sec="usage"]');
+        return !!sec && sec.open && sec.innerText.includes('Calls denied');
+      })()`));
+    const hint = await ctx.ev(`document.querySelector('.acct-main details[data-sec="usage"] .acct-hint').innerText`);
+    assert.equal(hint, 'Calls denied', 'Usage 摘要提示必须是判词文案');
+    const body = await ctx.ev(`document.querySelector('.acct-main details[data-sec="usage"] .acct-section-body').innerText`);
+    assert.match(body, /Calls denied — upstream does not allow calls on this account; skipped by scheduling while this verdict is fresh · verdict as of \d\d:\d\d/,
+      'Usage 正文首行必须解释判词并带判词时间');
+    assert.match(body, /61\.4%/, '窗口余量是真实值，照常显示');
+    assert.match(body, /Call eligibility: plan does not include this model/, '上游原因留在 Notes 行');
+    assert.deepEqual(await ctx.pageErrors(), [], '调用资格被拒提示路径不得有 JS 错误');
+    // 恢复：下一次轮询判词消失 → 药丸回到余量。
+    await ctx.ev(`window.__eligibility = null`);
+    await ctx.ev(`document.querySelector('[data-tab="requests"]').click()`);
+    await ctx.ev(`document.querySelector('[data-tab="status"]').click()`);
+    await ctx.waitFor('pill back to the measured budget after recovery', () => ctx.ev(
+      `![...document.querySelectorAll('#tab-status .prov-account .pill')].some((el) => el.textContent === 'Calls denied')`));
+  } finally {
+    await ctx.ev(`(() => {
+      window.fetch = window.__origFetchElig; delete window.__origFetchElig; delete window.__eligibility; delete window.__quotaKey;
+    })()`);
+    // 桩已卸：真实 /api/status 再刷一次，把界面钉回健康态给后续用例。
+    await ctx.ev(`document.querySelector('[data-tab="requests"]').click()`);
+    await ctx.ev(`document.querySelector('[data-tab="status"]').click()`);
+    await ctx.waitFor('providers back to the real snapshots', () => ctx.ev(
+      `![...document.querySelectorAll('#tab-status .prov-account .pill')].some((el) => el.textContent === 'Calls denied')`));
+    await ctx.ev(`document.querySelector('[data-section="schedule"]').click()`);
+  }
+});
+
 // Delete Provider：只有零账号 provider 渲染按钮（有账号的 dummy 不渲染），确认后
 // DELETE /api/providers/<name> 落盘 + 热重载，侧栏项消失、/api/accounts 与
 // /api/status 投影都不再含该 provider（Status 页的数据源）。
