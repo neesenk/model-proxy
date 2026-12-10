@@ -151,8 +151,8 @@ func TestFlushCopyClassifiesTermination(t *testing.T) {
 	t.Run("clean eof", func(t *testing.T) {
 		recorder := httptest.NewRecorder()
 		body := io.NopCloser(strings.NewReader("ok"))
-		if got := flushCopy(recorder, body); got != streamEOF {
-			t.Fatalf("end = %v, want clean EOF", got)
+		if got, readErr := flushCopy(recorder, body); got != streamEOF || readErr != nil {
+			t.Fatalf("end = %v err = %v, want clean EOF with no read error", got, readErr)
 		}
 		if got := recorder.Body.String(); got != "ok" {
 			t.Fatalf("body = %q", got)
@@ -160,14 +160,16 @@ func TestFlushCopyClassifiesTermination(t *testing.T) {
 	})
 	t.Run("client gone", func(t *testing.T) {
 		body := io.NopCloser(strings.NewReader("ok"))
-		if got := flushCopy(failingResponseWriter{}, body); got != streamClientGone {
-			t.Fatalf("end = %v, want client gone", got)
+		if got, readErr := flushCopy(failingResponseWriter{}, body); got != streamClientGone || readErr != nil {
+			t.Fatalf("end = %v err = %v, want client gone with no read error", got, readErr)
 		}
 	})
 	t.Run("upstream error", func(t *testing.T) {
+		// The read error comes back with the classification: the attribution
+		// line names it (executor_stream_read_error_test.go).
 		body := &errorReadCloser{err: errors.New("upstream read")}
-		if got := flushCopy(httptest.NewRecorder(), body); got != streamUpstreamErr {
-			t.Fatalf("end = %v, want upstream error", got)
+		if got, readErr := flushCopy(httptest.NewRecorder(), body); got != streamUpstreamErr || !errors.Is(readErr, body.err) {
+			t.Fatalf("end = %v err = %v, want upstream error carrying the body's read error", got, readErr)
 		}
 	})
 }

@@ -60,7 +60,10 @@ func TestFlushCopyHeartbeatEmitsHeartbeatDuringSilence(t *testing.T) {
 	timed := newTimingResponseWriter(recorder)
 	writer := &frameWriter{ResponseWriter: timed, frames: make(chan string, 32)}
 	end := make(chan streamEnd, 1)
-	go func() { end <- flushCopyHeartbeat(writer, pipeReader, pipeReader, 10*time.Millisecond) }()
+	go func() {
+		got, _ := flushCopyHeartbeat(writer, pipeReader, pipeReader, 10*time.Millisecond)
+		end <- got
+	}()
 
 	if frame := waitFrame(t, writer.frames); frame != ": ping\n\n" {
 		t.Fatalf("silence produced %q, want a heartbeat frame", frame)
@@ -97,7 +100,7 @@ func TestFlushCopyHeartbeatEmitsHeartbeatDuringSilence(t *testing.T) {
 func TestFlushCopyHeartbeatCleanEOFWithoutData(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	body := io.NopCloser(strings.NewReader(""))
-	if got := flushCopyHeartbeat(recorder, body, body, time.Hour); got != streamEOF {
+	if got, _ := flushCopyHeartbeat(recorder, body, body, time.Hour); got != streamEOF {
 		t.Fatalf("end = %v, want clean EOF", got)
 	}
 	if recorder.Body.Len() != 0 {
@@ -112,7 +115,10 @@ func TestFlushCopyHeartbeatResetsTickerOnData(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	writer := &frameWriter{ResponseWriter: recorder, frames: make(chan string, 32)}
 	end := make(chan streamEnd, 1)
-	go func() { end <- flushCopyHeartbeat(writer, pipeReader, pipeReader, 10*time.Millisecond) }()
+	go func() {
+		got, _ := flushCopyHeartbeat(writer, pipeReader, pipeReader, 10*time.Millisecond)
+		end <- got
+	}()
 
 	if frame := waitFrame(t, writer.frames); frame != ": ping\n\n" {
 		t.Fatalf("initial silence produced %q, want a heartbeat", frame)
@@ -151,7 +157,10 @@ func TestFlushCopyHeartbeatDefersToLineBoundary(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	writer := &frameWriter{ResponseWriter: recorder, frames: make(chan string, 32)}
 	end := make(chan streamEnd, 1)
-	go func() { end <- flushCopyHeartbeat(writer, pipeReader, pipeReader, 10*time.Millisecond) }()
+	go func() {
+		got, _ := flushCopyHeartbeat(writer, pipeReader, pipeReader, 10*time.Millisecond)
+		end <- got
+	}()
 
 	partial := "data: {\"cho"
 	if _, err := pipeWriter.Write([]byte(partial)); err != nil {
@@ -208,7 +217,10 @@ func TestFlushCopyHeartbeatWriteFailureReleasesReader(t *testing.T) {
 	defer pipeWriter.Close()
 	body := &readWatchBody{ReadCloser: pipeReader, returned: make(chan struct{}, 1)}
 	end := make(chan streamEnd, 1)
-	go func() { end <- flushCopyHeartbeat(failingResponseWriter{}, body, pipeReader, 10*time.Millisecond) }()
+	go func() {
+		got, _ := flushCopyHeartbeat(failingResponseWriter{}, body, pipeReader, 10*time.Millisecond)
+		end <- got
+	}()
 	if got := <-end; got != streamClientGone {
 		t.Fatalf("end = %v, want client gone", got)
 	}

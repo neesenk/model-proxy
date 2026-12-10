@@ -470,6 +470,7 @@ kimi/zhipu 的配额解析内嵌在带 I/O 的 `Usage()` 里尚未纯函数化�
 | 跨层一致性 | forward 与 takeover 在全部 verdict 叉积上都不使用 probed-no 腿（all-no 例外见条目 31） | `internal/takeover` 的 `TestProtocolLayersNeverPassThroughProbedNoLegs` |
 | 零字节 2xx 流 fail-closed | 同协议透传的上游回了 200 流式响应头却在首个 data 行前结束：调用方仍连着时客户端收到代理合成的协议原生错误终帧（不是「200 + 空 body」）；该终帧不是首 token——不进 `first_byte_count`、TTFT 与调度质量分，请求日志 `ttft_ms = 0`；模型锁照记（决策 72） | `TestForward_ZeroByteStreamDeliversErrorTerminal`、`TestForward_ZeroByteStreamDoesNotRecordFirstByteOrQualitySample` |
 | `empty_ok` 按上游字节计 | 上一行的零字节应答在 route 的 escalation 监听 `empty_ok` 时照记坏运行（代理终帧不算应答内容），不被记成清零计数的好运行 | `TestForward_ZeroByteStreamCountsAsEmptyOKBadRun` |
+| 流被上游读断时归因行带上读错误 | 已提交的流因上游 body 读失败而结束：合成终态已送达的 Warn 行与 watcher 放弃判定后的 `nothing synthesized` 行都以 ` (upstream read error: <读错误>)` 结尾——连接被断（`unexpected EOF`）与 HTTP/2 流被重置各带原文，文本单行有界（≤200 字节）；干净 EOF（上游自己收尾了 body）时没有这个子句、行文逐字不变；调度超时与对端离开的行不带它；普通与 keepalive 两条拷贝路径都把读错误带出 | `internal/targetexec` 的 `TestExecutorStreamCutLogsTheUpstreamReadError`、`TestReadErrorTextIsOneBoundedLine`、`TestFlushCopyHeartbeatReturnsTheReadError` |
 
 真实上游维度的对应验证由 `tools/agenttest` 承担（`sweep.mjs` 参数矩阵、
 `codews.mjs` 编码工程、`compare.mjs` 原生/转换对比），发现的上游措辞回归

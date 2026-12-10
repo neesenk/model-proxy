@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const contextOverflowPeek = 64 << 10
@@ -138,6 +139,46 @@ const (
 	streamWriteStalled
 )
 
+// readErrorTextCap bounds the read error an attribution line carries: room
+// for "read tcp a->b: read: connection reset by peer" or an HTTP/2 stream
+// error, short enough that a wall of text cannot flood serve.log.
+const readErrorTextCap = 200
+
+// readErrorText renders a body read error for one log line: line breaks and
+// control characters are folded away and the text is bounded. It is the one
+// fact a stream-cut attribution has that the terminal watcher cannot see —
+// a broken connection, an HTTP/2 stream reset and a body the upstream
+// merely closed all end the stream the same way.
+func readErrorText(err error) string {
+	text := strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			return ' '
+		case r < 0x20 || r == 0x7f:
+			return -1
+		}
+		return r
+	}, err.Error())
+	if len(text) > readErrorTextCap {
+		cut := readErrorTextCap
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut] + "…"
+	}
+	return text
+}
+
+// readErrorClause is the suffix an attribution line adds for the upstream
+// read error that ended the copy — empty when the body ended with a clean
+// EOF, so that line stays exactly as it was.
+func readErrorClause(err error) string {
+	if err == nil {
+		return ""
+	}
+	return " (upstream read error: " + readErrorText(err) + ")"
+}
+
 // streamWriteGrace caps how far CLIENT writes may run past the request's
 // upstream-timeout deadline. That deadline is absolute and shared by the two
 // sides of the exchange: the upstream Read fails at it, and whatever was in
@@ -255,8 +296,10 @@ var flushBufPool = sync.Pool{New: func() any {
 // flushCopy streams body to the client. Client writes are bounded by the
 // response's write deadline when the writer carries one (see clientWriteBound):
 // a peer that keeps its connection but stops reading used to park this loop
-// in Write forever, out of reach of the upstream-timeout context.
-func flushCopy(writer http.ResponseWriter, body io.ReadCloser) streamEnd {
+// in Write forever, out of reach of the upstream-timeout context. It returns
+// how the copy ended and, only for streamUpstreamErr, the body read error
+// that ended it — the attribution lines name it, and nothing else sees it.
+func flushCopy(writer http.ResponseWriter, body io.ReadCloser) (streamEnd, error) {
 	flusher, _ := writer.(http.Flusher)
 	bound := resolveClientWriteBound(writer)
 	defer bound.clear()
@@ -268,17 +311,17 @@ func flushCopy(writer http.ResponseWriter, body io.ReadCloser) streamEnd {
 		if n > 0 {
 			bound.arm()
 			if _, writeErr := writer.Write(buf[:n]); writeErr != nil {
-				return bound.clientEnd(writeErr)
+				return bound.clientEnd(writeErr), nil
 			}
 			if flushErr := bound.flush(flusher); isWriteStall(flushErr) {
-				return streamWriteStalled
+				return streamWriteStalled, nil
 			}
 		}
 		if err != nil {
 			if err == io.EOF {
-				return streamEOF
+				return streamEOF, nil
 			}
-			return streamUpstreamErr
+			return streamUpstreamErr, err
 		}
 	}
 }
@@ -304,8 +347,9 @@ var heartbeatFrame = []byte(": ping\n\n")
 // full-chain body.Close runs strictly after this function returns (the
 // reader is drained first). Closing the wrapper chain instead would run its
 // Close-side effects (usage commit, capture callback) concurrently with the
-// same wrappers unwinding on the reader goroutine.
-func flushCopyHeartbeat(writer http.ResponseWriter, body, source io.ReadCloser, interval time.Duration) streamEnd {
+// same wrappers unwinding on the reader goroutine. It returns what flushCopy
+// returns.
+func flushCopyHeartbeat(writer http.ResponseWriter, body, source io.ReadCloser, interval time.Duration) (streamEnd, error) {
 	flusher, _ := writer.(http.Flusher)
 	heartbeatWriter, hasHeartbeat := writer.(interface {
 		WriteHeartbeat([]byte) (int, error)
@@ -372,19 +416,19 @@ func flushCopyHeartbeat(writer http.ResponseWriter, body, source io.ReadCloser, 
 			if result.n > 0 {
 				bound.arm()
 				if _, err := writer.Write(buf[:result.n]); err != nil {
-					return bound.clientEnd(err)
+					return bound.clientEnd(err), nil
 				}
 				if flushErr := bound.flush(flusher); isWriteStall(flushErr) {
-					return streamWriteStalled
+					return streamWriteStalled, nil
 				}
 				lineAligned = buf[result.n-1] == '\n'
 				ticker.Reset(interval)
 			}
 			if result.err != nil {
 				if result.err == io.EOF {
-					return streamEOF
+					return streamEOF, nil
 				}
-				return streamUpstreamErr
+				return streamUpstreamErr, result.err
 			}
 			readReq <- struct{}{}
 		case <-ticker.C:
@@ -410,9 +454,9 @@ func flushCopyHeartbeat(writer http.ResponseWriter, body, source io.ReadCloser, 
 				recycle = false
 				_ = source.Close()
 				if writeErr != nil {
-					return bound.clientEnd(writeErr)
+					return bound.clientEnd(writeErr), nil
 				}
-				return streamWriteStalled
+				return streamWriteStalled, nil
 			}
 		}
 	}

@@ -111,7 +111,7 @@ Responses → {anthropic, chat}（`responsesSSETo*`，读 `response.*` 事件）
 
 ### 提交后流中止的归因日志
 
-`internal/targetexec/executor.go`，只读 watcher 的 `Synthesized()` / `UpstreamErrorTerminal()` / `TerminalSeen()` / `UpstreamErrorEvidence()`：流式应答收尾时恰好落一类行（同协议透传与跨协议转换流同），serve.log 不得对流中止静默。下表是全部行的速查，行文只在这里定义一次；`<cause>`、`<摘录>`、`<backend>→<client>` 是占位，**未开始的流**（首个 SSE data 行到达前就结束）把行文里的 `terminal sequence` 换成 `first data line`。判据、时序与例外见其后各条。
+`internal/targetexec/executor.go`，只读 watcher 的 `Synthesized()` / `UpstreamErrorTerminal()` / `TerminalSeen()` / `UpstreamErrorEvidence()`：流式应答收尾时恰好落一类行（同协议透传与跨协议转换流同），serve.log 不得对流中止静默。下表是全部行的速查，行文只在这里定义一次；`<cause>`、`<摘录>`、`<读错误>`、`<backend>→<client>` 是占位，**未开始的流**（首个 SSE data 行到达前就结束）把行文里的 `terminal sequence` 换成 `first data line`。判据、时序与例外见其后各条。
 
 | 类 | 情形 | 级别 | serve.log 行 |
 |---|---|---|---|
@@ -119,12 +119,12 @@ Responses → {anthropic, chat}（`responsesSSETo*`，读 `response.*` 事件）
 | ① | 合成了终态但未送达：服务端自己关闭了连接 | Warn | `server closed the client connection mid-stream — synthesized terminal not delivered; not an upstream fault (<cause>)` |
 | ① | 合成了终态但未送达：对端已消失 | Info | `client disconnected mid-stream — synthesized terminal not delivered; not an upstream fault` |
 | ① | 合成了终态并送达：调度超时 | Warn | `scheduling timeout ended the stream before its terminal sequence — synthesized terminal delivered` |
-| ① | 合成了终态并送达：其余成因（上游先于终止信号结束） | Warn | `upstream stream ended before its terminal sequence — synthesized a protocol-native error terminal for the client (delivered)` |
+| ① | 合成了终态并送达：其余成因（上游先于终止信号结束） | Warn | `upstream stream ended before its terminal sequence — synthesized a protocol-native error terminal for the client (delivered) (<读错误>)`——干净 EOF 时没有 `(<读错误>)` 子句 |
 | ② | 上游自带错误终态，经透传原样转发 | Warn | `upstream error terminal ended the stream — forwarded to the client as-is, nothing synthesized: <摘录>` |
 | ③ | 对端先于上游终态消失，什么都没合成：服务端自己关闭了连接 | Warn | `server closed the client connection mid-stream before its terminal — nothing synthesized; not an upstream fault (<cause>)` |
 | ③ | 对端先于上游终态消失，什么都没合成：对端断连 | Info | `client disconnected mid-stream before its terminal — nothing synthesized; not an upstream fault` |
 | 末分支 | watcher 因超 8 MiB 单行放弃判定（`gaveUp`）：调度超时 | Warn | `scheduling timeout ended the stream before its terminal — nothing synthesized` |
-| 末分支 | watcher 因超 8 MiB 单行放弃判定（`gaveUp`）：上游读失败 | Warn | `upstream stream read failed before its terminal — nothing synthesized` |
+| 末分支 | watcher 因超 8 MiB 单行放弃判定（`gaveUp`）：上游读失败 | Warn | `upstream stream read failed before its terminal — nothing synthesized (<读错误>)` |
 | ④ | 转换流的错误终态未送达：服务端自己关闭了连接 | Warn | `server closed the client connection mid-stream — converted error terminal not delivered; not an upstream fault (<cause>)` |
 | ④ | 转换流的错误终态未送达：对端已消失 | Info | `client disconnected mid-stream — converted error terminal not delivered; not an upstream fault` |
 | ④ | 转换流的错误终态已送达：调度超时 | Warn | `scheduling timeout ended the converted stream — error terminal delivered` |
@@ -133,6 +133,7 @@ Responses → {anthropic, chat}（`responsesSSETo*`，读 `response.*` 事件）
 **判定顺序**：⑤先于①–④——循环被卡在写里时 reader goroutine 是空闲的，watcher 没观察到任何上游结束，①–④ 都不适用。非流式应答没有 watcher，同样落⑤的行。
 
 - **① watcher 合成了终态**（上游先于终止信号结束）：按成因四选一——服务端自己关闭了连接（请求 ctx 以显式 cause 结束，判据见下文「进程关闭强关自己报名」）落 Warn 行；对端已消失（拷贝以 `streamClientGone` 结束或请求 ctx 以裸 `context.Canceled` 取消）落 Info 行；调度超时打 Warn（终态已送达）；否则落「其余成因」的 Warn 行。
+  - **`<读错误>`**（2026-12-10，12-09 日检）是结束拷贝的上游 body 读错误，写成 `upstream read error: …`：连接被断是 `unexpected EOF`，HTTP/2 流被重置是 `stream error …`，上游只是把 body 收尾了则是干净的 EOF——这时**没有**这个子句，行文与此前逐字相同。单行有界（≤200 字节、切点回退到 rune 边界、控制字符折为空格/删除，同 `<摘录>`）。调度超时的那行不带它（成因已写在行首）。此前拷贝循环（`flushCopy` / `flushCopyHeartbeat`）把读错误归类成 `streamUpstreamErr` 后就丢弃：12-09 有 274 条已提交的 aqp 流被上游在终态前掐断（大多同一刻成批），serve.log 只有「ended before its terminal sequence」，分不清是连接被断、流被重置还是上游自己收尾。
 - **② 上游自带错误终态**（error event / error chunk / response.failed，经透传原样转发）：`<摘录>` 是该错误帧 data 载荷的单行有界片段（≤200 字节、切点回退到 rune 边界、控制字符折为空格/删除）；request log 把这条应答落成普通 status 200（usage 帧未到时 token 记 0），此行是 serve.log 里唯一的失败证据。
 - **③ 对端先于上游终态消失**：watcher 只上报它**观察到**的上游结束（EOF/读错），拷贝循环因写失败先行退出时 `Synthesized()` 为 false、①不会触发；请求 ctx 以显式 cause 结束时同一位置落「服务端自己关闭了连接」的 Warn 行，否则落 Info 行。有意不合成（决策 43）：此时上游并未结束，补合成要在拷贝循环退出后再排空录制链，收益仅是给一条无人接收的流补终帧。
   - 写失败的时序：连接对端消失后首个小写入仍落进响应 bufio 并成功返回、`Flush` 静默失败、下一次写入才返回粘滞错误——上游缓冲数据先于 ctx 取消抵达 Read 即走此路径（批量断连与 drain deadline 强关的常态）。
@@ -170,6 +171,7 @@ Responses → {anthropic, chat}（`responsesSSETo*`，读 `response.*` 事件）
 - `internal/targetexec/executor_client_stall_test.go`（⑤：`stalledPeerWriter` 复刻 deadline 粘滞写失败的归因，`testsyn.SilentPeerListener` 下六种阻塞位置的端到端返回/归因）。
 - `internal/targetexec/executor_converted_stream_abort_test.go`（转换流上游断连 / 客户端取消 / keepalive 取消 / 调度超时 / 完整对照）。
 - `internal/targetexec/executor_stream_cancel_test.go`、`internal/targetexec/executor_server_close_test.go`（进程关闭强关：①③④ 含 keepalive 拷贝路径、提交前，以及调用方 deadline 与对端离开两个对照）。
+- `internal/targetexec/executor_stream_read_error_test.go`（`<读错误>`：`TestExecutorStreamCutLogsTheUpstreamReadError`——出数据后连接被断、HTTP/2 流被重置、未出数据、watcher 放弃判定四类都带上读错误，干净 EOF 的对照行逐字不变；`TestReadErrorTextIsOneBoundedLine`、`TestFlushCopyHeartbeatReturnsTheReadError`）。
 - `internal/cli/serve/shutdown_inflight_test.go`（gate 两条关闭路径的 cause、StopAccepting 不取消在途、对端断连保持默认 cause）。
 - `internal/protocol/stream_terminal_watch_test.go`（`TestTerminalWatcher_SynthesizedTerminalStartsOnItsOwnLine`：合成终态自成一行、一事件）与 `internal/app/stream_terminal_test.go`（`TestForward_ChatPassthroughTruncationAfterUnterminatedLineKeepsErrorChunkFramed`：同协议透传截断端到端）与 `internal/forward/failover_abandoned_test.go`、`internal/forward/failover_abandoned_wait_test.go`（决策 64 的收口行：四类终止点 × 两类 cause）与 `internal/forward/failover_abandoned_multipass_test.go`（腿写在早先 pass、调用方在后续 pass 离开：serveOnce 两个出口各收口一行且计数跨 pass，服务端强关不重复打行）。
 - `internal/protocol/stream_terminal_watch_evidence_test.go`（三协议判定访问器 + 摘录边界）、`internal/protocol/stream_terminal_observe_test.go`（只观察 watcher 三协议只报告不追加）。

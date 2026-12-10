@@ -827,13 +827,17 @@ func (executor Executor) commit(
 	// and the ttft marker. Non-stream responses must never see a comment
 	// frame (it would corrupt a JSON body).
 	var end streamEnd
+	// readErr is the upstream body read error when that is what ended the copy
+	// (end == streamUpstreamErr); nil otherwise. The attribution lines below
+	// name it: it is the one fact about a cut the terminal watcher cannot see.
+	var readErr error
 	if heartbeat {
 		// response.Body is the raw source at the bottom of body's wrapper
 		// chain — flushCopyHeartbeat closes it to unplug a parked helper Read
 		// when the client goes away (see the transport comment).
-		end = flushCopyHeartbeat(exchange.Writer, counting, response.Body, keepalive)
+		end, readErr = flushCopyHeartbeat(exchange.Writer, counting, response.Body, keepalive)
 	} else {
-		end = flushCopy(exchange.Writer, counting)
+		end, readErr = flushCopy(exchange.Writer, counting)
 	}
 	body.Close()
 	// zeroUpstreamBody: nothing of the upstream's body ever reached the
@@ -899,8 +903,12 @@ func (executor Executor) commit(
 				logx.Warnf("[proto=%s provider=%s] scheduling timeout ended the stream before its %s — synthesized terminal delivered",
 					plan.ClientProtocol(), dto.Target.Provider, endedBefore)
 			default:
-				logx.Warnf("[proto=%s provider=%s] upstream stream ended before its %s — synthesized a protocol-native error terminal for the client (delivered)",
-					plan.ClientProtocol(), dto.Target.Provider, endedBefore)
+				// The read error tells a broken connection or an HTTP/2 stream
+				// reset from a body the upstream merely closed (2026-12-09: 274
+				// aqp streams ended by the upstream before their terminal, most
+				// of them in same-instant batches, cause invisible).
+				logx.Warnf("[proto=%s provider=%s] upstream stream ended before its %s — synthesized a protocol-native error terminal for the client (delivered)%s",
+					plan.ClientProtocol(), dto.Target.Provider, endedBefore, readErrorClause(readErr))
 			}
 		case terminalWatch.UpstreamErrorTerminal() && convertedStream:
 			// The converter appended its fail-closed terminal: the upstream read
@@ -962,8 +970,8 @@ func (executor Executor) commit(
 				logx.Warnf("[proto=%s provider=%s] scheduling timeout ended the stream before its terminal — nothing synthesized",
 					plan.ClientProtocol(), dto.Target.Provider)
 			} else {
-				logx.Warnf("[proto=%s provider=%s] upstream stream read failed before its terminal — nothing synthesized",
-					plan.ClientProtocol(), dto.Target.Provider)
+				logx.Warnf("[proto=%s provider=%s] upstream stream read failed before its terminal — nothing synthesized%s",
+					plan.ClientProtocol(), dto.Target.Provider, readErrorClause(readErr))
 			}
 		}
 	}
