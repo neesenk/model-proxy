@@ -284,7 +284,7 @@ func (p *Proxy) mcpRouteToolsCall(w http.ResponseWriter, r *http.Request, name s
 			return
 		}
 		if declared && acctBlocked {
-			respBody := mcpkg.BuildErrorResponse(frame.ID, -32000, fmt.Sprintf("tools/call: all backends for tool %q have no schedulable account (frozen or in cooldown) — see `model-proxy status` / `model-proxy unfreeze`", canonical))
+			respBody := mcpkg.BuildErrorResponse(frame.ID, -32000, fmt.Sprintf("tools/call: all backends for tool %q have no schedulable account (frozen or in cooldown) — %s", canonical, mcpSchedulableHint))
 			p.mcpRouteWriteJSON(w, ex, sid, http.StatusOK, respBody)
 			return
 		}

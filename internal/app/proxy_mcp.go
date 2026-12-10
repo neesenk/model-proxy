@@ -608,10 +608,16 @@ func mcpNoAccountErr(srv configdomain.MCPServer) string {
 	return fmt.Sprintf("provider %q has no logged-in account — run `model-proxy login %s`", srv.Provider, srv.Provider)
 }
 
+// mcpSchedulableHint is the operator guidance shared by the pinned face's 503
+// and the route face's -32000 when every backend account is frozen or in
+// cooldown. It names only commands the CLI registers: account state lives
+// under `serve status`.
+const mcpSchedulableHint = "see `model-proxy serve status` / `model-proxy unfreeze`"
+
 // mcpNoSchedulableErr is the twin of mcpNoAccountErr for a pool whose accounts
 // all exist but none may take new work (operator-frozen or in cooldown).
 func mcpNoSchedulableErr(srv configdomain.MCPServer) string {
-	return fmt.Sprintf("provider %q has no schedulable account (frozen or in cooldown) — see `model-proxy status` / `model-proxy unfreeze`", srv.Provider)
+	return fmt.Sprintf("provider %q has no schedulable account (frozen or in cooldown) — %s", srv.Provider, mcpSchedulableHint)
 }
 
 // mcpSchedulableAccounts resolves the provider's live account set (mcpAccounts)
