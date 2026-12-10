@@ -44,8 +44,10 @@ type Record struct {
 	Status        int    `json:"status"`
 	LatencyMs     int64  `json:"latency_ms"`
 	// TTFTMs is time-to-first-byte of the committed response body (proxy
-	// pipeline's first read). Streams ≈ first token; buffered conversions ≈
-	// total. 0 = unknown (records written before the field existed).
+	// pipeline's first read, counted only when an upstream byte stands behind
+	// it). Streams ≈ first token; buffered conversions ≈ total. 0 = no first
+	// byte observed (a proxy-synthesized terminal, a caller that left before
+	// the first chunk) or unknown (records written before the field existed).
 	TTFTMs       int64  `json:"ttft_ms,omitempty"`
 	RequestSize  int    `json:"request_size"`
 	ResponseSize int64  `json:"response_size"`
@@ -77,12 +79,14 @@ type Record struct {
 	// Omitted from the JSONL line when nil (attempt legs, pre-field records).
 	Profile *RequestProfile `json:"profile,omitempty"`
 	// Usage is the live-observed token tuple persisted ONLY when the captured
-	// response body was truncated at max_body_bytes (so ExtractUsage over the
-	// truncated prefix would drop or mis-split the terminal usage frame).
+	// response body was truncated at max_body_bytes (parsing the truncated
+	// prefix would drop or mis-split the terminal usage frame).
 	// Untruncated records leave Usage nil and derive usage from ResponseBody.
 	Usage *RecordUsage `json:"usage,omitempty"`
-	// ParsedUsage is a query-time projection of ResponseBody (ExtractUsage)
-	// for aggregate views that strip bodies as they read (Filter.UsageOnly).
+	// ParsedUsage is a query-time projection of the record's usage
+	// (EffectiveUsage: the persisted Usage when present, else parsed from
+	// ResponseBody) for aggregate views that strip bodies as they read
+	// (Filter.UsageOnly).
 	// Never persisted: the JSONL encoder does not write it and json:"-"
 	// keeps decoded lines from populating it.
 	ParsedUsage Usage `json:"-"`

@@ -306,10 +306,8 @@ func extractSSEUsage(body string) Usage {
 				// usage frame. step-plan repeats its message_start placeholder
 				// split (input 1 + cache_read prompt-1, output growing) at the
 				// top level of every content_block_delta; left to the untyped
-				// ledger below, the per-field maximum carried the placeholder
-				// past message_delta's real split (serve audit 2026-12-05: 11
-				// requests indexed with 259,353 cache-read tokens their
-				// terminal frames never reported). counters.UsageScanner reads
+				// ledger below, the per-field maximum would carry the placeholder
+				// past message_delta's real split. counters.UsageScanner reads
 				// usage off message_start/message_delta only — same rule here.
 			default:
 				u.Input = max(u.Input, frame.Input)

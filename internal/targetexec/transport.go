@@ -425,7 +425,9 @@ type timingResponseWriter struct {
 	flusher      http.Flusher
 	// writeDeadline, when set by commit, is the absolute deadline of this
 	// response's client writes: the request's upstream-timeout deadline plus
-	// streamWriteGrace. The copy loops reach it through clientWriteBound.
+	// a tail grace of min(streamWriteGrace, the budget left since the last
+	// dispatch) — see clientWriteDeadline. The copy loops reach it through
+	// clientWriteBound.
 	writeDeadline time.Time
 }
 

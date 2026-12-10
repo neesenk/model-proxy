@@ -20,8 +20,9 @@ import (
 // prov.UsageURL when set, otherwise openai_base_url + "/models" (the natural
 // Bearer-GET probe), or "" when neither is set (login skips validation). It is
 // field-based (not provider_id-based): providers with a real usage API set
-// usage_url (zhipu/deepseek/volcengine/kimi-code → unchanged); providers without
-// one validate against openai_base_url/models (qwen-plan) or, for pure-decisions
+// usage_url (zhipu/deepseek/volcengine/kimi-code → unchanged); providers
+// without one validate against openai_base_url/models (qwen-plan; step-plan
+// derives its usage endpoint itself and also lands here) or, for pure-decisions
 // providers (typesafe), decisions_base_url/models. Shared by the
 // "Validating…" message gate and AddApikeyAccount's ValidateKeyBearerGET call.
 // Providers whose resolved endpoint is public and auth-ignoring

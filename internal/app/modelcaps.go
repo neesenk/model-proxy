@@ -93,8 +93,8 @@ func modelCapsModels(cfg *configdomain.Config, derived map[string][]configdomain
 }
 
 // probeAllModelCaps probes every provider's model protocol matrix once
-// (skipping providers whose fingerprint matches and whose models are all
-// concluded) and persists the results. Providers with a ProtocolHint (codex)
+// (skipping providers whose fingerprint matches and whose models have
+// nothing probe-pending) and persists the results. Providers with a ProtocolHint (codex)
 // are synthesized, not probed: the hint already declares their protocol.
 // Runs synchronously; callers dispatch it on a tracked goroutine with a
 // stop/budget-bound ctx (boot/reload via runWireProbePass) or invoke it
@@ -257,10 +257,10 @@ func (p *Proxy) probeAllModelCaps(ctx context.Context) {
 				for _, leg := range legs {
 					v := fold.Add(string(leg.Leg), leg.Probed, leg.Status, leg.Err, leg.Body, leg)
 					if v == runtimewire.Unknown {
-						// Unknown is the only verdict with no persisted cause —
-						// without this line a transient (upstream 429/5xx vs a
-						// proxy-side dial/timeout) is indistinguishable after
-						// the fact. Status/err only; the body may carry
+						// The cause is persisted with the verdict, the status and
+						// error are not — without this line an upstream 429/5xx
+						// is indistinguishable from a proxy-side dial/timeout
+						// after the fact. Status/err only; the body may carry
 						// sensitive text.
 						logx.Warnf("[modelcaps] %s/%s leg %s inconclusive: status=%d err=%v",
 							name, model, leg.Leg, leg.Status, leg.Err)

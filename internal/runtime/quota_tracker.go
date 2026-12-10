@@ -54,7 +54,8 @@ type QuotaTracker struct {
 	// storm doesn't fire N upstream Quota() calls + N persists. Guarded by mu.
 	RefreshGuard map[string]*RefreshState
 	// syncErrs records each quota key's most recent FAILED sync (cleared by the
-	// next successful one). The Manager keeps the last-known-good snapshot on a
+	// next successful one, and pruned on reload for keys that left the
+	// config). The Manager keeps the last-known-good snapshot on a
 	// failed sync — correct for scheduling, but it erases every trace of the
 	// failure from the data surface (the Accounts pill keeps showing the aging
 	// good numbers). This tracker-side record is what /api/status surfaces as
@@ -368,7 +369,7 @@ func (t *QuotaTracker) PruneSyncErrors(generation uint64, liveKeys map[string]bo
 
 // recordSyncOutcome is the single choke point every fetch path (pollAll,
 // pollOne, refreshOne) reports through: a failed sync is logged AND recorded in
-// the tracker's syncErrs (the surface /api_status reads — the Manager keeps the
+// the tracker's syncErrs (the surface /api/status reads — the Manager keeps the
 // previous snapshot on failure, quotaSyncFailedKeepsExisting, so without this
 // record a provider whose upstream usage endpoint is down would silently serve
 // an aging snapshot with no operator-visible trace of WHY it is aging); a

@@ -19,9 +19,8 @@ type AqpErrorTranslator struct{}
 //
 //   - a project out of budget answers 402 with a retcode envelope that spells
 //     none of the quota words — {"retcode":40200,"message":"Project: <id>, no
-//     available budget"} (2026-12-01 00:03:05: committed raw to a batch client
-//     while the route's other accounts served the model) → rate limited
-//     (quota);
+//     available budget"} (recorded on the wire 2026-12-01 00:03:05) → rate
+//     limited (quota);
 //   - a model the endpoint does not serve answers 400 with
 //     {"retcode":40403,"message":"Model not supported by this endpoint"} →
 //     model denied. A plan-tier "not supported" is not about the model;

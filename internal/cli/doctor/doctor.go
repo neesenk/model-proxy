@@ -40,7 +40,7 @@ func CmdDoctor(args []string, cfg *configdomain.Config, cfgPath string) {
 	DoctorWithCfg(cfg)
 }
 
-// doctorWithCfg renders the doctor diagnostic for an already-loaded config.
+// DoctorWithCfg renders the doctor diagnostic for an already-loaded config.
 // Extracted from cmdDoctor so tests can drive it in-process with a hand-built
 // Config (no temp config file needed). Writes to stdout; returns the warning
 // count.

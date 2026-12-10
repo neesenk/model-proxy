@@ -540,11 +540,10 @@ func (p pipeline) writeAllTargetsFailed(
 		msg = fmt.Sprintf("all providers for model %q are rate-limited; retry after %ds", req.exposed, decision.RetryAfterSeconds)
 	}
 	// The chain's closing line, and the only place serve.log learns how an
-	// all-targets-failed request ended: each hop had logged "…; trying next"
-	// and then nothing — a status scan of serve.log read 0×502 on 2026-12-07
-	// while 277 requests were answered 502, a record held by the request-log
-	// rows and the stats counter alone. So it does not ride on the request
-	// log being enabled. st.attempt is the hop count across every pass (the
+	// all-targets-failed request ended: each hop logs "…; trying next", and
+	// without this line the ending is on record only in the request-log rows
+	// and the stats counter. So it does not ride on the request log being
+	// enabled. st.attempt is the hop count across every pass (the
 	// index the terminal row carries) and st.passes the rounds run, the ones
 	// that dispatched nothing included: a saturated route reads "0 hop(s)
 	// tried across 3 pass(es)".

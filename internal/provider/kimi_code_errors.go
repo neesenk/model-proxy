@@ -20,8 +20,7 @@ var kimiDeveloperRoleRe = regexp.MustCompile(`(?i)role ?["'` + "`" + `]?develope
 //
 //   - the exhausted five-hour coding-plan window is answered 403 "You've
 //     reached your 5-hour usage limit. Your quota will reset when the current
-//     5-hour window ends." (2026-09-20: committed raw — no cooldown, no
-//     failover — while the plan window was spent) → rate limited (quota). The
+//     5-hour window ends." (recorded on the wire 2026-09-20) → rate limited (quota). The
 //     evidence is the envelope's own message, read only on the statuses a
 //     budget is refused on;
 //   - a chat body carrying the OpenAI developer role is rejected 400 with

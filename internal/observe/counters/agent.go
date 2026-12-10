@@ -15,7 +15,8 @@ import (
 
 // DetectAgent maps a request's User-Agent / known agent headers to a short,
 // stable lowercase label (no spaces). Order matters: the most specific signals
-// first. "unknown" = no UA at all; unrecognized UAs fall back to a label
+// first. "unknown" = no UA and no x-claude-code-session-id header;
+// unrecognized UAs fall back to a label
 // derived from the UA (uaLabel) so distinct unknown clients remain
 // distinguishable; "other" survives only for a UA that is entirely
 // whitespace (no signal whatsoever).

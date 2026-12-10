@@ -35,8 +35,8 @@ const (
 
 // ClassifyFailure is the one entry through which the forward path reads a
 // failed upstream answer: every path that calls an upstream (the executor,
-// BufferedLeg, the decisions selector leg, the guard adjudication seam)
-// classifies exactly once, here, and nowhere else. The vendor's own
+// BufferedLeg, the decisions selector leg, the guard adjudication seam, the
+// model-protocol probes) classifies here, and nowhere else. The vendor's own
 // translator is asked first; an answer it does not claim is read by the
 // common rules.
 func ClassifyFailure(impl provider.Provider, reply UpstreamReply) Translation {

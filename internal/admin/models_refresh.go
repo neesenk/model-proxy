@@ -1,11 +1,13 @@
 package admin
 
-// models_refresh.go — the daemon twin of `model-proxy models refresh
-// <provider>` (POST /api/models/refresh): fetch the provider's live model
-// list, probe every candidate with the 3-protocol matrix, overwrite
-// providers.<name>.models with the callable subset (comment-preserving),
-// hot-reload, and replace the provider's cached verdicts with the fresh
-// matrix. The safety nets mirror the CLI (docs/backend-contracts.md): a
+// models_refresh.go — the legacy synchronous form of `model-proxy models
+// refresh <provider>` (POST /api/models/refresh is served by the
+// asynchronous job in models_refresh_async.go; this port remains for command
+// implementations without ModelsRefreshPrepareAPI): fetch the provider's live
+// model list, probe every candidate with the 3-protocol matrix, overwrite
+// the provider's models in the store with the kept subset, hot-reload, and
+// replace the provider's cached verdicts with the fresh matrix. The safety
+// nets mirror the CLI (docs/backend-contracts.md): a
 // fetch/probe outage never wipes models: — an inconclusive leg (transient
 // 429/5xx/auth) holds no negative information, so its model is kept, and the
 // merged/policy-filtered list is written unvalidated with a warning when the

@@ -98,8 +98,8 @@ type StatusResp struct {
 	Counters   map[string]StatusCounters    `json:"counters"`
 	Warnings   []string                     `json:"warnings"`
 	// CredentialAlerts mirrors /api/status `credential_alerts` (the global
-	// banner source); the CLI DTO keeps --json passthrough complete — no
-	// dedicated terminal section is rendered (banner is a Web-only surface).
+	// banner source) so --json stays a complete passthrough; no dedicated
+	// terminal section is rendered (banner is a Web-only surface).
 	CredentialAlerts []CredentialAlert `json:"credential_alerts"`
 }
 

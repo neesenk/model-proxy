@@ -99,8 +99,8 @@ type ProviderAccounts struct {
 	// Billing is payment-method metadata only (what the upstream charges). It
 	// is NOT a quota-query or scheduling input: whether a provider's quota can
 	// be polled/displayed is decided by the provider implementation (a
-	// configured usage_url, or its own console-only snapshot), never by this
-	// label.
+	// configured usage_url, an endpoint it derives itself, or its own
+	// console-only snapshot), never by this label.
 	Billing  string    `json:"billing"`
 	Accounts []Account `json:"accounts"`
 	// ProxyURL is the provider's configured proxy_url with any userinfo
@@ -1236,13 +1236,15 @@ type CommandAPI interface {
 	// Provider form's transient fields WITHOUT persisting anything — no
 	// provider is created, nothing reloads.
 	PreviewProviderModels(ctx context.Context, request ProviderModelsPreviewRequest) ([]string, error)
-	// RefreshModels is the daemon twin of `model-proxy models refresh
-	// <provider>`: fetch the provider's live model list, probe every candidate
-	// with the 3-protocol matrix, overwrite providers.<name>.models with the
-	// callable subset, hot-reload, and replace the provider's cached verdicts
-	// with the fresh matrix. Safety nets mirror the CLI — a fetch/probe
-	// outage never wipes models:, the list is written unvalidated with a
-	// warning instead.
+	// RefreshModels is the legacy synchronous form of `model-proxy models
+	// refresh <provider>`: fetch the provider's live model list, probe every
+	// candidate with the 3-protocol matrix, overwrite the provider's models in
+	// the store with the kept subset, hot-reload, and replace the cached
+	// verdicts with the fresh matrix. It keeps no upstream ledger and has no
+	// force/pending handling; production serves POST /api/models/refresh
+	// through ModelsRefreshPrepareAPI (the asynchronous job) instead. Its
+	// safety net mirrors the CLI's: a fetch/probe outage never wipes models:,
+	// the list is written unvalidated with a warning instead.
 	RefreshModels(ctx context.Context, provider string) (ModelsRefreshResult, error)
 	// ProbeMCP runs the MCP handshake (initialize + tools/list) against one
 	// mcp: server through its configured credentials — the daemon twin of

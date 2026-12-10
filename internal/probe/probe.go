@@ -3,9 +3,11 @@
 // CLI (`model-proxy test`, `models refresh`) and the Web active-probe port,
 // and the three-protocol matrix probe (ProbeModelProtocols) shared by the
 // daemon's startup capability probing, `models refresh` and `wire record`.
-// Provider construction and credential binding stay in the application;
-// verdict classification and storage live in internal/runtime/wirecap — this
-// package only executes exchanges and reports raw outcomes.
+// Provider construction and credential binding stay in the application. This
+// package executes the exchanges and reads each answer's vendor/common
+// meaning (classifyProbeReply → targetexec.ClassifyFailure) into the leg's
+// Translation; what that means for routing — model-protocol verdicts, causes
+// and retry policy — is internal/runtime/wirecap's.
 package probe
 
 import (

@@ -23,10 +23,10 @@ var stepPlanConcurrencyLimitRe = regexp.MustCompile(`(?i)concurrency reached\b.{
 //
 //   - the spent Credit 月池: 402 `quota_exceeded` ("Step Plan credit
 //     exhausted"), and since 2026-12-07 402 `type: insufficient_credit` /
-//     "you have no left credit for step plan" → rate limited (quota). The
-//     first code is common vocabulary too (no vendor is on record for
-//     introducing it); it is claimed here regardless, so a body carrying it
-//     beside the plan sentence keeps the quota verdict below.
+//     "you have no left credit for step plan" → rate limited (quota). Both
+//     codes are this vendor's dialect (no other vendor is on record for
+//     them), so a body carrying one beside the plan sentence keeps the quota
+//     verdict below.
 //   - an envelope message saying the account has no active Step Plan
 //     subscription → account denied (plan inactive). The statement must sit
 //     in the envelope's own message — request content echoed elsewhere in the

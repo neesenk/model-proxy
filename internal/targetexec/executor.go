@@ -233,10 +233,9 @@ func (executor Executor) Execute(attempt Attempt) Result {
 	// hopStarted is the first dispatch of this hop. Each loop iteration is one
 	// dispatch (a same-target in-place retry re-enters the loop), and the
 	// committed attempt's timing must span all of them: the caller waited
-	// through a redispatch's dead first try as much as through the answer.
-	// Restarting the clock at the last dispatch dropped that wait from the
-	// request log, the LAT/TTFT samples and the quality EWMA (2026-12-03: a
-	// 60s stall before an unexpected EOF committed as 51s, TTFT 30s).
+	// through a redispatch's dead first try as much as through the answer —
+	// a clock restarted at the last dispatch would drop that wait from the
+	// request log, the LAT/TTFT samples and the quality EWMA.
 	var hopStarted time.Time
 	for authAttempt := 0; authAttempt < 2; authAttempt++ {
 		targetURL := strings.TrimRight(plan.BaseURL(), "/") + plan.UpstreamPath()
@@ -368,10 +367,11 @@ func (executor Executor) Execute(attempt Attempt) Result {
 		// by vendor wording: ClassifyFailure reads the vendor's translator
 		// first, then the rules that name no vendor, and the policy for each
 		// fault is written here once. The observed status and body ride along
-		// as the leg's evidence. A failed answer's body is always read (bounded)
-		// before it is judged — what a body means does not depend on the
-		// status it arrived on — and replayed for a status that is passed
-		// through unchanged.
+		// as the leg's evidence. From here on a failed answer's body is always
+		// read (bounded) before it is judged — what a body means does not depend
+		// on the status it arrived on — and replayed for a status that is passed
+		// through unchanged. (A 401 is settled above as a credential denial
+		// before any wording is read.)
 		var peek []byte
 		translation := Translation{Fault: FaultNone}
 		if response.StatusCode >= http.StatusBadRequest {
@@ -972,8 +972,7 @@ func (executor Executor) commit(
 	// client-facing stream. The terminal the watcher synthesized for an
 	// upstream that ended before its first data line is client-visible, but it
 	// is the proxy's own error, not a first token — it must not become a TTFT
-	// sample (12-02: zero-byte streams fabricated TTFT into first_byte_count
-	// and the quality EWMA).
+	// sample.
 	firstUpstreamByte := true
 	if dto.UpstreamBodyStarted != nil {
 		firstUpstreamByte = dto.UpstreamBodyStarted()

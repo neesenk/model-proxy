@@ -280,8 +280,8 @@ func (w *TerminalWatcher) Close() error { return w.body.Close() }
 // missing) — whether the stream was cut mid-answer or never started. A
 // stream that never started is the empty 200: its bare end reaches a lenient
 // client as a successful answer with no chunks, so it is closed with the same
-// protocol-native error (2026-12-04; the executor keeps its zero-byte model
-// lock by keying on UpstreamBytes instead of on the bytes the client saw).
+// protocol-native error (the executor keeps its zero-byte model lock by
+// keying on UpstreamBytes instead of on the bytes the client saw).
 // Two deliberate exceptions: an observing watcher never synthesizes (the
 // converter below it owns termination), and a never-started stream is left as
 // it is when it is no longer deliverable — the caller left, so the terminal

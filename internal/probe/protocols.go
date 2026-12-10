@@ -43,6 +43,9 @@ var Legs = []Leg{LegChat, LegAnthropic, LegResponses}
 // openai_base_url, anthropic needs anthropic_base_url) — classification treats
 // it as definitionally unsupported. Status 0 with Err set means the request
 // never reached an HTTP exchange (build/auth/network).
+// Translation is the answer's meaning per targetexec.ClassifyFailure (vendor
+// ModelProbeClassifier wording first); the wirecap fold reads it as the
+// leg's evidence.
 type LegResult struct {
 	Leg         Leg
 	Probed      bool

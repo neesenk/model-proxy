@@ -365,10 +365,10 @@ export function syncErrLabel(kind) {
 // providerDisplayName (labels may be null: the "name · <8-char id>" fallback)
 // and states the operator fix; the raw error rides the title attribute. Empty
 // string when there is nothing to show — the caller then hides the container.
-// Persistent by design: the backend record clears on the next successful
-// quota sync (poll) or the account's next 2xx (denial), so the banner
-// disappears exactly when the credential recovers; it is deliberately not
-// dismissible.
+// Persistent by design: the backend record clears when the credential
+// recovers (the next successful quota sync for a sync error, the account's
+// next 2xx for a denial) or when reload prunes the records of accounts that
+// left the config; it is deliberately not dismissible.
 export function credentialBannerHTML(alerts, labels) {
   if (!Array.isArray(alerts) || alerts.length === 0) return '';
   return alerts.map((a) => {

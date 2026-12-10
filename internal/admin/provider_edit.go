@@ -133,7 +133,8 @@ func rewriteConfigYAML(configFile string, fn func(root *yaml.Node) (bool, error)
 
 // editProvider applies the structured editor's provider payload to the store:
 // the same field whitelist the yaml path exposed (provider_id, base URLs,
-// usage_url, billing, models, alias, catalog_alias). Creating a provider
+// usage_url, proxy_url, priority, billing, models, alias, catalog_alias).
+// Creating a provider
 // starts from an empty entry — the effective-config validation inside the
 // mutation rejects one without a base URL or provider_id. Deleting is NOT an
 // edit: it lives in DeleteProvider alone (DELETE /api/providers/<name>), which

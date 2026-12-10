@@ -773,7 +773,7 @@ type Scheduling struct {
 	RetryWait         string `yaml:"retry_wait"`          // all targets cooling down: wait ≤ this for the earliest expiry and retry (≤2×) instead of an immediate error (default 10s; "0" disables)
 	UpstreamTimeout   string `yaml:"upstream_timeout"`    // per-upstream-request timeout (default 1800s)
 	StreamKeepalive   string `yaml:"stream_keepalive"`    // SSE comment heartbeat into client-facing streams after this much upstream silence (default 15s; "0" disables)
-	StickyDwell       string `yaml:"sticky_dwell"`        // min time on the chosen provider before re-evaluating (default 1m)
+	StickyDwell       string `yaml:"sticky_dwell"`        // idle time since the session's last response ended before a parked session binding is re-evaluated (default 1m)
 	LoadBalanceDwell  string `yaml:"load_balance_dwell"`  // load_balance routes: idle time a session keeps its rotation slot before re-rotating (default 30m)
 	QuotaPollInterval string `yaml:"quota_poll_interval"` // background poll cadence (default 5m)
 	QuotaSwitchMargin int    `yaml:"quota_switch_margin"` // switch if another plan provider's effective remaining beats current by ≥ this many pct points (default 15)

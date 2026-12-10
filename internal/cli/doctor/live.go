@@ -240,9 +240,10 @@ func availableAlt(ri appapi.StatusRoute, first string) string {
 
 // quotaFixHint suggests the right quota remedy: every credential POOL (API-key
 // and OAuth alike — aqp/codex pool too once they have a plural pool file)
-// gains headroom from an extra account via login; pool-less OAuth providers
-// (still on the legacy single-account file) and everything else need a config
-// change (more route targets) or must wait out the reset.
+// gains headroom from an extra account via login; any other provider that
+// can be pooled but is not yet also points at login (it enters the pool);
+// only aqp/codex on the legacy single-account file need a config change
+// (more route targets) or must wait out the reset.
 func quotaFixHint(cfg *configdomain.Config, parent, route string) string {
 	if prov, ok := cfg.Providers[parent]; ok {
 		if _, pooled := climodels.PoolVirtuals(cfg, parent); pooled {

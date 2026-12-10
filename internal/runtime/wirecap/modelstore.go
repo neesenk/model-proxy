@@ -59,7 +59,7 @@ func (mp ModelProtocols) ProbePending() bool {
 }
 
 // Concluded reports whether every leg reached a final verdict (yes or no).
-// Unknown legs are re-probed on the next pass.
+// Which unknown legs are re-probed is ProbePending's call, not this one's.
 func (mp ModelProtocols) Concluded() bool {
 	return mp.Chat != Unknown && mp.Anthropic != Unknown && mp.Responses != Unknown
 }

@@ -54,8 +54,9 @@ func (p *Proxy) refreshCatalogAsync() {
 }
 
 // closeRuntimeServices establishes one shutdown order:
-// reject new Proxy-owned tasks → drain the security audit log → drain request
-// log → wait for periodic loops/refreshes → final stats/state flushes.
+// reject new Proxy-owned tasks → reap stdio MCP children → drain the security
+// audit log → drain request log → wait for periodic loops/refreshes → final
+// stats/state flushes.
 func (p *Proxy) closeRuntimeServices() {
 	p.lifecycle.BeginStop()
 	// Reap stdio MCP children first: they write no logs, and killing them

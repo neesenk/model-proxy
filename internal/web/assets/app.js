@@ -6595,8 +6595,10 @@ async function toggleModel(provider, model, disable, el) {
 // modelsRefreshResults is the per-provider models-refresh popover state
 // (provider → {html, busy, timer}). The popover floats under the provider
 // card's Refresh button and carries data-popup + hidden per the popup
-// contract, so the 5s Status tick holds while it is open; the explicit
-// post-success renderStatusTab() bypasses that gate and rebuilds the card,
+// contract. A busy popover also carries data-refresh-progress and is exempt
+// from the tick hold (the 5s Status tick is what advances it); a finished
+// popover holds like any other popup. The explicit post-success
+// renderStatusTab() bypasses that gate and rebuilds the card,
 // so the popover re-fills from this map on every render (same survival
 // pattern as routeTestResults on the Schedule card).
 const modelsRefreshResults = new Map();
@@ -6824,6 +6826,8 @@ function rebuildPmmModelList(modal) {
 // provider_models + provider_meta.alias, the same config truth the Config
 // page edits — never from the probe matrix, so disabled and never-probed
 // models are editable too. Saving is a full replacement through
+// POST /api/config/edit {kind:'provider'}.
+
 // openProviderSettings opens the Accounts-page provider settings dialog,
 // prefilled from /api/config provider_meta (the store's values; proxy_url
 // redacted). One POST /api/config/edit {kind:'provider'} saves it — the same
