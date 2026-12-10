@@ -51,7 +51,7 @@ detach 属性的平台差异位于 `internal/cli/serve/detach_unix.go` / `intern
   管道/重定向/文件保留标准库默认 `LstdFlags` 时间戳（CI、收集场景）。
   serve 系命令启动时显式 `log.SetFlags(LstdFlags|Lmicroseconds)` 覆盖该判定，运行日志
   恒带时间戳。
-- 例外：`takeover`/`restore` 的逐客户端进度走 `log.Printf`（stderr）；`models refresh` 的 diff 行（`config: added/removed ...`）和 fallback 通知走 stderr；`doctor` 的 `✗ config invalid` 走 **stdout**（`fmt.Println`，见 §12）。
+- 例外：`takeover`/`restore` 的逐客户端进度走 `log.Printf`（stderr）；`models refresh` 的 diff 与通知行（`upstream: added/delisted ...`、`config: added/removed ...`、`config: pending ...`、fallback 通知）走 stderr；`doctor` 的 `✗ config invalid` 走 **stdout**（`fmt.Println`，见 §12）。
 - **serve.log 轮转**：顶层 `log_rotate_max_size`（缺省 134217728=128MB；显式 `0` 关闭）与
   `log_rotate_keep`（缺省 4）在 serve 进程内做 copy+truncate 轮转——supervisor/worker 共享
   继承的 O_APPEND fd，rename 会把写入留在旧 inode，故归档为 `serve-YYYYMMDD-HHMMSS.log`
@@ -60,9 +60,9 @@ detach 属性的平台差异位于 `internal/cli/serve/detach_unix.go` / `intern
   restart 脚本不受影响。failover 警告行携带失败腿状态（语义权威在
   `docs/architecture/routing-and-failure.md`）：
   `target N (<provider>/<model>) failed (status <code>); trying next`——传输层错误带
-  502（专属的 `upstream error:` 行就在上方），零字节 2xx / 模型拒答 / auth 错误带观测到的
-  真实状态；status 0 表示该腿未回填状态码（包括部分已识别的 402/403 配额耗尽路径），
-  request-log attempt 腿仍以 502 落档。派发前门禁拒绝（model lock / 熔断开路 / 并发饱和——账号
+  502（专属的 `upstream error:` 行就在上方），零字节 2xx / 模型拒答 / auth 错误 / 配额耗尽（含非 429 的
+  402/403）带观测到的真实状态；status 0 只剩本端构造请求与鉴权头解析失败两种（没有上游应答，
+  未回填状态码），request-log attempt 腿仍以 502 落档。派发前门禁拒绝（model lock / 熔断开路 / 并发饱和——账号
   已学到并发上限且在途已满）另打
   `target N (<provider>/<model>) skipped (<reason>); trying next`（无网络接触、无熔断
   计数，attempt 腿以 502 + 原因文本落档）。全链失败的终局另有一行收口（Warn
@@ -517,6 +517,7 @@ Provider:   <PROVNAME>
 ```
 models [provider]
 models refresh <provider> [--force]
+models peek <provider>
 models pull
 ```
 
@@ -540,7 +541,7 @@ stdout：`models.dev catalog refreshed: <N> unique models, etag <ETAG>`。网络
 非 2xx、malformed 200 或无 cache 的异常 304：有旧 cache 时 stderr 告警并继续
 使用旧值；无可用 cache 时 stderr + exit 1（`log.Fatal`），且不会写入坏响应。
 
-### `models refresh <provider> [--force]`（`cmdModels` refresh 分支 + `probeAndWriteModels`）
+### `models refresh <provider> [--force]`（`cmdModels` refresh 分支 + `probeAndWriteModelsWithUpstream`）
 
 写回目标：`~/.model-proxy/provider.json`（provider store，`WriteProviderModels` →
 `providerstore.Mutate`——锁内 RMW + 整体 effective 校验 fail-closed）。同一 mutation 会
@@ -549,7 +550,7 @@ stdout：`models.dev catalog refreshed: <N> unique models, etag <ETAG>`。网络
 
 候选集：`FetchModels()` 成功 -> `mergeModelIDs(existing, fetched)`；**`FetchModels` 失败（无 `/models` 端点 / 未登录 / 网络错）-> fallback**：stderr 通知 + `mergeStringIDs(existing, routeModelsForProvider(cfg, prov))`。然后统一走 `probeAndWriteModels`。
 
-fetch 成功后先向 stderr 打印 `upstream: added N -> [...]` / `upstream: delisted N -> [...]`（首次以 config 为基线，之后以 `model_caps.json` 的 upstream 台账为基线），再做协议探测。默认跳过台账中已确定性淘汰且仍在上游列表的模型；`--force` 全量重检。已配置模型始终重验，新模型至少一腿 Yes 才写入 config，全 unknown 的新模型只打印 `config: pending ...`，不落 provider.json。已探到 Yes 但写配置失败的模型下一轮仍是候选。单腿超时取 `min(upstream_timeout,30s)`。
+fetch 成功后先向 stderr 打印 `upstream: added N -> [...]` / `upstream: delisted N -> [...]`（首次以 config 为基线，之后以 `model_caps.json` 的 upstream 台账为基线），再做协议探测。默认跳过两类台账已知的模型——已确定性淘汰且仍在上游列表的，以及未配置且末次探测只有 quota/auth unknown 的（都不自动重探）；`--force` 全量重检。已配置模型始终重验，新模型至少一腿 Yes 才写入 config，全 unknown 的新模型只打印 `config: pending ...`，不落 provider.json。已探到 Yes 但写配置失败的模型下一轮仍是候选。单腿超时取 `min(upstream_timeout,30s)`。
 
 **上游 display name（`provider.ModelInfoLister`，fetch 成功时）**：实现了该可选接口的 provider（kimi-code）会把上游自报的展示名逐行打到 stderr：
 ```
@@ -557,7 +558,7 @@ upstream model name: <ID> -> <DISPLAY_NAME>
 ```
 仅当 display name 存在且 ≠ id 时打印。背景：上游可能在**稳定 id 背后换模型**（Kimi Code 把 "K2.8 Preview" 塞进 `kimi-for-coding`，id 不变、模型已换）——id 集合永远显不了形，上游自报名是唯一信号（也是厂商 CLI 展示给用户的名字）。
 
-**stderr 通知（fallback 时）**：
+**stderr 通知**（第一行无条件打印，第二行仅 fetch 失败回退时）：
 ```
 Refreshing models from <PROVNAME>...
 models endpoint unavailable for <PROVNAME> (<ERR>); probing route-configured models instead
@@ -590,7 +591,7 @@ filtered out <N> model(s):
 config: added <N> -> [<ADDED...>]
 config: removed <N> -> [<REMOVED...>]
 ```
-`added`/`removed` 来自 `diffStringSets`，已排序。无变化 -> 不写盘、不打 diff、不 reload。写盘失败 -> stderr `writing models to config: <ERR>` + exit 1（`log.Fatal`）。写盘成功后 `maybeReloadDaemon`（无 daemon/陈旧 pid 文件时静默；daemon 存活但 SIGHUP 发送失败时打 stderr `warning: could not signal daemon ... run `model-proxy serve reload``——否则本次写入要等下次 reload 才生效而用户无感知）。
+`added`/`removed` 来自 `diffStringSets`，已排序。无变化 -> 不写盘、不打 config diff；verdict 或 upstream 台账已成功落盘时仍 SIGHUP 运行中的 daemon。写盘失败 -> stderr `writing models to config: <ERR>` + exit 1（`log.Fatal`）。写盘成功后 `maybeReloadDaemon`（无 daemon/陈旧 pid 文件时静默；daemon 存活但 SIGHUP 发送失败时打 stderr `warning: could not signal daemon ... run `model-proxy serve reload``——否则本次写入要等下次 reload 才生效而用户无感知）。
 
 退出码：成功 0；未知 provider / 写盘失败 -> 1。
 
@@ -640,7 +641,7 @@ route <EXPOSED>: <N> targets
     routes:    <N> (derived from provider model lists; explicit routes override)
       <EXPOSED>: <N> targets
       ...
-    scheduling: threshold=<T> cooldown=<D> rate_backoff=<D> timeout=<D> dwell=<D>
+    scheduling: threshold=<T> cooldown=<D> persist=<D> rate_backoff=<D> timeout=<D> dwell=<D>
     credentials: pools=<MODE> (<SOURCE>) oauth=<MODE> (<SOURCE>)
     guard: secrets=<ACTION> known_secrets=<BOOL> decode=<BOOL> paths=<ACTION> audit=<BOOL>
       audit_path: <PATH>
@@ -716,12 +717,13 @@ route kimi-k3 — 4 target(s)
 schedule   # 查询运行中 daemon 的 GET /debug/schedule
 ```
 
-逻辑（`internal/cli/status/schedule.go` 的 `CmdSchedule`）：HTTP GET `http://<LISTEN>/debug/schedule`，10s 超时，渲染 `RenderScheduleRoutes`（`internal/cli/status/status.go`，与 `serve status` 共享）。
+逻辑（`internal/cli/status/schedule.go` 的 `CmdSchedule`）：HTTP GET `http://<LISTEN>/debug/schedule`，10s 超时，渲染 `clicommon.RenderScheduleRoutes`（`internal/cli/clicommon/common.go`，与 `serve status` 共享）。
 
 ### stdout（`renderScheduleRoutes`，每路由一块）
 
 ```
-<MODEL> -> <FIRST_CHOICE_PROVIDER>
+<MODEL> → <FIRST_CHOICE_PROVIDER>
+    pinned: <PROVIDER> (<到期>)                          # 仅当该路由有 pin
     <PROVIDER> <TIER>  surplus <+0.00>  p<PRIORITY><EXTRA>
     ...
     sticky:  <STICKY_PROVIDER>, <N>s dwell left      # 仅当有 sticky
@@ -838,9 +840,9 @@ model-proxy  v<VERSION> · <UPTIME> · <LISTEN>
 **Quota (N)**（`renderQuota`）— 每 provider 一块：
 ```
   <NAME>[ · <ACCOUNT>][ · <PLAN>]
-      <LABEL>[(ultimate)|(short)]  <PCT%|->  <BAR(16)>  resets <RESET_AT>
+      <LABEL>[(ultimate)|(short)]  <PCT%|—>  <BAR(16)>  resets <RESET_AT>
 ```
-`q.Err` 非空 -> `      no data (<ERR>)`(dim)。`<BAR>` = `progressBar(usedPct, 16)`。`<PCT>` 为已用百分比，保留小数点后一位（如 `40.0%`）。`resets` 仅当 `ResetsAt` 非零（`FormatResetAt`）。两处代理相关的补充：①错误是**出站代理拨号失败**时写作 `Proxy <ADDR> is unreachable (<CAUSE>) — fix: model-proxy provider set <PROVIDER> --proxy-url <URL|off|inherit>; raw: <ERR>`（拿不到代理地址时开头为 `The proxy is unreachable`；`<PROVIDER>` 取配额键的父 provider）；②`q.SyncErr` 非空而 `Err` 为空（留有旧快照、最近一次同步失败）时先打 `      stale — latest sync failed (<同①>)`(dim)，再照常列窗口——此前 CLI 不解码 `SyncErr`，旧数字被当成新鲜数据。
+`q.Err` 非空 -> `      no data (<ERR>)`(dim)。`<BAR>` = `progressBar(usedPct, 16)`。`<PCT>` 为该窗口的**剩余**百分比，四舍五入到整数（如 `61%`）；未测量（`RemainingPct<0`）打印 `—`。进度条按已用比例（100 − 剩余）绘制。`resets` 仅当 `ResetsAt` 非零（`FormatResetAt`）。两处代理相关的补充：①错误是**出站代理拨号失败**时写作 `Proxy <ADDR> is unreachable (<CAUSE>) — fix: model-proxy provider set <PROVIDER> --proxy-url <URL|off|inherit>; raw: <ERR>`（拿不到代理地址时开头为 `The proxy is unreachable`；`<PROVIDER>` 取配额键的父 provider）；②`q.SyncErr` 非空而 `Err` 为空（留有旧快照、最近一次同步失败）时先打 `      stale — latest sync failed (<同①>)`(dim)，再照常列窗口——此前 CLI 不解码 `SyncErr`，旧数字被当成新鲜数据。
 
 **routing warnings**（仅当有 `st.Warnings`）：
 ```
@@ -874,7 +876,7 @@ Logs (last <N>)
 doctor [--live]
 ```
 
-逻辑（`cmdDoctor` -> `doctorWithCfg`）：纯 config 离线诊断，无 live quota（全部 unknown -> tier 然后 priority）。
+逻辑（`cmdDoctor` -> `DoctorWithCfg`）：纯 config 离线诊断，无 live quota（全部 unknown -> tier 然后 priority）。
 
 ### stdout
 
@@ -928,6 +930,7 @@ Diagnosis
   ✗ route "<R>": <N> targets all unavailable — earliest recovery <HH:MM> (<PROVIDER>, <CAUSE>)
     → [可立即执行] model-proxy unfreeze <PROVIDER>，或等冷却到期自动恢复
     → [需要凭据] model-proxy login <PROVIDER>（账号池 provider 可再加一个账号分担配额）   # CAUSE 为 quota/daily cooldown 且 provider 可池化时
+    → [需要凭据] model-proxy login <PROVIDER>（登录后进账号池）                     # CAUSE 为 quota/daily cooldown 且 provider 尚未池化（aqp/codex 的单账号形态除外）时
     → [需要改配置] config.yaml 的 routes.<R> 增加备用 target，或等待配额重置            # CAUSE 为 quota/daily cooldown 且 provider 为单账号（aqp/codex）时
   ⚠ route "<R>" pinned to <P> — no failover while pinned (…)        # pin 生效时
     → [可立即执行] model-proxy unpin <R>

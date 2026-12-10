@@ -32,7 +32,6 @@
   spread、quota 与 schedule
 - `targetexec.ClassifyFailure` / `targetexec.DecideRateLimit`（上游失败应答的唯一分类入口与限频
   策略，见「错误翻译协议」）、`targetexec.IsModelDenied`、`targetexec.ParseUnsupportedParam`
-  `targetexec.ParseUnsupportedParam`
 - `cooldownState`、`hasRecoveredUntried`
 
 ## 基本路由语义
@@ -96,18 +95,19 @@ chat），不再把一个未验证的 anthropic body 字节透传给 openai base
 anthropic 端点在缺省 `anthropic_base_url` 时仍回落 openai base——那是录制工具的显式探测
 请求，不是转发决策。
 
-**模型级协议矩阵**：boot/reload 的探测 pass（`(*Proxy).probeAllModelCaps`，`internal/app/modelcaps.go`，与 `probeAllWireCaps` 同由 `startWireCapProbe` 派发，并发上限 4）对每个 provider 的 model 集合（config models ∪ 显式 route target ∪ derived target）经 `probe.ProbeModelProtocols` 并发探三条腿：chat → POST {openai_base}/chat/completions，responses → POST {openai_base}/responses，anthropic → POST {anthropic_base}/v1/messages；腿的 base 未配置则不探（`LegResult.Probed=false`）。**每条腿的 body 都注入一个最小 function tool 声明（`attachProbeTool`，按腿成形：chat 的 `{type:function,function:{...}}` / anthropic 的 `input_schema` / responses 的扁平 `{type:function,...}`），verdict 因此是"agent 级可用性"而非裸 ping**——真实案例：aqp 的 gpt-5.6 系列裸 ping 三协议皆通，但带工具时 chat/anthropic 被上游拒绝（"Function tools ... are not supported for gpt-5.6-luna in /v1/chat/completions"），只有 responses 可用。impl 的 `ProbeRequest` 路径与腿的 canonical 路径一致时（如 codex 的 /responses 方言），impl 的 body 优先于通用最小 body（工具声明仍会并入）；max_tokens→max_completion_tokens 改名重试按腿适用。ProtocolHint 覆盖的 provider（codex、typesafe）不探，直接按 hint 合成（codex → `{responses:yes, chat:no, anthropic:no}`；typesafe（decisions，无对应探测腿）→ 三腿全 no，decisions 解析永远先走 hint）。分类（`runtimewire.ClassifyModelStatus`）与 provider 级不同：未探腿→no（定义上不支持）；2xx→yes；404→no；400 带模型拒绝措辞（"model not found"/"does not exist"/"unsupported model"/"invalid model"/"model is not supported"/"model not supported"/"not supported by this endpoint"（shopee 40403 形态）/"unknown model"/"no such model"/"not supported with this model"/正则 `not supported for <model> in <path>`（某特性对该模型在该路径不支持，如上面的 gpt-5.6 工具拒绝；v4 起不再匹配裸 "not supported for" 子串——它会误伤套餐层措辞），大小写不敏感）→no，其余 400→yes（形状争议反证该路由服务此模型，刻意粗粒度）；401/403 默认 → `unknown/auth`（鉴权/网关拒绝，不自动重试），429 默认 → `unknown/transient`（有界重试），配额证据（经 `targetexec.ClassifyFailure` 的公共/厂商翻译）→ `unknown/quota`（不自动重试）；400/403 的明确模型或协议拒绝 → `no/model-denied`。普通 5xx/超时 → `unknown/transient`，不得仅凭状态码判模型不可调用；provider 可用 `ModelProbeClassifier` 提供**仅探测侧**的额外事实（不改变转发失败策略），如 compass 的 502003。429 的**例外**：429 携带**套餐权限类专属措辞**（`planPermissionPhrases`，如 BigModel 的 `[1311][当前订阅套餐暂未开放<model>权限]` 套餐权限拒录）→ no——否则永久 `? unknown` 无限重探。429 分支只扫这个专属列表，不复用 400 的通用拒绝措辞表：网关/CDN 的 429 错误页样板可能含 "does not exist" 类字样，而模型级 no 是 fingerprint 门控（无 TTL）的永久结论，一次误判即锁死该腿）；普通 5xx/3xx/网络 → `unknown/transient`（与 provider 级 3xx→yes 不同）。transient unknown 由后台重试链按 15s/30s/60s 有界重探（boot/reload pass 与异步 models refresh 共用该语义），quota/auth unknown 不自动重试；**新矩阵的 unknown 腿不覆盖同 fingerprint 下已存储的结论**（`MergeOnUnknown`，daemon `Put`/refresh `ReplaceProviderModels`/CLI `persistModelCaps` 三处同一规则）——瞬态 429/超时是「无信息」，不得把已结论的 yes 降级成 `? unknown`；已结论的 model 在 fingerprint 匹配时也不再作为同伴 unknown 腿的殉葬品重探（避免整 provider 重爆触发限流）。pass 是 single-flight（`wireProbeMu` + 至多一个合并后续 pass，`wireProbePending`），跑在 stop-aware 且带 4s wall-clock 预算的 context 上（取消/超预算的腿不落 verdict、下轮重探），单腿超时 30s；`models refresh` 的 CLI 与 daemon 探测客户端取 `min(upstream_timeout,30s)`，避免管理操作被流式上游预算挂住。外层 transient 重试链与单 pass 一样 single-flight，reload 风暴不会叠出多条退避 goroutine。**operator disabled 的 model 不探测**（Manager 的 override 投影）：不发包、不参与 eligibility（全 disabled 的 provider 整体跳过）、已存 verdict 冻结不删（disable 是轮换选择不是能力事实；重新启用后按既定规则复用/重探）；`models refresh`（CLI 与 daemon 孪生）同样不探测 disabled model，且它们无条件留在 kept（探全失败的 safety net 只按被探测子集判定，disabled rider 不得掩盖探测中断）。**保留判定按「确定性否定」收敛**（决策 46）：已配置模型任一被探测腿 Yes ⇒ keep；无被探测腿结论 No（全部被探测腿 Unknown——瞬态 429/5xx/auth）⇒ 也 keep，不写回 config 删除；只有出现被探测的确定性否定（404/模型拒绝措辞）才 drop。**新模型只有至少一腿 Yes 才进入 config**，全 unknown 的新候选进入 pending，不由 unknown-keep 或 allProbeFailed 兜底写入；已探到 Yes 但配置提交失败的候选下一轮仍重验。「failed for ALL」告警只在每个被探测模型都吃到确定性 No 时触发。verdict 侧的 MergeOnUnknown 与 config 侧的 unknown-keep 是同一原则的两条腿：瞬态故障永远不改 operator 的模型清单。规则的单一实现是 `wirecap.ModelLegFold`（腿 → 协议矩阵与保留判定；daemon 的 `probeRefreshModels`、CLI 的 `CheckProviderModels` 与启动/reload 探测 pass 共用，丢弃理由统一经 `probe.LegsSummary`）。锁定测试 `internal/cli/models/models_check_test.go`（`TestCheckProviderModels_RateLimitedModelNotDropped`）、`internal/admin/models_refresh_test.go`（`TestRefreshModels_InconclusiveModelNotDropped`）、`internal/runtime/wirecap/model_legs_test.go`（`TestModelLegFold`：规则全部分支）、`internal/probe/protocols_test.go`（`TestLegsSummary`）。模型级矩阵的生效规则（`runtimewire.ResolveModel`，先于 provider 级）：
+**模型级协议矩阵**：boot/reload 的探测 pass（`(*Proxy).probeAllModelCaps`，`internal/app/modelcaps.go`，与 `probeAllWireCaps` 同由 `startWireCapProbe` 派发，并发上限 4）对每个 provider 的 model 集合（config models ∪ 显式 route target ∪ derived target）经 `probe.ProbeModelProtocols` 并发探三条腿：chat → POST {openai_base}/chat/completions，responses → POST {openai_base}/responses，anthropic → POST {anthropic_base}/v1/messages；腿的 base 未配置则不探（`LegResult.Probed=false`）。**每条腿的 body 都注入一个最小 function tool 声明（`attachProbeTool`，按腿成形：chat 的 `{type:function,function:{...}}` / anthropic 的 `input_schema` / responses 的扁平 `{type:function,...}`），verdict 因此是"agent 级可用性"而非裸 ping**——真实案例：aqp 的 gpt-5.6 系列裸 ping 三协议皆通，但带工具时 chat/anthropic 被上游拒绝（"Function tools ... are not supported for gpt-5.6-luna in /v1/chat/completions"），只有 responses 可用。impl 的 `ProbeRequest` 路径与腿的 canonical 路径一致时（如 codex 的 /responses 方言），impl 的 body 优先于通用最小 body（工具声明仍会并入）；max_tokens→max_completion_tokens 改名重试按腿适用。ProtocolHint 覆盖的 provider（codex、typesafe）不探，直接按 hint 合成（codex → `{responses:yes, chat:no, anthropic:no}`；typesafe（decisions，无对应探测腿）→ 三腿全 no，decisions 解析永远先走 hint）。分类（`runtimewire.ModelLegFold.Add`：先读探测腿经 `targetexec.ClassifyFailure` 得到的翻译证据——模型拒绝 → `no/model-denied`，限频/账号拒绝 → 带 cause 的 unknown——再按 `ClassifyModelStatus` 的状态规则）与 provider 级不同：未探腿→no（定义上不支持）；2xx→yes；404→no；400 带模型拒绝措辞（"model not found"/"does not exist"/"unsupported model"/"invalid model"/"model is not supported"/"model not supported"/"not supported by this endpoint"（shopee 40403 形态）/"unknown model"/"no such model"/"not supported with this model"/正则 `not supported for <model> in <path>`（某特性对该模型在该路径不支持，如上面的 gpt-5.6 工具拒绝；v4 起不再匹配裸 "not supported for" 子串——它会误伤套餐层措辞），大小写不敏感）→no，其余 400→yes（形状争议反证该路由服务此模型，刻意粗粒度）；401/403 默认 → `unknown/auth`（鉴权/网关拒绝，不自动重试），429 默认 → `unknown/transient`（有界重试），配额证据（经 `targetexec.ClassifyFailure` 的公共/厂商翻译）→ `unknown/quota`（不自动重试）；400/401/403 的明确模型或协议拒绝 → `no/model-denied`。普通 5xx/超时 → `unknown/transient`，不得仅凭状态码判模型不可调用；provider 可用 `ModelProbeClassifier` 提供**仅探测侧**的额外事实（不改变转发失败策略），如 compass 的 502003。429 的**例外**：429 携带**套餐权限类专属措辞**（`planPermissionPhrases`，如 BigModel 的 `[1311][当前订阅套餐暂未开放<model>权限]` 套餐权限拒录）→ no——否则永久 `? unknown` 无限重探。429 分支只扫这个专属列表，不复用 400 的通用拒绝措辞表：网关/CDN 的 429 错误页样板可能含 "does not exist" 类字样，而模型级 no 是 fingerprint 门控（无 TTL）的永久结论，一次误判即锁死该腿）；普通 5xx/3xx/网络 → `unknown/transient`（与 provider 级 3xx→yes 不同）。transient unknown 由后台重试链按 15s/30s/60s 有界重探（boot/reload pass 与异步 models refresh 共用该语义），quota/auth unknown 不自动重试；**新矩阵的 unknown 腿不覆盖同 fingerprint 下已存储的结论**（`MergeOnUnknown`，daemon `Put`/refresh `ReplaceProviderModels`/CLI `persistModelCaps` 三处同一规则）——瞬态 429/超时是「无信息」，不得把已结论的 yes 降级成 `? unknown`；已结论的 model 在 fingerprint 匹配时也不再作为同伴 unknown 腿的殉葬品重探（避免整 provider 重爆触发限流）。pass 是 single-flight（`wireProbeMu` + 至多一个合并后续 pass，`wireProbePending`），跑在 stop-aware 且带 4s wall-clock 预算的 context 上（取消/超预算的腿不落 verdict、下轮重探），单腿超时 30s；`models refresh` 的 CLI 与 daemon 探测客户端取 `min(upstream_timeout,30s)`，避免管理操作被流式上游预算挂住。外层 transient 重试链与单 pass 一样 single-flight，reload 风暴不会叠出多条退避 goroutine。**operator disabled 的 model 不探测**（Manager 的 override 投影）：不发包、不参与 eligibility（全 disabled 的 provider 整体跳过）、已存 verdict 冻结不删（disable 是轮换选择不是能力事实；重新启用后按既定规则复用/重探）；`models refresh`（CLI 与 daemon 孪生）同样不探测 disabled model，且它们无条件留在 kept（探全失败的 safety net 只按被探测子集判定，disabled rider 不得掩盖探测中断）。**保留判定按「确定性否定」收敛**（决策 46）：已配置模型任一被探测腿 Yes ⇒ keep；无被探测腿结论 No（全部被探测腿 Unknown——瞬态 429/5xx/auth）⇒ 也 keep，不写回 config 删除；只有出现被探测的确定性否定（404/模型拒绝措辞）才 drop。**新模型只有至少一腿 Yes 才进入 config**，全 unknown 的新候选进入 pending，不由 unknown-keep 或 allProbeFailed 兜底写入；已探到 Yes 但配置提交失败的候选下一轮仍重验。「failed for ALL」告警只在每个被探测模型都吃到确定性 No 时触发。verdict 侧的 MergeOnUnknown 与 config 侧的 unknown-keep 是同一原则的两条腿：瞬态故障永远不改 operator 的模型清单。规则的单一实现是 `wirecap.ModelLegFold`（腿 → 协议矩阵与保留判定；daemon 刷新的 `foldRefreshModel`、CLI 的 `CheckProviderModels` 与启动/reload 探测 pass 共用，丢弃理由统一经 `probe.LegsSummary`）。锁定测试 `internal/cli/models/models_check_test.go`（`TestCheckProviderModels_RateLimitedModelNotDropped`）、`internal/admin/models_refresh_test.go`（`TestRefreshModels_InconclusiveModelNotDropped`）、`internal/runtime/wirecap/model_legs_test.go`（`TestModelLegFold`：规则全部分支）、`internal/probe/protocols_test.go`（`TestLegsSummary`）。模型级矩阵的生效规则（`runtimewire.ResolveModel`，先于 provider 级）：
 
 | 客户端协议 | 条件 | 后端协议 |
 |---|---|---|
 | anthropic | 有 anthropic_base_url 且 model.anthropic == yes | 透传 |
 | anthropic | model.responses == yes | 转 responses（含「有 anthropic base 但该模型不在其上」） |
+| anthropic | model.anthropic == no | provider 级 responses=yes 且模型级 responses≠no → 转 responses；否则转 chat |
 | anthropic | 矩阵全部已结论且 responses ≠ yes | 转 chat |
 | responses | model.responses == yes | 透传 |
 | responses | model.responses == no | 转首个 probed-yes 替代腿（chat，再 anthropic）；替代腿未结论（unknown）优先于已知死腿（unknown ≠ dead）；全 no 维持 chat，让上游错误干净浮现 |
 | openai(chat) | model.chat == no | 转首个 probed-yes 替代腿（responses，再 anthropic），其次 unknown 替代腿；全 no 维持透传，让上游错误干净浮现 |
 | openai(chat) | 其他 | 透传 |
-| 任意 | 模型无条目或相关腿未结论 | 回落 provider 级矩阵 |
+| 任意 | 模型无条目，或相关腿未结论且 anthropic 腿不为 no | 回落 provider 级矩阵 |
 
 **取舍**（决策 29、31）：三条腿全 no 时**有意维持原协议透传/等效选择**，让上游错误经错误体
 降级干净浮现，而不是 proxy 侧凭空合成失败。分类口径与 provider 级刻意不同
@@ -190,7 +190,7 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   `docs/web-api.md`。其它失败类别不记：模型拒绝、配额冷却、网关拒绝、5xx、派发前跳过，以及
   Auth 层失败（如 aqp mint 失败——由轮询路径报告）。取舍（决策 51）：① 首次命中即记录、不等熔断开路——与轮询路径「首次失败即记录」同口径，账号归因的证据本身是确定性的；② 该账号下一次 2xx 才清除，reload 只按存活账号剪枝、unfreeze 不清——凭据不会因为 reload 了或操作员点了重试而恢复（health 是 config 耦合的调度态所以整表清空，这条是凭据的观测事实，刻意不同）；③ 不持久化（同 syncErrs）：重启后由下一次命中或半开探针重新点亮；④ 同一账号两个来源都有时轮询记录优先（它带 provider 自己的错误文本），非凭据类的同步失败不遮蔽拒绝；⑤ `not-logged-in` 不记（沿用横幅的既有裁定）。曾否决的做法：把拒绝伪装成一次配额同步失败——轮询每次成功都会把记录清掉，横幅只能亮到下一次轮询并在熔断后闪烁。锁定测试 `internal/runtime` 的 `TestRecordCredentialDenial*`、`internal/targetexec` 的 `TestExecutorRecordsCredentialDenialOnlyForAccountAttributions`、`internal/admin` 的 `TestDashboardForwardCredentialDenials`、`internal/app` 的 `TestForward_CredentialDenialSurfacesInStatusE2E`、`internal/web/jstests`（pure 文案与优先级、uie2e 横幅族）。
   熔断状态与请求 metric 是不同语义，普通执行器和 decisions selector leg 必须保持一致。
-- 429 进入 provider 限频冷却，不计熔断；**非 429 的状态被翻译成限频**也同路：厂商翻译器认领的（step-plan 的 402 `insufficient_credit` / `quota_exceeded`）或不点名厂商的 body-proven 规则（402/403 且 body 命中公共词表 `quotaExhaustedMarkers`，各上游形态见 `docs/backend-contracts.md`）——记限频冷却 + failover，终局按限频类分类；腿带观测到的状态码与上游错误体（与 429 同形——该分支此前不带证据，腿行读作「502, 0 bytes」）；末候选回代理自己的 429 限频终局而不透传上游的 402。**取舍**（决策 66）：一例瞬时 402 也会让该账号冷却一个 `quota_cooldown`——这是该规则对所有 provider 既有的取舍（deepseek「余额不足」的瞬时 402 同此），换来的是预算真耗尽时不再有请求直透终态 402；冷却到期后第一个请求重新探它。契约见 `docs/backend-contracts.md` compass 节；锁定测试 `internal/targetexec` 的 `TestExecutor402AqpBudgetBodyRateLimits`、`TestClassify429` 与 `internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`。
+- 429 进入 provider 限频冷却，不计熔断；**非 429 的状态被翻译成限频**也同路：厂商翻译器认领的（step-plan 的 402 `insufficient_credit` / `quota_exceeded`）或不点名厂商的 body-proven 规则（402/403 且 body 命中公共词表 `quotaExhaustedMarkers`，各上游形态见 `docs/backend-contracts.md`）——记限频冷却 + failover，终局按限频类分类；腿带观测到的状态码与上游错误体（与 429 同形——该分支此前不带证据，腿行读作「502, 0 bytes」）；非 429 的那一支另打一行 Info `[proto=<proto> provider=<provider>] <status> body proves <kind> exhaustion - skipped until <RFC3339>`；末候选回代理自己的 429 限频终局而不透传上游的 402。**取舍**（决策 66）：一例瞬时 402 也会让该账号冷却一个 `quota_cooldown`——这是该规则对所有 provider 既有的取舍（deepseek「余额不足」的瞬时 402 同此），换来的是预算真耗尽时不再有请求直透终态 402；冷却到期后第一个请求重新探它。契约见 `docs/backend-contracts.md` compass 节；锁定测试 `internal/targetexec` 的 `TestExecutor402AqpBudgetBodyRateLimits`、`TestClassify429` 与 `internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`。
 - 404、model-denied、空 200 只锁 `(provider, model)`。
 - 半开状态使用 `halfOpenInFlight` 单飞：单飞期间并发请求把该 provider 视为不可用，若其余 target 也全灭
   则立即终局 502，不享有 retry_wait 等待——这是单飞探针语义的固有代价（让一个请求独占探测权），与
@@ -229,7 +229,7 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
 | 熔断（circuit open） | 否 | 否，按排序取次优 | 是，会话回归（recover-and-return） |
 | 限频冷却（429/quota/daily） | 否 | 否，同上 | 是，同上 |
 | 模型锁（仅该 (provider, model)） | 该 target 否 | 否，同上 | 锁过期后回归 |
-| 配额已知不可用（新鲜 plan 快照 ultimate 窗口=0 **或** 显式 `Allowed=false`） | 否 | 否，同上 | 快照转好/失鲜后回归（拒绝不需要 ultimate 窗口，失鲜即回归） |
+| 配额已知不可用（新鲜 plan 快照 ultimate 窗口=0 **或** 显式 `Allowed=false`） | 否（operator pin 例外：照常派发、不 failover） | 否，同上 | 快照转好/失鲜后回归（拒绝不需要 ultimate 窗口，失鲜即回归） |
 | 并发占满（已学到上限且在途已满） | 否（operator pin 例外：照常派发并占位） | 否，同上 | 空位腾出后回归 |
 | operator disabled | 否（candidate 集整体剔除，先于 pin） | 否 | 重新启用后回归 |
 | operator frozen | 否 | 否 | unfreeze 后回归 |
@@ -365,7 +365,7 @@ Claude Code server-side thread、Responses 加密 reasoning 项（`rs_*`）这�
 
 ## 错误翻译协议
 
-上游失败应答的**含义**只在一处判定，**措辞**各归其主（2026-12-07 用户裁定：provider 特定的错误
+（决策 3）上游失败应答的**含义**只在一处判定，**措辞**各归其主（2026-12-07 用户裁定：provider 特定的错误
 处理不进公共层，公共层只留共同语义和抽象；决策 74）。
 例：429 的冷却与放开是公共逻辑；step-plan 用 402 `insufficient_credit` 表达同一件事，由 step-plan
 的翻译器把它翻成限频，公共层照常冷却、failover、放开。
@@ -382,9 +382,10 @@ Claude Code server-side thread、Responses 加密 reasoning 项（`rs_*`）这�
   由该厂商的 provider 嵌入——与 `anthropicMessagesProbe` 同一手法；措辞的出处、边界与优先级由该
   厂商自己的测试钉住（`internal/provider/AGENTS.md`）。
 - **唯一入口** `targetexec.ClassifyFailure(impl, reply)`：先问厂商翻译器，不被认领的应答再交给
-  不点名任何厂商的公共规则 `commonFailure`（状态语义 + 公共词表）。调用上游的四条路径——普通
-  `Executor`、`BufferedLeg`、decisions selector leg、guard 判定 seam——都只经此入口分类，每笔应答
-  恰好一次；翻译器只在入口内被问到（`TestRateLimitPolicyArchitecture` 钉住）。限频的 horizon 由
+  不点名任何厂商的公共规则 `commonFailure`（状态语义 + 公共词表）。调用上游的五条路径——普通
+  `Executor`、`BufferedLeg`、decisions selector leg、guard 判定 seam、模型协议探测
+  （`internal/probe/leg_semantics.go`）——都只经此入口分类（decisions 腿的 400 会被 `BufferedLeg` 为剥参策略
+  再分类一次，见「429 分类」）；翻译器只在入口内被问到（`TestRateLimitPolicyArchitecture` 钉住）。限频的 horizon 由
   `targetexec.DecideRateLimit` 按 translation 计算（见「429 分类」）。
 - **先读完错误体再判定**：执行器对每个 ≥400 的应答都有界地读错误体（429/5xx 8 KiB，其余 64 KiB）
   后才分类——一句话的含义不取决于它搭的是哪个状态码；原样提交的状态体经回放保持完整。
@@ -436,8 +437,8 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | 402 `type` / `code` = `quota_exceeded` | step-plan（`docs/backend-contracts.md` StepFun 的 402 形态） | `StepPlanErrorTranslator` → 限频（quota）；方言内配额佐证优先于下面的订阅陈述 |
 | 400 message `no active step plan subscription` | step-plan（40f923e4） | `StepPlanErrorTranslator` → 账号拒绝（plan-inactive） |
 | 429 `concurrency reached, current: N, limit: M` | step-plan（eda1a836） | `StepPlanErrorTranslator` → 限频（并发，上限 M） |
-| 402 `retcode 40200` + `no available budget` | aqp（compass 网关，ddbcd7d9） | `AqpErrorTranslator` → 限频（quota） |
-| 400/403 `retcode 40403` + `Model not supported by this endpoint` | aqp（215bc282，shopee 账号实测） | `AqpErrorTranslator` → 模型拒绝 |
+| budget 状态（429/402/403）+ message `no available budget`（线录形态：402 `retcode 40200`） | aqp（compass 网关，ddbcd7d9） | `AqpErrorTranslator` → 限频（quota） |
+| 400/403 + message `Model not supported by this endpoint`（线录形态带 `retcode 40403`，翻译器不读 retcode） | aqp（215bc282，shopee 账号实测） | `AqpErrorTranslator` → 模型拒绝 |
 | 400 `thinking.type.enabled` … `Use thinking.type.adaptive` | aqp（3588991b，shopee 账号的 claude 网关） | `AqpErrorTranslator` → 学习课程 `thinking_adaptive` |
 | 402 `error.metadata.limit_source`、`Not enough credits` | openrouter（7669291f） | `OpenRouterErrorTranslator` → 限频（quota） |
 | 403 message `5-hour usage limit` | kimi-code（b609dbfc） | `KimiCodeErrorTranslator` → 限频（quota） |
@@ -452,8 +453,10 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | 400/403 `api_usage_error: Unknown model` | typesafe（`docs/backend-contracts.md` TypeSafe；状态码未记录，按模型拒绝的 400/403 认） | `TypeSafeErrorTranslator` → 模型拒绝 |
 
 一句话可以同时是两家的在案措辞（`Insufficient Balance` = deepseek 与 mimo）：各家翻译器各认各的，
-不因此回到公共层。厂商翻译器读的是错误信封自己的 message（budget 状态 429/402/403 上的
-`error.message` / 顶层 `message`）；嵌套字段、别的字段名、非 JSON 的 body 都不算证据。
+不因此回到公共层。走 `budgetWording` 的四家（deepseek / zhipu / mimo / qwen-plan）只读错误信封自己的 message
+（budget 状态 429/402/403 上的 `error.message` / 顶层 `message`），嵌套字段、别的字段名、非 JSON 的
+body 都不算证据；专属字段的方言以各家翻译器为准（step-plan 的 `type`/`code`、openrouter 的
+`error.metadata.limit_source`、typesafe 的松散文本）。
 
 收窄的代价对所有行一致：没有翻译器的 provider 回出表里的某句话时，公共层不再认它——429 仍是瞬时
 限频（60s，无配额冷却），402/403 与 400 原样提交。需要时给那一家写翻译器，证据用该厂商自己的线录。
@@ -465,6 +468,7 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | `dailyQuotaMarkers` | today's quota、todays quota、daily quota、daily limit、per-day、per day quota、每日限额、每日额度、日配额、今日额度 | 来源未明 | 05be7372 三分类时整批引入，无任何厂商夹具 |
 | `quotaExhaustedMarkers` | `insufficient_quota`、`exceeded your current quota` | 标准（OpenAI） | |
 | | `insufficient quota`、`quota exhausted`、`quota_exhausted`、`credit balance`、`balance not enough` | 来源未明 | 初始批次即有的白话配额措辞，仓内没有厂商夹具 |
+| | `额度不足`、`配额不足`、`套餐额度`、`配额已用完`、`额度已用完` | 来源未明 | 同上（中文白话配额措辞） |
 | `retryAfterRe`、`resetInRe`、`resetInWordsRe`、`rfc3339KeyedRe` | `retry after N unit`、`reset in …`、reset/retry 关键词邻近的 RFC3339 | 协议族约定（reset hint 语法） | 05be7372 |
 | `cnResetHintRe` | 中文 `N 秒/分钟/小时/天 后重试` | 协议族约定 | cb0e2fef，GLM/Qwen/Kimi 的实测形态 |
 | `contextOverflowMarkers` | `context_length_exceeded`、`prompt is too long` | 标准（OpenAI / Anthropic 文档化） | |
@@ -475,7 +479,7 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | `unsupportedWords` | `unsupported` | 协议族约定 | `ParseUnsupportedParam` 宽松形状的门控（body 含该词且带 `"param"`）；原是函数体里的内联字面量，守卫看不到，2026-12-07 改成表 |
 | `developerRolePathRe` | `messages.role … developer` | 协议族约定（JSON-path 语法） | 3588991b |
 | `accountDisabledCodes` | `error.code` = account_disabled / account_deactivated / account_suspended | 来源未明 | 215bc282，无厂商夹具；原写在 `switch` 分支里，守卫看不到，2026-12-07 改成表 |
-| `contentRefusalMarkers` | content policy、content_policy、content filter、content_filter、content filtering、content moderation、safety system、output blocked、blocked by content、response protection、flagged as sensitive、内容安全、内容审核、敏感内容、安全策略、不符合相关法律法规 | 来源未明 | f78f2f4c；注释把 safety system 归 OpenAI、response protection 归 ChatGPT（经任意 OpenAI 方言腿到达，仓内无 provider 实测记录）；中文五条分组归 GLM/Qwen/Kimi、逐条未明 |
+| `contentRefusalMarkers` | content policy、content_policy、content filter、content_filter、content filtering、content moderation、safety system、output blocked、blocked by content、response protection、flagged as sensitive、内容安全、内容审核、敏感内容、安全策略、不符合相关法律法规 | 来源未明 | f78f2f4c；safety system、response protection 是 OpenAI 产品用语（经任意 OpenAI 方言腿到达，仓内无 provider 实测记录，故留在公共表）；中文五条分组归 GLM/Qwen/Kimi、逐条未明 |
 | `htmlPrefixes`、`htmlTitleRE` | HTML 文档前缀与 `<title>` | 协议族约定 | 2xx-HTML 伪成功判定，与厂商无关 |
 | `nginxForbidden`、`gatewayBanner`、`gatewayRefusalMarkers` | nginx/openresty/tengine 系 403 页面、`<title>403 Forbidden</title>`、`http 403` | 协议族约定（边缘网关页，与厂商无关） | `provider.GatewayRefused` / `GatewayRefusalText`；Cloudflare 挑战按 `Cf-Mitigated` 头判定，头名与值列在守卫的协议记号清单里 |
 
@@ -531,7 +535,7 @@ body hint 支持 `retry after N s/m/h/d`、`reset after 2h5m`、`Resets in 164h`
 
 三个调用上游的路径——普通 `targetexec.Executor`、decisions selector leg
 （`internal/forward/decisions.go`）与 guard 判定的调度 seam（`internal/app/model_call.go`）——各自
-恰好分类一次并把自己的在途数交给决策：丢掉在途视角就丢掉了推断未明说上限的唯一证据
+恰好分类一次并把自己的在途数交给决策（模型协议探测也经同一入口分类，但不做限频记账）：丢掉在途视角就丢掉了推断未明说上限的唯一证据
 （`internal/archtest` 的 `TestRateLimitPolicyArchitecture` 钉住；`BufferedLeg.Do` 为剥参策略再分类
 自己那一笔应答，不记任何效果）。三处都把预计算的 `RateLimitDecision` 交给 runtime adapter
 （并发型交给 `RecordConcurrencyLimit`，其余交给 `RecordRateLimit`）。组合根不得有 `classify429`、
@@ -627,14 +631,15 @@ selector 腿只打上调那一行；guard 判定 seam（`internal/app/model_call
 
 ## 模型级失败
 
-`modelLocks` 的 key 是 `(provider, model)`，避免一个模型的问题污染同账号的其他模型。
+（决策 3）`modelLocks` 的 key 是 `(provider, model)`，避免一个模型的问题污染同账号的其他模型。
 
 会记录模型锁的情况：
 
 - 任意 404——proxy 只转发已知 LLM 路径，404 表示模型或上游路径不可用（决策 2）；
 - 400/403 且 `targetexec.IsModelDenied` 保守命中（措辞表 `modelDeniedMarkers` 与
-  `missingModel`：`does not exist` 只在 `model <名字> does not exist` 形态下算，
-  `not supported by this endpoint` 须带 `model ` 前缀——其余同名措辞是普通 4xx）；
+  `missingModel`：`does not exist` 只在 `model <名字> does not exist` 形态下算，其余同名措辞是普通 4xx），
+  或厂商翻译器译出的 `FaultModelDenied`（如 aqp 的 `Model not supported by this endpoint`，
+  见「错误翻译协议」）；
 - `Content-Length: 0` 的成功响应——空成功按模型失败处理：LLM 端点没有合法的空成功响应，部分逆向网关会在过载时返回空 200（决策 1）；
 - 流式成功响应在 clean EOF、上游零字节（首个 `data:` 行前就结束）且客户端仍连接时；零字节按上游字节计，客户端此时收到的代理合成错误终帧不算应答内容（`docs/architecture/protocol-conversion.md`「同协议透传同样 fail-closed」，决策 72）。
 
@@ -696,8 +701,9 @@ text/plain`——通用类型、无 `error.code`，配额冷却与账号停用�
 - **账号事实先于模型锁**：翻译器先于公共规则，判定排在 404/模型拒绝之前，不落 `(provider, model)`
   锁；同一体内带配额佐证（`quota_exceeded` / `insufficient_credit`）时翻译器给出的是限频，配额
   冷却仍然优先；
-- **只看措辞不看状态码**：执行器对每个 ≥400 的应答都先（有界）读完错误体再判定，所以任何失败
-  状态上的这句话都归因（2026-12-07 起含此前不 peek 的 405 等）；
+- **只看措辞不看状态码**：执行器对每个 ≥400 的应答都先（有界）读完错误体再判定，所以 4xx 上的
+  这句话都归因（含此前不 peek 的 405 等）；401 恒记凭据拒绝、429 先进限频、5xx 先进熔断，这三类状态上
+  不归因；
 - 相邻语义不归因：套餐档位不含某个模型（`your active step plan subscription does not include
   model …`）是对模型的陈述，按普通 4xx 提交；
 - **只在 step-plan 上生效**：同一份字节出现在别的 provider 上就是普通 4xx——收窄是协议的本意
@@ -713,7 +719,7 @@ active plan subscription — failing over (auth circuit)`），serve.log 单文�
 
 ## 内容性拒绝不熔断
 
-5xx body 证明是**内容性拒绝**（厂商安全过滤器/response protection/内容审核措辞，
+（决策 3）5xx body 证明是**内容性拒绝**（厂商安全过滤器/response protection/内容审核措辞，
 `targetexec.IsContentRefusal`，保守多词匹配，中英双语）时，失败归属于**请求内容**而非
 provider：照常 failover（换一家策略不同的 provider 可能可服务同一请求），但**不计熔断、
 不计失败指标**、不触发任何冷却——账号本身是健康的。反面教训：把「unapproved channel」
@@ -813,7 +819,7 @@ request-aware 过滤的目标照旧不参与——它们在排链结果里，不
   `failover_closing_line_test.go`、`internal/app` 的 `forward_terminal_line_test.go`，决策 76）：一行即终局，
   跳数 = 该链的 hop 行数 = 终态行 attempt 序号、pass 数跨轮累计、状态 = 客户端拿到的 502/429，
   request log 关闭时照落、warn 级过滤下仍可见；分类入口的唯一性由 `internal/archtest` 的
-  `TestRateLimitPolicyArchitecture` 钉住（分类入口唯一：四个调用上游的路径各恰好一次
+  `TestRateLimitPolicyArchitecture` 钉住（分类入口唯一：五个调用上游的路径各恰好一次
   `ClassifyFailure`、组合根不得有解析副本、翻译器只在入口内被问到）。
 - 2xx-HTML 伪成功：两臂判定、502 语义 failover+熔断、标题进诊断、真实 JSON 提交不受
   peek 影响、流式请求不做 body peek（keepalive 契约）。
@@ -842,8 +848,7 @@ request-aware 过滤的目标照旧不参与——它们在排链结果里，不
   `TestStepPlanTranslateError`）：message 证明无有效订阅 → 认证失败记账 + failover、末候选终态
   502、腿带上游错误体；轮转池里无请求吸收该 400；套餐档位不含该模型、请求内容回显措辞、普通
   400 均不归因；配额佐证优先于订阅失效；同一份字节在不翻译的 provider 上按普通 4xx 提交。
-- 错误翻译协议（`internal/targetexec` 的 `TestClassifyFailureAsksTheProviderFirst`、
-  `TestExecutorPolicyIsKeyedByTheTranslatedFault`、`TestClassifyFailureVendorWordingIsTheVendorsOwn`，
+- 错误翻译协议（`internal/targetexec` 的 `TestExecutorPolicyIsKeyedByTheTranslatedFault`、`TestClassifyFailureVendorWordingIsTheVendorsOwn`，
   `internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`）：策略只按翻译出的公共语义选；
   厂商措辞只在带该厂商翻译器的 provider 上生效。
 - 公共词表白名单（`internal/archtest/architecture_error_vocabulary_contract_test.go` 与

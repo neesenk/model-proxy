@@ -123,11 +123,16 @@ Disable 方向过
 （与 pin 的 memory-only 契约不同）；持久化失败时后端报错（内存开关已生效）。纯函数
 `modelCapMatrix(providers, disabled, unprobed)` 同时接收响应顶层
 `disabled` 与 `unprobed` map，行视图带 `disabled` 布尔与 `unprobed` 布尔。
+协议列的药丸由 pure.js `verdictBadge(v, cause)` 按 verdict + cause 渲染：`yes`（ok ✓）、`no`（err ✗）、
+`no` + `model-denied`（err ✗ “model denied”，已结论的否定）、`unknown` + `transient`（muted ?
+“transient”，后台重试）、`quota` / `auth`（muted ?，不重试）、无 cause 的 `unknown`（muted ?，
+按 transient 重探）。
 
 **Models 卡未探测行**（`unprobed` map）：配置里存在但探测 store 无记录的模型
 （禁用模型从不探测，故「先禁用、从未探测过」的模型只出现在这里）并入同一张表，
 按 id 与有 verdict 的行混排，三个协议列合并为一格 subdue 的 “not probed”——与探测
-自己的 “? unknown”（未结论，下轮重探）严格区分；带同样的禁用开关。只有 unprobed
+自己的未结论标记（“? transient”后台重试，“? quota”/“? auth”不重试，无 cause 的 “? unknown”
+按 transient 重探）严格区分；带同样的禁用开关。只有 unprobed
 条目、整 provider 从未被探测的，也照常出卡（fp/probed 显示 “—”）。这让 Show All
 = 全量配置集合（provider.json），默认视图仍是可服务集合（启用行，含未探测但启用的）。
 

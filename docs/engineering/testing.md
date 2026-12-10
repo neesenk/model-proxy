@@ -255,9 +255,12 @@ runtime 404 纠正（provider 级与模型粒度）与持久化 round trip 的�
 CLI 侧的矩阵探测保留/丢弃判定、PROTOCOLS 列渲染与 model_caps.json 只读
 投影（fingerprint 门控、畸形文件静默降级）测试归
 `internal/cli/models/*_test.go`。daemon 孪生 `POST /api/models/refresh`
-的编排（fetch+探测+写 config+reload+缓存替换、全失败/impl 缺失的
-unvalidated 安全网、reload 失败恢复 .bak、fetch/probe 取消不写入、并发 provider 编辑冲突、
-提交后取消仍完成 reload）测试归 `internal/admin/models_refresh_test.go`，transport context
+的 legacy 同步端口（fetch+探测+写 config+reload+缓存替换、全失败/impl 缺失的
+unvalidated 安全网、reload 失败恢复 .bak、并发 provider 编辑冲突）测试归
+`internal/admin/models_refresh_test.go`；生产走的异步 job——同步阶段先出 diff、known-dropped
+默认跳过与 `force`、transient 新模型不入 config、已配置 transient 的重试轮——归
+`internal/admin/models_refresh_async_test.go`，HTTP 接收与关停期接收失败（503）归
+`internal/web/handlers_command_async_test.go`，transport context
 接线归 `internal/web/handlers_command_test.go`，ModelRefreshRuntime/ModelCapsReplace
 端口装配与 reload 前 fingerprint 拒绝归 `internal/app/proxy_read_view_test.go`。
 
@@ -458,7 +461,7 @@ kimi/zhipu 的配额解析内嵌在带 I/O 的 `Usage()` 里尚未纯函数化�
 | 被 pin 的那一跳失败后 | 「pin 不等待」只管派发之前：被 pin 的账号仍饱和时，失败的 pinned 请求照常等空位（≤2 轮），醒来后仍派给被 pin 的账号，绝不落到兄弟账号 | `internal/app` 的 `TestForward_PinnedHopFailureWaitsForASlotLikeAnyOtherRequest` |
 | 无判词的占位不动上探 streak | 抢空位落选（派发前被并发门禁或半开门禁拒绝）、发送前的鉴权失败、客户端取消的占位，释放时报告无判词——既不计入满载成功，也不清零推断上限的上探 streak；派发后未获 2xx 才清零。形态：每次空位释放都让排队请求一起抢，落选者不清零，20 次满载成功后上限照常 +1 | `internal/runtime` 的 `TestReleaseInflightSlotNoVerdictLeavesProbeStreak`，`internal/targetexec` 的 `TestExecutorReleasesInflightOnEveryExit`（每个出口的结局）、`TestExecutorSkipsSaturatedAccountBeforeDispatch`，`internal/forward` 的 `TestServeRouteSelectorSkippedWhenAccountSaturated`、`TestServeLostSlotRaceReleasesNoVerdict`（两个请求都被调度器交给同一个空位，落选者的释放必须是无判词），`internal/app` 的 `TestInflightOutcomeMapsOntoTheLedger`（端口结局经 app 闸门原样到达账本） |
 | 非执行器 seam 占位 | decisions selector leg 与 guard 判定 exchange 占在途位、走同一分类入口；饱和的 selector 账号不被调用；被门禁拒绝的 guard 判定派发（pin 到饱和账号）原样释放占位——该账号的在途数不因一次拒绝而永久 +1 | `internal/forward` 的 `TestServeRouteSelectorConcurrency429TeachesLimit`、`TestServeRouteSelectorSkippedWhenAccountSaturated`，`internal/app` 的 `TestGuardAdjudication_Concurrency429CapsJudgeAccount`、`TestScheduledExchange_SaturatedRefusalReleasesInflightSlot`，`internal/archtest` 的 `TestRateLimitPolicyArchitecture` |
-| 厂商措辞只在所属厂商生效 | 同一份上游字节：在带该厂商真实翻译器的 provider 上 → 冷却/failover/账号归因；在不翻译的 provider 上 → 普通应答原样提交、零记账。策略只按翻译出的公共语义选（假翻译器逐一验证每种语义：限频四类预算、账号拒绝两种、模型拒绝、内容拒绝、网关拒绝、三条学习重试、上下文溢出） | `internal/targetexec` 的 `TestClassifyFailureAsksTheProviderFirst`、`TestClassifyFailureVendorWordingIsTheVendorsOwn`、`TestExecutorPolicyIsKeyedByTheTranslatedFault`、`TestExecutorTranslatedRequestShapeLessonsRetryInPlace`，`internal/provider` 的 `TestStepPlanTranslateError`、`TestDeveloperRoleTranslateError`、`TestSpentBudgetTranslateError`（余额 / 配额 / 模型拒绝各家的在案措辞与互不认领），`internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`（真实翻译器端到端 + 收窄）；白名单与接线由 `internal/archtest` 的 `TestCommonVocabularyIsAFrozenAllowlist`、`TestCommonFailureVocabularyNamesNoVendor`、`TestVendorErrorTranslatorsAreWired`、`TestCommonRulesCarryNoInlineWording`、`TestTargetexecDeclaresNoVocabularyOutsideTheRuleFiles` 钉住 |
+| 厂商措辞只在所属厂商生效 | 同一份上游字节：在带该厂商真实翻译器的 provider 上 → 冷却/failover/账号归因；在不翻译的 provider 上 → 普通应答原样提交、零记账。策略只按翻译出的公共语义选（假翻译器逐一验证每种语义：限频四类预算、账号拒绝两种、模型拒绝、内容拒绝、网关拒绝、三条学习重试、上下文溢出） | `internal/targetexec` 的 `TestClassifyFailureVendorWordingIsTheVendorsOwn`、`TestExecutorPolicyIsKeyedByTheTranslatedFault`、`TestExecutorTranslatedRequestShapeLessonsRetryInPlace`，`internal/provider` 的 `TestStepPlanTranslateError`、`TestDeveloperRoleTranslateError`、`TestSpentBudgetTranslateError`（余额 / 配额 / 模型拒绝各家的在案措辞与互不认领），`internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`（真实翻译器端到端 + 收窄）；白名单与接线由 `internal/archtest` 的 `TestCommonVocabularyIsAFrozenAllowlist`、`TestCommonFailureVocabularyNamesNoVendor`、`TestVendorErrorTranslatorsAreWired`、`TestCommonRulesCarryNoInlineWording`、`TestTargetexecDeclaresNoVocabularyOutsideTheRuleFiles` 钉住 |
 | 腿选择（unknown 优先于死腿） | 模型级当前腿 no 且存在 probed-yes/unknown 替代腿 → 请求实际打到替代腿的 wire 路径；全 no 维持原协议让错误浮现 | `TestModelCaps_Forward_UnknownLegBeatsDeadLegE2E` |
 | 响应 model 归一化（alias） | alias 路由请求体 model 改写为上游名；响应 model 在 buffered 与 SSE 客户端路径上归一回 calledModel，上游名不泄漏 | `TestForward_AliasResponseModelNormalizationE2E` |
 | 跨层一致性 | forward 与 takeover 在全部 verdict 叉积上都不使用 probed-no 腿（all-no 例外见条目 31） | `internal/takeover` 的 `TestProtocolLayersNeverPassThroughProbedNoLegs` |

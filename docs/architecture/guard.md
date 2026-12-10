@@ -159,7 +159,7 @@ body 非合法 JSON 或结构识别失败时一律降级 weak（宁低勿高）�
 
 敏感路径表只保留「路径本身即高置信凭据位置、且内容不在已知凭据扫描集里」的类别
 （`~/.ssh`、`~/.aws/credentials`、`~/.gnupg`、`~/.kube/config`、`~/.docker/config.json`、
-`~/.config/gcloud`、`.env`）（决策 35）。`~/.model-proxy` 曾作为 `proxy_creds` 类别在表内，
+`~/.config/gcloud`、`.env`，以及 ssh 类别下的裸密钥文件名 `id_rsa`、`id_ed25519`）（决策 35）。`~/.model-proxy` 曾作为 `proxy_creds` 类别在表内，
 但它持有的正是代理自身管理的凭据（池 key、OAuth token）——这些值由 known-secret 通道按
 **原文 + base64/hex/url 编码形态精确匹配**（功能定位本来就是「拿我们管理的密钥/token 的
 内容去精确匹配」），path 字面量只会在良性引用（开发/配置代理时 config、日志、文档天天出现
@@ -181,7 +181,7 @@ high verdict 共表，仅显式解除；**无头不拉黑**：无 `x-claude-code
 审计记录，只有响应动作由拦截优先。`secrets=off` 仍完全关停 secret 通道（含精确拦截）。
 
 **溯源显示（operator 要求）**：拦截记录与拉黑 Reason 携带命中凭据的来源标签
-（`pool:<名>#<账号>/<字段>` / `oauth:<名>` / `memory:<名>`——身份字符串，由 providerbuild
+（`pool:<名>#<账号>/<字段>` / `oauth:<名>`（无池的裸名实例；池化为 `oauth:<名>#<账号>`）/ `memory:<名>`——身份字符串，由 providerbuild
 采集、`guard.KnownIdentity` 在拦截时定位）与**掩码后的 key 片段**（头4…尾2，<8 字节全掩，
 `maskSecretBytes` 同款）——这是决策 17 红线的定向放宽：掩码片段不可还原凭据，且完整请求
 体本就在 admin-only 的 request log 里。

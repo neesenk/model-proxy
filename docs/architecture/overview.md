@@ -306,7 +306,7 @@ leaf lock、持锁不回调应用代码）、协议选择纯策略（`ClassifySt
 EWMA errRate 与 TTFT 质量惩罚，参与 schedule 排序）同样归 Manager，但经
 `atomic.Pointer` copy-on-write 发布 immutable map：写入在 `m.mu` 下整图替换，读取
 （`DecideOrder` 的 decayed projection）在锁外完成，map 分配与 EWMA 计算不进调度
-临界区。组合根负责连接 HTTP、持久化与 Web DTO。`quotaTracker` 只执行轮询、refresh 去重和文件写入，不再拥有第二份
+临界区。组合根负责连接 HTTP、持久化与 Web DTO。`QuotaTracker` 只执行轮询、refresh 去重和文件写入，不再拥有第二份
 quota 状态。
 
 Manager 的物理文件按职责拆分，但不形成多 owner：`internal/runtime/manager.go` 只定义 owner、

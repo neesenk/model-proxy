@@ -28,7 +28,7 @@ Commands:
   usage [provider]     Show usage / credits (no provider = all configured)
   models               List models from all providers (from config)
   models <provider>    List models for one provider
-  models refresh <provider>  Fetch live model list from a provider
+  models refresh <provider> [--force]  Fetch, probe and write a provider's model list
   models pull         Force-refresh the models.dev metadata cache
   models peek <provider>  Read-only live /models fetch (nothing written)
   provider add <name> --base-url URL   Add a custom (static) provider + optional login
@@ -202,7 +202,8 @@ daemon (same pipeline as the Web UI).`,
 Usage:
   models              List all models from all providers (from config).
   models <provider>   List models for one provider.
-  models refresh <provider>  Fetch live model list from a provider's server.
+  models refresh <provider> [--force]  Fetch, probe and write a provider's model list
+    (--force also re-probes models the upstream ledger already settled).
   models peek <provider>     Read-only live /models fetch (nothing written).
   models pull         Force-refresh the models.dev metadata cache.`,
 
@@ -263,8 +264,7 @@ Usage:
   Offline scheduling diagnostic from config alone (no daemon needed): per-provider
   tier/quota source/peak_hours, per-route dry-run order (no live quota → priority
   order; the tier is a runtime measurement, see doctor --live), and warnings
-  (route with no plan provider, plan provider that will be
-  unknown at runtime).
+  (route with no plan provider).
 
   --live   Live diagnosis against the running daemon instead — why an agent is
            stuck right now: routes with all targets down (+ earliest recovery

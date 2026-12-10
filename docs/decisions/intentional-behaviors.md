@@ -43,6 +43,8 @@
 29. **模型级探测的分类口径与 provider 级刻意不同**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 30. **anthropic 支持由 config 声明，不在 openai base 上探测或透传**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 31. **无 probed-yes 替代腿时的有意透传**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
+32. **学习-重试家族的 fusion 覆盖范围**（已退役，2026-11-26 随 `4528bb39` 移除 fusion）—— 本条不再是现行契约，编号保留只为历史引用可解析；学习课程 `developer_role`/`thinking_adaptive` 现由各 provider 的 `ErrorTranslator` 认领、只在普通执行器路径生效，见 `docs/architecture/routing-and-failure.md`「错误翻译协议」
+
 33. **响应 model 归一化以 calledModel 为唯一客户端可见名（含 `provider/model` 前缀形态）**—— `docs/architecture/protocol-conversion.md`「接线要求」
 34. **`/api/security/explain` 是决策 17 的显式例外边界，seclog 红线本身不变**—— `docs/architecture/guard.md`「explain 端点」
 35. **path 检测只做精确内容匹配能兜住的类别；`proxy_creds` 类别退役**—— `docs/architecture/guard.md`「路径类别表」
@@ -55,6 +57,8 @@
 42. **adjudicationSink 在 verdict 时刻取当前代 seclog，而非命中时刻快照**—— `docs/architecture/guard.md`「判定记录取当前代」
 43. **同协议透传流截断时合成协议原生错误终态（不伪造成功终态）**—— `docs/architecture/protocol-conversion.md`「同协议透传同样 fail-closed」「提交后流中止的归因日志」
 44. **login 真实探测的三态判定**—— `docs/backend-contracts.md`「OpenCode Go 套餐契约」、`CLI.md` §4
+45. **eval.sample_rate 0 或缺省 = 默认 0.05**（已退役，2026-11-26 随 `4528bb39` 移除评估功能）—— 本条不再是现行契约，编号保留只为历史引用可解析
+
 46. **models refresh 的 keep 规则按「确定性否定」收敛**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 47. **规划级失败不计 escalation 坏运行；selector 决策按实际服务如实归因**—— `docs/architecture/request-routing.md`「会话内升级（escalation）」「判定选择器（selector）」
 48. **重复顶层键的 first/last-wins 分歧（流式快路径 vs 全量解析）**—— `docs/architecture/protocol-conversion.md`「边界」

@@ -7,7 +7,7 @@
 1. Provider OpenAI base URL 常已包含 `/v1`，拼客户端 `/v1/...` 前要按协议规则剥离，避免双 `/v1`。
 2. Anthropic base URL 不带 `/v1`，SDK 自行追加 `/v1/messages`。
 3. Codex 是 Responses API：`store:false`、`stream:true`、无 `max_tokens`，且 `input` 必须是 list；不能发送 Chat Completions `messages`。
-4. reasoning/thinking 模型需要 reasoning replay，当前协议转换不支持。
+4. reasoning/thinking 模型需要 reasoning replay：replay **cache** 未实现；签名块靠 `reasoning_details` 信封随请求往返（客户端不回放该扩展时丢 thinking，anthropic↔openai-chat 方向如此），见 `docs/architecture/protocol-conversion.md`。
 
 ## 请求与流
 
@@ -125,12 +125,13 @@
     （`QuotaTracker.FreshnessMaxAge`）在同一时刻以同一 cadence 冻结——调度 skip、
     失败分类和轮询必须同源，否则热改会把窗口缩到比轮询周期短，周期尾部把新鲜快照
     误判 stale、tier 在 plan/unknown 间抖动。
-30. sticky 落盘键不区分命名空间：客户端可控的 `x-claude-code-session-id` 与
-    route 名共享同一键空间。会话 id 恰好等于某 route 名时，会话选择会按该 route
-    的 sticky 落盘并在重启后恢复。route 名是操作者控制的，实践中撞名概率极低，
-    但新增 route 命名时避开常见会话 id 形态。
+30. 条目保留：sticky 落盘键曾不区分命名空间（会话 id 与 route 名共享同一键空间，撞名时
+    会话选择按该 route 的 sticky 落盘）。现已由 `runtime.StickyKey` 的分隔符 `stickySep` 隔离——
+    会话键过 `protocol.HeaderSessionID` 的可打印 ASCII 卫生、route 名是 config 模型名，两者都
+    不可能含该字符；改动任一侧的键卫生时要保住这一点。
 31. 条目保留：`budgets:` 月度预算告警及其 watcher 已移除，旧配置在加载时明确报错。
-32. **会话身份双轨**：观测面（request log / live events / `/api/sessions`）的
+32. **会话身份三轨**：调度粘滞键（`forward.AffinityKey`：可信头 → body 会话级字段 → 允许列表其他头 →
+    `metadata.user_id`，见 `docs/architecture/routing-and-failure.md`「会话键的取法」）之外，观测面（request log / live events / `/api/sessions`）的
     `session_id` 来自 `request_log.session_headers` 允许列表（`requestlog.SessionID`，
     有序取第一个非空头），而 guard 域（session_scan 分片检测、
     `guard.adjudicate` 会话拉黑，见 `internal/forward/forward.go`）硬编码
@@ -324,14 +325,16 @@
     （2026-12-04 架构巡检；修复前回归 `TestStdioConn_CloseIsBoundedWhenAGrandchildHoldsThePipes` 7 秒不返回）。新增任何
     子进程 owner 时同样要给回收加上界；契约与取舍见 `docs/architecture/mcp.md`「回收有界」（决策 70）。
 
-50. **厂商的错误措辞不进公共词表：加词前先问，已有先例不等于方向认可**（2026-12-07，12-06 日检，**公共词表只能减少、不能增加**（用户同日复核时定）：冻结守卫覆盖规则文件里的表、正则与内联比较，以及 `internal/targetexec` 其他文件里的表——往公共层加措辞会直接红；它管不到别的文件函数体里直接写死的比较，那种靠评审。
-    用户裁定）：`internal/targetexec` 的公共词表（`quotaExhaustedMarkers` 等）靠 substring 认措辞，
+50. **厂商的错误措辞不进公共词表：加词前先问，已有先例不等于方向认可**（2026-12-07，12-06 日检，用户裁定）：`internal/targetexec` 的公共词表（`quotaExhaustedMarkers` 等）靠 substring 认措辞，
     夹具又只钉了臆测的 body——step-plan 把额度耗尽换成 402 `insufficient_credit` 后，没有任何翻译者，
     1,487 笔拒绝被原样提交（决策 74）。第一版修法是照 aqp 的先例把词补进公共表，被否决：别的
     provider 不会有这种行为。**做法**：措辞进该厂商的 `provider.ErrorTranslator`
     （`internal/provider/AGENTS.md`「抽象边界」），公共层只按翻译出的公共语义执行策略
     （`docs/architecture/routing-and-failure.md`「错误翻译协议」）；词表是只缩不涨的白名单。
     遇到词表认不出的新形态，先查它属于哪家，再给那家补翻译器和它的边界测试。
+    **公共词表只能减少、不能增加**（用户同日复核时定）：冻结守卫覆盖规则文件里的表、正则与内联比较，以及
+    `internal/targetexec` 其他文件里的表——往公共层加措辞会直接红；它管不到别的文件函数体里直接写死的比较，
+    那种靠评审。
 
 51. **往子进程管道写帧是阻塞调用：不得握着状态锁写，ctx 也管不到阻塞的 `Write`**（2026-12-08 架构巡检）：
     `StdioConn.Call` 曾在既串行化写、又守护 pending 表的 `c.mu` 下写子进程 stdin。子进程活着但不再读输入时

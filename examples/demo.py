@@ -6,11 +6,12 @@
   2. 代理在跑：model-proxy serve --config config.yaml
   3. 用 codex 协议 + codex 模型（gpt-5.6-*）：先 model-proxy login codex（拿独立 OAuth token）
 
-代理监听 http://127.0.0.1:15722（本仓库 config.yaml 的 listen；`--port` 可改），按 URL 路径前缀路由：
+demo 默认连 http://127.0.0.1:15722（`--host`/`--port` 可改）；代理监听地址以 config.yaml 的 `listen`
+为准（本仓提交版监听 Tailscale 地址 100.81.1.4:15722）。按 URL 路径前缀路由：
   --protocol anthropic  → POST /v1/messages
   --protocol codex      → POST /v1/responses
 模型名按 config 的路由解析：显式 routes 覆盖优先，否则按 provider models 自动
-推导（本仓 config 显式覆盖了 deepseek-v4-pro/flash，其余模型走推导路由）。
+推导（本仓提交的 config 只显式路由 deepseek-v4.1-flash，其余模型走推导路由）。
 
 代理用真实凭据替换占位 token；路由目标/alias 改写 model 字段（响应里的 model
 归一回调用名）。

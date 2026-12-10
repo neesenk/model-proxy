@@ -344,8 +344,8 @@ server 子进程上限、握手期会话过期、路由全部后端失败。被*
   的无会话 400、未知/过期会话 404，「会话 id 属于别的 /mcp/ 名」的 404（pinned HTTP 面、stdio 面与路由面的
   DELETE；pinned 面不认识的 id 按无会话
   透传上游），三面的会话账号已消失或被冻结的 410（410 与串 server 的 404 应答体为空），以及 stdio
-  与 route 面 tools/call 等的 JSON-RPC 错误应答（HTTP 400/404，带应答体）和 route 面自答的
-  initialize/ping/notifications。
+  与 route 面 tools/call 等的 JSON-RPC 错误应答（随 HTTP 200 发出、带应答体，按 200 记录；无会话 400 与
+  未知/过期会话 404 见上）和 route 面自答的 initialize/ping/notifications。
 - **HTTP 层预检拒绝与进入协议层之前的准入失败不落**：405（方法不支持）、413（请求体过大或不可读）、
   outbound guard 400、未知 server 名称的 404、无可用账号或无可派发账号的准入 503——原因只在
   HTTP 应答里。
@@ -361,7 +361,9 @@ closed the client connection before <…> answered (<cause>)`。后端与会话�
 `StdioConn.Call` 自己丢弃 pending 项（迟到的应答被读循环丢弃），子进程与它的会话/路由子会话原样保留；
 路由的 failover 循环就地终止，不再带着已死的 ctx 把剩余后端各烧一遍再报 `all N backend(s) failed`；
 握手期尚未归属的子进程照旧回收。判据是「后端调用的错误本身是 ctx 取消，且请求 ctx 已结束」——
-服务端 `timeout` 到期（`context deadline exceeded`）与子进程死亡仍是失败，走 `mcpFail`。此前的形态
+服务端 `timeout` 到期（`context deadline exceeded`）与子进程死亡仍是失败，走 `mcpFail`。已知例外：stdio 的 stdin 写停在管道写 deadline 上时
+（子进程活着却不读输入），写不监听 ctx 取消——调用方在 `timeout` 到点前离开也要等到 deadline，
+届时按超时失败走 `mcpFail`。此前的形态
 是把调用方离开记成 502：Warn 行 `… failed (status 502): … context canceled`、502 请求日志行、stats
 记一次错误——2026-12-01 22:35 pi 并发初始化四个 MCP 端点后同秒拆除，`/mcp/vision` 的 stdio 握手被
 取消即如此留证，而那个 502 没有任何客户端收到过；`tools/call` 被取消时还会把活着的子进程当成死掉
