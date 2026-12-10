@@ -387,7 +387,9 @@ config generation 时取得的这一个 DashboardSnapshot 计算，不得再次�
 `?proto=` 覆盖协议，默认 anthropic）是**单请求版**的决策预览：复刻 forward 的早期
 步骤（model 提取、route 查找、pin/force 收窄、同一纯 guard 判定），粘滞键与真实请求同一个
 `forward.AffinityKey`（按收到的原始 body 派生，`session_key` 字段回显），
-排序同样走 `PreviewOrder`（`Commit=false`，不推进 spread、不落 sticky），并输出
+排序同样走 `PreviewOrder`（`Commit=false`，不推进 spread、不落 sticky）；force 收窄与
+真实请求同规则（`forward.ScheduleStickyOff` / `forward.ScheduleSourceOf`：不读会话绑定，
+`schedule_source` 为 `force`），并输出
 per-target 的 request-fit 判定（`routing.FitVerdict`，与 `Planner.Apply` 同语义，
 带 reason：能力缺失或 `estimated/context` 比例）。guard 判定的结果进 `guard` 对象
 （`secrets_action`、`paths_action`、`blocked`、命中的 `secrets`/`strong_paths`/`weak_paths`、

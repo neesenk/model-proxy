@@ -495,12 +495,14 @@ func (p *Proxy) serveRoutePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	input := scheduleInput(cfg, exposed, fullRuntimeTargets(cfg, parentOf, targets, now), routeKeys, now)
 	input.SessionKey = affinityKey
-	input.IgnoreSticky = stickyOff
+	// The live path's affinity and source-of-record rules (forward.ScheduleStickyOff /
+	// forward.ScheduleSourceOf), so the preview orders what a real request gets.
+	input.IgnoreSticky = forward.ScheduleStickyOff(stickyOff, forcedProvider)
 	input.QuotaMaxAge = 3 * cfg.Scheduling.PollInterval()
 	input.Generation = dash.Generation
 	decision := dash.PreviewOrder(input)
-	if decision.Source != "" {
-		out["schedule_source"] = decision.Source
+	if source := forward.ScheduleSourceOf(decision.Source, forcedProvider); source != "" {
+		out["schedule_source"] = source
 	}
 
 	// Per-target fit verdicts against the request profile — the same facts

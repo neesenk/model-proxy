@@ -454,6 +454,32 @@ func TestForceProvider(t *testing.T) {
 	}
 }
 
+// TestScheduleForceRules: the two force-provider rules the live path and the
+// /debug/route preview share. A forced request opts out of session affinity
+// exactly like x-mp-sticky: off, and its schedule source of record is the
+// override, never the engine that ranked the narrowed chain.
+func TestScheduleForceRules(t *testing.T) {
+	for _, tc := range []struct {
+		stickyOff, wantOff bool
+		forced             string
+	}{
+		{stickyOff: false, forced: "", wantOff: false},
+		{stickyOff: true, forced: "", wantOff: true},
+		{stickyOff: false, forced: "a", wantOff: true},
+		{stickyOff: true, forced: "a", wantOff: true},
+	} {
+		if got := ScheduleStickyOff(tc.stickyOff, tc.forced); got != tc.wantOff {
+			t.Errorf("ScheduleStickyOff(stickyOff=%v, forced=%q) = %v, want %v", tc.stickyOff, tc.forced, got, tc.wantOff)
+		}
+	}
+	if got := ScheduleSourceOf("quota", "a"); got != ScheduleSourceForce {
+		t.Errorf("forced source = %q, want %q", got, ScheduleSourceForce)
+	}
+	if got := ScheduleSourceOf("sticky", ""); got != "sticky" {
+		t.Errorf("unforced source = %q, want the engine's value untouched", got)
+	}
+}
+
 // TestPublishTerminalEvent: the terminal live event carries the request id,
 // detected agent, protocol, exposed name, status, and the session id resolved
 // from the configured header allowlist.

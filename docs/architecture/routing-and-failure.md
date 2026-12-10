@@ -333,16 +333,17 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   永不上行。
 - **force-provider 不参与亲和**：`x-mp-force-provider` 收窄后的目标集仍经调度器
   排序，但该请求**不读、不写任何 sticky 槽**（与 `x-mp-sticky: off` 同一抑制路径，
-  由 forward 层在调度前合成）。force 是"这一笔"的一次性意图，不是引擎决策：若
+  由 forward 层在调度前合成：`forward.ScheduleStickyOff`，`/debug/route` 预览共用同一定义）。force 是"这一笔"的一次性意图，不是引擎决策：若
   写入 sticky，被 force 的提供方会占用共享槽（会话键或无 session 客户端共用的裸
   路由键）整整一个 dwell，把全部匿名流量拖到被 force 的提供方上（实测：force 探测
   落到按量付费官方 API，把整个分析风暴拖离 plan 池）。锚点
-  `TestForceProviderDoesNotWriteSticky`。
+  `TestForceProviderDoesNotWriteSticky`；预览同规则由
+  `TestDebugRoutePreviewMatchesForceProviderRules` 钉住。
 - **调度决策出处 `schedule.source`**：每条 attempt 的 request log 携带
   `schedule.source` 词表：`quota`（tier→priority→surplus 新选/切换）、`sticky`
   （(会话, 路由) 绑定保持）、`pin`（操作员 pin 收窄）、`load_balance`（轮转分
-  配）、`force`（force-provider 收窄——由 forward 层盖章，调度器只看到收窄后的
-  目标集）。优先级 force > pin > sticky > 引擎。与 `routing` 字段（route_policy
+  配）、`force`（force-provider 收窄——由 forward 层盖章（`forward.ScheduleSourceOf`），
+  调度器只看到收窄后的目标集）。优先级 force > pin > sticky > 引擎。与 `routing` 字段（route_policy
   层的 band/latch/selector/fallback）**正交**：`schedule` 记录调度器给出的基础
   顺序，`routing` 记录策略层在其上的重排。`/debug/route` 预览同源带出
   `schedule_source`。词表常量权威在 `internal/runtime`（`ScheduleSource*`），

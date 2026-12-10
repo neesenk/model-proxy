@@ -6,6 +6,7 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -300,6 +301,59 @@ func TestForceProviderDoesNotWriteSticky(t *testing.T) {
 	awaitRecordCount(t, p.reqLog.Directory(), 3)
 	if entry, ok := p.runtimeState.Sticky("m"); ok {
 		t.Fatalf("route-key sticky written by the forced request: %+v — sessionless force traffic must not park the shared slot on the forced provider", entry)
+	}
+}
+
+// TestDebugRoutePreviewMatchesForceProviderRules: the /debug/route preview
+// carries the force-provider rules of the live path. A session parked on one
+// provider previews a request forced to the other as force → that provider —
+// the same schedule.source the real request logs — instead of reporting an
+// engine ranking of the narrowed chain.
+func TestDebugRoutePreviewMatchesForceProviderRules(t *testing.T) {
+	p, base := scheduleSourceFixture(t)
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+	if code := postScheduleProbe(t, base+"/v1/chat/completions", body, "s1", ""); code != 200 {
+		t.Fatalf("parking request status = %d, want 200", code)
+	}
+	awaitRecordCount(t, p.reqLog.Directory(), 1)
+	preview := func(forced string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/debug/route", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-claude-code-session-id", "s1")
+		if forced != "" {
+			req.Header.Set("x-mp-force-provider", forced)
+		}
+		rec := httptest.NewRecorder()
+		p.Handler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("preview status = %d, body = %s", rec.Code, rec.Body)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("preview json: %v, body = %s", err, rec.Body)
+		}
+		return out
+	}
+	first := func(out map[string]any) string {
+		t.Helper()
+		ordered, _ := out["ordered"].([]any)
+		if len(ordered) == 0 {
+			t.Fatalf("preview has no ordered targets: %v", out)
+		}
+		return ordered[0].(map[string]any)["provider"].(string)
+	}
+
+	// Control: without the override the parked session previews as sticky.
+	if parked := preview(""); parked["schedule_source"] != "sticky" || first(parked) != "b" {
+		t.Fatalf("parked preview = source %v ordered %v, want sticky on b", parked["schedule_source"], parked["ordered"])
+	}
+	forced := preview("a")
+	if ordered, _ := forced["ordered"].([]any); len(ordered) != 1 {
+		t.Fatalf("forced preview ordered = %v, want the narrowed single target", forced["ordered"])
+	}
+	if forced["schedule_source"] != "force" || first(forced) != "a" {
+		t.Fatalf("forced preview = source %v ordered %v, want force on a", forced["schedule_source"], forced["ordered"])
 	}
 }
 

@@ -935,19 +935,11 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 	// row — sum/requests there is the mean decision time per request.
 	routeStart := time.Now()
 	// A force-provider override is a one-shot intent for THIS request, not an
-	// affinity signal: it must not read or write the sticky binding. The write
-	// is the dangerous half — scheduling a force-narrowed chain used to commit
-	// the forced provider into the shared (session or route-key) sticky slot,
-	// dragging every sessionless client on the route onto the forced provider
-	// for a full dwell (observed: force probes onto a pay-as-you-go official
-	// API pulled a whole analysis storm off the plan pool).
-	forcedAffinityOff := req.stickyOff || forcedProvider != ""
+	// affinity signal (ScheduleStickyOff): it must not read or write the
+	// sticky binding.
+	forcedAffinityOff := ScheduleStickyOff(req.stickyOff, forcedProvider)
 	ordered, scheduleSource, _ := pipe.schedule(cfg, parentOf, exposed, affinityKey, forcedAffinityOff, targets, routeKeys, generation)
-	// A force-provider override collapsed the chain BEFORE the scheduler ranked
-	// it — that narrowing, not any engine, is the decision of record.
-	if forcedProvider != "" {
-		scheduleSource = ScheduleSourceForce
-	}
+	scheduleSource = ScheduleSourceOf(scheduleSource, forcedProvider)
 	st.scheduleSource = scheduleSource
 	// Siblings the scheduler left out of the chain: each was unavailable when
 	// this pass was scheduled, which is exactly the state forward re-reads if
@@ -1486,6 +1478,29 @@ func ForcedProviderFromRequest(request *http.Request) string {
 // in internal/app. The rest of the vocabulary (quota/sticky/pin/load_balance)
 // originates in the scheduler and reaches the log untouched.
 const ScheduleSourceForce = "force"
+
+// ScheduleStickyOff reports whether scheduling a request must skip session
+// affinity: the x-mp-sticky: off opt-out, or a force-provider override. A
+// forced request is a one-shot intent, not an affinity signal — it must
+// neither read nor write a sticky binding, because committing the forced
+// provider into a shared (session or route-key) slot would drag every client
+// on that slot onto the forced provider for a full dwell. The live path and
+// the /debug/route preview share this rule so the preview orders what a real
+// request would get.
+func ScheduleStickyOff(stickyOff bool, forcedProvider string) bool {
+	return stickyOff || forcedProvider != ""
+}
+
+// ScheduleSourceOf settles the schedule source of record for a scheduling
+// result. A force-provider override collapsed the chain before the scheduler
+// ranked it, so the narrowing — not any engine — is the decision of record;
+// without an override the engine's value reaches the log untouched.
+func ScheduleSourceOf(decided, forcedProvider string) string {
+	if forcedProvider != "" {
+		return ScheduleSourceForce
+	}
+	return decided
+}
 
 // StickyOverrideFromRequest reports the per-request session-affinity opt-out
 // (x-mp-sticky: off): this one request ignores any existing sticky binding
