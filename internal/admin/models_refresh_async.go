@@ -42,15 +42,14 @@ type modelsRefreshJob struct {
 	riders   []string
 	liveList bool
 
-	mu        sync.RWMutex
-	result    appapi.ModelsRefreshResult
-	status    appapi.ModelsRefreshStatus
-	folds     map[string]runtimewire.ModelLegFold
-	rawLegs   map[string][]probe.LegResult
-	completed map[string]bool
-	matrix    map[string]runtimewire.ModelProtocols
-	upstream  map[string]runtimewire.ModelUpstream
-	healthy   bool
+	mu       sync.RWMutex
+	result   appapi.ModelsRefreshResult
+	status   appapi.ModelsRefreshStatus
+	folds    map[string]runtimewire.ModelLegFold
+	rawLegs  map[string][]probe.LegResult
+	matrix   map[string]runtimewire.ModelProtocols
+	upstream map[string]runtimewire.ModelUpstream
+	healthy  bool
 }
 
 // PrepareModelsRefresh performs only the live-list/diff half synchronously.
@@ -171,7 +170,7 @@ func (s *Service) PrepareModelsRefresh(ctx context.Context, name string, force b
 	job := &modelsRefreshJob{
 		service: s, provider: name, runtime: runtime, expected: provCfg,
 		existing: existing, probeIDs: probeIDs, riders: riders, liveList: liveList,
-		result: result, folds: map[string]runtimewire.ModelLegFold{}, rawLegs: map[string][]probe.LegResult{}, completed: map[string]bool{},
+		result: result, folds: map[string]runtimewire.ModelLegFold{}, rawLegs: map[string][]probe.LegResult{},
 		matrix: map[string]runtimewire.ModelProtocols{}, upstream: upstream,
 	}
 	job.status = appapi.ModelsRefreshStatus{State: "running", StartedAt: time.Now(), Total: len(probeIDs), Result: modelsRefreshResultPtr(job.result)}
@@ -211,7 +210,7 @@ func (j *modelsRefreshJob) Run(ctx context.Context) error {
 		if len(retryIDs) == 0 {
 			break
 		}
-		j.setState("retrying")
+		j.startRound("retrying", retryIDs)
 		timer := time.NewTimer(delay)
 		select {
 		case <-timer.C:
@@ -238,12 +237,9 @@ func (j *modelsRefreshJob) probeRound(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	outcomes := probe.ProbeModelsWithCallback(ctx, j.runtime.Client, j.expected, j.runtime.Provider, ids, refreshProbeConcurrency, func(outcome probe.ModelLegs) {
+	outcomes := probe.ProbeModelsWithCallback(ctx, j.runtime.Client, j.expected, j.runtime.Provider, ids, refreshProbeConcurrency, func(probe.ModelLegs) {
 		j.mu.Lock()
-		if !j.completed[outcome.ID] {
-			j.completed[outcome.ID] = true
-			j.status.Completed = len(j.completed)
-		}
+		j.status.Completed++
 		j.mu.Unlock()
 	})
 	if err := ctx.Err(); err != nil {
@@ -395,9 +391,14 @@ func (j *modelsRefreshJob) retryIDs() []string {
 	return ids
 }
 
-func (j *modelsRefreshJob) setState(state string) {
+// startRound enters a probe round: total/completed count the models of the
+// round about to run, so a retry round reports its own progress over the
+// pending models instead of holding the previous round's final N/N.
+func (j *modelsRefreshJob) startRound(state string, ids []string) {
 	j.mu.Lock()
 	j.status.State = state
+	j.status.Total = len(ids)
+	j.status.Completed = 0
 	j.mu.Unlock()
 }
 

@@ -557,6 +557,15 @@ test('modelsRefreshResultHTML renders immediate upstream diff and async progress
   assert.ok(!html.includes('0 models kept'));
 });
 
+test('modelsRefreshResultHTML names a retry round and counts only the models it re-probes', () => {
+  // Server counters are per probe round: a retry round's total/completed cover
+  // the pending models only, so the line names the round instead of letting a
+  // fresh N/M read as the first round's count or as a restart from zero.
+  const html = modelsRefreshResultHTML({ probing: true, total: 3 }, { state: 'retrying', completed: 1, total: 2 });
+  assert.match(html, /retrying 1\/2 models in background/);
+  assert.ok(!html.includes('probing 1\\/2'));
+});
+
 test('modelsRefreshResultHTML escapes backend strings and normalizes missing fields', () => {
   const html = modelsRefreshResultHTML({
     kept: ['a'],

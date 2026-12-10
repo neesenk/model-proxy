@@ -92,7 +92,8 @@ unavailable` 删除线。`routeDownNodeHTML` 带 health map 才取得到在途�
 <provider>` 的 Web 版）：点击卡头 Refresh 后同步 POST 只等待 upstream 列表与 diff，
 浮层立即显示 `upstream added` / `upstream delisted` 和后台探测进度；协议探测不阻塞 POST。
 `probing:true` 时按钮保持 disabled，pure.js `modelsRefreshResultHTML` 显示
-`completed/total`；随后 5s Status tick 从 GET `/api/models` 的 `refreshes[provider]`
+`completed/total`（`running` 轮文案 `probing N/M`，`retrying` 轮文案 `retrying N/M`——服务端按轮计数，
+重试轮的 M 只是本轮重试的模型数）；随后 5s Status tick 从 GET `/api/models` 的 `refreshes[provider]`
 读取服务端状态并更新浮层，完成后显示 kept + added/removed/dropped/pending/warning，
 失败显示后端 message，不再用 alert。忙碌浮层同时带 `data-refresh-progress`，
 作为**无交互控件的进度面**豁免自动刷新交互门（其他弹层与完成态仍持门）；

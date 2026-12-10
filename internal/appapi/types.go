@@ -502,7 +502,9 @@ type ModelsRefreshResult struct {
 
 // ModelsRefreshStatus is the server-owned progress of one provider's async
 // refresh. Result starts as the immediate upstream diff and is replaced by the
-// final probe/config outcome when the job finishes.
+// final probe/config outcome when the job finishes. Total/Completed count the
+// current probe round: a retrying round covers only the models it re-probes
+// and starts again from zero.
 type ModelsRefreshStatus struct {
 	State      string               `json:"state"`
 	StartedAt  time.Time            `json:"started_at"`

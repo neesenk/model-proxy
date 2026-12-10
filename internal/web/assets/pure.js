@@ -802,7 +802,11 @@ export function modelsRefreshResultHTML(r, progress) {
   if (res.probing) {
     const total = (progress && progress.total) || res.total || 0;
     const completed = (progress && progress.completed) || 0;
-    lines.push(`<div class="models-refresh-line"><span class="spinner"></span>probing ${completed}/${total} models in background…</div>`);
+    // Server counters are per probe round: a retry round counts only the
+    // models it re-probes, so the line names the round instead of letting its
+    // fresh count read as the first round's total or as a restart from zero.
+    const phase = progress && progress.state === 'retrying' ? 'retrying' : 'probing';
+    lines.push(`<div class="models-refresh-line"><span class="spinner"></span>${phase} ${completed}/${total} models in background…</div>`);
   } else {
     lines.push(`<div class="models-refresh-line">${kept} model${kept === 1 ? '' : 's'} kept · ${res.config_updated ? 'config updated, reloaded' : 'config unchanged'}</div>`);
   }

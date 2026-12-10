@@ -218,3 +218,82 @@ func TestModelsRefreshRetriesConfiguredTransientWithoutConfigChange(t *testing.T
 		t.Fatal("transient retry unexpectedly rewrote an unchanged config")
 	}
 }
+
+// TestModelsRefreshRetryRoundReportsItsOwnProgress: total/completed count the
+// current probe round. A retry round re-probes only the models whose verdict
+// is still pending, so its progress restarts for that subset — a counter left
+// at the first round's N/N shows a finished count under a refresh that is
+// still spinning.
+func TestModelsRefreshRetryRoundReportsItsOwnProgress(t *testing.T) {
+	var flakyHits atomic.Int32
+	retryArrived := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRetry := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseRetry()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case r.URL.Path != "/chat/completions":
+			w.WriteHeader(http.StatusNotFound)
+		case strings.Contains(string(body), `"model":"steady"`):
+			_, _ = w.Write([]byte(`{}`))
+		case strings.Contains(string(body), `"model":"flaky"`):
+			if flakyHits.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"No available capacity was found for the model"}}`))
+				return
+			}
+			// The retry round's probe parks here until the test has read the
+			// status, so the counters are observed mid-round, never after it.
+			close(retryArrived)
+			<-release
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	configFile := writeRefreshConfig(t, srv.URL, "steady, flaky")
+	cfg := refreshTestConfig(srv.URL, []string{"steady", "flaky"})
+	h := newRefreshHarness(t, cfg, configFile, &refreshFakeProv{fetched: []string{"steady", "flaky"}})
+	// One retry round, due immediately: the delay is not what this test measures.
+	old := modelsRefreshRetryDelays
+	modelsRefreshRetryDelays = []time.Duration{time.Millisecond}
+	defer func() { modelsRefreshRetryDelays = old }()
+
+	_, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- job.Run(context.Background()) }()
+	select {
+	case <-retryArrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("retry round never probed the pending model")
+	}
+	status := h.service.ModelsDocument().Refreshes["zp"]
+	if status.State != "retrying" || status.Total != 1 || status.Completed != 0 {
+		releaseRetry()
+		t.Fatalf("retry-round status = %s %d/%d, want retrying 0/1 (the pending model only, counted from zero)",
+			status.State, status.Completed, status.Total)
+	}
+	releaseRetry()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("job.Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("job did not finish after the retry probe was released")
+	}
+	status = h.service.ModelsDocument().Refreshes["zp"]
+	// The counters stay on the last round that ran.
+	if status.State != "done" || status.Total != 1 || status.Completed != 1 {
+		t.Fatalf("final status = %s %d/%d, want done 1/1", status.State, status.Completed, status.Total)
+	}
+	if final := job.Result(); len(final.Pending) != 0 || !reflect.DeepEqual(final.Kept, []string{"flaky", "steady"}) {
+		t.Fatalf("final = %+v, want both models kept and nothing pending", final)
+	}
+}
