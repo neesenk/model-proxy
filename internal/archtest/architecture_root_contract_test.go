@@ -136,6 +136,10 @@ func TestArchitectureRootBoundaries(t *testing.T) {
 			"pricing": true, "pricingRefreshing": true, "pricingRetryAt": true, "pricingKey": true,
 			"proxyResolver": true, "transports": true, "transportsMu": true,
 			"wireCaps": true, "wireProbe": true, "wireProbeMu": true,
+			// keyRefreshBeat is the provider key refresh loop's beat (zero = the
+			// code constant; tests shorten it) — a process-lifetime service
+			// setting like wireProbe, read by a StartRuntimeServices loop.
+			"keyRefreshBeat":   true,
 			"wireProbePending": true, "wireProbeRetryMu": true, "wireProbeRetryPending": true,
 			"modelCaps": true, "modelCapsPath": true, "modelCapsFileBaseline": true,
 			"modelCapsPersistMu": true,

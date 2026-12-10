@@ -27,7 +27,8 @@ type Runtime struct {
 func NewRuntime(cfg *configdomain.Config, configPath, logFile string) *Runtime {
 	proxy := NewProxy(cfg)
 	// Start all process-owned optional services through the Proxy lifecycle
-	// owner (stats flusher, request logger, startup catalog seed).
+	// owner (stats flusher, request logger, startup catalog seed, provider key
+	// refresh).
 	proxy.StartRuntimeServices(cfg)
 
 	mux := http.NewServeMux()

@@ -424,9 +424,10 @@ func buildOne(opts BuildOptions, name string, prov configdomain.Provider, cred a
 		Headers:          prov.Headers,
 		UsageURL:         prov.UsageURL,
 		ProxyURL:         prov.ProxyURL,
-		AqpMintURL:       prov.AqpMintURL, // aqp: without this the key mint POSTs to ""
-		BoundAPIKey:      cred.APIKey,     // binding point #1 (forward path)
-		Models:           prov.Models,     // for the usage-display fallback (listConfigModels)
+		AqpMintURL:       prov.AqpMintURL,          // aqp: without this the key mint POSTs to ""
+		AqpKeyTTL:        prov.AqpKeyTTLDuration(), // aqp: how long a minted key serves before the proxy's background refresh
+		BoundAPIKey:      cred.APIKey,              // binding point #1 (forward path)
+		Models:           prov.Models,              // for the usage-display fallback (listConfigModels)
 		OAuthAuthFile:    filepath.Join(opts.HomeDir, ".model-proxy", name+"_oauth_auth.json"),
 		OAuthStore:       oauthStore, // pooled aqp/codex binding point (nil = the file above)
 	}

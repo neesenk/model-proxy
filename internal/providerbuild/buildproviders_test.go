@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"model-proxy/internal/accounts"
 	configdomain "model-proxy/internal/config"
@@ -56,6 +57,39 @@ func TestBuildProviders_AllProviderIDs(t *testing.T) {
 		if snap == nil {
 			t.Errorf("%s Quota() returned nil snapshot (QuotaFn not wired)", name)
 		}
+	}
+}
+
+// TestBuildProvidersPassesTheAqpKeyTTLToTheProvider:
+// providers.<name>.aqp_key_ttl reaches the aqp provider as the TTL of the key
+// it mints — the configured value, or the default — and the config domain's
+// default is the provider package's. A provider with a static key is no
+// refresher at all: the proxy's refresh loop leaves it alone.
+func TestBuildProvidersPassesTheAqpKeyTTLToTheProvider(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{
+			"aqp":   {OpenAIBaseURL: "http://x", Provider: "aqp", AqpMintURL: "http://x/mint", AqpKeyTTL: "3h"},
+			"aqp-b": {OpenAIBaseURL: "http://x", Provider: "aqp", AqpMintURL: "http://x/mint"},
+			"zhipu": {OpenAIBaseURL: "http://x", Provider: "zhipu"},
+		},
+	}
+	built := BuildProviders(cfg, accounts.NewStore(accounts.HomeDir()), testBuildOpts()).Providers
+	want := map[string]time.Duration{"aqp": 3 * time.Hour, "aqp-b": configdomain.DefaultAqpKeyTTL}
+	for name, ttl := range want {
+		refresher, ok := built[name].(provider.KeyRefresher)
+		if !ok {
+			t.Fatalf("provider %s (%T) is not a key refresher: the proxy's refresh loop would never replace its key", name, built[name])
+		}
+		if got := refresher.KeyTTL(); got != ttl {
+			t.Errorf("provider %s key TTL = %v, want %v", name, got, ttl)
+		}
+	}
+	if _, ok := built["zhipu"].(provider.KeyRefresher); ok {
+		t.Error("zhipu (a static API key) is a key refresher: it must be left out of the refresh loop")
+	}
+	if configdomain.DefaultAqpKeyTTL != provider.DefaultAqpKeyTTL {
+		t.Errorf("config default aqp key TTL = %v, provider default = %v: a provider built without the setting must refresh on the documented value", configdomain.DefaultAqpKeyTTL, provider.DefaultAqpKeyTTL)
 	}
 }
 

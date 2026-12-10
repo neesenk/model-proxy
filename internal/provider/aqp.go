@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -58,6 +59,7 @@ func init() {
 	Register("aqp", func(cfg *Config, providerName string) (Provider, error) {
 		key := NewAqpKeyProviderWithStore(cfg.AqpMintURL, cfg.OAuthAuthFile, cfg.OAuthStore)
 		key.proxyURL = cfg.ProxyURL
+		key.ttl = cfg.AqpKeyTTL
 		return &AqpProvider{cfg: cfg, auth: cfg.authOrDefault(key)}, nil
 	})
 }
@@ -67,6 +69,25 @@ func (p *AqpProvider) AuthHeaders(req *http.Request) error {
 }
 func (p *AqpProvider) Refresh() error {
 	return p.auth.Refresh()
+}
+
+// RefreshKeyIfDue implements KeyRefresher by delegating to the auth injector
+// when it mints a key (the real AqpKeyProvider; test fakes have nothing to
+// refresh and report no refresh).
+func (p *AqpProvider) RefreshKeyIfDue(ctx context.Context) (bool, error) {
+	if r, ok := p.auth.(KeyRefresher); ok {
+		return r.RefreshKeyIfDue(ctx)
+	}
+	return false, nil
+}
+
+// KeyTTL implements KeyRefresher: the effective TTL of the auth injector's
+// minted key (zero for injectors that mint nothing).
+func (p *AqpProvider) KeyTTL() time.Duration {
+	if r, ok := p.auth.(KeyRefresher); ok {
+		return r.KeyTTL()
+	}
+	return 0
 }
 
 // ReportSecrets implements SecretReporter by delegating to the auth injector

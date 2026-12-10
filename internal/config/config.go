@@ -924,8 +924,12 @@ type Provider struct {
 	// own proxy must not have its maintenance calls forced onto the global
 	// chain. The interactive `login` flows are the remaining global-only
 	// surface.
-	ProxyURL      string            `yaml:"proxy_url" json:"proxy_url,omitempty"`
-	AqpMintURL    string            `yaml:"aqp_mint_url" json:"aqp_mint_url,omitempty"` // aqp only
+	ProxyURL   string `yaml:"proxy_url" json:"proxy_url,omitempty"`
+	AqpMintURL string `yaml:"aqp_mint_url" json:"aqp_mint_url,omitempty"` // aqp only
+	// AqpKeyTTL is how long aqp uses a minted key before the proxy's
+	// background refresh replaces it (a duration string, default
+	// DefaultAqpKeyTTL). aqp only.
+	AqpKeyTTL     string            `yaml:"aqp_key_ttl" json:"aqp_key_ttl,omitempty"`
 	ClientVersion string            `yaml:"client_version,omitempty" json:"client_version,omitempty"`
 	Headers       map[string]string `yaml:"headers" json:"headers,omitempty"`
 	UsageURL      string            `yaml:"usage_url" json:"usage_url,omitempty"`
@@ -974,6 +978,25 @@ type Provider struct {
 	// declared plan/payg ranks with its real class instead of a middling
 	// "unknown" tier) — it never overrides a measurement.
 	Billing string `yaml:"billing" json:"billing,omitempty"`
+}
+
+// DefaultAqpKeyTTL is how long aqp uses a minted key when
+// providers.<name>.aqp_key_ttl says nothing. It took the place of a 50-minute
+// constant on 2026-12-10: the mint response carries no expiry, and a key the
+// upstream rejects is replaced at once on the 401 path, so six hours is the
+// operator's trial value rather than a bound the upstream documents. The
+// provider package keeps the twin it falls back to (the two do not import
+// each other); a build test pins them equal.
+const DefaultAqpKeyTTL = 6 * time.Hour
+
+// AqpKeyTTLDuration is the configured aqp key TTL, or DefaultAqpKeyTTL when
+// unset. Validation rejects what does not parse or is shorter than the
+// refresh loop's beat, so the fallback here only covers a hand-built Provider.
+func (p Provider) AqpKeyTTLDuration() time.Duration {
+	if d, err := time.ParseDuration(p.AqpKeyTTL); err == nil && d > 0 {
+		return d
+	}
+	return DefaultAqpKeyTTL
 }
 
 // ExposedModelName returns the name a model of this provider is exposed as:
@@ -1646,6 +1669,12 @@ func ValidateProviders(providers map[string]Provider) error {
 		}
 		if err := upstreamproxy.ValidateSetting(p.ProxyURL); err != nil {
 			return fmt.Errorf("provider %q: proxy_url: %w", name, err)
+		}
+		// aqp_key_ttl: a duration of at least one minute. The background
+		// refresh looks once a minute, so a shorter one could never take
+		// effect — and a typo would otherwise silently mean the default.
+		if d, err := time.ParseDuration(p.AqpKeyTTL); p.AqpKeyTTL != "" && (err != nil || d < time.Minute) {
+			return fmt.Errorf("provider %q: aqp_key_ttl %q must be a duration of at least 1m (e.g. 6h)", name, p.AqpKeyTTL)
 		}
 		// peak_hours: each segment window must be a valid HH:MM-HH:MM range.
 		for i, seg := range p.PeakHours {

@@ -122,6 +122,10 @@ type processServices struct {
 	// calls back into Proxy while locked and survives reload generations.
 	wireCaps  runtimewire.Store
 	wireProbe bool
+	// keyRefreshBeat is the provider key refresh loop's beat (zero = the
+	// providerKeyRefreshBeat constant; tests shorten it). Set before
+	// StartRuntimeServices admits the loop, never changed afterwards.
+	keyRefreshBeat time.Duration
 	// Model-level protocol capabilities (chat/anthropic/responses per model),
 	// persisted in their own model_caps.json (path derived from the quota
 	// state path). Same leaf-lock + survives-reload discipline as wireCaps.

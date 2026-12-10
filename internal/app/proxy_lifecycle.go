@@ -48,6 +48,12 @@ func (p *Proxy) StartRuntimeServices(cfg *configdomain.Config) {
 	// background — the request path never fetches it (see pricingSnapshot).
 	p.startCatalog()
 	p.initPricing()
+
+	// Providers that mint their credential (aqp's key) replace it off the
+	// request path: the first pass runs now, so a provider that just came up
+	// holds its key before the first request, and one pass a minute finds the
+	// keys that reached their TTL (providers.<name>.aqp_key_ttl).
+	p.lifecycle.Run(p.providerKeyRefreshLoop)
 }
 
 // refreshCatalogAsync loads the catalog off the request path. The lifecycle

@@ -39,7 +39,22 @@ opencode-go / openrouter / step-plan —— 曾只有不可取消的旧版 `Fetc
 | 月度用量 | POST | SSO cookie | `/api/v1/cqp/ccswitch/monthly_usage` body `{"project_id":"..."}` |
 | 客户端版本检查 | POST | SSO cookie | `/api/v1/cqp/ccswitch/client-version/check` body `{"client_version":"x.y.z","platform":"macos|windows|linux"}`（AIS Switch 0.2.1 新增） |
 
-CQP key 长效，缓存 50min。SSO cookie 值已含 `SSO_C=` 前缀，直接作 Cookie 头值。`/v1/messages` 走 cqp 时需 `?beta=true`、`anthropic-version: 2023-06-01`、`x-compass-request-id`(UUID)。转发头用白名单（不透传客户端 Cookie/Authorization）。
+CQP key 长效，签发响应不带过期字段（缓存与换新见下段）。SSO cookie 值已含 `SSO_C=` 前缀，直接作 Cookie 头值。`/v1/messages` 走 cqp 时需 `?beta=true`、`anthropic-version: 2023-06-01`、`x-compass-request-id`(UUID)。转发头用白名单（不透传客户端 Cookie/Authorization）。
+
+**CQP key 的缓存与换新**（决策 79）：key 只存在于进程内存（不落盘；经 `provider.SecretReporter` 进 guard known-secret 扫描器，见 `docs/architecture/guard.md`「known-secret 凭据值只进内存」）。池账号各有一份（每个 virtual 自己的 `AqpKeyProvider`）。
+
+- **手里有 key 就直接用，不论多旧**——请求路径从不换新，也从不等换新。
+- **用满 `providers.<name>.aqp_key_ttl` 后由后台换新**（默认 6h；时长字符串，最短 1m——后台每分钟才看一次，更短的值不可能生效；`provider.json` 同名键一样生效）。循环 `Proxy.providerKeyRefreshLoop` 由 Proxy 生命周期接纳（`internal/app/provider_key_refresh.go`）：启动即跑一轮，之后每分钟一轮，每轮对当前一代里实现了 `provider.KeyRefresher` 的 provider 调 `RefreshKeyIfDue`，锁外逐个换新。换新成功才替换；失败则旧 key 继续服务，请求毫无感知。
+- **只有手里完全没有 key 时请求才同步换一次**：进程启动后/reload 换代后还没人换过、或上游 401 判 key 失效后的 `Refresh`。同一账号并发的请求共用这一次换新（single flight），各最多等 5 秒；超时该跳失败并 failover。换新失败负缓存 15 秒（`refreshFailureTTL`），期间请求直接拿到同一个错误。
+- **上游 401 → `Refresh` 丢弃 key → 换新 → 重试一次**，这条恢复路径不变：TTL 设长不会把一个已被上游作废的 key 用到底。
+
+取舍：默认 6h 是试运行值（原先是写死的 50 分钟常量；上游没有文档化的有效期，响应也不带过期字段），`aqp_key_ttl` 就是留给你调的旋钮。曾否决：到期后仍由请求路径换新——换新端点卡住时（TLS 握手超时 10s、客户端超时 30s）同账号的请求都排在 provider 锁后面陪它等完再失败（2026-12-07 19:03、12-08 19:07、12-09 19:08 三个晚上：12-09 有 48 笔请求的 106 个 aqp 跳因换新失败而失败，其中 35 跳等了 5–10 秒；12-08 有 32 跳失败，其中 15 跳等了 15–30 秒）；同步换新不设上界——等的时间就没有尽头，进程关停也要陪等换新超时。
+
+serve.log（`log_level: info`）：换新成功落 `[provider=<name>] key refreshed in <耗时> (TTL <生效的 ttl>)`；失败落 `[provider=<name>] key refresh failed: <错误>`，同一段连续失败只落第一行（错误文本变了才再落一行）；恢复时落 `key refreshed in`（本循环换的）或 `[provider=<name>] key refresh recovered`（请求路径先换好了）。
+
+启动时的 wire 探测（`docs/architecture/routing-and-failure.md`）同样经 `AuthHeaders` 取 key，与本循环共用同一次换新、受同一个 5 秒上界约束。
+
+锁定测试：`internal/provider/aqp_key_refresh_test.go`（请求不等换新、后台换新、失败保留旧 key、single flight 与上界、stop 取消）、`internal/app/provider_key_refresh_test.go`（启动即换新、按 TTL 再换、关停取消在途换新、跟随 reload、日志）、`internal/config/aqp_key_ttl_test.go`（默认值、校验）、`internal/providerbuild` 的 `TestBuildProvidersPassesTheAqpKeyTTLToTheProvider`（接线与两处默认值相等）。
 
 **预算耗尽**（2026-12-01 00:03:05 线上实测一例）：`/compass-api/v1/chat/completions` 答 **402** `{"retcode":40200,"message":"Project: <project_id>, no available budget"}`（无 reset hint、无 Retry-After；同账号下一笔即 200——瞬时与持续耗尽同一形态）。`provider.AqpErrorTranslator`（错误翻译协议，见 `docs/architecture/routing-and-failure.md`）把这一形态翻成限频（quota），公共层据此按配额耗尽分类（默认 `quota_cooldown`）+ failover，腿带观测到的 402 与上游错误体；规则见 `docs/architecture/routing-and-failure.md` 的限频冷却清单，取舍见同文「基本路由语义」（决策 66）。
 

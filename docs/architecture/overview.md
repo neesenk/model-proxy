@@ -368,6 +368,7 @@ transport，不由根包承载。
   `Proxy.Close`；`serveAssembly` 在 process lifecycle 中创建它，并把其 transport
   task 和 Close callback 交给 HTTP server；
 - catalog 刷新——启动时缓存过期（`startCatalog` 缓存先行）与 reload 触发的两种——必须通过 lifecycle gate 接纳，拉取在进程开始停止时中止；
+- provider key 换新（`providerKeyRefreshLoop`，aqp 签发的 key 到期后换新）——启动即一轮、之后每分钟一轮，每轮读当前一代的 provider 快照、锁外换新；进程开始停止时在途的换新随上下文取消，没有要 flush 的状态（契约见 `docs/backend-contracts.md`「compass 网关契约（实测）」）；
 - Close 拒绝新任务，依次 drain 安全审计日志与 request log，随后等待
   loop/refresh，最后完成 stats、Responses state 和 quota final flush；stats 在
   final flush 后关闭 SQLite Store。这样 Close 返回后不会有任务向已关闭

@@ -244,6 +244,21 @@ type AuthReadyProvider interface {
 	AuthReady() bool
 }
 
+// KeyRefresher is the opt-in interface for providers whose minted credential
+// has a TTL (aqp): the proxy's lifecycle loop calls RefreshKeyIfDue on every
+// beat, so a due key is replaced off the request path. Only a minted
+// credential implements it — never a static API key or refresh-token OAuth.
+type KeyRefresher interface {
+	// RefreshKeyIfDue mints when the cached key has reached its TTL (or when
+	// there is none yet) and reports whether a key was minted. A due key
+	// keeps serving until the mint succeeds; a failed mint is returned (and
+	// negative-cached by the implementer). It ends as soon as ctx does.
+	RefreshKeyIfDue(ctx context.Context) (bool, error)
+	// KeyTTL is how long a minted key is used before the next refresh is
+	// due — the effective value, default included.
+	KeyTTL() time.Duration
+}
+
 // Config is the provider-level config data passed to constructors.
 type Config struct {
 	ProviderID    string
@@ -285,6 +300,9 @@ type Config struct {
 	// single-account file at OAuthAuthFile (FileOAuthStore).
 	OAuthStore OAuthBlobStore
 	AqpMintURL string // aqp: the api_key/get_or_generate endpoint
+	// AqpKeyTTL is how long aqp uses a minted key before a refresh is due
+	// (providers.<name>.aqp_key_ttl). Zero = DefaultAqpKeyTTL.
+	AqpKeyTTL time.Duration
 
 	// Volcengine signing keys for GetAFPUsage (the Agent Plan quota endpoint,
 	// V4-signed, needs AK/SK not the Bearer chat key). Bound per virtual from

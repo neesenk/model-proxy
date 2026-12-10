@@ -65,6 +65,7 @@ providers:
     provider_id: aqp
     priority: 1   # provider-wide route priority (lower = tried first within a tier/quota band)
     aqp_mint_url: https://compass.llm.shopee.io/api/v1/cqp/ccswitch/api_key/get_or_generate
+    # aqp_key_ttl: 6h              # how long a minted key is used before the background refresh (default 6h, min 1m)
     # peak_hours:                       # multi-segment, per-segment multiplier
     #   - {window: "14:00-18:00", multiplier: 2}
     models:

@@ -92,7 +92,8 @@ scripts/build.sh --strip all
 断言精确值，不只检查非空：
 
 - codex：完整 Bearer、`originator=codex_cli_rs`、`ChatGPT-Account-Id`；
-- deepseek/volcengine：两种协议路径都断言 Bearer 和 `x-api-key`。
+- deepseek/volcengine：两种协议路径都断言 Bearer 和 `x-api-key`；
+- aqp：断言注入的**精确 key**（stub 按换新次数给 key 编号）与**换新次数**——「请求不等换新」「并发共用一次换新」只有次数能证明，非空检查证明不了；删除任一换新分支（后台到期、无 key 同步换新、401 强制）或把等待上界拿掉，必须使测试失败。
 
 删除任一 header 设置代码必须使测试失败。
 

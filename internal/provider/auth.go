@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -26,13 +27,16 @@ import (
 
 // refreshFailureTTL is how long a failed auth refresh (codex token refresh,
 // aqp key mint) is cached as the immediate answer before another network
-// attempt is allowed. Both providers refresh while holding their mutex, so
-// without this negative cache a down auth endpoint makes EVERY request queue
-// on the lock for a fresh 30s network round trip — the whole provider
-// collapses while auth is erroring. The TTL is deliberately short: once the
-// auth endpoint recovers, the provider self-heals within seconds, and
-// correctness never depends on the cache — forward's failover covers the
-// provider for as long as its auth keeps erroring.
+// attempt is allowed. codex refreshes while holding its mutex, so without
+// this negative cache a down auth endpoint makes EVERY request queue on the
+// lock for a fresh 30s network round trip — the whole provider collapses
+// while auth is erroring; aqp's waiters are bounded (aqpKeyMintWait) and
+// share one mint, but without the cache every request that finds no key
+// would still pay that bound for a fresh attempt against a down endpoint.
+// The TTL is deliberately short: once the auth endpoint recovers, the
+// provider self-heals within seconds, and correctness never depends on the
+// cache — forward's failover covers the provider for as long as its auth
+// keeps erroring.
 const refreshFailureTTL = 15 * time.Second
 
 // HTTPStatusError wraps the HTTP status a provider's auth endpoint actually
@@ -82,8 +86,32 @@ func removeAuthFile(path string) error {
 
 // ---- AQP key provider ----
 
+const (
+	// DefaultAqpKeyTTL is how long a minted aqp key is used before a refresh
+	// is due when the config says nothing (providers.<name>.aqp_key_ttl; the
+	// config domain's default is pinned to this value by a build test). The
+	// mint response carries no expiry and the key is long-lived; six hours is
+	// the operator's trial value, and a key the upstream rejects is replaced
+	// at once through Refresh. It replaces a 50-minute inline constant.
+	DefaultAqpKeyTTL = 6 * time.Hour
+	// aqpKeyMintWait bounds how long a request waits for a mint when there is
+	// no key at all (cold start, or after the upstream rejected the last
+	// one); the request that runs the mint gives up at the same bound. A
+	// stalled handshake on the mint endpoint then costs those requests five
+	// seconds and a failover, instead of parking every aqp request of the
+	// account for as long as the mint takes (up to its 30s timeout).
+	aqpKeyMintWait = 5 * time.Second
+)
+
+// ErrAqpKeyMintInProgress is what a request gets when it gave up waiting for
+// a mint that is still running: the hop fails and the request fails over.
+var ErrAqpKeyMintInProgress = errors.New("aqp key mint did not finish in time")
+
 // AqpKeyProvider mints an AQP API key from the persisted SSO cookie (the
-// compass /api_key/get_or_generate endpoint), caching it for 50 minutes. The
+// compass /api_key/get_or_generate endpoint) and caches it in memory. A key,
+// whatever its age, is served at once; one older than the TTL is replaced by
+// a refresh that runs off the request path (RefreshKeyIfDue, called by the
+// proxy's lifecycle loop), and only a request with no key at all mints. The
 // minted key exists only in this memory cache — no file ever stores it — so it
 // is additionally surfaced through SecretReporter for the in-process guard
 // known-secret scanner (memory only; see the interface's contract).
@@ -98,20 +126,32 @@ type AqpKeyProvider struct {
 	// proxy override (set by the Register constructor from Config.ProxyURL);
 	// empty = the automatic chain.
 	proxyURL string
+	// ttl is how long a minted key is used before a refresh is due; zero =
+	// DefaultAqpKeyTTL (struct-literal construction stays valid).
+	ttl time.Duration
+	// mintWait bounds the mint a request waits for; zero = aqpKeyMintWait
+	// (tests shorten it).
+	mintWait time.Duration
 
 	mu        sync.Mutex
 	cached    string
 	projectID string
 	mintedAt  time.Time
 
+	// mintDone is non-nil while a mint is in flight and is closed when that
+	// mint finishes: everyone who needs a key meanwhile waits on it, so one
+	// mint serves them all and no lock is held across the network.
+	mintDone chan struct{}
+
 	// Negative cache for failed mints (refreshFailureTTL): while now is before
-	// mintFailedUntil, keyLocked returns lastMintErr without touching the
-	// network, so a down mint endpoint cannot serialize every request on a
-	// fresh 30s timeout under p.mu. A successful mint clears both.
+	// mintFailedUntil, mintFailedRecentlyLocked returns lastMintErr without
+	// touching the network, so a down mint endpoint is retried at most once
+	// per window. A successful mint clears both.
 	lastMintErr     error
 	mintFailedUntil time.Time
-	// now is the clock seam for the failure TTL (tests inject a fake clock;
-	// nil = time.Now). Struct-literal construction stays valid via nowTime.
+	// now is the clock seam (the failure TTL and the key's age; tests inject
+	// a fake clock, nil = time.Now). Struct-literal construction stays valid
+	// via nowTime.
 	now func() time.Time
 }
 
@@ -121,6 +161,23 @@ func (p *AqpKeyProvider) nowTime() time.Time {
 		return p.now()
 	}
 	return time.Now()
+}
+
+// KeyTTL is how long a minted key is used before the next refresh is due:
+// the configured TTL (providers.<name>.aqp_key_ttl), or DefaultAqpKeyTTL
+// when nothing was configured.
+func (p *AqpKeyProvider) KeyTTL() time.Duration {
+	if p.ttl > 0 {
+		return p.ttl
+	}
+	return DefaultAqpKeyTTL
+}
+
+func (p *AqpKeyProvider) keyMintWait() time.Duration {
+	if p.mintWait > 0 {
+		return p.mintWait
+	}
+	return aqpKeyMintWait
 }
 
 // NewAqpKeyProvider builds an AqpKeyProvider from the mint URL + SSO store path.
@@ -144,19 +201,56 @@ func (p *AqpKeyProvider) Inject(req *http.Request) error {
 	return nil
 }
 
+// key is the request path's lookup: the cached key whatever its age, at once
+// — a due refresh is the background's and never delays a request. Only when
+// there is no key does the request mint, sharing that mint with every other
+// request that needs one.
+func (p *AqpKeyProvider) key() (string, error) {
+	return p.waitKey(p.keyMintWait())
+}
+
+// Refresh forces a new key: the upstream just rejected the cached one, so it
+// is dropped first. The mint is shared and bounded exactly like the request
+// path's; a failure leaves no key, and requests fail with its cached error
+// until the negative-cache window passes.
 func (p *AqpKeyProvider) Refresh() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.cached = ""
-	p.mintedAt = time.Time{}
-	_, err := p.keyLocked()
+	p.cached, p.projectID, p.mintedAt = "", "", time.Time{}
+	p.mu.Unlock()
+	_, err := p.waitKey(p.keyMintWait())
 	return err
 }
 
-func (p *AqpKeyProvider) key() (string, error) {
+// RefreshKeyIfDue is the background half: it mints when the cached key has
+// reached its TTL, or when there is none yet (a provider that just came up).
+// A due key keeps serving until the mint succeeds — a failed refresh costs a
+// request nothing — and a failed mint is negative-cached like every failure.
+// It reports whether it minted a key, and ends as soon as ctx does (the
+// proxy's lifecycle loop cancels it at shutdown).
+func (p *AqpKeyProvider) RefreshKeyIfDue(ctx context.Context) (bool, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.keyLocked()
+	if p.cached != "" && p.nowTime().Sub(p.mintedAt) < p.KeyTTL() {
+		p.mu.Unlock()
+		return false, nil
+	}
+	if err := p.mintFailedRecentlyLocked(); err != nil {
+		p.mu.Unlock()
+		return false, err
+	}
+	done, owner := p.startMintLocked()
+	p.mu.Unlock()
+	if !owner {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+		key, err := p.mintedKey()
+		return key != "", err
+	}
+	key, projectID, err := p.mint(ctx)
+	p.finishMint(done, key, projectID, err)
+	return err == nil, err
 }
 
 // ReportSecrets implements SecretReporter: the currently cached minted key, or
@@ -173,37 +267,103 @@ func (p *AqpKeyProvider) ReportSecrets() []string {
 	return []string{p.cached}
 }
 
-func (p *AqpKeyProvider) keyLocked() (string, error) {
-	// Cache for 50 minutes (AQP keys are generally long-lived; 50m is conservative).
-	if p.cached != "" && time.Since(p.mintedAt) < 50*time.Minute {
-		return p.cached, nil
+// waitKey serves the request path: the cached key at once; with none, the
+// outcome of one shared mint, waited for at most wait. The caller that
+// starts the mint runs it — under no lock — with the same bound on its own
+// context; the others wait on that mint.
+func (p *AqpKeyProvider) waitKey(wait time.Duration) (string, error) {
+	p.mu.Lock()
+	if p.cached != "" {
+		key := p.cached
+		p.mu.Unlock()
+		return key, nil
 	}
-	// Negative cache: a mint that failed within refreshFailureTTL is returned
-	// as-is — no new network attempt, so requests never queue on p.mu for a
-	// fresh round trip against a down endpoint.
-	if p.lastMintErr != nil && p.nowTime().Before(p.mintFailedUntil) {
-		return "", p.lastMintErr
-	}
-	key, err := p.mintLocked()
-	if err != nil {
-		p.lastMintErr, p.mintFailedUntil = err, p.nowTime().Add(refreshFailureTTL)
+	if err := p.mintFailedRecentlyLocked(); err != nil {
+		p.mu.Unlock()
 		return "", err
 	}
-	p.lastMintErr, p.mintFailedUntil = nil, time.Time{}
-	return key, nil
+	done, owner := p.startMintLocked()
+	p.mu.Unlock()
+
+	if owner {
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		key, projectID, err := p.mint(ctx)
+		p.finishMint(done, key, projectID, err)
+		if err != nil {
+			return "", err
+		}
+		return key, nil
+	}
+	select {
+	case <-done:
+	case <-time.After(wait):
+		return "", ErrAqpKeyMintInProgress
+	}
+	return p.mintedKey()
 }
 
-// mintLocked performs the network mint (caller holds p.mu); keyLocked
-// negative-caches its failures for refreshFailureTTL.
-func (p *AqpKeyProvider) mintLocked() (string, error) {
+// mintFailedRecentlyLocked reports the cached failure of a mint inside the
+// refreshFailureTTL window (caller holds p.mu).
+func (p *AqpKeyProvider) mintFailedRecentlyLocked() error {
+	if p.lastMintErr != nil && p.nowTime().Before(p.mintFailedUntil) {
+		return p.lastMintErr
+	}
+	return nil
+}
+
+// startMintLocked hands back the mint in flight, starting one when there is
+// none: owner is true for the caller that has to run the mint and hand its
+// outcome to finishMint, which closes done (caller holds p.mu).
+func (p *AqpKeyProvider) startMintLocked() (done chan struct{}, owner bool) {
+	if p.mintDone != nil {
+		return p.mintDone, false
+	}
+	ch := make(chan struct{})
+	p.mintDone = ch
+	return ch, true
+}
+
+// finishMint records the outcome of the mint that ran as the owner of done,
+// ends the flight, and releases everyone waiting on it. Only that owner
+// calls it, so p.mintDone is still done here.
+func (p *AqpKeyProvider) finishMint(done chan struct{}, key, projectID string, err error) {
+	p.mu.Lock()
+	p.mintDone = nil
+	if err != nil {
+		p.lastMintErr, p.mintFailedUntil = err, p.nowTime().Add(refreshFailureTTL)
+	} else {
+		p.cached, p.projectID, p.mintedAt = key, projectID, p.nowTime()
+		p.lastMintErr, p.mintFailedUntil = nil, time.Time{}
+	}
+	p.mu.Unlock()
+	close(done)
+}
+
+// mintedKey is what a waiter finds once the mint it waited for is over.
+func (p *AqpKeyProvider) mintedKey() (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cached != "" {
+		return p.cached, nil
+	}
+	if p.lastMintErr != nil {
+		return "", p.lastMintErr
+	}
+	return "", ErrAqpKeyMintInProgress
+}
+
+// mint performs the network mint. It touches no provider state — the caller
+// hands the result to finishMint — and ends as soon as ctx does.
+func (p *AqpKeyProvider) mint(ctx context.Context) (string, string, error) {
 	cookie, err := p.readCookie()
 	if err != nil {
-		return "", fmt.Errorf("read sso cookie: %w", err)
+		return "", "", fmt.Errorf("read sso cookie: %w", err)
 	}
 	body := []byte(`{}`)
-	req, err := http.NewRequest(http.MethodPost, p.mintURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.mintURL, bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	req.Header.Set("content-type", "application/json")
 	// sso_session_cookie value already includes the SSO_C= prefix; use it as the whole Cookie header.
@@ -211,15 +371,15 @@ func (p *AqpKeyProvider) mintLocked() (string, error) {
 	client := &http.Client{Timeout: 30 * time.Second, Transport: upstreamproxy.ProviderTransport(p.proxyURL)}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("mint aqp key: %w", err)
+		return "", "", fmt.Errorf("mint aqp key: %w", err)
 	}
 	defer resp.Body.Close()
 	rb, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 {
 		// Truncated like the codex refresh error: the body may be a large
-		// error page and must not flood logs/errors. authHTTPStatus keeps the
+		// error page and must not flood logs/errors. HTTPStatusError keeps the
 		// observed status extractable for the failover leg's status field.
-		return "", fmt.Errorf("mint aqp key: %w: %s", HTTPStatusError{resp.StatusCode}, display.Truncate(string(rb), 200))
+		return "", "", fmt.Errorf("mint aqp key: %w: %s", HTTPStatusError{resp.StatusCode}, display.Truncate(string(rb), 200))
 	}
 	var parsed struct {
 		Retcode int `json:"retcode"`
@@ -231,15 +391,12 @@ func (p *AqpKeyProvider) mintLocked() (string, error) {
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(rb, &parsed); err != nil {
-		return "", fmt.Errorf("parse aqp response: %w", err)
+		return "", "", fmt.Errorf("parse aqp response: %w", err)
 	}
 	if parsed.Retcode != 0 || parsed.Data.APIKey == "" {
-		return "", fmt.Errorf("mint aqp key: retcode=%d msg=%s", parsed.Retcode, parsed.Message)
+		return "", "", fmt.Errorf("mint aqp key: retcode=%d msg=%s", parsed.Retcode, parsed.Message)
 	}
-	p.cached = parsed.Data.APIKey
-	p.mintedAt = time.Now()
-	p.projectID = parsed.Data.ProjectID
-	return p.cached, nil
+	return parsed.Data.APIKey, parsed.Data.ProjectID, nil
 }
 
 // ReadSSOCookie reads sso_session_cookie from the configured store file.

@@ -87,6 +87,7 @@ providers:
     provider_id: aqp
     openai_base_url: https://compass.llm.shopee.io/compass-api/v1
     aqp_mint_url: https://compass.llm.shopee.io/api/v1/cqp/ccswitch/api_key/get_or_generate
+    # aqp_key_ttl: 6h              # 一个签发的 key 用多久后由后台换新（默认 6h，最短 1m）；请求不等换新，上游判 key 失效时照旧立即换
     headers:                      # 可选：每个上游请求（转发+探测）额外带的头，鉴权之后应用
       x-ccswitch-client: "0.2.7"  # 对齐 AIS Switch 的客户端标识头（值=app 裸版本号；AIS Switch 升级后同步改）
       # 凭据类头（authorization、cookie、x-api-key 等）必须写 env:VAR 间接引用（与 mcp: headers 同规则，
