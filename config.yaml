@@ -153,7 +153,7 @@ routes: {deepseek-v4.1-flash: {strategy: load_balance, targets: [{model: deepsee
 #   quality_ttft_weight: 20 # (default 20 = 0.2) penalty per unit normalized TTFT EWMA (10s reference, streamed answers only); 0 disables
 # Active override (defaults in the commented block above apply to the rest):
 scheduling:
-  sticky_dwell: 1m # idle sessions return to the preferred provider after 1m instead of 10m
+  sticky_dwell: 1m # idle sessions return to the preferred provider after 1m (the default; set explicitly)
 # takeover: client targets come from templates now — embedded presets
 # (`model-proxy takeover list`) or your own YAML in
 # ~/.model-proxy/takeover-templates/<name>.yaml (same name overrides a preset;
@@ -214,7 +214,8 @@ request_log:
   # BODY fields, in order: client_metadata.session_id (Codex Responses),
   # prompt_cache_key (OpenAI Chat/Responses; Kimi Code), metadata.user_id
   # (Anthropic Messages; Kimi Code) — the derived id feeds observation + guard
-  # session blocks, never the routing sticky key.
+  # session blocks and is also a routing sticky-key candidate (key precedence:
+  # docs/architecture/routing-and-failure.md, 「会话键的取法」).
   # session_headers: [x-claude-code-session-id, x-session-affinity]
 # Web admin UI + JSON API (/ui/ + /api/). Enabled by default. Without the
 # optional auth below, listen must stay loopback (enforced at startup);
