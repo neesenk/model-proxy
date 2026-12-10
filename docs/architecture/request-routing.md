@@ -49,6 +49,32 @@ lifecycle gate 后台刷新，刷新失败保留原 catalog。完全没有缓存
 reload 后的刷新同样经 lifecycle gate 异步执行。两种后台刷新的拉取都在进程开始停止时立即中止，关闭不等 models.dev 超时。此前启动一律同步加载：
 2026-12-09 23:12 的重启磁盘缓存是 32 小时前取的，启动同步拉 models.dev 超时，`listening` 晚了 10 秒。
 
+**目录由后台循环保持新鲜，刷新失败按退避重试**（决策 80）：models.dev 的刷新不再只发生在启动与 reload。
+`Proxy.catalogRefreshLoop`（`internal/app/catalog_refresh.go`，Proxy 生命周期接纳）启动即一轮、之后每分钟一轮，
+发现目录**缺失**或**超过 TTL** 就发起刷新。刷新失败的目录仍是缺失/过期的，所以会被下一轮重试（先等退避
+1 分钟）；守护进程连续运行超过 TTL 而没有 reload 的目录同样被换新。三种触发——启动 `startCatalog`、
+reload、循环的每一轮 `refreshCatalogIfDue`——都经 `refreshCatalogAsync`，同一时刻只有一次刷新。刷新结束后
+目录仍缺失或仍过期算一次失败（旧目录继续服务），否则清掉连续失败计数。没有缓存时的同步首载也失败的话，
+后台刷新立即接手（用下面的 1 分钟上限）。
+
+守护进程后台拉取的上限是 1 分钟（`catalog.BackgroundFetchTimeout`），不再是监听曾经等在后面的 10 秒
+（`catalog.FetchTimeout`——命令路径与「无缓存的同步首载」沿用，因为它仍挡着监听）。失败的拉取在错误里
+带上各阶段耗时（lookup / connect / TLS / 等响应首字节 / body 的字节数与时长），落进 serve.log 的
+`models.dev unreachable: …` 行。拉取在进程开始停止时立即中止，关闭不等它。
+
+取舍：(1) 退避固定 1 分钟、不指数增长——每次只是一次 GET，线路恢复后一两分钟内就补上，一次失败最多占
+1 分钟上限加 1 分钟退避；(2) 节拍与退避是代码常量，不做配置项；(3) reload 触发的加载不受退避约束
+（显式操作），循环的每一轮受约束；(4) 关停时被中止的那次刷新按失败记账，此时已没有东西会对它做什么。
+起因：2026-12-09 23:12 与 2026-12-10 18:19 两次启动都撞上本机直连国际线路的劣化期（落到 LAX 边缘的同款
+请求 83% 在 20 秒内读不完，落到 AMS 的全部成功），单次 10 秒上限失败后没有任何重试，目录停在两天前。
+
+serve.log（`log_level: info`）：后台刷新换到更新的目录时落 `[models] catalog refreshed in <耗时>`，前面有
+连续失败时为 `… (after N failed attempt(s))`；失败沿用 catalog 包那一行
+`model-proxy: models.dev unreachable: <错误> [<各阶段耗时>]; using catalog cached <时长> ago`（直接写
+stderr、没有时间戳），每次失败一行。锁定测试：`internal/app/catalog_refresh_test.go`（失败后等退避再重试、
+到 TTL 自动换新、单飞、持续失败每个退避一次、无缓存时后台接手、守护进程拉取上限与分阶段耗时的接线）、
+`internal/catalog/fetch_progress_test.go`（调用方给的上限、各阶段耗时）。
+
 缓存写入必须使用目标目录内的唯一临时文件再 rename，多个进程不得共享固定
 `.tmp`。HTTP 200 的 payload 必须先成功解析才能替换旧 cache；malformed payload、
 非 2xx 或 fetch 错误有旧 cache 时告警并回落旧值，无旧 cache 时返回空 catalog

@@ -193,7 +193,7 @@ routes:  # claude-* 别名 = 普通显式路由（全协议生效）；也可在
 #       - {mcp: exa,          tools: {web_search: web_search_exa}}
 ```
 
-> **模型元数据**：`models:` 只填模型名，`context`/`output`/`modalities`/`tool_call` 在运行时从 [models.dev](https://models.dev) 自动补全（缓存于 `~/.model-proxy/models_cache.json`，24h TTL，ETag `304`-aware；`models pull` 强制刷新）。网络、HTTP 或响应解析失败时已有缓存继续可用且不会被覆盖；无可用缓存时 `models pull` 明确报错，普通列表/刷新与 takeover 按原有 best-effort 语义使用保守默认值。daemon 启动先用磁盘上的缓存（不论新旧，不为此等网络），缓存超过 TTL 再后台刷新，只有完全没有缓存时才在开始监听前同步拉取。匹配不到的模型会在 `takeover` 时告警。`MP_MODELSDEV_URL` 环境变量可覆盖 models.dev 端点（测试/镜像用）。
+> **模型元数据**：`models:` 只填模型名，`context`/`output`/`modalities`/`tool_call` 在运行时从 [models.dev](https://models.dev) 自动补全（缓存于 `~/.model-proxy/models_cache.json`，24h TTL，ETag `304`-aware；`models pull` 强制刷新）。网络、HTTP 或响应解析失败时已有缓存继续可用且不会被覆盖；无可用缓存时 `models pull` 明确报错，普通列表/刷新与 takeover 按原有 best-effort 语义使用保守默认值。daemon 启动先用磁盘上的缓存（不论新旧，不为此等网络），缓存超过 TTL 再后台刷新，只有完全没有缓存时才在开始监听前同步拉取。后台刷新失败会每分钟重试直到成功，守护进程运行期间缓存超过 TTL 也会自动换新。匹配不到的模型会在 `takeover` 时告警。`MP_MODELSDEV_URL` 环境变量可覆盖 models.dev 端点（测试/镜像用）。
 >
 > **路由推导**：`routes` 块默认完全不用写。每个 provider `models:` 里列出的模型自动按暴露名聚合成多目标路由（多个 provider 提供同名模型即自动 failover 组），`priority` 继承 provider 的 `priority:`（lower wins），provider 的 `alias:` 可把上游模型改名后统一暴露（如 kimi-code 的 `k3` → `kimi-k3`）：请求体 model 改写为上游名，响应里的 model 字段则归一回暴露名，客户端始终只看到自己调用的名字。显式 `routes:` 仅用于覆盖：`protocol:` 转换声明、特殊排序。查看生效表：`model-proxy routes [model]`、Web UI Config 页或 `GET /api/config`。
 

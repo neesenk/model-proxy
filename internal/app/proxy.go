@@ -101,6 +101,12 @@ type processServices struct {
 	responsesState     *protocol.ResponsesStateStore // previous_response_id replay for Responses clients bridged to stateless backends
 	events             *observeevents.Hub            // live request monitor fan-out hub (SSE /api/events); always non-nil
 	catalog            *catalog.Catalog              // models.dev metadata (context window + modalities) for request-aware routing; survives reload; refreshed async best-effort; nil = unavailable, degrade gracefully
+	// Catalog refresh state, guarded by p.mu like catalog: the background
+	// refresh's single-flight flag, when a failed refresh may be retried, and
+	// how many in a row failed — for the line that reports the streak's end.
+	catalogRefreshing bool
+	catalogRetryAt    time.Time
+	catalogFailures   int
 	// Pricing state (guarded by Proxy.pricingMu, the cross-group lock): the
 	// catalog handed to request paths — the last refresh's result, else the
 	// disk cache seeded at boot — the background refresh's single-flight
@@ -126,6 +132,11 @@ type processServices struct {
 	// providerKeyRefreshBeat constant; tests shorten it). Set before
 	// StartRuntimeServices admits the loop, never changed afterwards.
 	keyRefreshBeat time.Duration
+	// The catalog refresh loop's settings (zero = the code constants; tests
+	// shorten them). Same discipline as keyRefreshBeat.
+	catalogBeat         time.Duration
+	catalogBackoff      time.Duration
+	catalogFetchTimeout time.Duration
 	// Model-level protocol capabilities (chat/anthropic/responses per model),
 	// persisted in their own model_caps.json (path derived from the quota
 	// state path). Same leaf-lock + survives-reload discipline as wireCaps.

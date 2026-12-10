@@ -250,7 +250,7 @@ accepting 检查与 `WaitGroup.Add`；shutdown 顺序为：
 
 1. 拒绝新任务并关闭 stop channel；
 2. 停止 stats 周期循环、drain request logger；
-3. 等待 reload catalog refresh 等已接纳任务；
+3. 等待已接纳的任务：catalog refresh（启动、reload 或 `catalogRefreshLoop` 发起，拉取在进程开始停止时中止）与 `catalogRefreshLoop`、`providerKeyRefreshLoop` 两个常驻循环；
 4. final stats flush；
 5. 关闭并 final flush Responses state；
 6. 停止 quota tracker 并持久化 quota/health/wire state。

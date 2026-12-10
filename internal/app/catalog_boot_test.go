@@ -196,10 +196,13 @@ func TestStartCatalogWithoutCacheLoadsBeforeServing(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	p := newTestProxy(t, proxyTestConfig(""))
+	// A catalog the load fetched now, as a successful one always is: nothing
+	// is left for a background refresh to do behind the boot path's load.
+	loaded := freshApplicationCatalog(t, "loaded", 2048)
 	var seen catalog.RefreshOptions
 	p.catalogLoader = func(options catalog.RefreshOptions) (*catalog.Catalog, error) {
 		seen = options
-		return catalog.New(map[string]catalog.Model{"loaded": {Context: 2048}}), nil
+		return loaded, nil
 	}
 
 	p.startCatalog()

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"time"
@@ -17,6 +18,12 @@ const (
 	DefaultTTL = 24 * time.Hour
 	// DefaultEndpoint is the public models.dev metadata endpoint.
 	DefaultEndpoint = "https://models.dev/api.json"
+	// FetchTimeout bounds one fetch of FetchHTTP and FetchHTTPContext, end to
+	// end.
+	FetchTimeout = 10 * time.Second
+	// BackgroundFetchTimeout bounds one fetch of the daemon's background
+	// refresh, which nothing waits on.
+	BackgroundFetchTimeout = time.Minute
 )
 
 // FetchFunc fetches a catalog response, preserving the HTTP status and ETag.
@@ -38,10 +45,18 @@ func FetchHTTP(endpoint, etag string) (int, []byte, string, error) {
 	return FetchHTTPContext(context.Background(), endpoint, etag)
 }
 
-// FetchHTTPContext is FetchHTTP bound to a context: canceling the context
-// ends a fetch in flight, so a process that is shutting down does not sit
-// out the source's timeout.
+// FetchHTTPContext is FetchHTTP bound to a context and to FetchTimeout:
+// canceling the context ends a fetch in flight, so a process that is shutting
+// down does not sit out the source's timeout.
 func FetchHTTPContext(ctx context.Context, endpoint, etag string) (int, []byte, string, error) {
+	return FetchHTTPWithin(ctx, FetchTimeout, endpoint, etag)
+}
+
+// FetchHTTPWithin is FetchHTTPContext with the caller's bound on the whole
+// exchange, end to end. An error carries the time each step of the exchange
+// took — lookup, connect, handshake, the wait for the response, the body — so
+// that a fetch which timed out says which of them had its time.
+func FetchHTTPWithin(ctx context.Context, timeout time.Duration, endpoint, etag string) (int, []byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, nil, "", err
@@ -49,18 +64,22 @@ func FetchHTTPContext(ctx context.Context, endpoint, etag string) (int, []byte, 
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
-	resp, err := (&http.Client{Timeout: 10 * time.Second, Transport: upstreamproxy.AutoTransport()}).Do(req)
+	// A fetch that fails says how far it got (fetchProgress).
+	progress := newFetchProgress()
+	resp, err := (&http.Client{Timeout: timeout, Transport: upstreamproxy.AutoTransport()}).Do(
+		req.WithContext(httptrace.WithClientTrace(ctx, progress.clientTrace())))
 	if err != nil {
-		return 0, nil, "", err
+		return 0, nil, "", progress.fail(err)
 	}
 	defer resp.Body.Close()
 	newETag := resp.Header.Get("ETag")
 	if resp.StatusCode == http.StatusNotModified {
 		return http.StatusNotModified, nil, newETag, nil
 	}
-	body, err := io.ReadAll(resp.Body)
+	progress.decoded = resp.Uncompressed
+	body, err := io.ReadAll(progress.reader(resp.Body))
 	if err != nil {
-		return resp.StatusCode, nil, newETag, err
+		return resp.StatusCode, nil, newETag, progress.fail(err)
 	}
 	return resp.StatusCode, body, newETag, nil
 }

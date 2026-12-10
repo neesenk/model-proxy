@@ -2,10 +2,8 @@
 package app
 
 import (
-	"context"
 	"time"
 
-	"model-proxy/internal/catalog"
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/observe/logx"
 	observestats "model-proxy/internal/observe/stats"
@@ -46,7 +44,11 @@ func (p *Proxy) StartRuntimeServices(cfg *configdomain.Config) {
 	// (see startCatalog). Pricing has the same shape: the disk cache seeds the
 	// snapshot now, and a missing or stale one starts refreshing in the
 	// background — the request path never fetches it (see pricingSnapshot).
+	// A loop then keeps the catalog fresh: a refresh that failed is retried
+	// after a backoff, and a catalog the daemon ages out is refreshed with no
+	// reload (catalogRefreshLoop).
 	p.startCatalog()
+	p.lifecycle.Run(p.catalogRefreshLoop)
 	p.initPricing()
 
 	// Providers that mint their credential (aqp's key) replace it off the
@@ -54,41 +56,6 @@ func (p *Proxy) StartRuntimeServices(cfg *configdomain.Config) {
 	// holds its key before the first request, and one pass a minute finds the
 	// keys that reached their TTL (providers.<name>.aqp_key_ttl).
 	p.lifecycle.Run(p.providerKeyRefreshLoop)
-}
-
-// refreshCatalogAsync loads the catalog off the request path. The lifecycle
-// owns the task (stop and wait at shutdown) and the load's fetch ends as soon
-// as the process begins stopping, so shutdown never waits out the models.dev
-// timeout. A load that comes back with nothing leaves the previous catalog in
-// place. A lifecycle that is already stopping admits no task: the last catalog
-// is all a draining process needs.
-func (p *Proxy) refreshCatalogAsync() {
-	if p.catalogLoader == nil {
-		return
-	}
-	options := catalogOptions()
-	p.lifecycle.Run(func(stop <-chan struct{}) {
-		stopped := options
-		stopped.Fetch = catalogFetchUntilStop(stop)
-		p.loadCatalog(stopped)
-	})
-}
-
-// catalogFetchUntilStop is the refresh's fetch: the options' HTTP fetch bound
-// to a context that is canceled when stop closes.
-func catalogFetchUntilStop(stop <-chan struct{}) catalog.FetchFunc {
-	return func(endpoint, etag string) (int, []byte, string, error) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go func() {
-			select {
-			case <-stop:
-				cancel()
-			case <-ctx.Done():
-			}
-		}()
-		return catalog.FetchHTTPContext(ctx, endpoint, etag)
-	}
 }
 
 // closeRuntimeServices establishes one shutdown order:

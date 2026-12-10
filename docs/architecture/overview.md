@@ -367,7 +367,7 @@ transport，不由根包承载。
 - serve 进程只能通过 `applicationRuntime` 调用 `StartRuntimeServices` 与
   `Proxy.Close`；`serveAssembly` 在 process lifecycle 中创建它，并把其 transport
   task 和 Close callback 交给 HTTP server；
-- catalog 刷新——启动时缓存过期（`startCatalog` 缓存先行）与 reload 触发的两种——必须通过 lifecycle gate 接纳，拉取在进程开始停止时中止；
+- catalog 刷新——启动时缓存过期（`startCatalog` 缓存先行）、reload、以及循环 `catalogRefreshLoop`（每分钟看一次：目录缺失或过期即刷新，上一次失败的等退避）发起的——同一时刻只有一次，必须通过 lifecycle gate 接纳，拉取在进程开始停止时中止；循环本身也是 lifecycle 任务（启动即一轮、之后每分钟一轮，没有要 flush 的状态，契约见 `docs/architecture/request-routing.md`「模块边界」）；
 - provider key 换新（`providerKeyRefreshLoop`，aqp 签发的 key 到期后换新）——启动即一轮、之后每分钟一轮，每轮读当前一代的 provider 快照、锁外换新；进程开始停止时在途的换新随上下文取消，没有要 flush 的状态（契约见 `docs/backend-contracts.md`「compass 网关契约（实测）」）；
 - Close 拒绝新任务，依次 drain 安全审计日志与 request log，随后等待
   loop/refresh，最后完成 stats、Responses state 和 quota final flush；stats 在

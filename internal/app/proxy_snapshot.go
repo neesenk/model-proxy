@@ -245,19 +245,20 @@ func (p *Proxy) catalogSnapshot() *catalog.Catalog {
 // serves with from its first request. A cached catalog is installed from disk
 // at once, whatever its age — boot never waits on models.dev. One older than
 // the TTL is refreshed in the background. A process with no cache at all has
-// nothing to serve with and loads before serving, as it always did.
+// nothing to serve with and loads before serving, as it always did; when
+// that load fails too, the background refresh takes over at once, under the
+// bound the boot path does not have.
 func (p *Proxy) startCatalog() {
 	options := catalogOptions()
 	cached, _ := catalog.LoadCached(options.CacheFile)
 	if cached == nil {
 		// Missing or unreadable: the load reads the cache again and says why.
 		p.loadCatalog(options)
+		p.refreshCatalogIfDue()
 		return
 	}
 	p.installCatalog(cached)
-	if time.Since(cached.FetchedAt()) >= options.TTL {
-		p.refreshCatalogAsync()
-	}
+	p.refreshCatalogIfDue()
 }
 
 // catalogOptions is the models.dev source as the config domain defines it:

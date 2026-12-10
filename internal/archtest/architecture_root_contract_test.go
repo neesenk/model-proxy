@@ -131,6 +131,12 @@ func TestArchitectureRootBoundaries(t *testing.T) {
 			"sessionScan": true, "responsesState": true, "events": true, "adjudication": true,
 			"mcpSessions": true, "mcpRR": true, "mcpStdio": true, "mcpStats": true,
 			"catalog": true,
+			// Catalog refresh state (single-flight flag, retry backoff,
+			// failed-attempt count), guarded by p.mu like catalog.
+			"catalogRefreshing": true, "catalogRetryAt": true, "catalogFailures": true,
+			// Catalog refresh loop settings (zero = the code constants; tests
+			// shorten them) — the same kind of setting as keyRefreshBeat.
+			"catalogBeat": true, "catalogBackoff": true, "catalogFetchTimeout": true,
 			// Pricing snapshot + background-refresh state (guarded by the
 			// Proxy-level pricingMu): request paths read it, never fetch.
 			"pricing": true, "pricingRefreshing": true, "pricingRetryAt": true, "pricingKey": true,

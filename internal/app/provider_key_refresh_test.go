@@ -193,7 +193,7 @@ func TestRuntimeMintsProviderKeysBeforeAnyRequest(t *testing.T) {
 	cfg := keyRefreshConfig(stub.url, "")
 	cfg.Listen = "127.0.0.1:0"
 	cfg.Stats = configdomain.StatsConfig{DBPath: filepath.Join(home, "stats.db")}
-	logs := captureKeyRefreshLog(t)
+	logs := captureLogSink(t)
 	runtime := NewRuntime(cfg, "test-config.yaml", "")
 	t.Cleanup(runtime.Close)
 
@@ -376,38 +376,56 @@ func (s *scriptedKeyRefresher) called() int {
 	return s.calls
 }
 
-// keyRefreshLog is a log sink the loop's goroutine writes to while a test
-// reads: the standard log serializes its writes, but not against a reader.
-type keyRefreshLog struct {
+// logSink is a log sink a loop's goroutine writes to while a test reads: the
+// standard log serializes its writes, but not against a reader.
+type logSink struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
 }
 
-func captureKeyRefreshLog(t *testing.T) *keyRefreshLog {
+func captureLogSink(t *testing.T) *logSink {
 	t.Helper()
-	sink := &keyRefreshLog{}
+	sink := &logSink{}
 	original := log.Writer()
 	log.SetOutput(sink)
 	t.Cleanup(func() { log.SetOutput(original) })
 	return sink
 }
 
-func (l *keyRefreshLog) Write(p []byte) (int, error) {
+func (l *logSink) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.buf.Write(p)
 }
 
-// lines returns the key-refresh lines the log holds, with the mint's cost cut
-// down to a placeholder (it is a measurement, not a contract).
-func (l *keyRefreshLog) lines() []string {
+// text returns everything the log holds, in a reader of its own: scanning the
+// buffer itself would consume it, and the passes that follow are compared
+// against these lines.
+func (l *logSink) text() *bytes.Reader {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	logs := bytes.NewReader(l.buf.Bytes())
+	return bytes.NewReader(l.buf.Bytes())
+}
+
+// linesWith returns the log lines that hold marker, each cut down to start
+// at it.
+func (l *logSink) linesWith(marker string) []string {
 	var lines []string
-	// Over a reader on the buffer's bytes: scanning the buffer itself would
-	// consume it, and the passes that follow are compared against these lines.
-	scanner := bufio.NewScanner(logs)
+	scanner := bufio.NewScanner(l.text())
+	for scanner.Scan() {
+		line := scanner.Text()
+		if at := strings.Index(line, marker); at >= 0 {
+			lines = append(lines, line[at:])
+		}
+	}
+	return lines
+}
+
+// lines returns the key-refresh lines the log holds, with the mint's cost cut
+// down to a placeholder (it is a measurement, not a contract).
+func (l *logSink) lines() []string {
+	var lines []string
+	scanner := bufio.NewScanner(l.text())
 	for scanner.Scan() {
 		line := scanner.Text()
 		at := strings.Index(line, "[provider=")
@@ -441,7 +459,7 @@ func TestProviderKeyRefreshLogsOncePerFailure(t *testing.T) {
 	}}
 	plain := &struct{ provider.Provider }{}
 	p := &Proxy{providers: map[string]provider.Provider{"aqp-b": b, "aqp-a": a, "static": plain}}
-	logs := captureKeyRefreshLog(t)
+	logs := captureLogSink(t)
 	failing := keyRefreshState{}
 	pass := func() { p.refreshProviderKeys(context.Background(), failing) }
 
@@ -491,7 +509,7 @@ func TestProviderKeyRefreshLogsNothingForAMintStoppedAtShutdown(t *testing.T) {
 	stub := newKeyMintStub(t)
 	stub.set(false, true)
 	p := newTestProxy(t, keyRefreshConfig(stub.url, ""))
-	logs := captureKeyRefreshLog(t)
+	logs := captureLogSink(t)
 
 	stop := make(chan struct{})
 	done := make(chan struct{})

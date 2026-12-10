@@ -93,6 +93,7 @@
 77. **Step Plan 官方 Credit/allowed 快照参与统一可用性，显式拒绝不伪造零余额**（2026-12-09）—— `docs/backend-contracts.md`「StepFun Step Plan 契约」、`docs/architecture/runtime-state.md`「配额归一化」「Sticky」
 78. **daemon 启动先用磁盘上的 models.dev 缓存（不论新旧），超过 TTL 才后台刷新，没有缓存才在监听前同步加载**（2026-12-10，12-09 日检）—— `docs/architecture/request-routing.md`「模块边界」
 79. **aqp（compass）CQP key：手里有 key 就直接用，到期由后台换新；只有没有 key 时请求才同步换一次（共用、最多等 5 秒）；TTL 是配置项 `aqp_key_ttl`，默认 6h**（2026-12-10，12-09 日检）—— `docs/backend-contracts.md`「compass 网关契约（实测）」
+80. **models.dev 目录由后台循环保持新鲜：缺失或过期就刷新，失败按 1 分钟退避重试；守护进程后台拉取的上限是 1 分钟，失败带各阶段耗时**（2026-12-10，12-09 日检）—— `docs/architecture/request-routing.md`「模块边界」
 
 ## 专题段落
 
