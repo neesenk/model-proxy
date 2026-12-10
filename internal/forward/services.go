@@ -67,6 +67,11 @@ type Services struct {
 	// (app: Proxy). Used by decisions legs to pick a runnable virtual
 	// out of a pooled parent.
 	ResolverState routing.ResolverState
+
+	// Now is the clock of the request's slot-wait time budget; nil = time.Now.
+	// It is the one duration the pipeline adds up across its own waits, so it
+	// is the one place a test hands in a clock it advances itself.
+	Now func() time.Time
 }
 
 // RouteState is the consumer-owned pin/cooldown query surface the pipeline

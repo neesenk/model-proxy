@@ -147,6 +147,12 @@ const (
 	OutcomeSkipped
 )
 
+// SkipReasonSaturated is the SkipReason of a target the concurrency gate
+// refused: every learned slot of the account is taken. The wait-retry loop
+// keys on it to tell a lost slot race — the request was woken for a slot and a
+// competitor took it first — from a skip that says something new.
+const SkipReasonSaturated = "concurrency saturated"
+
 // Result keeps scheduling outside the executor while making the target-level
 // outcome explicit.
 type Result struct {

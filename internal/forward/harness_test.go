@@ -307,6 +307,9 @@ type fakeRouteState struct {
 	// layer see. parkedOn records, per park, the targets it waited on.
 	waitQueried [][]string
 	parkedOn    [][]string
+	// triedQueries keeps the tried set of every HasRecoveredUntried call: what
+	// forward told the wait layer the finished pass had tried.
+	triedQueries []map[string]bool
 	// latch owns the (session, route) latch and repeat-turn window exactly
 	// like production. Construction must go through newFakeRouteState so the
 	// generation gate matches the harness snapshots (Generation 1).
@@ -347,6 +350,9 @@ func (s *fakeRouteState) CooldownState(targets []RouteTarget, now time.Time, quo
 }
 func (s *fakeRouteState) HasRecoveredUntried(targets []RouteTarget, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) bool {
 	s.noteWaitQuery(targets)
+	s.refreshMu.Lock()
+	s.triedQueries = append(s.triedQueries, tried)
+	s.refreshMu.Unlock()
 	return s.recoveredUntried
 }
 func (s *fakeRouteState) SlotWaitTargets(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) []RouteTarget {

@@ -626,7 +626,7 @@ Disable/Enable）是 (provider, model) 粒度的 operator 覆盖，状态归
   `TestWaitInflightSlotEndsWhenReloadDropsTheAccount`）：占位与
   释放配对、明说上限权威、推断只降不升与满载上调、饱和离开调度但 MCP 不受影响、冷却判定按
   限频类且无 horizon（模型锁照旧不参与判定）、unfreeze 清上限留在途、reload 剪枝、投影、释放出空位即唤醒——
-  无关账号的释放只让等待者复核后继续等（不耗等待轮次），清除上限与 reload 移除账号同样唤醒。
+  无关账号的释放只让等待者复核后继续等（停驻不中断，也不计一轮），清除上限与 reload 移除账号同样唤醒。
 - 多 tracker 同 path、进程退出、测试 TempDir cleanup。
 - lifecycle 关闭时拒绝新任务、等待已接纳任务、drain request logger，重复 Close
   不阻塞。

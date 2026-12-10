@@ -224,9 +224,18 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 	// immediate error the agent would just retry anyway (with a fresh round-trip
 	// each time). Bounded: ≤2 retries, each wait ≤ retry_wait; a client
 	// disconnect aborts the wait. Skipped for one-shot force-provider overrides
-	// (replay wants the answer now).
+	// (replay wants the answer now). A slot wait is bounded by time rather
+	// than by those rounds (maxWaitRounds, below).
 	retryWait := cfg.Scheduling.RetryWaitDuration()
 	st := serveState{dispatchStarted: time.Now()}
+	// A request's slot waits share one time budget, counted from its first
+	// park: what the maxWaitRounds rounds could each wait before. A slot that
+	// never falls to the request ends in the terminal the spent rounds gave.
+	var slotWaitDeadline time.Time
+	// firstTriedOfRecord is the first target of the last pass that dispatched
+	// anything — what the terminal's agent statistics name. A pass that got no
+	// slot tried nothing and must not reassign them.
+	var firstTriedOfRecord RouteTarget
 	var sawHard, sawCool bool
 	// Count bytes written to the client so empty_ok can detect a 200 commit with
 	// a zero-byte final response body. The wrapper is request-scoped: only the
@@ -260,6 +269,13 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 	}
 	for round := 0; ; round++ {
 		res := p.serveOnce(execution, &st)
+		if !res.slotMissed {
+			firstTriedOfRecord = res.firstTried
+		} else {
+			// A lost race is no round. The for statement already counted this
+			// pass; hand that back before the decision reads the round.
+			round--
+		}
 		res.committedBodyBytes = cw.bytes
 		// This round is over: the dwell of every binding the scheduler wrote
 		// now counts from the response's end, not its schedule time.
@@ -316,7 +332,7 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 		saturated := allDown && len(waitable) > 0
 		bypassWait := forcedProvider != ""
 		recoveredUntried := false
-		if !bypassWait && retryWait > 0 && round < 2 && !allDown {
+		if !bypassWait && retryWait > 0 && round < maxWaitRounds && !allDown {
 			recoveredUntried = p.hasRecoveredUntried(checkTargets, res.tried, now, quotaMaxAge)
 			if !recoveredUntried {
 				// Not all-down, yet nothing can serve the request now: every
@@ -327,6 +343,13 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 				saturated = len(waitable) > 0
 			}
 		}
+		// The budget runs on its own clock (Services.Now): the one duration the
+		// pipeline adds up across its own waits.
+		budgetNow := now
+		if p.svc.Now != nil {
+			budgetNow = p.svc.Now()
+		}
+		slotBudgetSpent := !slotWaitDeadline.IsZero() && !budgetNow.Before(slotWaitDeadline)
 		decision := routing.DecideFailure(routing.FailureInput{
 			SawHard:            sawHard,
 			SawRateLimit:       sawCool,
@@ -334,9 +357,9 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 			AllDownRateLimited: allRateLimited,
 			SlotWaitable:       saturated,
 			RecoveredUntried:   recoveredUntried,
-			BypassWait:         bypassWait,
+			BypassWait:         bypassWait || slotBudgetSpent,
 			Round:              round,
-			MaxRetryRounds:     2,
+			MaxRetryRounds:     maxWaitRounds,
 			RetryWait:          retryWait,
 			RateLimitBackoff:   cfg.Scheduling.RateBackoff(),
 			EarliestRecovery:   earliest,
@@ -345,12 +368,19 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 		switch decision.Action {
 		case routing.FailureWait:
 			if decision.WaitForSlot {
-				// No horizon to sleep to: wake on the request that frees a
-				// slot, bounded by retry_wait like the cooldown wait.
-				if allDown {
-					logx.Infof("[proto=%s model=%s] every target is at its concurrency limit — waiting up to %s for a slot", proto, exposed, decision.Wait)
+				// The wait is bounded by retry_wait and by what is left of the
+				// budget (a pass that got no slot already handed its round back).
+				if slotWaitDeadline.IsZero() {
+					slotWaitDeadline = budgetNow.Add(maxWaitRounds * retryWait)
+				}
+				wait := min(decision.Wait, slotWaitDeadline.Sub(budgetNow))
+				if res.slotMissed {
+					// The park that opened the wait is on record; a re-park is not news.
+					logx.Debugf("[proto=%s model=%s] still no slot for the request — waiting up to %s more", proto, exposed, wait)
+				} else if allDown {
+					logx.Infof("[proto=%s model=%s] every target is at its concurrency limit — waiting up to %s for a slot", proto, exposed, wait)
 				} else {
-					logx.Infof("[proto=%s model=%s] the tried target(s) failed and every remaining target is at its concurrency limit — waiting up to %s for a slot", proto, exposed, decision.Wait)
+					logx.Infof("[proto=%s model=%s] the tried target(s) failed and every remaining target is at its concurrency limit — waiting up to %s for a slot", proto, exposed, wait)
 				}
 				// Once something is still up, the park is on the saturated
 				// targets alone: a target with a free slot (the head that
@@ -361,7 +391,10 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 				if !allDown {
 					waitOn = waitable
 				}
-				if p.waitInflightSlot(waitOn, quotaMaxAge, decision.Wait, r.Context()) {
+				// What this pass tried and is not waiting for stays out of the
+				// next one: it just failed, and the request is waiting for a slot.
+				st.afterSlotWait = triedOutside(res.tried, waitOn)
+				if p.waitInflightSlot(waitOn, quotaMaxAge, wait, r.Context()) {
 					p.recordLatchOutcome(execution, res)
 					noteAbandonedChain(proto, exposed, st.legs, r.Context(), false)
 					p.publishTerminalEvent(requestID, r, proto, exposed, statusClientGone)
@@ -388,10 +421,32 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 			continue
 		}
 		// Terminal: every target failed across all passes — classify and answer.
+		if res.slotMissed {
+			res.firstTried = firstTriedOfRecord
+		}
 		p.recordLatchOutcome(execution, res)
 		p.writeAllTargetsFailed(w, &execution, &st, res, decision)
 		return
 	}
+}
+
+// maxWaitRounds is how many waits a request gets after passes that reached an
+// upstream — the bound on real retries. A slot wait is bounded by time as
+// well: maxWaitRounds × retry_wait from the request's first park, so a
+// request that keeps losing the race for a slot is not answered for the losses.
+const maxWaitRounds = 2
+
+// triedOutside names the providers of tried that waitOn does not: what the
+// finished pass tried and the request is not parked on.
+func triedOutside(tried map[string]bool, waitOn []RouteTarget) map[string]bool {
+	skip := make(map[string]bool, len(tried))
+	for provider := range tried {
+		skip[provider] = true
+	}
+	for _, t := range waitOn {
+		delete(skip, t.Provider)
+	}
+	return skip
 }
 
 // recordLatchOutcome updates the (session, route) latch for routes that have
@@ -662,9 +717,15 @@ type serveState struct {
 	// It is the one count behind every place a departing caller can end the
 	// chain (noteAbandonedChain): the legs belong to the request, not to the
 	// pass that wrote them.
-	legs     int
-	profiled bool // request profile computed (see requestProfile)
-	profile  routing.Profile
+	legs int
+	// afterSlotWait names the providers the next pass leaves alone: each was
+	// tried, and did not serve the request, in the pass before it parked on a
+	// slot. Nil = the next pass is an ordinary one. The pass after a slot wait
+	// goes for the slot — and for anything that became schedulable meanwhile —
+	// not back through what failed a moment ago.
+	afterSlotWait map[string]bool
+	profiled      bool // request profile computed (see requestProfile)
+	profile       routing.Profile
 	// logProfile caches the request-log projection of the profile plus the
 	// role composition: paid at most once per request, only when the request
 	// log is enabled (the sweep is log-only value, not routing value).
@@ -856,6 +917,15 @@ type serveResult struct {
 	// circuit-breaker tick for a provider that never misbehaved.
 	clientGone    bool
 	conversionErr *protocol.UnsupportedError // first client feature no candidate conversion could safely represent
+	// dispatched counts the hops of this pass that got past the pre-dispatch
+	// gates — sent upstream, or refused once past them. A hop turned away by a
+	// gate dispatched nothing.
+	dispatched int
+	// slotMissed: the pass followed a slot wait and dispatched nothing — the
+	// park ended without a slot falling to the request (it ran its course, or
+	// a competitor took the freed slot first). The pass spent no retry round
+	// and wrote no row and no line: the request is where it was before the park.
+	slotMissed bool
 	// planningErr marks a pass where at least one target was dropped BEFORE
 	// any upstream contact for planning-level reasons: PlanTarget failure
 	// (unknown provider config), a missing runtime provider implementation
@@ -897,6 +967,10 @@ type serveResult struct {
 // calls it in a wait-retry loop for all-cooldown situations.
 func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 	st.passes++
+	// The targets that could not serve the request in the pass before it
+	// parked on a slot stay out of this pass (serveState.afterSlotWait).
+	afterSlotWait := st.afterSlotWait
+	st.afterSlotWait = nil
 	runtime := req.runtime
 	cfg := runtime.Cfg
 	generation := runtime.Generation
@@ -1002,11 +1076,22 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 		// latency sample with no first byte (ttft 0).
 		p.svc.Metrics.AddLatency("routing", "decision", uint64(time.Since(routeStart).Milliseconds()), 0)
 	}
+	// The pass after a slot wait leaves out what failed just before it. Those
+	// targets stay "tried" for this pass all the same — the decision reads an
+	// available target that was not tried as one that recovered, and would
+	// re-run the full pass for it at once — whether or not the scheduler put
+	// them in the chain.
+	if afterSlotWait != nil {
+		ordered = withoutProviders(ordered, afterSlotWait)
+	}
 	var firstTried RouteTarget
 	if len(ordered) > 0 {
 		firstTried = ordered[0]
 	}
 	res := serveResult{firstTried: firstTried, tried: map[string]bool{}}
+	for provider := range afterSlotWait {
+		res.tried[provider] = true
+	}
 	// A chain the caller's context ends after at least one attempt row needs
 	// the closing line noteAbandonedChain writes; a chain ended before any did
 	// not open one. The count is st.legs — every leg the REQUEST wrote, across
@@ -1161,6 +1246,9 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 			// Pre-dispatch gate denial (model lock / open circuit): routing
 			// telemetry, not a provider verdict — no terminal flags.
 		}
+		if result.Outcome != targetexec.OutcomeSkipped {
+			res.dispatched++
+		}
 		// Both dead-context exits of this loop share one shape — flag, closing
 		// line, break — pinned by archtest TestServeOnceClosesEveryAbandonedChain.
 		if result.Outcome == targetexec.OutcomeClientGone {
@@ -1179,6 +1267,14 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 			ordered = result.Retried
 			schedulerDropped = nil // the chain is a cross-route replacement now
 			ti = -1                // restart at the first replacement target (post-statement ti++ → 0)
+			continue
+		}
+		if afterSlotWait != nil && result.Outcome == targetexec.OutcomeSkipped && result.SkipReason == targetexec.SkipReasonSaturated {
+			// The slot did not fall to the request: the park ran its
+			// course, or a competitor took it first. Nothing was tried that
+			// the pass before the wait did not already put on record, so
+			// the hop writes no line and no row — and hands its number back.
+			st.attempt--
 			continue
 		}
 		// The status is the leg's observed upstream answer (429/401/5xx…);
@@ -1239,7 +1335,20 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 	// decisions key on what was really in play, not the original route targets.
 	res.effectiveTargets = ordered
 	res.schedulerDropped = schedulerDropped
+	res.slotMissed = afterSlotWait != nil && res.dispatched == 0
 	return res
+}
+
+// withoutProviders returns the targets whose provider is not in skip, in
+// their original order.
+func withoutProviders(targets []RouteTarget, skip map[string]bool) []RouteTarget {
+	var kept []RouteTarget
+	for _, t := range targets {
+		if !skip[t.Provider] {
+			kept = append(kept, t)
+		}
+	}
+	return kept
 }
 
 // targetsOutside returns, in their original order, the targets of all that

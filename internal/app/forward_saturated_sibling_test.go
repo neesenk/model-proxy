@@ -69,8 +69,11 @@ func TestForward_FailedHeadWaitsForSaturatedSiblingSlot(t *testing.T) {
 	if !strings.Contains(logs.text(), "the tried target(s) failed and every remaining target is at its concurrency limit — waiting up to") {
 		t.Errorf("serve.log does not report the slot wait:\n%s", logs.text())
 	}
-	if a.hits() != 2 || b.hits() != 1 {
-		t.Errorf("hits a/b = %d/%d, want 2/1 (a fails in both passes, b serves the woken request)", a.hits(), b.hits())
+	// The woken pass goes straight for the sibling's slot: the head failed just
+	// before the park and is not run again (a lost race for the slot would
+	// otherwise drag the head through every wake — 12-09 19:08).
+	if a.hits() != 1 || b.hits() != 1 {
+		t.Errorf("hits a/b = %d/%d, want 1/1 (a fails in the pass that opens the wait, b serves the woken request)", a.hits(), b.hits())
 	}
 }
 

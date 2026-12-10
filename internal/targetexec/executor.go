@@ -218,7 +218,7 @@ func (executor Executor) Execute(attempt Attempt) Result {
 			}
 		}()
 		if !free && !policy.Force {
-			return Result{Outcome: OutcomeSkipped, SkipReason: "concurrency saturated", AttemptBody: []byte("skipped before dispatch: concurrency saturated (learned limit reached)")}
+			return Result{Outcome: OutcomeSkipped, SkipReason: SkipReasonSaturated, AttemptBody: []byte("skipped before dispatch: concurrency saturated (learned limit reached)")}
 		}
 	}
 	if executor.State != nil && !policy.Force && !executor.State.TakeHalfOpenSlot(target.Provider) {

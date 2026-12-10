@@ -89,13 +89,18 @@ func TestServeTriedHeadAndSaturatedSiblingWaitsForASlot(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "after-slot") {
 		t.Fatalf("status = %d body = %s, want the sibling's answer after the slot wait", w.Code, w.Body.String())
 	}
-	if waits != 1 || head.hits() != 2 || busy.hits() != 1 {
-		t.Errorf("waits = %d hits head/busy = %d/%d, want 1 and 2/1", waits, head.hits(), busy.hits())
+	if waits != 1 || busy.hits() != 1 {
+		t.Errorf("waits = %d busy hits = %d, want 1 and 1", waits, busy.hits())
 	}
 	// The park is on the saturated sibling alone: the failed head has a free
 	// slot, and a wait that named it would return at once and burn the rounds.
 	if got, want := h.state.parkedOnProviders(), [][]string{{"busy"}}; !reflect.DeepEqual(got, want) {
 		t.Errorf("parked on %v, want exactly one park on %v", got, want)
+	}
+	// The woken pass goes for the slot it waited for. It does not run back
+	// through the head, which failed just before the park (forward_slot_budget_test.go).
+	if head.hits() != 1 {
+		t.Errorf("head hits = %d, want 1: the pass after a slot wait leaves out what failed before it", head.hits())
 	}
 }
 
@@ -122,7 +127,7 @@ func TestServeWaitLayerSeesSiblingTheSchedulerDropped(t *testing.T) {
 		t.Fatalf("status = %d body = %s, want the dropped sibling's answer after the slot wait", w.Code, w.Body.String())
 	}
 	if waits != 1 || head.hits() != 2 || busy.hits() != 1 {
-		t.Errorf("waits = %d hits head/busy = %d/%d, want 1 and 2/1", waits, head.hits(), busy.hits())
+		t.Errorf("waits = %d hits head/busy = %d/%d, want 1 and 2/1 (all-down parks on the whole set, the head included)", waits, head.hits(), busy.hits())
 	}
 	if !h.state.waitSaw("busy") {
 		t.Errorf("the wait layer was asked about %v only: the scheduler-dropped sibling must reach it", h.state.waitQueried)

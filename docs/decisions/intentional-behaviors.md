@@ -66,7 +66,7 @@
 50. **全链失败终态落 request-log 行（`provider="(failover)"`），failover 链每一跳都落腿**—— `docs/architecture/routing-and-failure.md`「粘滞×可用性×配额 交互矩阵」
 51. **凭据告警的第二个数据源＝转发路径证实的账号归因；首击即记录、跨 reload 保留、不持久化**—— `docs/architecture/routing-and-failure.md`「基本路由语义」「订阅失效归因」，字段契约见 `docs/web-api.md`
 52. **MCP 网关自有应答的失败三面同源留证；子进程 stderr 只以脱敏形式进运维面、永不进 HTTP 应答**（2026-11-26）—— `docs/architecture/mcp.md`「网关自有应答的失败留证」、同文「stdio 后端」
-53. **并发上限按"可用性 + 在途账本"处理，不按时间冷却；明说的上限是事实，推断的只降不升并持续上探；全饱和等空位**（2026-11-26）—— `docs/architecture/routing-and-failure.md`「并发上限（在途门禁）」与 `docs/architecture/runtime-state.md`「账号并发账本」
+53. **并发上限按"可用性 + 在途账本"处理，不按时间冷却；明说的上限是事实，推断的只降不升并持续上探；全饱和等空位，等空位按时间预算（`2 × retry_wait`）、抢输不耗轮次**（2026-11-26；预算改按时间计 2026-12-10，12-09 日检）—— `docs/architecture/routing-and-failure.md`「并发上限（在途门禁）」与 `docs/architecture/runtime-state.md`「账号并发账本」
 54. **legacy SSE 上游 `endpoint` 事件声明的 POST 目标不做同源复验**—— `docs/architecture/mcp.md`「legacy `sse` transport（pinned 专用）」
 55. **停止读取的对端：客户端写入受本请求 `upstream_timeout` 截止时刻加尾宽限约束，跨过即放弃该流**（2026-11-27）—— `docs/architecture/routing-and-failure.md`「客户端写入上限（停止读取的对端）」与 `docs/architecture/protocol-conversion.md`「提交后流中止的归因日志」⑤
 56. **网关拒绝不是凭据问题，但要有熔断**（2026-11-27，用户裁定）—— `docs/architecture/routing-and-failure.md`「普通转发的 403 归因」
@@ -88,7 +88,7 @@
 72. **零字节的 2xx 流在调用方仍连着时同样合成协议原生错误终帧**（2026-12-04，12-03 日检，用户裁定「按 A 先做」）—— `docs/architecture/protocol-conversion.md`「同协议透传同样 fail-closed」与「提交后流中止的归因日志」
 73. **anthropic 流的其余帧不是 usage 帧：逐 delta 重复的占位 usage 两侧账本都不计，终帧前中止的流不取 interim 读数**（2026-12-06，12-05 日检）—— `docs/architecture/protocol-conversion.md`「Usage」
 74. **上游错误措辞各归其主：公共层只留共同语义，厂商方言由该厂商的翻译器翻成公共语义**（2026-12-07，12-06 日检；用户裁定「针对 provider 的特定的错误处理不应该放到公共的部分去做，而是由这个 provider 的实现来」「在公共层，只保留共同的语义和抽象」）—— `docs/architecture/routing-and-failure.md`「错误翻译协议」
-75. **饱和的兄弟目标就是等空位的理由，不要求全链都不可用；等待层看得见调度在排链时丢掉的兄弟**（2026-12-08，12-07 日检）—— `docs/architecture/routing-and-failure.md`「并发上限（在途门禁）」「等待层目标来源」，锁定测试见 `docs/engineering/testing.md`
+75. **饱和的兄弟目标就是等空位的理由，不要求全链都不可用；等待层看得见调度在排链时丢掉的兄弟；醒来后的那一轮只去拿空位，不回头重试刚失败的目标**（2026-12-08，12-07 日检；后半句 2026-12-10 修订，12-09 日检）—— `docs/architecture/routing-and-failure.md`「并发上限（在途门禁）」「等待层目标来源」，锁定测试见 `docs/engineering/testing.md`
 76. **全链失败在 serve.log 落一行收口：跳数与 pass 数都是整条请求的累计，状态就是客户端拿到的**（2026-12-08，12-07 日检）—— `docs/architecture/routing-and-failure.md`「跳过可观测」
 77. **Step Plan 官方 Credit/allowed 快照参与统一可用性，显式拒绝不伪造零余额**（2026-12-09）—— `docs/backend-contracts.md`「StepFun Step Plan 契约」、`docs/architecture/runtime-state.md`「配额归一化」「Sticky」
 

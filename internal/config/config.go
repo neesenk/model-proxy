@@ -770,7 +770,7 @@ type Scheduling struct {
 	RateLimitBackoff  string `yaml:"rate_limit_backoff"`  // 429 with no Retry-After/hint, transient class: skip this long, then probe (default 60s)
 	QuotaCooldown     string `yaml:"quota_cooldown"`      // 429 classified quota-exhausted with no reset hint: skip this long (default 1h; daily class locks to midnight)
 	ModelLockout      string `yaml:"model_lockout"`       // model-level failure (404 / model-denied / empty 200): lock (provider,model) this long (default 10m)
-	RetryWait         string `yaml:"retry_wait"`          // all targets cooling down: wait ≤ this for the earliest expiry and retry (≤2×) instead of an immediate error (default 10s; "0" disables)
+	RetryWait         string `yaml:"retry_wait"`          // all targets cooling down: wait ≤ this for the earliest expiry and retry (≤2×) instead of an immediate error; a slot wait parks ≤ this at a time and ≤2× in total per request (default 10s; "0" disables)
 	UpstreamTimeout   string `yaml:"upstream_timeout"`    // per-upstream-request timeout (default 1800s)
 	StreamKeepalive   string `yaml:"stream_keepalive"`    // SSE comment heartbeat into client-facing streams after this much upstream silence (default 15s; "0" disables)
 	StickyDwell       string `yaml:"sticky_dwell"`        // idle time since the session's last response ended before a parked session binding is re-evaluated (default 1m)

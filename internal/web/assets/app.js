@@ -8326,7 +8326,7 @@ const SETTINGS_GROUPS = [
       },
       {
         key: 'retry_wait', label: 'retry_wait', type: 'text', def: '10s',
-        help: 'When every target is cooling down or at its concurrency limit, wait up to this long for the earliest expiry / a freed request slot and retry (at most twice). 0 disables the wait.',
+        help: 'When every target is cooling down or at its concurrency limit, wait up to this long for the earliest expiry / a freed request slot and retry (cooldown: at most twice; a slot wait parks up to this long, at most twice in total per request). 0 disables the wait.',
       },
       {
         key: 'upstream_timeout', label: 'upstream_timeout', type: 'text', def: '1800s',

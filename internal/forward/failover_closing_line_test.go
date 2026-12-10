@@ -3,6 +3,7 @@ package forward
 import (
 	"bytes"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -100,19 +101,29 @@ func TestServeFailedPassesAddUpInTheClosingLine(t *testing.T) {
 }
 
 // TestServeAllTargetsSkippedClosesTheChainInServeLog: a pass whose every hop
-// is denied before dispatch still opens a hop line each time ("skipped (…);
-// trying next"), so the ending is closed the same way — and the answer is the
-// 429 the pure rate-limit class earns. The scheduler of this harness is a
-// passthrough, so the saturated target reaches the executor's gate; with the
-// production scheduler it is dropped from the chain and nothing is dispatched
-// at all (internal/app TestForward_SaturatedRouteExhaustionClosesTheChainInServeLogE2E:
+// is denied before dispatch opens a hop line ("skipped (…); trying next"), so
+// the ending is closed the same way — and the answer is the 429 the pure
+// rate-limit class earns. The pass that opens the wait writes the line and the
+// row; each pass after a park that freed nothing finds the account as
+// saturated as before and writes neither (forward_slot_budget_test.go). The
+// scheduler of this harness is a passthrough, so the saturated target reaches
+// the executor's gate; with the production scheduler it is dropped from the
+// chain and nothing is attempted at all (internal/app
+// TestForward_SaturatedRouteExhaustionClosesTheChainInServeLogE2E:
 // "0 hop(s) tried across 3 pass(es)").
 func TestServeAllTargetsSkippedClosesTheChainInServeLog(t *testing.T) {
 	up := newFakeUpstream(t, openaiOKResponder("never reached"))
 	logs := r6CaptureLogs(t)
 	h := newHarness()
 	allSaturated(h)
-	h.state.waitSlot = func(time.Duration) (bool, bool) { return false, false }
+	clock := newSlotClock()
+	h.svc.Now = clock.Now
+	var waits []time.Duration
+	h.state.waitSlot = func(max time.Duration) (bool, bool) {
+		waits = append(waits, max)
+		clock.Advance(max) // the park runs its full course and no slot frees
+		return false, false
+	}
 	h.gate.RecordConcurrencyLimit("up", 1, 1, 1)
 	held, _ := h.gate.TakeInflight("up") // the account's only slot stays taken
 	cfg := &Config{
@@ -130,10 +141,15 @@ func TestServeAllTargetsSkippedClosesTheChainInServeLog(t *testing.T) {
 		t.Fatalf("upstream hits = %d, want 0 (a saturated target is never contacted)", up.hits())
 	}
 	const skipLine = "[proto=openai model=m] target 0 (up/real-model) skipped (concurrency saturated); trying next"
-	if got := strings.Count(logs.String(), skipLine); got != 3 {
-		t.Errorf("skip lines = %d, want 3 (one per pass);\nserve.log:\n%s", got, logs.String())
+	if got := strings.Count(logs.String(), skipLine); got != 1 {
+		t.Errorf("skip lines = %d, want 1 (the pass that opened the wait);\nserve.log:\n%s", got, logs.String())
 	}
-	const want = "[proto=openai model=m] all targets failed — 3 hop(s) tried across 3 pass(es); answering 429 to the client"
+	// Two parks of retry_wait spend the 2×retry_wait budget; the request then
+	// ends as the spent rounds used to end it.
+	if want := []time.Duration{3 * time.Second, 3 * time.Second}; !reflect.DeepEqual(waits, want) {
+		t.Errorf("slot waits = %v, want %v", waits, want)
+	}
+	const want = "[proto=openai model=m] all targets failed — 1 hop(s) tried across 3 pass(es); answering 429 to the client"
 	if got := closingLines(logs); len(got) != 1 || got[0] != want {
 		t.Errorf("closing lines = %q, want exactly one %q;\nserve.log:\n%s", got, want, logs.String())
 	}

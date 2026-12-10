@@ -571,8 +571,8 @@ body hint 支持 `retry after N s/m/h/d`、`reset after 2h5m`、`Resets in 164h`
   （它没有接触上游，见下文「上限怎么来」）；
 - pin（代码里的 `force` 标志）是硬选择：派发不受门禁拦截——账号饱和也照常派发、不改道，
   但仍占位（调度器里 pin 本来就绕过可用性过滤）。「不等待」只说的是派发之前：被 pin 的
-  那一跳失败后，请求与其余请求走同一条等待重试（冷却等待与等空位共用的 ≤2 轮预算），醒来
-  后仍派给被 pin 的账号——pin 的排他性管「去哪里」，不管「是否重试」；
+  那一跳失败后，请求与其余请求走同一条等待重试（冷却等待 ≤2 轮；等空位按时间预算，见下文），
+  醒来后仍派给被 pin 的账号——pin 的排他性管「去哪里」，不管「是否重试」；
   `x-mp-force-provider`（replay）与它「不绕过熔断」一致，不绕过本门禁，并且不参与等待重试；
 - MCP 网关选账号（`AccountHealthy`）不看并发饱和：工具调用是另一份上游预算。
 
@@ -599,23 +599,29 @@ step-plan 两个账号的 429 率在在途数达到文案上限时从 0–2% 跳
 
 **曾否决**（决策 53）：执行器内原地排队——有空闲兄弟账号时也要先等，等待与换目标的语义缠绕；只把并发型 429 改成短冷却——饱和时探针变多，且不解决派发侧的浪费；并发型 429 同时记时间冷却——与「只采用更晚的 horizon」互相遮蔽，且无必要。
 
-**全部候选饱和**：`SlotWaitTargets` 报告出「仅因并发占满而不可用」的目标时，
-`routing.DecideFailure` 返回带 `WaitForSlot` 的 `FailureWait`——forward 等空位
-（`WaitInflightSlot`：任一目标有请求完成即唤醒，其它账号的完成只会让等待者复核后继续等、不耗等待轮次；单轮上限 `retry_wait`，轮次预算与冷却等待
-共享的 ≤2 轮），期间客户端断开按 499 收尾；预算用尽仍饱和则 429 + `Retry-After: 1`
-（不是 `rate_limit_backoff`：空位在一个请求的生命周期内就会腾出）。`retry_wait: "0"` 同样
-关闭该等待。等待是有界的「静默重试」而不是队列：唤醒是广播，抢到空位的只有一个请求，
-其余各耗一轮后重新停驻——排队深度大于 2 时多出来的请求会在两次空位周转内收到 429，
-由客户端按 `Retry-After` 重试。
+**全部候选饱和**（决策 53；预算改按时间计是 2026-12-10 的修订，12-09 日检）：`SlotWaitTargets`
+报告出「仅因并发占满而不可用」的目标时，`routing.DecideFailure` 返回带 `WaitForSlot` 的
+`FailureWait`——forward 等空位（`WaitInflightSlot`：任一目标有请求完成即唤醒，其它账号的
+完成只会让等待者复核后继续等；单次停驻上限 `retry_wait`），期间客户端断开按 499 收尾。
+**等空位按时间预算**：一个请求的等空位停驻加起来最多 `2 × retry_wait`，自它第一次停驻起算
+（`Services.Now` 是这段预算的时钟）。此前数的是轮次——被唤醒后没抢到空位也算一轮，抢输两次
+就终局；现在没抢到空位的那一轮不算轮次、不写请求日志行也不打 serve.log 行，醒来后真正派发
+并失败的那一轮才照旧计入 ≤2 轮（与冷却等待共用同一个计数）。预算用尽仍无位则 429 +
+`Retry-After: 1`（不是 `rate_limit_backoff`：空位在一个请求的生命周期内就会腾出）。
+`retry_wait: "0"` 同样关闭该等待。等待仍是有界的「静默重试」而不是队列：唤醒是广播，
+抢到空位的只有一个请求，其余停驻到预算用尽——并发排队的请求多于空位时，多出来的会在
+`2 × retry_wait` 内收到 429，由客户端按 `Retry-After` 重试。
 
 **链首已试失败、其余候选饱和**（2026-12-07，决策 75）：等空位不要求全链都不可用。链首
 （凡仍健康的目标）本 pass 已试且失败、熔断未开，按健康读它「可用」，于是 `AllDown` 为假，
 全down 规则不触发——但此刻没有任何「可用且未试」的目标（那属于零等待重排的 TOCTOU
 情形），一个仅因并发占满而不可用的兄弟就是请求剩下的入口：同样等空位（同一 `retry_wait`
-与 ≤2 轮预算），醒来后重新排链。等待只停在 `SlotWaitTargets` 报出的那些目标上：已失败的
-那个有空位，留在等待集合里会让 `WaitInflightSlot` 立刻返回、把轮次预算空转掉；全down 时
+与上面的时间预算），醒来后的那一轮只去拿在等的空位（见取舍）。等待只停在 `SlotWaitTargets`
+报出的那些目标上：已失败的那个有空位，留在等待集合里会让 `WaitInflightSlot` 立刻返回、把时间
+预算空转掉；全down 时
 每个目标都被阻塞，仍按整个候选集合等待（冷却到期的恢复也能在唤醒时被复核）。预算用尽
-仍无位：出现过硬失败回 502，否则同上 429。**带回的边界**：只限本请求本来可用的目标——pin 之外的不算（pin 的收窄不是可用性）、须通过与 `ApplyWithProfile` 同一个适配谓词（`routing.Planner.FittingTargets`）、带 grades 的 route_policy 不带回、context overflow 替换链后清空；被 request-aware 过滤的目标照旧不参与。兄弟不可用是排链那一刻的状态：一个跑了 100–180 秒的 pass 不能停在链对兄弟的旧视图上，兄弟中途腾出空位即零等待重排。**取舍**：醒来后的重排仍按调度顺序，链首若还健康会再被试一次（慢形态下可能再等一拍），没有为了绕开它去改调度顺序。
+仍无位：出现过硬失败回 502，否则同上 429。**带回的边界**：只限本请求本来可用的目标——pin 之外的不算（pin 的收窄不是可用性）、须通过与 `ApplyWithProfile` 同一个适配谓词（`routing.Planner.FittingTargets`）、带 grades 的 route_policy 不带回、context overflow 替换链后清空；被 request-aware 过滤的目标照旧不参与。兄弟不可用是排链那一刻的状态：一个跑了 100–180 秒的 pass 不能停在链对兄弟的旧视图上，兄弟中途腾出空位即零等待重排。
+**取舍（2026-12-10 改，12-09 日检）**：醒来后的那一轮不回头重试停驻之前刚失败的目标——它们对等待层仍算「已试」（否则按「恢复的未试目标」零等待重排，整轮原样再来）。此前是醒来后按调度顺序重排、链首再被试一次；12-09 19:08 换 key 卡住时这把 13 笔请求送进终态 502：每笔 3 个 pass，链首 aqp 重试 3 次、兄弟两次被门禁拒绝，链首失败后 1–2 秒就抢输完两轮。代价：等空位期间（最多 `2 × retry_wait`）链首即使恢复也不在本请求内再被试，请求靠空位和期间新变得可调度的目标；预算用尽回 502，由客户端重试，新请求照常从链首开始。全down 的等待不受影响——它停在整组候选上，链首也在其中。
 
 **生命周期**：在途计数跨 reload 保留；`ReplaceGeneration` 按存活账号剪枝（存活账号保留上限与
 在途请求，被移除账号的在途请求释放时落到空处）；`unfreeze` / `POST /api/health/reset` 清除学到的
@@ -625,9 +631,11 @@ step-plan 两个账号的 429 率在在途数达到文案上限时从 0–2% 跳
 运行日志（转发执行器路径）：学上限只在值变化时打一行——`429 states a concurrency limit of N — dispatch capped`
 或 `429 with K other request(s) in flight — concurrency cap lowered to K`——上调一行
 `concurrency cap raised to N — full-occupancy successes probe upward`，等待一行
-`every target is at its concurrency limit — waiting up to <retry_wait> for a slot`
+`every target is at its concurrency limit — waiting up to <等待上限> for a slot`
 （全down），或一行 `the tried target(s) failed and every remaining target is at its
-concurrency limit — waiting up to <retry_wait> for a slot`（链首已试失败、其余候选饱和）。decisions
+concurrency limit — waiting up to <等待上限> for a slot`（链首已试失败、其余候选饱和）——等待上限
+是 `min(retry_wait, 剩余时间预算)`；没抢到空位后的再次停驻只打 Debug
+`still no slot for the request — waiting up to <等待上限> more`，抢输的那一轮没有别的行。decisions
 selector 腿只打上调那一行；guard 判定 seam（`internal/app/model_call.go`）学上限与上调都不打行。
 每个账号的在途数与上限经 `/api/status` 的 health 条目暴露（`inflight`、`concurrency_cap`、
 `concurrency_cap_stated`，见 `docs/web-api.md`）。
@@ -764,7 +772,7 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
 - 仅当全部实际候选目标都处于冷却且最早恢复时间不超过预算时等待；全部候选都在并发上限上
   时等的是空位而非 horizon（事件驱动，见「并发上限（在途门禁）」）；链首已试失败、其余
   候选仅因并发占满而不可用时同样等空位，不要求全链都不可用；
-- 最多整体重试两次；
+- 最多整体重试两次；等空位不按这次数，按时间预算（`2 × retry_wait`，见「并发上限（在途门禁）」）；
 - 重试轮共享首轮的 per-request 缓存：请求画像（rawProfile）与 route_policy selector 的
   decisions 结果都按「每请求至多计算一次」缓存在 `serveState`，后续轮复用而非重新付费
   （见 `docs/architecture/request-routing.md` 的 selector 一节）；
@@ -816,7 +824,11 @@ request-aware 过滤的目标照旧不参与——它们在排链结果里，不
   `TestExecutorConcurrency429TeachesLimitInsteadOfCooldown`，`internal/routing` 的 `TestDecideFailureSaturation`，
   `internal/forward` 的 `TestServeAllSaturatedWaitsForASlotThenCommits`，`internal/app` 的
   `TestForward_SaturatedAccountIsSkippedWithoutUpstreamCall`、`TestForward_AllTargetsSaturatedWaitsForASlot`、
-  `TestForward_PinDispatchesIntoASaturatedAccount`、`TestForward_PinnedHopFailureWaitsForASlotLikeAnyOtherRequest`（决策 53）；链首已试失败、兄弟饱和时等空位，以及
+  `TestForward_PinDispatchesIntoASaturatedAccount`、`TestForward_PinnedHopFailureWaitsForASlotLikeAnyOtherRequest`（决策 53）；等空位的时间预算——
+  抢输不耗轮次、不留行，预算用尽即原终局，醒来后的那一轮不回头重试刚失败的目标（`internal/forward` 的
+  `forward_slot_budget_test.go`：`TestServeLostSlotRacesKeepTheRequestWaiting`、`TestServeSlotWaitBudgetEndsLikeTheRounds`、
+  `TestServeAllSaturatedSlotBudgetEndsIn429`、`TestServeFailedSlotRoundStillSpendsARetryRound`、
+  `TestServeSlotRetryTakesATargetThatBecameAvailable`，决策 53/75 的 2026-12-10 修订）；链首已试失败、兄弟饱和时等空位，以及
   调度留下的兄弟进入等待层（`internal/forward` 的 `forward_wait_targets_test.go`、
   `internal/app` 的 `forward_saturated_sibling_test.go`，决策 75）；全链失败的收口行（`internal/forward` 的
   `failover_closing_line_test.go`、`internal/app` 的 `forward_terminal_line_test.go`，决策 76）：一行即终局，
