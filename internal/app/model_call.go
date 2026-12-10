@@ -185,19 +185,23 @@ func (x scheduledExchange) exchange(ctx context.Context, snap forward.Snapshot, 
 		// scheduling defaults still apply.
 		reply := targetexec.UpstreamReply{Status: rep.Status, Body: rep.Body}
 		translation := targetexec.ClassifyFailure(impl, reply)
-		if rep.Status == http.StatusTooManyRequests {
+		// A 429, and a non-429 status the translation reads as a spent budget
+		// (decisions 66 and 74) — the executor's own condition, so this leg
+		// cools the same account down for the same answer (2026-12-09: it used
+		// to book the translated 402 as an ordinary 4xx and ask again).
+		if rep.Status == http.StatusTooManyRequests || translation.Fault == targetexec.FaultRateLimited {
 			decision := targetexec.DecideRateLimit(translation, reply, time.Now(), snap.Cfg.Scheduling, slot.Level)
 			if decision.Kind == targetexec.RateLimitConcurrency {
 				// A concurrency limit caps the account; it is not a time
 				// horizon to cool down for.
 				x.p.recordConcurrencyLimit(t.Provider, decision.ConcurrencyLimit, decision.ConcurrencyInflight, snap.Generation)
-				lastErr = fmt.Errorf("adjudication call (%s): status 429 (concurrency) — account capped", t.Provider)
+				lastErr = fmt.Errorf("adjudication call (%s): status %d (concurrency) — account capped", t.Provider, rep.Status)
 				continue
 			}
 			x.p.recordRateLimit(t.Provider, decision.Until,
 				runtimestate.ParseRateLimitKind(string(decision.Kind)), snap.Generation)
-			lastErr = fmt.Errorf("adjudication call (%s): status 429 (%s) — cooling until %s",
-				t.Provider, decision.Kind, decision.Until.Format(time.Kitchen))
+			lastErr = fmt.Errorf("adjudication call (%s): status %d (%s) — cooling until %s",
+				t.Provider, rep.Status, decision.Kind, decision.Until.Format(time.Kitchen))
 			continue
 		}
 		if rep.Status >= 500 {

@@ -229,7 +229,12 @@ func (p pipeline) callDecisions(ctx context.Context, in decisionsInput) (out dec
 	reply := targetexec.UpstreamReply{Status: resp.StatusCode, Header: resp.Header, Body: peek}
 	translation := targetexec.ClassifyFailure(plan.Provider(), reply)
 	switch {
-	case resp.StatusCode == 429:
+	// A 429, and a non-429 status the translation reads as a spent budget (a
+	// vendor's wording or the body-proven rule — decisions 66 and 74): the
+	// executor's own condition, so this leg cools the same account down for
+	// the same answer (2026-12-09: it used to book the translated 402 as an
+	// ordinary failure, with no cooldown).
+	case resp.StatusCode == 429 || translation.Fault == targetexec.FaultRateLimited:
 		decision := targetexec.DecideRateLimit(translation, reply, time.Now(), sched, slot.Level)
 		if decision.Kind == targetexec.RateLimitConcurrency {
 			// Same rule and the same vantage point as the executor's: a
@@ -246,9 +251,9 @@ func (p pipeline) callDecisions(ctx context.Context, in decisionsInput) (out dec
 		// not a provider fault — the rule targetexec.Executor applies, and
 		// this leg must agree with it: the leg is abandoned, but the circuit
 		// tick and the failure metric never see it. No failover metric either
-		// — this leg counts none on any failure class (429, transport,
-		// 401/4xx, ordinary 5xx), and a moderation refusal must not become
-		// the one path that does.
+		// — this leg counts none on any failure class (429, a translated rate
+		// limit, transport, 401/4xx, ordinary 5xx), and a moderation refusal
+		// must not become the one path that does.
 		if translation.Fault == targetexec.FaultContentRefusal {
 			out.Err = fmt.Errorf("upstream status %d proved a content refusal", resp.StatusCode)
 			break

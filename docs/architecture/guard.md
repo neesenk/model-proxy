@@ -265,8 +265,9 @@ explain 同款掩码）异步发给 `guard.adjudicate.model` 指定的模型。k
    判定用独立 sticky 槽 `guard-adjudicate:<model>`；每次 attempt 独立切预算——首 attempt
    拿剩余大头（慢而健康的判定模型能完成判定），后续 attempt 各保留 min(4s, 均分值) 份额，
    单个挂起/劣化目标吃不光整个预算；判定请求显式 `thinking disabled`——回复是短 JSON，
-   扩展思考纯属延迟（实测 flash 档 15s → 2s）；成败/429 回写共享健康状态（429 经
-   `targetexec.ParseRateLimit` 同一分类入口；外层预算耗尽等价 client-cancel 不计数）。
+   扩展思考纯属延迟（实测 flash 档 15s → 2s）；成败/限频回写共享健康状态（429 与被翻译成限频的
+   非 429 应答经同一分类入口 `targetexec.ClassifyFailure` + `DecideRateLimit`，条件与执行器相同；
+   外层预算耗尽等价 client-cancel 不计数）。
    传输仍是 probe.Do 配方、**不进 forward transport 层**（自我递归触发 guard / 污染 request
    log/cache/stats/forward 统计）；全部目标冷却中 → 快速失败走 fail-open。
 3. 发送的是最小片段而非整个 body。

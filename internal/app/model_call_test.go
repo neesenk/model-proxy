@@ -232,6 +232,55 @@ func TestScheduledExchange_RateLimitCoolsProvider(t *testing.T) {
 	}
 }
 
+// A non-429 status whose body proves a spent budget goes through the same
+// entry and gets the same treatment (decision 66): the provider is cooled
+// down, not fed to the breaker. The judge leg used to book it as an ordinary
+// 4xx, so a spent account was asked again on every exchange (R7 review,
+// 2026-12-09).
+func TestScheduledExchange_TranslatedRateLimitCoolsProvider(t *testing.T) {
+	bad, badCalls := replyServer(t, http.StatusPaymentRequired, `{"error":{"message":"insufficient_quota","type":"insufficient_quota"}}`)
+	good, goodCalls := replyServer(t, 200, exchangeOKReply)
+	p, dash := newExchangeProxy(t,
+		map[string]configdomain.Provider{
+			"judge-402":  {AnthropicBaseURL: bad.URL},
+			"judge-good": {AnthropicBaseURL: good.URL},
+		},
+		[]configdomain.RouteTarget{
+			{Provider: "judge-402", Model: "m", Priority: 1},
+			{Provider: "judge-good", Model: "m", Priority: 2},
+		})
+	snap := p.SnapshotRuntime()
+	x := scheduledExchange{p: p}
+
+	for i := 0; i < 2; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		res, err := x.exchange(ctx, snap, "judge", exchangeBody(), nil)
+		cancel()
+		if err != nil {
+			t.Fatalf("exchange %d: %v", i, err)
+		}
+		if res.Provider != "judge-good" {
+			t.Fatalf("exchange %d winner = %s, want judge-good", i, res.Provider)
+		}
+	}
+	if badCalls.load() != 1 {
+		t.Errorf("402 target calls = %d, want 1 (the cooldown skips it afterwards)", badCalls.load())
+	}
+	if goodCalls.load() != 2 {
+		t.Errorf("good calls = %d, want 2", goodCalls.load())
+	}
+	st := dash().Providers["judge-402"]
+	if st.RateLimitedUntil.IsZero() {
+		t.Error("the quota-proving 402 left no rate-limit cooldown in the shared health state")
+	}
+	if st.RateLimitKind != runtimestate.RateLimitQuota {
+		t.Errorf("rate-limit kind = %q, want quota (the body proves the budget is spent)", st.RateLimitKind)
+	}
+	if st.ConsecutiveFailures != 0 {
+		t.Errorf("the 402 counted toward the breaker (failures = %d), want rate-limit-only", st.ConsecutiveFailures)
+	}
+}
+
 // Every target cooling: the exchange fails fast with an explicit message
 // instead of hanging — the caller's fail-open path takes over.
 func TestScheduledExchange_AllTargetsCoolingFailsFast(t *testing.T) {
