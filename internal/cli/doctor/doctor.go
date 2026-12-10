@@ -159,8 +159,10 @@ func DoctorWithCfg(cfg *configdomain.Config) int {
 	return warns
 }
 
-// quotaSourceLabel returns a short label for where a provider's quota comes from
-// (by provider_id), or "(none → unknown at runtime)" for ids without a Quota parser.
+// QuotaSourceLabel returns a short label for the surface a provider's quota is
+// read from (by provider_id): the endpoint for ids with a usage API, or
+// "(none → unknown at runtime)" for ids whose balance is console-only or has
+// no surface at all.
 func QuotaSourceLabel(providerID string) string {
 	switch providerID {
 	case "aqp":
@@ -177,6 +179,8 @@ func QuotaSourceLabel(providerID string) string {
 		return "usages"
 	case "openrouter":
 		return "api/v1/key"
+	case "step-plan", "opencode-go":
+		return "usage"
 	default:
 		return "(none → unknown at runtime)"
 	}

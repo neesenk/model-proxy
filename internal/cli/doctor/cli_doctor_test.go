@@ -18,6 +18,9 @@ func TestQuotaSourceLabel(t *testing.T) {
 		{"volcengine", "GetAFPUsage (AK/SK)"},
 		{"deepseek", "user/balance"},
 		{"kimi-code", "usages"},
+		{"openrouter", "api/v1/key"},
+		{"step-plan", "usage"},
+		{"opencode-go", "usage"},
 		{"unknown", "(none → unknown at runtime)"},
 	} {
 		if got := clidoctor.QuotaSourceLabel(tc.id); got != tc.want {
