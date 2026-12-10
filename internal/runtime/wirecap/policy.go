@@ -134,18 +134,37 @@ var planPermissionPhrases = []string{
 	"当前订阅套餐暂未开放",
 }
 
+// planPermissionDenied reports whether a 429 body carries one of the
+// plan-permission wordings — the only wordings that conclude no on a 429.
+func planPermissionDenied(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	for _, phrase := range planPermissionPhrases {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
 // ClassifyModelStatus maps one protocol-leg probe outcome to a model-level
-// capability conclusion. Differences from the provider-level ClassifyStatus:
+// capability conclusion. It is the evidence-free entry; the probe paths go
+// through ModelLegFold.Add, which supplies the answer's translation as
+// evidence. classifyModelLeg's rules, in order:
+//   - a 429 body carrying a plan-permission wording (planPermissionPhrases,
+//     e.g. BigModel's "当前订阅套餐暂未开放<model>权限") → No, whatever the
+//     evidence says;
+//   - evidence: a translated model denial → No; a translated rate limit
+//     (quota/daily, transient/concurrency) or account denial → Unknown with
+//     that cause;
 //   - probed=false (leg's base URL not configured) → No: unsupported by
 //     definition, not by observation.
 //   - 400 carrying a model-rejection wording → No; any other 400 → Yes (a
 //     shape dispute still proves the route serves the model — deliberately
 //     coarse, same philosophy as the provider level).
 //   - 401/403 → Unknown: auth answers prove the route exists but say nothing
-//     about THIS model (unlike the provider level, where they count as yes).
-//   - 429 → Unknown for the same reason, EXCEPT a body carrying a
-//     plan-permission wording (planPermissionPhrases, e.g. BigModel's
-//     "当前订阅套餐暂未开放<model>权限") → No.
+//     about THIS model (unlike the provider level, where they count as yes),
+//     EXCEPT a model-entitlement wording (modelAccessDenialWordings) → No.
+//   - 429 → Unknown for the same reason.
 func ClassifyModelStatus(probed bool, status int, err error, body []byte) Verdict {
 	verdict, _ := classifyModelLeg(probed, status, err, body, nil)
 	return verdict
@@ -154,6 +173,13 @@ func ClassifyModelStatus(probed bool, status int, err error, body []byte) Verdic
 func classifyModelLeg(probed bool, status int, err error, body []byte, evidence ModelLegEvidence) (Verdict, ModelLegCause) {
 	if !probed {
 		return No, ""
+	}
+	// A 429 always reaches the fold with the generic rate-limit reading as
+	// its evidence; the plan-permission denial is the one 429 that concludes
+	// no, so its wording is settled first — the evidence block below would
+	// park it as unknown/transient and re-probe a permanent denial forever.
+	if status == 429 && planPermissionDenied(body) {
+		return No, ModelLegDenied
 	}
 	if evidence != nil {
 		denied, rateLimit, accountDenied := evidence.ModelFault()
@@ -203,11 +229,8 @@ func classifyModelLeg(probed bool, status int, err error, body []byte, evidence 
 		// rejection table stays 400-only because gateway/CDN 429 error pages
 		// can carry "does not exist"-style boilerplate, and a model-level no
 		// is fingerprint-gated (no TTL): one misread locks the leg.
-		lower := strings.ToLower(string(body))
-		for _, phrase := range planPermissionPhrases {
-			if strings.Contains(lower, phrase) {
-				return No, ModelLegDenied
-			}
+		if planPermissionDenied(body) {
+			return No, ModelLegDenied
 		}
 		return Unknown, ModelLegTransient
 	case 401, 403:

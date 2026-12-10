@@ -34,8 +34,10 @@ type ModelLegFold struct {
 	anyYes, probedNo, anyProbed bool
 }
 
-// Add classifies one probed leg (ClassifyModelStatus), records its verdict
-// in the matrix under its leg name and returns that verdict. leg is "chat",
+// Add classifies one probed leg (classifyModelLeg — the same rules as the
+// evidence-free ClassifyModelStatus, reading the leg's translation first when
+// one is supplied), records its verdict and cause in the matrix under its
+// leg name and returns that verdict. leg is "chat",
 // "anthropic" or "responses" (probe.LegChat / LegAnthropic / LegResponses);
 // any other name is recorded nowhere.
 func (f *ModelLegFold) Add(leg string, probed bool, status int, err error, body []byte, evidence ...ModelLegEvidence) Verdict {

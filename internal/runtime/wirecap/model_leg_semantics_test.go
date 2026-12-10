@@ -19,6 +19,12 @@ func TestModelLegFoldRecordsExplicitCauseAndRetryScope(t *testing.T) {
 		{name: "ordinary 502 is transient not model denial", status: 502, want: Unknown, wantCause: ModelLegTransient, pending: true},
 		{name: "timeout is transient", status: 0, want: Unknown, wantCause: ModelLegTransient, pending: true},
 		{name: "quota evidence is not retryable", status: 429, evidence: modelLegEvidenceFunc(func() (bool, string, bool) { return false, "quota", false }), want: Unknown, wantCause: ModelLegQuota},
+		// A 429 always arrives with rate-limit evidence (every 429 translates
+		// to rate limited). The plan-permission wording is the one 429 that
+		// concludes no, so that generic reading must not pre-empt it; the
+		// control row is the same evidence without the wording.
+		{name: "429 plan-permission wording is model denial even with rate-limit evidence", status: 429, body: `{"error":{"code":"1311","message":"[1311][当前订阅套餐暂未开放GLM-5.3-FlashX权限]"}}`, evidence: modelLegEvidenceFunc(func() (bool, string, bool) { return false, "transient", false }), want: No, wantCause: ModelLegDenied},
+		{name: "429 transient evidence without the plan-permission wording stays transient", status: 429, body: `too many requests`, evidence: modelLegEvidenceFunc(func() (bool, string, bool) { return false, "transient", false }), want: Unknown, wantCause: ModelLegTransient, pending: true},
 		{name: "account denial evidence is not retryable", status: 401, evidence: modelLegEvidenceFunc(func() (bool, string, bool) { return false, "", true }), want: Unknown, wantCause: ModelLegAuth},
 		{name: "provider model denial on 502 is definitive", status: 502, evidence: modelLegEvidenceFunc(func() (bool, string, bool) { return true, "", false }), want: No, wantCause: ModelLegDenied},
 		{name: "generic 403 is auth not model denial", status: 403, want: Unknown, wantCause: ModelLegAuth},

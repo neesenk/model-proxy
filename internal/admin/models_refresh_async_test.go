@@ -143,6 +143,41 @@ func TestModelsRefreshNewTransientModelStaysOutOfConfig(t *testing.T) {
 	}
 }
 
+// TestModelsRefreshDropsPlanPermissionDeniedModel: a 429 whose body carries a
+// plan-permission denial (BigModel's "[1311][当前订阅套餐暂未开放<model>权限]")
+// is a definitive negative — the model is dropped, not left pending and
+// re-probed. Every 429 reaches the fold with rate-limit evidence; that
+// generic reading must not pre-empt the plan-permission rule.
+func TestModelsRefreshDropsPlanPermissionDeniedModel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"code":"1311","message":"[1311][当前订阅套餐暂未开放glm-5.3-flashx权限]"}}`))
+	}))
+	defer srv.Close()
+	configFile := writeRefreshConfig(t, srv.URL, "")
+	cfg := refreshTestConfig(srv.URL, nil)
+	h := newRefreshHarness(t, cfg, configFile, &refreshFakeProv{fetched: []string{"planx"}})
+	// A wrong "pending" verdict must not cost the test the real backoff.
+	old := modelsRefreshRetryDelays
+	modelsRefreshRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	defer func() { modelsRefreshRetryDelays = old }()
+
+	_, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := job.Run(context.Background()); err != nil {
+		t.Fatalf("job.Run: %v", err)
+	}
+	final := job.Result()
+	if len(final.Pending) != 0 || len(final.ProbeDropped) != 1 || final.ProbeDropped[0].Model != "planx" {
+		t.Fatalf("final = %+v, want planx probe-dropped and nothing pending", final)
+	}
+	if got := h.configModels(t, "zp"); len(got) != 0 {
+		t.Fatalf("plan-denied model entered config: %v", got)
+	}
+}
+
 func TestModelsRefreshRetriesConfiguredTransientWithoutConfigChange(t *testing.T) {
 	var chatHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
