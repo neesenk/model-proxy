@@ -260,7 +260,7 @@ model-proxy logout zhipu --all          # 清空整个池
 # 模型列表
 model-proxy models                 # 所有 provider 的模型（元数据从 models.dev 自动补；SRC 列标来源）
 model-proxy models aqp             # 单个 provider
-model-proxy models refresh zhipu   # 先打印 upstream 新增/下架 diff；Web 后台校验、CLI 同步校验；已知淘汰模型默认跳过，新模型至少一腿 Yes 才写回 provider.json
+model-proxy models refresh zhipu   # 先打印 upstream 新增/下架 diff；Web 后台校验、CLI 同步校验；已知淘汰模型默认跳过，新模型探测到 Yes 才写回 provider.json
 model-proxy models refresh zhipu --force  # 全量重检（含已知淘汰模型）；无 /models 端点时回退探测路由模型
 model-proxy models pull            # 强制刷新 models.dev 元数据缓存
 

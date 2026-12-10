@@ -41,11 +41,11 @@ func TestProbeAndWriteModelsNewUnknownStaysOutOfConfig(t *testing.T) {
 	ops := probeAndWriteModelsOps{
 		filter:   func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) { return ids, nil },
 		disabled: func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) { return ids, nil },
-		probe: func(_ *configdomain.Config, _ string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, bool, error) {
+		probe: func(_ *configdomain.Config, _ string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, bool, error) {
 			return ids, nil, map[string]runtimewire.ModelProtocols{
 				"old-model": {Chat: runtimewire.Unknown, ChatCause: runtimewire.ModelLegTransient, Anthropic: runtimewire.No, Responses: runtimewire.No},
 				"new-model": {Chat: runtimewire.Unknown, ChatCause: runtimewire.ModelLegTransient, Anthropic: runtimewire.No, Responses: runtimewire.No},
-			}, true, nil
+			}, map[string]bool{"old-model": false, "new-model": false}, true, nil
 		},
 		display: func(*configdomain.Config, string, []string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]string, error, bool) {
 		},
@@ -67,6 +67,23 @@ func TestProbeAndWriteModelsNewUnknownStaysOutOfConfig(t *testing.T) {
 	}
 	if reloadCalls != 1 {
 		t.Fatalf("reload calls = %d, want 1 for the persisted verdict/ledger", reloadCalls)
+	}
+}
+
+// TestPartitionNewUncalledModels: a configured id stays whatever the probe
+// said; a new id enters only when the probe PROVED it callable. The proof is
+// the probe's own — not a reading of the protocol matrix — so a model with no
+// leg in the matrix (a decisions-protocol model) is judged like any other.
+func TestPartitionNewUncalledModels(t *testing.T) {
+	accepted, pending := partitionNewUncalledModels(
+		[]string{"configured-unproven", "new-proven", "new-unproven"},
+		map[string]bool{"new-proven": true},
+		[]string{"configured-unproven"})
+	if want := []string{"configured-unproven", "new-proven"}; !reflect.DeepEqual(accepted, want) {
+		t.Errorf("accepted = %v, want %v", accepted, want)
+	}
+	if want := []string{"new-unproven"}; !reflect.DeepEqual(pending, want) {
+		t.Errorf("pending = %v, want %v", pending, want)
 	}
 }
 

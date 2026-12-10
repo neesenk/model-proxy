@@ -306,7 +306,7 @@ func TestCheckProviderModels_KeptDroppedOrder(t *testing.T) {
 		},
 	}
 	ids := []string{"keep-a", "drop-b", "resp-only-c", "flaky-d", "keep-e"}
-	kept, dropped, protocols, capsPersisted, err := CheckProviderModels(cfg, "zhipu", ids, nil)
+	kept, dropped, protocols, callable, capsPersisted, err := CheckProviderModels(cfg, "zhipu", ids, nil)
 	if err != nil {
 		t.Fatalf("checkProviderModels: %v", err)
 	}
@@ -320,6 +320,13 @@ func TestCheckProviderModels_KeptDroppedOrder(t *testing.T) {
 	for i, m := range wantKept {
 		if kept[i] != m {
 			t.Errorf("kept[%d]=%q want %q (order must be stable)", i, kept[i], m)
+		}
+	}
+	// callable is the probe's proof, narrower than kept: flaky-d is kept
+	// through its inconclusive sweep without being proved.
+	for _, id := range ids {
+		if want := id != "drop-b" && id != "flaky-d"; callable[id] != want {
+			t.Errorf("callable[%s] = %t, want %t (a kept-but-inconclusive model is not proved)", id, callable[id], want)
 		}
 	}
 	wantDropped := []string{"drop-b"}
@@ -423,7 +430,7 @@ func TestCheckProviderModels_DecisionsProviderKeepsOnlyCallableModels(t *testing
 			"jev": {Provider: "typesafe", DecisionsBaseURL: srv.URL},
 		},
 	}
-	kept, dropped, protocols, capsPersisted, err := CheckProviderModels(cfg, "jev", []string{"keep-a", "drop-b"}, nil)
+	kept, dropped, protocols, callable, capsPersisted, err := CheckProviderModels(cfg, "jev", []string{"keep-a", "drop-b"}, nil)
 	if err != nil {
 		t.Fatalf("CheckProviderModels: %v", err)
 	}
@@ -442,6 +449,10 @@ func TestCheckProviderModels_DecisionsProviderKeepsOnlyCallableModels(t *testing
 	}
 	if mp := protocols["keep-a"]; mp.Chat != runtimewire.No || mp.Anthropic != runtimewire.No || mp.Responses != runtimewire.No {
 		t.Errorf("keep-a matrix = chat:%s ant:%s resp:%s, want no/no/no", mp.Chat, mp.Anthropic, mp.Responses)
+	}
+	// The answered model is proved; the proof cannot show on the no/no/no row.
+	if !callable["keep-a"] || callable["drop-b"] {
+		t.Errorf("callable = %v, want keep-a alone", callable)
 	}
 	if !capsPersisted {
 		t.Fatal("capsPersisted = false, want the fresh matrix landed on disk")
@@ -507,7 +518,7 @@ func TestCheckProviderModels_DecisionsProviderKeepsInconclusiveModels(t *testing
 		},
 	}
 	ids := []string{"keep-200", "drop-404", "hold-500", "hold-401", "hold-429", "hold-net"}
-	kept, dropped, protocols, _, err := CheckProviderModels(cfg, "jev", ids, nil)
+	kept, dropped, protocols, callable, _, err := CheckProviderModels(cfg, "jev", ids, nil)
 	if err != nil {
 		t.Fatalf("CheckProviderModels: %v", err)
 	}
@@ -528,8 +539,122 @@ func TestCheckProviderModels_DecisionsProviderKeepsInconclusiveModels(t *testing
 			t.Errorf("matrix[%s] = %+v (present %t), want the decisions no/no/no row", id, mp, ok)
 		}
 	}
+	// Kept is not proved: only an answer makes the model callable.
+	for _, id := range wantKept {
+		if got, want := callable[id], id == "keep-200"; got != want {
+			t.Errorf("callable[%s] = %t, want %t", id, got, want)
+		}
+	}
 	if _, leaked := protocols["drop-404"]; leaked {
 		t.Errorf("probe-dropped model drop-404 leaked into the returned matrix: %+v", protocols["drop-404"])
+	}
+}
+
+// runDecisionsRefresh drives one `models refresh` of the decisions provider
+// "jev" through the real probe and the real state machine. live is the
+// provider's model list as the upstream reports it (the configured models
+// included) and statuses the answer each probe gets. Only the process edges
+// are replaced: the config write is captured instead of touching the provider
+// store, the daemon signal is dropped instead of sent, and the tables are not
+// printed. It returns the isolated HOME — the refresh writes model_caps.json
+// there — and the model list handed to the write.
+func runDecisionsRefresh(t *testing.T, statuses map[string]int, existing, live []string) (home string, written []string) {
+	t.Helper()
+	home = t.TempDir()
+	clitest.SetPoolHome(t, home)
+	clitest.WritePoolFile(t, "jev", "typesafe", "KEY")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/systemone" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		code, ok := statuses[protocol.ExtractModel(readAll(r.Body))]
+		if !ok {
+			code = http.StatusNotFound
+		}
+		w.WriteHeader(code)
+		if code == http.StatusOK {
+			w.Write([]byte(`{}`))
+		} else {
+			w.Write([]byte(`{"error":{"code":"NotFound","message":"nope"}}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{
+			"jev": {Provider: "typesafe", DecisionsBaseURL: srv.URL, Models: append([]string(nil), existing...)},
+		},
+	}
+	ops := probeAndWriteModelsOps{
+		filter:   func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) { return ids, nil },
+		disabled: func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) { return ids, nil },
+		probe:    CheckProviderModels,
+		display: func(*configdomain.Config, string, []string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]string, error, bool) {
+		},
+		write: func(_, _ string, names []string) error {
+			written = append([]string(nil), names...)
+			return nil
+		},
+		reload: func([]string, *configdomain.Config) {},
+	}
+	if err := probeAndWriteModelsWithUpstream(cfg, "jev", MergeStringIDs(existing, live), existing, nil, nil, "config.yaml", live, true, ops); err != nil {
+		t.Fatalf("models refresh: %v", err)
+	}
+	return home, written
+}
+
+// decisionsRefreshLive is the live list behind the two refresh tests below:
+// one configured model whose probe hiccups, one new model that answers, one
+// new model whose probe hiccups too, and one new model the upstream no longer
+// knows.
+var decisionsRefreshLive = []string{"configured-hiccup", "new-answer", "new-hiccup", "gone"}
+
+var decisionsRefreshStatuses = map[string]int{
+	"configured-hiccup": 500,
+	"new-answer":        200,
+	"new-hiccup":        503,
+	"gone":              404,
+}
+
+// TestModelsRefresh_DecisionsProviderWritesProvenNewModel: a new model of a
+// decisions-protocol provider enters the config once its System One probe
+// answered — the decisions twin of "a new model needs a Yes leg". The
+// decisions probe has no leg in the chat matrix (every kept model is recorded
+// no/no/no), so a partition that read the proof off the matrix filed every new
+// decisions model as pending and `models refresh` could not add one (R7
+// review, 2026-12-09). The keep rule is unchanged on both sides of it: the
+// configured model survives its hiccup, and a new model whose probe was only
+// inconclusive stays out until an answer proves it.
+func TestModelsRefresh_DecisionsProviderWritesProvenNewModel(t *testing.T) {
+	_, written := runDecisionsRefresh(t, decisionsRefreshStatuses, []string{"configured-hiccup"}, decisionsRefreshLive)
+	if want := []string{"configured-hiccup", "new-answer"}; !reflect.DeepEqual(written, want) {
+		t.Fatalf("written models = %v, want %v (the answered model enters; the inconclusive and the 404 ones do not)", written, want)
+	}
+}
+
+// TestModelsRefresh_DecisionsProviderLedgerRecordsTheProof: the upstream
+// ledger's `callable` is the probe's proof, not a reading of the chat matrix —
+// the answered decisions model is recorded callable although its matrix row is
+// no/no/no.
+func TestModelsRefresh_DecisionsProviderLedgerRecordsTheProof(t *testing.T) {
+	home, _ := runDecisionsRefresh(t, decisionsRefreshStatuses, []string{"configured-hiccup"}, decisionsRefreshLive)
+	loaded, err := runtimewire.LoadModelCapsFile(filepath.Join(home, ".model-proxy", "model_caps.json"))
+	if err != nil {
+		t.Fatalf("LoadModelCapsFile: %v", err)
+	}
+	upstream := loaded["jev"].Upstream
+	for id, want := range map[string]runtimewire.ModelUpstream{
+		"configured-hiccup": {Present: true},
+		"new-answer":        {Present: true, Callable: true},
+		"new-hiccup":        {Present: true},
+		"gone":              {Present: true, Dropped: true},
+	} {
+		if got := upstream[id]; !got.Present || got.Callable != want.Callable || got.Dropped != want.Dropped {
+			t.Errorf("ledger[%s] = present %t / callable %t / dropped %t, want present %t / callable %t / dropped %t",
+				id, got.Present, got.Callable, got.Dropped, want.Present, want.Callable, want.Dropped)
+		}
 	}
 }
 
@@ -558,7 +683,7 @@ func TestCheckProviderModels_NotLoggedInKeepsInconclusiveModel(t *testing.T) {
 			"zhipu": {OpenAIBaseURL: srv.URL, Provider: "zhipu"},
 		},
 	}
-	kept, dropped, protocols, _, err := CheckProviderModels(cfg, "zhipu", []string{"glm-5.2"}, nil)
+	kept, dropped, protocols, _, _, err := CheckProviderModels(cfg, "zhipu", []string{"glm-5.2"}, nil)
 	if err != nil {
 		t.Fatalf("not-logged-in: want no error (impl builds file-backed), got %v", err)
 	}
@@ -965,7 +1090,7 @@ func TestCheckProviderModels_RateLimitedModelNotDropped(t *testing.T) {
 			"zhipu": {OpenAIBaseURL: srv.URL, Provider: "zhipu"},
 		},
 	}
-	kept, dropped, protocols, _, err := CheckProviderModels(cfg, "zhipu", []string{"ok-1", "throttled", "ok-2"}, nil)
+	kept, dropped, protocols, _, _, err := CheckProviderModels(cfg, "zhipu", []string{"ok-1", "throttled", "ok-2"}, nil)
 	if err != nil {
 		t.Fatalf("checkProviderModels: %v", err)
 	}
@@ -1081,7 +1206,7 @@ func TestCheckProviderModels_DisabledNotProbed(t *testing.T) {
 	}
 
 	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"zhipu": provCfg}}
-	kept, dropped, protocols, _, err := CheckProviderModels(cfg, "zhipu", []string{"live", "off", "dead"}, []string{"off"})
+	kept, dropped, protocols, _, _, err := CheckProviderModels(cfg, "zhipu", []string{"live", "off", "dead"}, []string{"off"})
 	if err != nil {
 		t.Fatalf("checkProviderModels: %v", err)
 	}

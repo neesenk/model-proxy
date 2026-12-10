@@ -295,7 +295,7 @@ type probeAndWriteModelsOps struct {
 	// disabled partitions the policy-kept ids into (probeIDs, disabledIDs):
 	// operator-disabled models are not probed but always kept.
 	disabled func(*configdomain.Config, string, []string) ([]string, []string)
-	probe    func(*configdomain.Config, string, []string, []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, bool, error)
+	probe    func(*configdomain.Config, string, []string, []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, bool, error)
 	// upstreamNames (may be nil): live display names from the provider's
 	// /models (provider.ModelInfoLister), shown in the kept table's NAME
 	// column ahead of the id fallback.
@@ -343,7 +343,7 @@ func probeAndWriteModelsWithUpstream(cfg *configdomain.Config, provName string, 
 	if liveList {
 		probeIDs = filterKnownDroppedProbeIDs(probeIDs, existing, loadUpstreamForRefresh(cfg, provName), cliframework.HasFlagValue(args, "--force"))
 	}
-	kept, dropped, protocols, capsPersisted, perr := ops.probe(cfg, provName, probeIDs, disabledIDs)
+	kept, dropped, protocols, callable, capsPersisted, perr := ops.probe(cfg, provName, probeIDs, disabledIDs)
 	// allProbeFailed is judged on the PROBED outcome only (ops.probe returns
 	// kept WITHOUT the disabled ids) — disabled ids ride along
 	// unconditionally and must not mask a total probe outage.
@@ -370,7 +370,7 @@ func probeAndWriteModelsWithUpstream(cfg *configdomain.Config, provName string, 
 	}
 	pending := []string{}
 	if perr == nil {
-		kept, pending = partitionNewUncalledModels(kept, protocols, existing)
+		kept, pending = partitionNewUncalledModels(kept, callable, existing)
 	}
 	sort.Strings(kept)
 
@@ -388,7 +388,7 @@ func probeAndWriteModelsWithUpstream(cfg *configdomain.Config, provName string, 
 	}
 	ledgerPersisted := false
 	if liveList {
-		ledgerPersisted = persistUpstreamLedger(provName, provCfg, existing, fetched, protocols, dropped, pending, policyDropped)
+		ledgerPersisted = persistUpstreamLedger(provName, provCfg, existing, fetched, protocols, callable, dropped, pending, policyDropped)
 	}
 
 	// Write the validated list (overwrite, not append-only). writeProviderModels

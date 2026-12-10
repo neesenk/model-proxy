@@ -32,19 +32,18 @@ func filterKnownDroppedProbeIDs(ids, existing []string, upstream map[string]runt
 }
 
 // partitionNewUncalledModels retains configured models through inconclusive
-// probes but requires a positive Yes before a new id enters provider.json.
-func partitionNewUncalledModels(kept []string, protocols map[string]runtimewire.ModelProtocols, existing []string) (accepted, pending []string) {
+// probes but requires the probe to have PROVED a new id callable (callable —
+// CheckProviderModels) before it enters provider.json. The proof is read from
+// the probe, never from the protocol matrix: a decisions-protocol model has
+// no leg there (2026-12-09: while the proof was read off the matrix, every
+// new decisions model was filed as pending).
+func partitionNewUncalledModels(kept []string, callable map[string]bool, existing []string) (accepted, pending []string) {
 	existingSet := map[string]bool{}
 	for _, id := range existing {
 		existingSet[id] = true
 	}
 	for _, id := range kept {
-		if existingSet[id] {
-			accepted = append(accepted, id)
-			continue
-		}
-		matrix := protocols[id]
-		if matrix.Chat == runtimewire.Yes || matrix.Anthropic == runtimewire.Yes || matrix.Responses == runtimewire.Yes {
+		if existingSet[id] || callable[id] {
 			accepted = append(accepted, id)
 		} else {
 			pending = append(pending, id)
@@ -80,8 +79,10 @@ func loadUpstreamForRefresh(cfg *configdomain.Config, provName string) map[strin
 
 // persistUpstreamLedger records the live-list history and latest outcomes on
 // the same model_caps.json entry as the protocol matrix. It uses the same
-// best-effort whole-file mtime conflict guard as persistModelCaps.
-func persistUpstreamLedger(provName string, provCfg configdomain.Provider, existing, fetched []string, protocols map[string]runtimewire.ModelProtocols, dropped []DropReason, pending, policyDropped []string) bool {
+// best-effort whole-file mtime conflict guard as persistModelCaps. A model's
+// `callable` is the probe's proof (CheckProviderModels) — the evidence the
+// new-model rule acted on — not a reading of the matrix.
+func persistUpstreamLedger(provName string, provCfg configdomain.Provider, existing, fetched []string, protocols map[string]runtimewire.ModelProtocols, callable map[string]bool, dropped []DropReason, pending, policyDropped []string) bool {
 	path := modelCapsFilePath()
 	fingerprint := providerbuild.ProtocolConfigFingerprint(provCfg)
 	const maxAttempts = 3
@@ -101,7 +102,7 @@ func persistUpstreamLedger(provName string, provCfg configdomain.Provider, exist
 		upstream := runtimewire.MergeUpstreamModels(entry.Upstream, existing, fetched, time.Now())
 		for id, matrix := range protocols {
 			record := upstream[id]
-			record.Callable = matrix.Chat == runtimewire.Yes || matrix.Anthropic == runtimewire.Yes || matrix.Responses == runtimewire.Yes
+			record.Callable = callable[id]
 			record.Dropped = false
 			record.Pending = matrix.ProbePending()
 			upstream[id] = record
