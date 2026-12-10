@@ -91,6 +91,7 @@
 75. **饱和的兄弟目标就是等空位的理由，不要求全链都不可用；等待层看得见调度在排链时丢掉的兄弟；醒来后的那一轮只去拿空位，不回头重试刚失败的目标**（2026-12-08，12-07 日检；后半句 2026-12-10 修订，12-09 日检）—— `docs/architecture/routing-and-failure.md`「并发上限（在途门禁）」「等待层目标来源」，锁定测试见 `docs/engineering/testing.md`
 76. **全链失败在 serve.log 落一行收口：跳数与 pass 数都是整条请求的累计，状态就是客户端拿到的**（2026-12-08，12-07 日检）—— `docs/architecture/routing-and-failure.md`「跳过可观测」
 77. **Step Plan 官方 Credit/allowed 快照参与统一可用性，显式拒绝不伪造零余额**（2026-12-09）—— `docs/backend-contracts.md`「StepFun Step Plan 契约」、`docs/architecture/runtime-state.md`「配额归一化」「Sticky」
+78. **daemon 启动先用磁盘上的 models.dev 缓存（不论新旧），超过 TTL 才后台刷新，没有缓存才在监听前同步加载**（2026-12-10，12-09 日检）—— `docs/architecture/request-routing.md`「模块边界」
 
 ## 专题段落
 

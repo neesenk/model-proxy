@@ -51,7 +51,7 @@ func newTestProxyAt(t testing.TB, cfg *configdomain.Config, statePath string) *P
 	// for later exact-body /api/models assertions. Tests that need catalog
 	// metadata replace this stub (TestReloadRefreshesCatalogThroughLoader) or
 	// set p.catalog directly.
-	p.catalogLoader = func(string, bool) (*catalog.Catalog, error) { return nil, nil }
+	p.catalogLoader = func(catalog.RefreshOptions) (*catalog.Catalog, error) { return nil, nil }
 	t.Cleanup(p.Close)
 	// NewProxyWithStatePath publishes cfg.Proxy into the process-global
 	// automatic chain (upstreamproxy.SetDefaultProxy — right for the
@@ -131,10 +131,10 @@ func TestReloadRefreshesCatalogThroughLoader(t *testing.T) {
 		t.Fatal("fresh test proxy must start with no catalog")
 	}
 	calls := 0
-	p.catalogLoader = func(homeDir string, _ bool) (*catalog.Catalog, error) {
+	p.catalogLoader = func(options catalog.RefreshOptions) (*catalog.Catalog, error) {
 		calls++
-		if homeDir == "" {
-			t.Error("loader homeDir must be non-empty")
+		if options.CacheFile == "" {
+			t.Error("loader options must name the cache file")
 		}
 		return catalog.New(map[string]catalog.Model{"glm-5": {Context: 128}}), nil
 	}

@@ -2,10 +2,13 @@
 package app
 
 import (
+	"context"
+	"time"
+
+	"model-proxy/internal/catalog"
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/observe/logx"
 	observestats "model-proxy/internal/observe/stats"
-	"time"
 )
 
 // startRuntimeServices initializes and starts process-owned optional services.
@@ -38,19 +41,48 @@ func (p *Proxy) StartRuntimeServices(cfg *configdomain.Config) {
 	// starts it, on→off drains+stops it, audit_path changes swap the file).
 	p.reconcileSecLog(cfg)
 
-	// Startup catalog loading remains synchronous so the first request gets the
-	// best available routing metadata, matching the previous daemon behavior.
-	p.initCatalog()
-	// Same shape for pricing: the disk cache seeds the snapshot now, and a
-	// missing or stale one starts refreshing in the background — the request
-	// path never fetches it (see pricingSnapshot).
+	// The catalog serves from its disk cache at once and refreshes in the
+	// background; only a process with no cache loads it before this returns
+	// (see startCatalog). Pricing has the same shape: the disk cache seeds the
+	// snapshot now, and a missing or stale one starts refreshing in the
+	// background — the request path never fetches it (see pricingSnapshot).
+	p.startCatalog()
 	p.initPricing()
 }
 
+// refreshCatalogAsync loads the catalog off the request path. The lifecycle
+// owns the task (stop and wait at shutdown) and the load's fetch ends as soon
+// as the process begins stopping, so shutdown never waits out the models.dev
+// timeout. A load that comes back with nothing leaves the previous catalog in
+// place. A lifecycle that is already stopping admits no task: the last catalog
+// is all a draining process needs.
 func (p *Proxy) refreshCatalogAsync() {
-	p.lifecycle.Run(func(<-chan struct{}) {
-		p.initCatalog()
+	if p.catalogLoader == nil {
+		return
+	}
+	options := catalogOptions()
+	p.lifecycle.Run(func(stop <-chan struct{}) {
+		stopped := options
+		stopped.Fetch = catalogFetchUntilStop(stop)
+		p.loadCatalog(stopped)
 	})
+}
+
+// catalogFetchUntilStop is the refresh's fetch: the options' HTTP fetch bound
+// to a context that is canceled when stop closes.
+func catalogFetchUntilStop(stop <-chan struct{}) catalog.FetchFunc {
+	return func(endpoint, etag string) (int, []byte, string, error) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		return catalog.FetchHTTPContext(ctx, endpoint, etag)
+	}
 }
 
 // closeRuntimeServices establishes one shutdown order:

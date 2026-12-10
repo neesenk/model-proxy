@@ -181,15 +181,7 @@ providers:
 
 func writeFreshApplicationCatalog(t *testing.T, home string) {
 	t.Helper()
-	dir := filepath.Join(home, ".model-proxy")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	data := []byte(`{"fetched_at":"` + time.Now().UTC().Format(time.RFC3339Nano) +
-		`","etag":"","by_name":{"test-model":{"ctx":4096,"out":1024,"in":["text"],"out_mod":["text"]}}}`)
-	if err := os.WriteFile(filepath.Join(dir, "models_cache.json"), data, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeApplicationCatalogFetchedAt(t, home, time.Now(), "test-model", 4096)
 }
 
 // selectorCallCountInNode counts <x>.<name>(...) call sites under n.

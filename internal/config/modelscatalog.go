@@ -22,15 +22,23 @@ func ModelsCatalogPath(homeDir string) string {
 	return filepath.Join(homeDir, ".model-proxy", "models_cache.json")
 }
 
-// LoadModelsCatalog applies model-proxy's endpoint, cache, TTL, fetcher, and
-// warning policy to the repository-leaf catalog package.
-func LoadModelsCatalog(homeDir string, force bool) (*catalog.Catalog, error) {
-	return catalog.EnsureFresh(catalog.RefreshOptions{
+// ModelsCatalogRefreshOptions is the models.dev source as the catalog package
+// takes it: endpoint, cache location, TTL, fetcher and warning policy. The
+// proxy's background refresh starts from it and swaps in a fetch it can abort.
+func ModelsCatalogRefreshOptions(homeDir string) catalog.RefreshOptions {
+	return catalog.RefreshOptions{
 		CacheFile: ModelsCatalogPath(homeDir),
 		Endpoint:  ModelsCatalogEndpoint(),
 		Fetch:     catalog.FetchHTTP,
-		Force:     force,
 		TTL:       catalog.DefaultTTL,
 		Warnings:  os.Stderr,
-	})
+	}
+}
+
+// LoadModelsCatalog applies model-proxy's endpoint, cache, TTL, fetcher, and
+// warning policy to the repository-leaf catalog package.
+func LoadModelsCatalog(homeDir string, force bool) (*catalog.Catalog, error) {
+	options := ModelsCatalogRefreshOptions(homeDir)
+	options.Force = force
+	return catalog.EnsureFresh(options)
 }

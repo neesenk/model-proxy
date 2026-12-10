@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,7 +35,14 @@ type RefreshOptions struct {
 // FetchHTTP is the production HTTP fetcher. Do not set Accept-Encoding: Go's
 // transport automatically requests and transparently decodes gzip otherwise.
 func FetchHTTP(endpoint, etag string) (int, []byte, string, error) {
-	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	return FetchHTTPContext(context.Background(), endpoint, etag)
+}
+
+// FetchHTTPContext is FetchHTTP bound to a context: canceling the context
+// ends a fetch in flight, so a process that is shutting down does not sit
+// out the source's timeout.
+func FetchHTTPContext(ctx context.Context, endpoint, etag string) (int, []byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, nil, "", err
 	}
@@ -55,6 +63,14 @@ func FetchHTTP(endpoint, etag string) (int, []byte, string, error) {
 		return resp.StatusCode, nil, newETag, err
 	}
 	return resp.StatusCode, body, newETag, nil
+}
+
+// LoadCached reads the on-disk cache whatever its age — no network, no TTL
+// check. A missing cache is (nil, nil); an unreadable or corrupt one is
+// (nil, err). It is how a starting process serves the last catalog at once
+// and leaves the refresh to the background (EnsureFresh).
+func LoadCached(path string) (*Catalog, error) {
+	return load(path)
 }
 
 // EnsureFresh loads the cached catalog when fresh, otherwise conditionally

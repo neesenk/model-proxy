@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -12,6 +13,68 @@ import (
 	"testing"
 	"time"
 )
+
+// TestLoadCachedServesAnyAgeWithoutFetching: the boot path reads the cache
+// through LoadCached — whatever its age, with its fetch time and ETag intact
+// and no fetch — and tells a missing cache (nil, nil) from an unreadable one.
+func TestLoadCachedServesAnyAgeWithoutFetching(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.json")
+	if cat, err := LoadCached(path); cat != nil || err != nil {
+		t.Fatalf("missing cache = (%v, %v), want (nil, nil)", cat, err)
+	}
+	stale := New(map[string]Model{"m": {Context: 42}})
+	stale.fetchedAt = time.Now().Add(-72 * time.Hour)
+	stale.etag = `"v1"`
+	if err := save(path, stale); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := LoadCached(path)
+	if err != nil || cat == nil {
+		t.Fatalf("stale cache = (%v, %v), want it served", cat, err)
+	}
+	if model, _ := cat.Lookup("m"); model.Context != 42 || cat.ETag() != `"v1"` || !cat.FetchedAt().Equal(stale.fetchedAt) {
+		t.Fatalf("stale cache round trip = model %+v etag %q fetched %s", model, cat.ETag(), cat.FetchedAt())
+	}
+	if err := os.WriteFile(path, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cat, err := LoadCached(path); cat != nil || err == nil {
+		t.Fatalf("unreadable cache = (%v, %v), want (nil, error)", cat, err)
+	}
+}
+
+// TestFetchHTTPContextAbortsWhenTheContextEnds: a process that is shutting
+// down must not sit out the source's timeout — ending the context ends a
+// fetch in flight.
+func TestFetchHTTPContextAbortsWhenTheContextEnds(t *testing.T) {
+	arrived := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(arrived)
+		<-r.Context().Done() // never answers: the client must give up first
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	fetched := make(chan error, 1)
+	go func() {
+		_, _, _, err := FetchHTTPContext(ctx, server.URL, "")
+		fetched <- err
+	}()
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the fetch never reached the source")
+	}
+	cancel()
+	select {
+	case err := <-fetched:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("aborted fetch error = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the fetch outlived its context")
+	}
+}
 
 func TestFetchHTTPConditionalAndErrors(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

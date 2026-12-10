@@ -73,10 +73,15 @@ func TestArchitectureOwnershipBoundaries(t *testing.T) {
 		for missing := range wantImports {
 			t.Errorf("config modelscatalog.go is missing required import %q", missing)
 		}
+		// Exactly these adapters, all of them HOME / MP_MODELSDEV_URL → catalog
+		// inputs: the two accessors, the refresh options they compose into
+		// (the proxy's background refresh starts from them), and the
+		// synchronous load the CLI, admin and takeover call.
 		wantFunctions := map[string]int{
-			"ModelsCatalogEndpoint": 0,
-			"ModelsCatalogPath":     0,
-			"LoadModelsCatalog":     0,
+			"ModelsCatalogEndpoint":       0,
+			"ModelsCatalogPath":           0,
+			"ModelsCatalogRefreshOptions": 0,
+			"LoadModelsCatalog":           0,
 		}
 		for _, decl := range loader.Decls {
 			fn, ok := decl.(*ast.FuncDecl)

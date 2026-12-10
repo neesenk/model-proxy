@@ -41,10 +41,13 @@ canonical-owner 去重、HTTP/ETag/TTL 刷新和磁盘缓存。`internal/config/
 cache path 与 `MP_MODELSDEV_URL`；Config 中的 provider/route 名单遍历与
 fallback/source 策略由 `internal/routing/model_metadata.go`（`HydrateModels`）拥有。查找顺序：
 provider `catalog_alias[model]` 映射的目录 id 优先，未命中回落 model id 直查（陈旧映射不会遮蔽直接命中），
-再落空用保守默认元数据。`catalog_alias` 只改元数据查找，不改路由与对外名（改名用 `alias`）。daemon
-启动时同步加载 catalog（最多受 source HTTP timeout 限制），reload 后的刷新才经
-lifecycle gate 异步执行；catalog 为 nil 时请求感知路由整体 no-op，不能因此把
+再落空用保守默认元数据。`catalog_alias` 只改元数据查找，不改路由与对外名（改名用 `alias`）。catalog 为 nil 时请求感知路由整体 no-op，不能因此把
 所有目标过滤为空。
+
+**daemon 启动缓存先行**（决策 78）：`~/.model-proxy/models_cache.json` 存在就先装进快照——不论新旧，监听开始前不碰网络；缓存超过 TTL（24h）再经
+lifecycle gate 后台刷新，刷新失败保留原 catalog。完全没有缓存时仍在监听前同步加载（最多受 source HTTP timeout 限制）——没有元数据可供路由。
+reload 后的刷新同样经 lifecycle gate 异步执行。两种后台刷新的拉取都在进程开始停止时立即中止，关闭不等 models.dev 超时。此前启动一律同步加载：
+2026-12-09 23:12 的重启磁盘缓存是 32 小时前取的，启动同步拉 models.dev 超时，`listening` 晚了 10 秒。
 
 缓存写入必须使用目标目录内的唯一临时文件再 rename，多个进程不得共享固定
 `.tmp`。HTTP 200 的 payload 必须先成功解析才能替换旧 cache；malformed payload、

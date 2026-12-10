@@ -241,21 +241,54 @@ func (p *Proxy) catalogSnapshot() *catalog.Catalog {
 	return p.catalog
 }
 
-// initCatalog loads the models.dev metadata catalog best-effort (context window
-// + modalities for request-aware routing). On failure p.catalog stays nil and
-// the proxy runs without request-aware routing (forwards unchanged). The load
-// runs through p.catalogLoader (production: configdomain.LoadModelsCatalog;
-// test stub: newTestProxyAt) so the reload-triggered refresh is injectable.
-// Direct NewProxy callers (tests) stay offline; tests that need metadata set
-// p.catalog directly.
-func (p *Proxy) initCatalog() {
-	cat, err := p.catalogLoader(accounts.HomeDir(), false)
+// startCatalog is the boot path of the models.dev catalog: what the proxy
+// serves with from its first request. A cached catalog is installed from disk
+// at once, whatever its age — boot never waits on models.dev. One older than
+// the TTL is refreshed in the background. A process with no cache at all has
+// nothing to serve with and loads before serving, as it always did.
+func (p *Proxy) startCatalog() {
+	options := catalogOptions()
+	cached, _ := catalog.LoadCached(options.CacheFile)
+	if cached == nil {
+		// Missing or unreadable: the load reads the cache again and says why.
+		p.loadCatalog(options)
+		return
+	}
+	p.installCatalog(cached)
+	if time.Since(cached.FetchedAt()) >= options.TTL {
+		p.refreshCatalogAsync()
+	}
+}
+
+// catalogOptions is the models.dev source as the config domain defines it:
+// endpoint, cache location, TTL, fetcher and warning policy. Every load the
+// proxy starts runs on a copy of it.
+func catalogOptions() catalog.RefreshOptions {
+	return configdomain.ModelsCatalogRefreshOptions(accounts.HomeDir())
+}
+
+// loadCatalog runs one load through p.catalogLoader (production:
+// catalog.EnsureFresh; test stub: newTestProxyAt, so a load is injectable) and
+// installs the result. On failure the previous catalog stays — or there is
+// none — and the proxy runs without request-aware routing (forwards
+// unchanged). Direct NewProxy callers (tests) stay offline; tests that need
+// metadata set p.catalog directly.
+func (p *Proxy) loadCatalog(options catalog.RefreshOptions) {
+	if p.catalogLoader == nil {
+		return
+	}
+	cat, err := p.catalogLoader(options)
 	if err != nil || cat == nil {
 		if err != nil {
 			logx.Warnf("[models] catalog load failed: %v - running without request-aware routing", err)
 		}
 		return
 	}
+	p.installCatalog(cat)
+}
+
+// installCatalog makes cat the catalog request-aware routing reads.
+func (p *Proxy) installCatalog(cat *catalog.Catalog) {
 	p.mu.Lock()
 	p.catalog = cat
 	p.mu.Unlock()

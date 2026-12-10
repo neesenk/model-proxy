@@ -367,7 +367,7 @@ transport，不由根包承载。
 - serve 进程只能通过 `applicationRuntime` 调用 `StartRuntimeServices` 与
   `Proxy.Close`；`serveAssembly` 在 process lifecycle 中创建它，并把其 transport
   task 和 Close callback 交给 HTTP server；
-- reload catalog refresh 必须通过 lifecycle gate 接纳；
+- catalog 刷新——启动时缓存过期（`startCatalog` 缓存先行）与 reload 触发的两种——必须通过 lifecycle gate 接纳，拉取在进程开始停止时中止；
 - Close 拒绝新任务，依次 drain 安全审计日志与 request log，随后等待
   loop/refresh，最后完成 stats、Responses state 和 quota final flush；stats 在
   final flush 后关闭 SQLite Store。这样 Close 返回后不会有任务向已关闭

@@ -86,8 +86,9 @@ func TestArchitectureRootBoundaries(t *testing.T) {
 		wantProxyFields := map[string]bool{
 			"mu": true, "configGeneration": true,
 			"pricingMu": true, "closeOnce": true, "pprofEnabled": true,
-			// catalogLoader is the initCatalog seam (production:
-			// configdomain.LoadModelsCatalog; tests stub it offline).
+			// catalogLoader is the catalog load seam (production:
+			// catalog.EnsureFresh over configdomain's refresh options; tests
+			// stub it offline).
 			"catalogLoader": true,
 			// pricingLoader is the pricing refresh seam (production:
 			// pricing.EnsureFresh; hand-built test proxies leave it nil).

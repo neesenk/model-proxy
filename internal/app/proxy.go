@@ -188,12 +188,13 @@ type Proxy struct {
 	// and stay offline, like catalogLoader).
 	pricingLoader func(pricing.RefreshOptions) (*pricing.Catalog, error)
 	closeOnce     sync.Once
-	// catalogLoader loads the models.dev metadata catalog for initCatalog
-	// (boot + reload's best-effort refresh). Production wiring is
-	// configdomain.LoadModelsCatalog, set once by NewProxyWithStatePath before
-	// any goroutine can read it; tests replace it so Reload never reaches the
-	// real network or writes the shared test HOME.
-	catalogLoader func(homeDir string, force bool) (*catalog.Catalog, error)
+	// catalogLoader loads the models.dev catalog off the request path (boot,
+	// and reload's best-effort refresh). Production wiring is
+	// catalog.EnsureFresh over configdomain.ModelsCatalogRefreshOptions, set
+	// once by NewProxyWithStatePath before any goroutine can read it; tests
+	// replace it so a load never reaches the real network or writes the
+	// shared test HOME.
+	catalogLoader func(catalog.RefreshOptions) (*catalog.Catalog, error)
 	// pprofEnabled (MP_PPROF=1 at construction) exposes /debug/pprof/ on the
 	// proxy handler for live profiling. Opt-in: profiles can carry request
 	// data in heap samples, so the endpoint is off by default.
@@ -316,7 +317,7 @@ func NewProxyWithStatePath(cfg *configdomain.Config, qpath string) *Proxy {
 		},
 		// Read once here (not per request): MP_PPROF=1 turns on /debug/pprof/.
 		pprofEnabled:  os.Getenv("MP_PPROF") == "1",
-		catalogLoader: configdomain.LoadModelsCatalog,
+		catalogLoader: catalog.EnsureFresh,
 		pricingLoader: pricing.EnsureFresh,
 	}
 	p.runtimeState.ReplaceGeneration(1, providerKeySet(built.Providers))
