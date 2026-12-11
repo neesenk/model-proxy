@@ -587,7 +587,7 @@ scheduling:
   sticky_dwell: 1m
   load_balance_dwell: 30m   # load_balance 路由：会话空闲多久后换到下一槽位
   quota_poll_interval: 5m   # 后台 Quota() 轮询周期
-  quota_switch_margin: 15   # 切换 provider 的 quota 边际（百分点）
+  quota_switch_margin: 15   # sticky 切换与 quota 池内轮转的 quota 边际（百分点）
 ```
 
 ## 配额感知调度（quota-aware scheduling）
@@ -596,6 +596,7 @@ scheduling:
 
 - **调度分 = surplus**（provider 接口方法 `Provider.Surplus`）：`surplus = (最终窗口.remaining − 短窗口.remaining × (短窗口配额/最终窗口配额) × (peakMult−1)) − 时间剩余比例`。surplus>0 = 落后节奏（不用就浪费 → 优先用）；<0 = 超前（会提前耗尽 → 回避）。最终窗口（总预算）：zhipu=周、volcengine/codex/aqp=月、deepseek=按量（无窗口）、step-plan=Step Plan Credit（全部 Credit 桶聚合）。
 - **三层 tier**：`plan`（按 surplus 排）< `unknown`（按 priority 排）< `pay-as-you-go`（严格兜底，仅当所有 plan provider 都不可用）。设 `billing: pay-as-you-go` 即兜底（如 DeepSeek）。排序 `(tier, priority asc, surplus desc)` —— **priority 压过 surplus，surplus 只在同 priority 间决定**。
+- **池内也按额度择优**：同一账号池、同 tier/priority 内，只有与最佳调度分相差小于 `quota_switch_margin`（默认 15pts）的账号才参与新会话 round-robin；差额达到 margin 时只派高分账号。`load_balance` 仍均摊。
 - **peak 只烧短窗口**：`peak_hours` 的 multiplier 只折算 provider 的短 rate-cap 窗口（5h 等）；没有短窗口的 provider（codex/aqp、未轮询的）高峰不打折。`peak_hours` 支持多段、每段独立 multiplier；multiplier=1 关闭。
 - **粘性切换**：路由停在一个 provider 至少 `sticky_dwell`（保 prompt cache；空闲时间自上一个响应结束起算）；到期后仅当另一 provider 在 **tier / priority / surplus 边际（`quota_switch_margin`，默认 15 pts）** 任一更优时才换 —— 既能短暂抖动后回首选，也能在他人明显领先时切换。
 - **质量打分**：每个 provider 的错误率与 TTFT（只取流式到达的应答）各维护一条 2m 半衰期 EWMA，折算成罚分从 surplus 中扣除（`quality_error_weight` 默认 100、`quality_ttft_weight` 默认 20，0 关闭）——持续报错/变慢的账号自动下沉，粘性账号恶化时经同一个 switch margin 逃逸；配额快照显示 ultimate 窗口已耗尽、**或**被上游显式拒绝调用（Step Plan `allowed=false`，Credit 余量仍大于 0 也照常排除）的 plan target 在粘性判定之前就被跳过（不再白挨一轮确定性 429）；路由目标全部不可用时沿用现有终局——配额不可用按限频类参与跨轮失败分类：纯限频 → 429 + `Retry-After`（与跳过之前客户端拿到的退避信号一致）。
@@ -616,7 +617,7 @@ routes:
 - **按会话均摊（保 prompt cache）**：均摊发生在**会话**粒度，不是请求粒度——新会话从轮转计数器取下一个可用目标（round-robin，计数器随 reload 重置），之后整个会话粘在该 provider 上：绑定在每个响应结束时刷新，空闲超过 `load_balance_dwell`（默认 30m）被逐出、回来重新轮转；provider 不可用时 failover 到下一槽位。会话键与 quota 模式同一个取法：`x-claude-code-session-id` → 请求体的 `client_metadata.session_id` / `prompt_cache_key`（OpenAI SDK 客户端）→ 其他会话头 → `metadata.user_id`。对话内上游 prompt cache 亲和与 quota 模式完全一致，新会话则均匀分摊到各目标。无会话键的客户端退化为逐请求轮转（quota 模式会把全部匿名流量停在同一个 provider 上，那会完全破坏均摊）。**为什么是独立的 dwell**：quota 到期只是重新评估（差距不够不换），load_balance 到期直接换到下一槽位——共用一个 1 分钟的 `sticky_dwell` 会让会话每次停顿都换 provider，所以 load_balance 的驻留由 `load_balance_dwell` 单独配置。
 - **不排序**：忽略 tier/priority/surplus 排序（这正是声明 load_balance 的意义）；失败沿轮转链 failover。会话粘滞优先于配额择优：粘在配额最差的目标上也保持（除非它不可用）。
 - **可用性门控不变**：熔断/限频/模型锁/配额已耗尽或上游显式拒绝调用（Step Plan `allowed=false`）/并发占满的目标照旧跳过；pin、`x-mp-force-provider`、禁用模型覆盖照先生效；请求感知改道（跨 route pool）沿用该 route 的 strategy。
-- 未声明的路由、以及 `strategy: quota`，行为与今天完全一致（零变化）。
+- 未声明的路由、以及 `strategy: quota`，按配额择优（含上面的池内 margin 约束）；只有 `load_balance` 忽略额度排序并均摊。
 
 设置/查看：Web UI Config 页 Routes 表单的 strategy 下拉（改完即存即 reload），或直接写 YAML；Status→Schedule 卡与 `model-proxy schedule` 对声明了策略的路由标注 `strategy: load_balance`。
 

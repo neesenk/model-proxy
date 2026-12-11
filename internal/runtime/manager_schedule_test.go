@@ -549,6 +549,111 @@ func TestDecideOrderPoolSpreadStaysWithinWinningRank(t *testing.T) {
 	})
 }
 
+func TestDecideOrderPoolSpreadRespectsQuotaSwitchMargin(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 29, 19, 15, 0, 0, time.UTC)
+	m := newTestManager(14)
+	setScheduleQuota(t, m, "pool#a", scheduleQuota(provider.BillingPlan, .1, now), 14)
+	setScheduleQuota(t, m, "pool#b", scheduleQuota(provider.BillingPlan, .5, now), 14)
+
+	input := ScheduleInput{
+		Exposed:      "route",
+		Targets:      []Target{{Provider: "pool#a", Parent: "pool"}, {Provider: "pool#b", Parent: "pool"}},
+		Now:          now,
+		QuotaMaxAge:  time.Hour,
+		SwitchMargin: .15,
+		Commit:       true,
+		Generation:   14,
+	}
+	for i := 0; i < 4; i++ {
+		result := m.DecideOrder(input)
+		if len(result.Order) != 2 || result.Order[0] != 1 {
+			t.Fatalf("committed pool order = %v, want higher-surplus account first every time", result.Order)
+		}
+	}
+
+	preview := input
+	preview.Commit = false
+	first := m.Dashboard(now).PreviewOrder(preview)
+	second := m.Dashboard(now).PreviewOrder(preview)
+	if len(first.Order) != 2 || first.Order[0] != 1 || !reflect.DeepEqual(first.Order, second.Order) {
+		t.Fatalf("preview pool orders = %v then %v, want stable higher-surplus first", first.Order, second.Order)
+	}
+}
+
+func TestDecideOrderPoolSpreadRotatesWithinQuotaSwitchMargin(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 29, 19, 16, 0, 0, time.UTC)
+	m := newTestManager(15)
+	setScheduleQuota(t, m, "pool#a", scheduleQuota(provider.BillingPlan, .5, now), 15)
+	setScheduleQuota(t, m, "pool#b", scheduleQuota(provider.BillingPlan, .4, now), 15)
+
+	input := ScheduleInput{
+		Exposed:      "route",
+		Targets:      []Target{{Provider: "pool#a", Parent: "pool"}, {Provider: "pool#b", Parent: "pool"}},
+		Now:          now,
+		QuotaMaxAge:  time.Hour,
+		SwitchMargin: .15,
+		Commit:       true,
+		Generation:   15,
+	}
+	first := m.DecideOrder(input)
+	second := m.DecideOrder(input)
+	if !reflect.DeepEqual(first.Order, []int{0, 1}) || !reflect.DeepEqual(second.Order, []int{1, 0}) {
+		t.Fatalf("near-margin pool spread = %v then %v, want rotation", first.Order, second.Order)
+	}
+}
+
+func TestDecideOrderPoolSpreadQuotaSwitchMarginBoundary(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 29, 19, 17, 0, 0, time.UTC)
+	m := newTestManager(16)
+	setScheduleQuota(t, m, "pool#a", scheduleQuota(provider.BillingPlan, .5, now), 16)
+	setScheduleQuota(t, m, "pool#b", scheduleQuota(provider.BillingPlan, .75, now), 16)
+
+	input := ScheduleInput{
+		Exposed:      "route",
+		Targets:      []Target{{Provider: "pool#a", Parent: "pool"}, {Provider: "pool#b", Parent: "pool"}},
+		Now:          now,
+		QuotaMaxAge:  time.Hour,
+		SwitchMargin: .25,
+		Commit:       true,
+		Generation:   16,
+	}
+	for i := 0; i < 3; i++ {
+		result := m.DecideOrder(input)
+		if len(result.Order) != 2 || result.Order[0] != 1 {
+			t.Fatalf("boundary pool order = %v, want only the higher-surplus account at the margin", result.Order)
+		}
+	}
+}
+
+func TestDecideOrderPoolSpreadZeroMarginKeepsLegacyRotation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 29, 19, 18, 0, 0, time.UTC)
+	m := newTestManager(17)
+	setScheduleQuota(t, m, "pool#a", scheduleQuota(provider.BillingPlan, .1, now), 17)
+	setScheduleQuota(t, m, "pool#b", scheduleQuota(provider.BillingPlan, .5, now), 17)
+
+	input := ScheduleInput{
+		Exposed:     "route",
+		Targets:     []Target{{Provider: "pool#a", Parent: "pool"}, {Provider: "pool#b", Parent: "pool"}},
+		Now:         now,
+		QuotaMaxAge: time.Hour,
+		Commit:      true,
+		Generation:  17,
+	}
+	first := m.DecideOrder(input)
+	second := m.DecideOrder(input)
+	if !reflect.DeepEqual(first.Order, []int{0, 1}) || !reflect.DeepEqual(second.Order, []int{1, 0}) {
+		t.Fatalf("zero-margin pool spread = %v then %v, want legacy rotation", first.Order, second.Order)
+	}
+}
+
 func TestDecideOrderEvictsOnlyCommittedCurrentStaleSticky(t *testing.T) {
 	t.Parallel()
 

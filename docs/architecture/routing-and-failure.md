@@ -130,7 +130,9 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
 
 - `schedule` 跳过熔断、限频和模型锁定目标。
 - **调度策略（per-route `strategy:`，默认 `quota`）**：`quota` 按现有排序（tier →
-  priority → surplus，含会话 sticky 与质量罚分）；`load_balance` 在同一可用
+  priority → surplus，含会话 sticky 与质量罚分）；同一池、同 tier/priority 内，只有与
+  最佳 `score` 相差小于 `quota_switch_margin` 的账号参与新会话轮转，差额达到 margin
+  时只派最佳账号。`load_balance` 在同一可用
   性门控之后改为轮转分配——**会话粒度**：新会话（按下面的「会话键」识别）
   从 per-route round-robin 计数器取下一槽位并粘住（保 prompt cache；空闲超过
   `load_balance_dwell`〔默认 30m〕逐出后重轮转，槽位不可用时重分配），

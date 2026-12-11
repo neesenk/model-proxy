@@ -245,7 +245,9 @@ Proxy 状态，也不得自行持有 health/spread map。
 路由调度中的 pool spread 不能改变全局排序语义：只有排序第一名本身是池账号时
 才推进该 parent 的 spread，且只在同 tier、同 priority 的 winning rank 内轮询。
 较低排名的池不能越过更优的非池候选，池内较低 tier/priority 的账号也不能借
-spread 提前。
+spread 提前。quota 策略下，winning rank 还受 `quota_switch_margin` 约束：与最佳
+`score` 相差达到 margin 的账号不参与新会话轮转，只有额度/质量接近的账号才均摊；
+`load_balance` 仍按原语义均摊。
 
 ## 已知边界
 
@@ -273,6 +275,6 @@ volcengine `FetchModels` 已按账号绑定：每个虚拟用自己的 AK/SK 签
 - legacy-only 普通 provider 保持 file-backed；static 只接受 bound plural key。
 - BoundAPIKey 不读取虚拟名字对应的不存在文件。
 - session 稳定、不同 session 分流、账号冷却 failover，以及 pool spread 不跨
-  winning rank。
+  winning rank 且遵守 quota switch margin。
 - decisions selector 的 pooled parent 解析。
 - resolver !ok 时没有任何上游请求。

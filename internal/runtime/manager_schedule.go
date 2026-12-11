@@ -306,13 +306,17 @@ func decideOrder(input ScheduleInput, state scheduleState, commit bool) Schedule
 		pick := available[0]
 		// Spread only within the already-winning pool rank. A lower-ranked pool
 		// must never leapfrog the sorted best target merely because the route
-		// contains a virtual account somewhere later in the list.
+		// contains a virtual account somewhere later in the list. Within that
+		// rank, quota strategy rotates only accounts close enough to the best
+		// score; a meaningful surplus/quality lead is not rounded away.
 		if parent := pick.target.Parent; parent != "" {
 			band := poolBandByID(
 				available,
 				parent,
 				pick.tier,
 				pick.target.Priority,
+				pick.score,
+				input.SwitchMargin,
 			)
 			start := int(state.spread[parent] % uint64(len(band)))
 			if commit {
@@ -496,12 +500,20 @@ func poolBandByID(
 	parent string,
 	tier int,
 	priority int,
+	bestScore float64,
+	switchMargin float64,
 ) []scheduleCandidate {
 	band := make([]scheduleCandidate, 0)
 	for _, candidate := range candidates {
 		if candidate.target.Parent == parent &&
 			candidate.tier == tier &&
 			candidate.target.Priority == priority {
+			// A non-positive margin preserves the legacy rotation for direct
+			// ScheduleInput callers; configured scheduling always resolves a
+			// positive default. At the margin, the better account wins alone.
+			if switchMargin > 0 && bestScore-candidate.score >= switchMargin {
+				continue
+			}
 			band = append(band, candidate)
 		}
 	}
