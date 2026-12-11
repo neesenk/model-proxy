@@ -74,6 +74,9 @@ func pumpSSEFrames(h sseFrameHooks, sc *bufio.Scanner, bomStripped *bool, trackE
 			line = ""
 		} else {
 			if err := sc.Err(); err != nil {
+				if recorder, ok := h.(interface{ recordScanError(error) }); ok {
+					recorder.recordScanError(err)
+				}
 				h.scanError(err)
 				continue
 			}

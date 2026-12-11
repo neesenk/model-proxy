@@ -297,8 +297,9 @@ func TestAqpKeyProvider_MintAndCache(t *testing.T) {
 }
 
 func TestAqpKeyProvider_Non200(t *testing.T) {
-	// Regression: the full error body used to be embedded untruncated. The
-	// message is now capped at 200 bytes + "..." like the codex refresh error.
+	// Regression: the full error body used to be embedded untruncated. Auth
+	// response bodies may echo credentials, so the error carries only the
+	// observed status (internal/provider/AGENTS.md).
 	longBody := strings.Repeat("x", 5000)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(500)
@@ -314,11 +315,8 @@ func TestAqpKeyProvider_Non200(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error on mint HTTP 500")
 	}
-	if !strings.Contains(err.Error(), "mint aqp key: HTTP 500:") {
-		t.Errorf("error %q missing mint prefix", err.Error())
-	}
-	if got := len(err.Error()); got > len("mint aqp key: HTTP 500: ")+200+3 {
-		t.Errorf("error length %d exceeds 200-byte body cap", got)
+	if got, want := err.Error(), "mint aqp key: HTTP 500"; got != want {
+		t.Errorf("error = %q, want %q (no auth response body)", got, want)
 	}
 	if got := authStatus(err); got != 500 {
 		t.Errorf("AuthHTTPStatus = %d, want 500 (the observed mint status)", got)
@@ -344,8 +342,8 @@ func TestAqpKeyProvider_Mint401CarriesObservedStatus(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error on mint HTTP 401")
 	}
-	if !strings.HasPrefix(err.Error(), "mint aqp key: HTTP 401: ") || !strings.Contains(err.Error(), "Session expired") {
-		t.Errorf("error %q must keep the documented mint format and carry the body", err.Error())
+	if got, want := err.Error(), "mint aqp key: HTTP 401"; got != want {
+		t.Errorf("error = %q, want %q (status only; the auth body may carry a secret)", got, want)
 	}
 	if got := authStatus(err); got != http.StatusUnauthorized {
 		t.Errorf("AuthHTTPStatus = %d, want 401", got)

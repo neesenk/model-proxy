@@ -376,10 +376,10 @@ func (p *AqpKeyProvider) mint(ctx context.Context) (string, string, error) {
 	defer resp.Body.Close()
 	rb, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 {
-		// Truncated like the codex refresh error: the body may be a large
-		// error page and must not flood logs/errors. HTTPStatusError keeps the
-		// observed status extractable for the failover leg's status field.
-		return "", "", fmt.Errorf("mint aqp key: %w: %s", HTTPStatusError{resp.StatusCode}, display.Truncate(string(rb), 200))
+		// The auth response body may echo a credential. Keep the observed
+		// status extractable for the failover leg, but never put the body in
+		// an error that can reach serve.log (internal/provider/AGENTS.md).
+		return "", "", fmt.Errorf("mint aqp key: %w", HTTPStatusError{resp.StatusCode})
 	}
 	var parsed struct {
 		Retcode int `json:"retcode"`
@@ -388,13 +388,13 @@ func (p *AqpKeyProvider) mint(ctx context.Context) (string, string, error) {
 			ProjectID string `json:"project_id"`
 			Email     string `json:"employee_email"`
 		} `json:"data"`
-		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(rb, &parsed); err != nil {
 		return "", "", fmt.Errorf("parse aqp response: %w", err)
 	}
 	if parsed.Retcode != 0 || parsed.Data.APIKey == "" {
-		return "", "", fmt.Errorf("mint aqp key: retcode=%d msg=%s", parsed.Retcode, parsed.Message)
+		// The message is auth-response content too: it may carry a secret.
+		return "", "", fmt.Errorf("mint aqp key: retcode=%d", parsed.Retcode)
 	}
 	return parsed.Data.APIKey, parsed.Data.ProjectID, nil
 }

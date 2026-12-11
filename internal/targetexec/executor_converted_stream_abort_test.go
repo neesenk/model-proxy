@@ -184,6 +184,9 @@ func TestExecutorConvertedStreamUpstreamCutIsLogged(t *testing.T) {
 	if !strings.Contains(logged, `"message":"`+convertedErrorMessage+`"`) {
 		t.Fatalf("the evidence excerpt must carry the terminal's message:\n%s", logged)
 	}
+	if !strings.Contains(logged, " (upstream read error: unexpected EOF)") {
+		t.Fatalf("the per-request attribution must carry the underlying read error:\n%s", logged)
+	}
 	if strings.Contains(logs.String(), "client disconnected") {
 		t.Fatalf("an upstream failure was attributed to the client:\n%s", logs.String())
 	}

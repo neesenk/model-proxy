@@ -128,12 +128,12 @@ Responses → {anthropic, chat}（`responsesSSETo*`，读 `response.*` 事件）
 | ④ | 转换流的错误终态未送达：服务端自己关闭了连接 | Warn | `server closed the client connection mid-stream — converted error terminal not delivered; not an upstream fault (<cause>)` |
 | ④ | 转换流的错误终态未送达：对端已消失 | Info | `client disconnected mid-stream — converted error terminal not delivered; not an upstream fault` |
 | ④ | 转换流的错误终态已送达：调度超时 | Warn | `scheduling timeout ended the converted stream — error terminal delivered` |
-| ④ | 转换流的错误终态已送达：其余成因 | Warn | `converted stream (<backend>→<client>) ended with an error terminal — delivered to the client: <摘录>` |
+| ④ | 转换流的错误终态已送达：其余成因 | Warn | `converted stream (<backend>→<client>) ended with an error terminal — delivered to the client: <摘录> (<读错误>)`——干净 EOF 或上游自带错误事件时没有 `(<读错误>)` 子句 |
 
 **判定顺序**：⑤先于①–④——循环被卡在写里时 reader goroutine 是空闲的，watcher 没观察到任何上游结束，①–④ 都不适用。非流式应答没有 watcher，同样落⑤的行。
 
 - **① watcher 合成了终态**（上游先于终止信号结束）：按成因四选一——服务端自己关闭了连接（请求 ctx 以显式 cause 结束，判据见下文「进程关闭强关自己报名」）落 Warn 行；对端已消失（拷贝以 `streamClientGone` 结束或请求 ctx 以裸 `context.Canceled` 取消）落 Info 行；调度超时打 Warn（终态已送达）；否则落「其余成因」的 Warn 行。
-  - **`<读错误>`**（2026-12-10，12-09 日检）是结束拷贝的上游 body 读错误，写成 `upstream read error: …`：连接被断是 `unexpected EOF`，HTTP/2 流被重置是 `stream error …`，上游只是把 body 收尾了则是干净的 EOF——这时**没有**这个子句，行文与此前逐字相同。单行有界（≤200 字节、切点回退到 rune 边界、控制字符折为空格/删除，同 `<摘录>`）。调度超时的那行不带它（成因已写在行首）。此前拷贝循环（`flushCopy` / `flushCopyHeartbeat`）把读错误归类成 `streamUpstreamErr` 后就丢弃：12-09 有 274 条已提交的 aqp 流被上游在终态前掐断（大多同一刻成批），serve.log 只有「ended before its terminal sequence」，分不清是连接被断、流被重置还是上游自己收尾。
+  - **`<读错误>`**（2026-12-10，12-09 日检）是结束拷贝的上游 body 读错误，写成 `upstream read error: …`：连接被断是 `unexpected EOF`，HTTP/2 流被重置是 `stream error …`，上游只是把 body 收尾了则是干净的 EOF——这时**没有**这个子句，行文与此前逐字相同。转换流会先由 converter 合成错误终态、再返回干净 EOF，因此 `sseConverterCore` 在 `scanError` 保存底层 scanner error，经 `convertedStreamBody.ReadError` 交给 executor；per-request 归因行与透传流一样携带它。单行有界（≤200 字节、切点回退到 rune 边界、控制字符折为空格/删除，同 `<摘录>`）。调度超时的那行不带它（成因已写在行首）。此前拷贝循环（`flushCopy` / `flushCopyHeartbeat`）把读错误归类成 `streamUpstreamErr` 后就丢弃：12-09 有 274 条已提交的 aqp 流被上游在终态前掐断（大多同一刻成批），serve.log 只有「ended before its terminal sequence」，分不清是连接被断、流被重置还是上游自己收尾。
 - **② 上游自带错误终态**（error event / error chunk / response.failed，经透传原样转发）：`<摘录>` 是该错误帧 data 载荷的单行有界片段（≤200 字节、切点回退到 rune 边界、控制字符折为空格/删除）；request log 把这条应答落成普通 status 200（usage 帧未到时 token 记 0），此行是 serve.log 里唯一的失败证据。
 - **③ 对端先于上游终态消失**：watcher 只上报它**观察到**的上游结束（EOF/读错），拷贝循环因写失败先行退出时 `Synthesized()` 为 false、①不会触发；请求 ctx 以显式 cause 结束时同一位置落「服务端自己关闭了连接」的 Warn 行，否则落 Info 行。有意不合成（决策 43）：此时上游并未结束，补合成要在拷贝循环退出后再排空录制链，收益仅是给一条无人接收的流补终帧。
   - 写失败的时序：连接对端消失后首个小写入仍落进响应 bufio 并成功返回、`Flush` 静默失败、下一次写入才返回粘滞错误——上游缓冲数据先于 ctx 取消抵达 Read 即走此路径（批量断连与 drain deadline 强关的常态）。
@@ -169,7 +169,7 @@ Responses → {anthropic, chat}（`responsesSSETo*`，读 `response.*` 事件）
 - `internal/targetexec/executor_stream_abort_test.go`（`closedPeerWriter` 复刻 bufio 粘滞写失败、`flowingBody` 复刻数据先到的时序，普通与 keepalive 两条拷贝路径；`TestExecutorZeroByteStreamAbortedBeforeFirstByte` 钉住首字节前中止的五类归因——断连/服务端强关不合成，调度超时/上游读错/干净空 200 交付终态且零 TTFT）。
 - `internal/app/forward_first_byte_test.go` 的 `TestForward_ZeroByteStreamDoesNotRecordFirstByteOrQualitySample` 与 `internal/app/forward_zero_byte_terminal_test.go` 的 `TestForward_ZeroByteStreamDeliversErrorTerminal`（转发管线端到端：调用方已离开 vs 仍连着）与 `TestForward_ZeroByteStreamCountsAsEmptyOKBadRun`（`empty_ok` 按上游字节计）。
 - `internal/targetexec/executor_client_stall_test.go`（⑤：`stalledPeerWriter` 复刻 deadline 粘滞写失败的归因，`testsyn.SilentPeerListener` 下六种阻塞位置的端到端返回/归因）。
-- `internal/targetexec/executor_converted_stream_abort_test.go`（转换流上游断连 / 客户端取消 / keepalive 取消 / 调度超时 / 完整对照）。
+- `internal/targetexec/executor_converted_stream_abort_test.go`（转换流上游断连 / 客户端取消 / keepalive 取消 / 调度超时 / 完整对照；上游断连的 per-request 行必须带 `upstream read error: unexpected EOF`）。
 - `internal/targetexec/executor_stream_cancel_test.go`、`internal/targetexec/executor_server_close_test.go`（进程关闭强关：①③④ 含 keepalive 拷贝路径、提交前，以及调用方 deadline 与对端离开两个对照）。
 - `internal/targetexec/executor_stream_read_error_test.go`（`<读错误>`：`TestExecutorStreamCutLogsTheUpstreamReadError`——出数据后连接被断、HTTP/2 流被重置、未出数据、watcher 放弃判定四类都带上读错误，干净 EOF 的对照行逐字不变；`TestReadErrorTextIsOneBoundedLine`、`TestFlushCopyHeartbeatReturnsTheReadError`）。
 - `internal/cli/serve/shutdown_inflight_test.go`（gate 两条关闭路径的 cause、StopAccepting 不取消在途、对端断连保持默认 cause）。

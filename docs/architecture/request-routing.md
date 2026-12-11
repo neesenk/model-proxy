@@ -54,7 +54,7 @@ reload 后的刷新同样经 lifecycle gate 异步执行。两种后台刷新的
 发现目录**缺失**或**超过 TTL** 就发起刷新。刷新失败的目录仍是缺失/过期的，所以会被下一轮重试（先等退避
 1 分钟）；守护进程连续运行超过 TTL 而没有 reload 的目录同样被换新。三种触发——启动 `startCatalog`、
 reload、循环的每一轮 `refreshCatalogIfDue`——都经 `refreshCatalogAsync`，同一时刻只有一次刷新。刷新结束后
-目录仍缺失或仍过期算一次失败（旧目录继续服务），否则清掉连续失败计数。没有缓存时的同步首载也失败的话，
+目录仍缺失或仍过期算一次失败（旧目录继续服务），否则清掉连续失败计数。安装目录前比较 `FetchedAt`：较旧的磁盘缓存不得降级较新的内存目录（例如上次缓存保存失败时）。没有缓存时的同步首载也失败的话，
 后台刷新立即接手（用下面的 1 分钟上限）。
 
 守护进程后台拉取的上限是 1 分钟（`catalog.BackgroundFetchTimeout`），不再是监听曾经等在后面的 10 秒
@@ -72,8 +72,8 @@ serve.log（`log_level: info`）：后台刷新换到更新的目录时落 `[mod
 连续失败时为 `… (after N failed attempt(s))`；失败沿用 catalog 包那一行
 `model-proxy: models.dev unreachable: <错误> [<各阶段耗时>]; using catalog cached <时长> ago`（直接写
 stderr、没有时间戳），每次失败一行。锁定测试：`internal/app/catalog_refresh_test.go`（失败后等退避再重试、
-到 TTL 自动换新、单飞、持续失败每个退避一次、无缓存时后台接手、守护进程拉取上限与分阶段耗时的接线）、
-`internal/catalog/fetch_progress_test.go`（调用方给的上限、各阶段耗时）。
+到 TTL 自动换新、单飞、持续失败每个退避一次、无缓存时后台接手、守护进程拉取上限与分阶段耗时的接线、
+失败刷新不降级较新内存目录）、`internal/catalog/fetch_progress_test.go`（调用方给的上限、各阶段耗时）。
 
 缓存写入必须使用目标目录内的唯一临时文件再 rename，多个进程不得共享固定
 `.tmp`。HTTP 200 的 payload 必须先成功解析才能替换旧 cache；malformed payload、

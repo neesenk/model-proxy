@@ -288,11 +288,19 @@ func (p *Proxy) loadCatalog(options catalog.RefreshOptions) {
 	p.installCatalog(cat)
 }
 
-// installCatalog makes cat the catalog request-aware routing reads.
+// installCatalog makes cat the catalog request-aware routing reads. A refresh
+// that fell back to an older on-disk cache must not replace a newer in-memory
+// catalog: memory can be ahead of disk when the last cache save failed.
 func (p *Proxy) installCatalog(cat *catalog.Catalog) {
+	if cat == nil {
+		return
+	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.catalog != nil && p.catalog.FetchedAt().After(cat.FetchedAt()) {
+		return
+	}
 	p.catalog = cat
-	p.mu.Unlock()
 }
 
 // providerSnapshot returns the current provider map under a brief read lock.

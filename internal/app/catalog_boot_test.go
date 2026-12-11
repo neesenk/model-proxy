@@ -121,10 +121,11 @@ func TestStartCatalogServesAStaleCacheWhileItRefreshes(t *testing.T) {
 	var releaseOnce sync.Once
 	defer releaseOnce.Do(func() { close(release) }) // before p.Close: a failed assertion must not leave the refresh parked
 	var seen catalog.RefreshOptions
+	refreshed := freshApplicationCatalog(t, "refreshed", 8192)
 	p.catalogLoader = func(options catalog.RefreshOptions) (*catalog.Catalog, error) {
 		seen = options
 		<-release // the source takes its time
-		return catalog.New(map[string]catalog.Model{"refreshed": {Context: 8192}}), nil
+		return refreshed, nil
 	}
 
 	// The loader stays blocked until the test says so: boot returning at all

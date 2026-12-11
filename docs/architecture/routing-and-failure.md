@@ -829,7 +829,7 @@ request-aware 过滤的目标照旧不参与——它们在排链结果里，不
   抢输不耗轮次、不留行，预算用尽即原终局，醒来后的那一轮不回头重试刚失败的目标（`internal/forward` 的
   `forward_slot_budget_test.go`：`TestServeLostSlotRacesKeepTheRequestWaiting`、`TestServeSlotWaitBudgetEndsLikeTheRounds`、
   `TestServeAllSaturatedSlotBudgetEndsIn429`、`TestServeFailedSlotRoundStillSpendsARetryRound`、
-  `TestServeSlotRetryTakesATargetThatBecameAvailable`，决策 53/75 的 2026-12-10 修订）；链首已试失败、兄弟饱和时等空位，以及
+  `TestServeSlotRetryTakesATargetThatBecameAvailable`、`TestServeSlotWaitNonSaturatedSkipSpendsARetryRound`，决策 53/75 的 2026-12-10 修订）；链首已试失败、兄弟饱和时等空位，以及
   调度留下的兄弟进入等待层（`internal/forward` 的 `forward_wait_targets_test.go`、
   `internal/app` 的 `forward_saturated_sibling_test.go`，决策 75）；全链失败的收口行（`internal/forward` 的
   `failover_closing_line_test.go`、`internal/app` 的 `forward_terminal_line_test.go`，决策 76）：一行即终局，

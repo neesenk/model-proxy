@@ -123,6 +123,12 @@ func TestACatalogRefreshThatFailsIsRetriedAfterTheBackoff(t *testing.T) {
 	writeApplicationCatalogFetchedAt(t, home, time.Now().Add(-72*time.Hour), "stale-model", 1024)
 	first := freshApplicationCatalog(t, "fresh-model", 8192)
 	second := freshApplicationCatalog(t, "newer-model", 4096)
+	secondStaleHome := t.TempDir()
+	writeApplicationCatalogFetchedAt(t, secondStaleHome, time.Now().Add(-48*time.Hour), "second-stale-model", 512)
+	secondStale, err := catalog.LoadCached(configdomain.ModelsCatalogPath(secondStaleHome))
+	if err != nil || secondStale == nil {
+		t.Fatalf("second stale catalog = (%v, %v)", secondStale, err)
+	}
 	// A load the source did not answer: EnsureFresh serves the stale cache
 	// again, and reports no error for it.
 	stale := func(options catalog.RefreshOptions) (*catalog.Catalog, error) {
@@ -184,6 +190,7 @@ func TestACatalogRefreshThatFailsIsRetriedAfterTheBackoff(t *testing.T) {
 	if catalogRefreshingNow(p) || loads.count() != 2 {
 		t.Fatalf("a catalog inside its TTL was refreshed again (refreshing %v, loads %d)", catalogRefreshingNow(p), loads.count())
 	}
+	testsyn.WaitUntil(t, "the first streak's recovery line", func() bool { return len(refreshedLines()) == 1 })
 	if got := refreshedLines(); len(got) != 1 ||
 		!strings.HasPrefix(got[0], "[models] catalog refreshed in ") || !strings.HasSuffix(got[0], " (after 1 failed attempt(s))") {
 		t.Fatalf("log = %q, want one line for the refresh that ended the streak", got)
@@ -197,8 +204,12 @@ func TestACatalogRefreshThatFailsIsRetriedAfterTheBackoff(t *testing.T) {
 		t.Fatalf("a load that found nothing newer logged a refresh:\n%s", strings.Join(got, "\n"))
 	}
 
-	// The source goes unreachable again: a second streak, retried the same
-	// way, counts only its own failed attempt.
+	// The source goes unreachable again: age the in-memory catalog directly
+	// (the production clock is not injectable here), then a second streak is
+	// retried the same way and counts only its own failed attempt.
+	p.mu.Lock()
+	p.catalog = secondStale
+	p.mu.Unlock()
 	p.refreshCatalogAsync()
 	settled("the second failed refresh to settle", 4)
 	backoffOver(p)
@@ -207,6 +218,7 @@ func TestACatalogRefreshThatFailsIsRetriedAfterTheBackoff(t *testing.T) {
 	if m, ok := p.catalogSnapshot().Lookup("newer-model"); !ok || m.Context != 4096 {
 		t.Fatalf("catalog after the second retry = %+v (found %v), want the newer one", m, ok)
 	}
+	testsyn.WaitUntil(t, "the second streak's recovery line", func() bool { return len(refreshedLines()) == 2 })
 	got := refreshedLines()
 	if len(got) != 2 || !strings.HasSuffix(got[1], " (after 1 failed attempt(s))") {
 		t.Fatalf("log = %q, want the second streak to end with a line of its own", got)
@@ -410,4 +422,28 @@ func TestTheDaemonsCatalogFetchIsBoundByTheMinute(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestFailedCatalogRefreshDoesNotDowngradeNewerMemory: EnsureFresh falls back
+// to the on-disk cache with a nil error. When memory is newer than disk (for
+// example the last cache save failed), a failed reload refresh must not replace
+// the good in-memory catalog with that older disk copy.
+func TestFailedCatalogRefreshDoesNotDowngradeNewerMemory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeApplicationCatalogFetchedAt(t, home, time.Now().Add(-72*time.Hour), "stale-model", 1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("MP_MODELSDEV_URL", srv.URL)
+
+	p := newTestProxy(t, proxyTestConfig(""))
+	p.installCatalog(freshApplicationCatalog(t, "fresh-model", 8192))
+	p.catalogLoader = catalog.EnsureFresh
+	p.refreshCatalogAsync()
+	testsyn.WaitUntil(t, "the failed refresh to settle", func() bool { return !catalogRefreshingNow(p) })
+	if _, ok := p.catalogSnapshot().Lookup("fresh-model"); !ok {
+		t.Fatalf("a failed refresh replaced the newer in-memory catalog with the stale disk cache: %+v", p.catalogSnapshot())
+	}
 }

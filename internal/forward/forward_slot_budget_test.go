@@ -296,6 +296,37 @@ func TestServeFailedSlotRoundStillSpendsARetryRound(t *testing.T) {
 	}
 }
 
+// TestServeSlotWaitNonSaturatedSkipSpendsARetryRound: only a saturated skip
+// that wrote no evidence is a lost slot race. A post-wait pass that reaches a
+// different pre-dispatch gate (model lock / open circuit) writes a leg and a
+// request-log row, so it is a real pass and spends a retry round like any other.
+func TestServeSlotWaitNonSaturatedSkipSpendsARetryRound(t *testing.T) {
+	r := newSlotRace(t, unavailable)
+	r.scheduleLikeProduction()
+	r.h.state.waitSlot = func(max time.Duration) (bool, bool) {
+		r.waits = append(r.waits, max)
+		r.clock.Advance(time.Second)
+		r.gate.ReleaseInflight(r.held, targetexec.InflightNoVerdict)
+		r.gate.mu.Lock()
+		r.gate.modelLockedSet["busy/real-model"] = true
+		r.gate.mu.Unlock()
+		return true, false
+	}
+
+	w := r.serve()
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502\nserve.log:\n%s", w.Code, r.logs.String())
+	}
+	const skip = "skipped (model locked); trying next"
+	if got := strings.Count(r.logs.String(), skip); got != 2 {
+		t.Fatalf("model-lock skip lines = %d, want 2: the initial pass plus two real skipped retry rounds end the request\nserve.log:\n%s", got, r.logs.String())
+	}
+	const closing = "[proto=openai model=m] all targets failed — 3 hop(s) tried across 3 pass(es); answering 502 to the client"
+	if !strings.Contains(r.logs.String(), closing) {
+		t.Fatalf("serve.log has no closing line %q:\n%s", closing, r.logs.String())
+	}
+}
+
 // TestServeSlotRetryTakesATargetThatBecameAvailable: the pass after a slot
 // wait still runs whatever became schedulable meanwhile — only the targets
 // that failed before the wait are left out of it.

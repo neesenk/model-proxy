@@ -730,6 +730,7 @@ func (executor Executor) commit(
 	}
 	exchange.Writer.WriteHeader(response.StatusCode)
 	body := response.Body
+	var convertedBody *convertedStreamBody
 	if convert {
 		if converted != nil {
 			body = io.NopCloser(bytes.NewReader(converted))
@@ -737,7 +738,8 @@ func (executor Executor) commit(
 			// The converter only reads; Close must still reach the upstream
 			// body (io.NopCloser would drop it — connection reuse lost and the
 			// net/http body contract broken).
-			body = &convertedStreamBody{reader: protocol.ConvertSSE(response.Body, plan.ClientProtocol(), plan.BackendProtocol(), plan.Target().Model, scope.ResponseContext), source: response.Body}
+			convertedBody = &convertedStreamBody{reader: protocol.ConvertSSE(response.Body, plan.ClientProtocol(), plan.BackendProtocol(), plan.Target().Model, scope.ResponseContext), source: response.Body}
+			body = convertedBody
 		}
 	} else if converted != nil {
 		body = io.NopCloser(bytes.NewReader(converted))
@@ -828,8 +830,10 @@ func (executor Executor) commit(
 	// frame (it would corrupt a JSON body).
 	var end streamEnd
 	// readErr is the upstream body read error when that is what ended the copy
-	// (end == streamUpstreamErr); nil otherwise. The attribution lines below
-	// name it: it is the one fact about a cut the terminal watcher cannot see.
+	// (end == streamUpstreamErr), or the converter's stored scanner error when
+	// a converted stream terminated fail-closed and then returned EOF. The
+	// attribution lines below name it: it is the one fact about a cut the
+	// terminal watcher cannot see.
 	var readErr error
 	if heartbeat {
 		// response.Body is the raw source at the bottom of body's wrapper
@@ -838,6 +842,11 @@ func (executor Executor) commit(
 		end, readErr = flushCopyHeartbeat(exchange.Writer, counting, response.Body, keepalive)
 	} else {
 		end, readErr = flushCopy(exchange.Writer, counting)
+	}
+	if convertedBody != nil && readErr == nil {
+		// A converter emits its fail-closed terminal and then a clean EOF, so
+		// the copy loop cannot see the scanner error that caused the terminal.
+		readErr = convertedBody.ReadError()
 	}
 	body.Close()
 	// zeroUpstreamBody: nothing of the upstream's body ever reached the
@@ -928,8 +937,8 @@ func (executor Executor) commit(
 				logx.Warnf("[proto=%s provider=%s] scheduling timeout ended the converted stream — error terminal delivered",
 					plan.ClientProtocol(), dto.Target.Provider)
 			default:
-				logx.Warnf("[proto=%s provider=%s] converted stream (%s→%s) ended with an error terminal — delivered to the client: %s",
-					plan.ClientProtocol(), dto.Target.Provider, plan.BackendProtocol(), plan.ClientProtocol(), terminalWatch.UpstreamErrorEvidence())
+				logx.Warnf("[proto=%s provider=%s] converted stream (%s→%s) ended with an error terminal — delivered to the client: %s%s",
+					plan.ClientProtocol(), dto.Target.Provider, plan.BackendProtocol(), plan.ClientProtocol(), terminalWatch.UpstreamErrorEvidence(), readErrorClause(readErr))
 			}
 		case terminalWatch.UpstreamErrorTerminal():
 			// The upstream itself failed the generation after commit. Its error
@@ -1061,6 +1070,16 @@ type convertedStreamBody struct {
 }
 
 func (c *convertedStreamBody) Read(p []byte) (int, error) { return c.reader.Read(p) }
+
+// ReadError exposes the converter's underlying scanner/read error. The
+// converter emits a fail-closed terminal and then a clean EOF, so the copy
+// loop alone cannot see why the upstream stopped.
+func (c *convertedStreamBody) ReadError() error {
+	if r, ok := c.reader.(interface{ ReadError() error }); ok {
+		return r.ReadError()
+	}
+	return nil
+}
 
 func (c *convertedStreamBody) Close() error {
 	if closer, ok := c.reader.(io.Closer); ok {

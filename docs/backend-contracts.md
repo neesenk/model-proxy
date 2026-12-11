@@ -50,11 +50,11 @@ CQP key 长效，签发响应不带过期字段（缓存与换新见下段）。
 
 取舍：默认 6h 是试运行值（原先是写死的 50 分钟常量；上游没有文档化的有效期，响应也不带过期字段），`aqp_key_ttl` 就是留给你调的旋钮。曾否决：到期后仍由请求路径换新——换新端点卡住时（TLS 握手超时 10s、客户端超时 30s）同账号的请求都排在 provider 锁后面陪它等完再失败（2026-12-07 19:03、12-08 19:07、12-09 19:08 三个晚上：12-09 有 48 笔请求的 106 个 aqp 跳因换新失败而失败，其中 35 跳等了 5–10 秒；12-08 有 32 跳失败，其中 15 跳等了 15–30 秒）；同步换新不设上界——等的时间就没有尽头，进程关停也要陪等换新超时。
 
-serve.log（`log_level: info`）：换新成功落 `[provider=<name>] key refreshed in <耗时> (TTL <生效的 ttl>)`；失败落 `[provider=<name>] key refresh failed: <错误>`，同一段连续失败只落第一行（错误文本变了才再落一行）；恢复时落 `key refreshed in`（本循环换的）或 `[provider=<name>] key refresh recovered`（请求路径先换好了）。
+serve.log（`log_level: info`）：换新成功落 `[provider=<name>] key refreshed in <耗时> (TTL <生效的 ttl>)`；失败落 `[provider=<name>] key refresh failed: <错误>`，同一段连续失败只落第一行（错误文本变了才再落一行）；恢复时落 `key refreshed in`（本循环换的）或 `[provider=<name>] key refresh recovered`（请求路径先换好了）。mint 端点的非 200 response body 与 retcode message 都属于认证应答，可能回显凭据，**不得进入错误或日志**：错误只保留 `mint aqp key: HTTP <status>` 或 `mint aqp key: retcode=<N>`，observed status 仍可通过 `HTTPStatusError` 提取。
 
 启动时的 wire 探测（`docs/architecture/routing-and-failure.md`）同样经 `AuthHeaders` 取 key，与本循环共用同一次换新、受同一个 5 秒上界约束。
 
-锁定测试：`internal/provider/aqp_key_refresh_test.go`（请求不等换新、后台换新、失败保留旧 key、single flight 与上界、stop 取消）、`internal/app/provider_key_refresh_test.go`（启动即换新、按 TTL 再换、关停取消在途换新、跟随 reload、日志）、`internal/config/aqp_key_ttl_test.go`（默认值、校验）、`internal/providerbuild` 的 `TestBuildProvidersPassesTheAqpKeyTTLToTheProvider`（接线与两处默认值相等）。
+锁定测试：`internal/provider/aqp_key_refresh_test.go`（请求不等换新、后台换新、失败保留旧 key、single flight 与上界、stop 取消）、`internal/app/provider_key_refresh_test.go`（启动即换新、按 TTL 再换、关停取消在途换新、跟随 reload、日志、认证应答 body/message 不落日志）、`internal/config/aqp_key_ttl_test.go`（默认值、校验）、`internal/providerbuild` 的 `TestBuildProvidersPassesTheAqpKeyTTLToTheProvider`（接线与两处默认值相等）。
 
 **预算耗尽**（2026-12-01 00:03:05 线上实测一例）：`/compass-api/v1/chat/completions` 答 **402** `{"retcode":40200,"message":"Project: <project_id>, no available budget"}`（无 reset hint、无 Retry-After；同账号下一笔即 200——瞬时与持续耗尽同一形态）。`provider.AqpErrorTranslator`（错误翻译协议，见 `docs/architecture/routing-and-failure.md`）把这一形态翻成限频（quota），公共层据此按配额耗尽分类（默认 `quota_cooldown`）+ failover，腿带观测到的 402 与上游错误体；规则见 `docs/architecture/routing-and-failure.md` 的限频冷却清单，取舍见同文「基本路由语义」（决策 66）。
 

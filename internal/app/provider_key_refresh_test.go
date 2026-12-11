@@ -502,6 +502,46 @@ func TestProviderKeyRefreshLogsOncePerFailure(t *testing.T) {
 	}
 }
 
+// TestProviderKeyRefreshDoesNotLogAuthResponseBodies: the background refresh
+// warning is an operator log, not an auth-response sink. A non-200 body or a
+// retcode message may echo a credential; only the status/retcode belongs in
+// the error (internal/provider/AGENTS.md).
+func TestProviderKeyRefreshDoesNotLogAuthResponseBodies(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"non-200 body", http.StatusUnauthorized, `{"error":"FAKE-SECRET-DO-NOT-LOG"}`, "HTTP 401"},
+		{"retcode message", http.StatusOK, `{"retcode":7,"message":"FAKE-SECRET-DO-NOT-LOG"}`, "retcode=7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newKeyRefreshHome(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(srv.Close)
+			p := newTestProxy(t, keyRefreshConfig(srv.URL, ""))
+			logs := captureLogSink(t)
+
+			p.refreshProviderKeys(context.Background(), keyRefreshState{})
+			got, err := io.ReadAll(logs.text())
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := string(got)
+			if !strings.Contains(text, tc.want) {
+				t.Fatalf("log = %q, want the safe status/retcode %q", text, tc.want)
+			}
+			if strings.Contains(text, "FAKE-SECRET-DO-NOT-LOG") {
+				t.Fatalf("background key refresh wrote the auth response to the log: %s", text)
+			}
+		})
+	}
+}
+
 // TestProviderKeyRefreshLogsNothingForAMintStoppedAtShutdown: the pass that
 // is cut short by stop is not a failure of the mint endpoint.
 func TestProviderKeyRefreshLogsNothingForAMintStoppedAtShutdown(t *testing.T) {

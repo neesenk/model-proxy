@@ -76,6 +76,10 @@ type sseConverterCore struct {
 	bomStripped bool
 	trackEvents bool
 	self        sseFrameHooks
+	// scanErr is the underlying scanner/read error. The converter still
+	// terminates fail-closed with its own error event, but the executor must
+	// be able to attribute the original cause per request.
+	scanErr error
 }
 
 func newSSEConverterCore(r io.Reader, trackEvents bool) sseConverterCore {
@@ -95,6 +99,16 @@ func (t *sseConverterCore) Read(p []byte) (int, error) {
 
 func (t *sseConverterCore) hasOutput() bool { return len(t.out) > 0 }
 func (t *sseConverterCore) isDone() bool    { return t.done }
+
+// recordScanError keeps the cause alongside the converter's fail-closed
+// terminal. It is called by the shared pump before scanError emits bytes.
+func (t *sseConverterCore) recordScanError(err error) { t.scanErr = err }
+
+// ReadError reports the scanner/read error that ended the upstream stream,
+// or nil when it ended cleanly. ConvertSSE's dynamic converter type promotes
+// this method, so the executor can read it without importing a concrete
+// converter.
+func (t *sseConverterCore) ReadError() error { return t.scanErr }
 
 // drainDone default: nothing to flush at the terminal — the buffer-empty
 // check is the EOF verdict. The chat↔anthropic pair overrides it with real

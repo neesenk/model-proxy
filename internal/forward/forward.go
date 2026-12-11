@@ -917,14 +917,11 @@ type serveResult struct {
 	// circuit-breaker tick for a provider that never misbehaved.
 	clientGone    bool
 	conversionErr *protocol.UnsupportedError // first client feature no candidate conversion could safely represent
-	// dispatched counts the hops of this pass that got past the pre-dispatch
-	// gates — sent upstream, or refused once past them. A hop turned away by a
-	// gate dispatched nothing.
-	dispatched int
-	// slotMissed: the pass followed a slot wait and dispatched nothing — the
+	// slotMissed: the pass followed a slot wait and wrote no leg/row — the
 	// park ended without a slot falling to the request (it ran its course, or
-	// a competitor took the freed slot first). The pass spent no retry round
-	// and wrote no row and no line: the request is where it was before the park.
+	// a competitor took the freed slot first). The pass spent no retry round:
+	// the request is where it was before the park. A non-saturation gate skip
+	// writes a row, so it is a real pass and must not be hidden here.
 	slotMissed bool
 	// planningErr marks a pass where at least one target was dropped BEFORE
 	// any upstream contact for planning-level reasons: PlanTarget failure
@@ -967,6 +964,7 @@ type serveResult struct {
 // calls it in a wait-retry loop for all-cooldown situations.
 func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 	st.passes++
+	legsBefore := st.legs
 	// The targets that could not serve the request in the pass before it
 	// parked on a slot stay out of this pass (serveState.afterSlotWait).
 	afterSlotWait := st.afterSlotWait
@@ -1246,9 +1244,6 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 			// Pre-dispatch gate denial (model lock / open circuit): routing
 			// telemetry, not a provider verdict — no terminal flags.
 		}
-		if result.Outcome != targetexec.OutcomeSkipped {
-			res.dispatched++
-		}
 		// Both dead-context exits of this loop share one shape — flag, closing
 		// line, break — pinned by archtest TestServeOnceClosesEveryAbandonedChain.
 		if result.Outcome == targetexec.OutcomeClientGone {
@@ -1335,7 +1330,7 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 	// decisions key on what was really in play, not the original route targets.
 	res.effectiveTargets = ordered
 	res.schedulerDropped = schedulerDropped
-	res.slotMissed = afterSlotWait != nil && res.dispatched == 0
+	res.slotMissed = afterSlotWait != nil && st.legs == legsBefore
 	return res
 }
 
