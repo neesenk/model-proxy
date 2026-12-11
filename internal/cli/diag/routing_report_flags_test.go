@@ -27,9 +27,9 @@ func businessRecord(ts time.Time, route string) requestlog.Record {
 	}
 }
 
-// TestCmdRoutingReport_RouteFilter pins the --route flag: the query narrows to
+// TestCmdRoutingReport_RouteFilter pins the --route flag: the requestlog query narrows to
 // one route's records, so the other route's rows disappear from BOTH the weak
-// label and cost sections (queryRoutingRows' `AND exposed = ?`).
+// label and cost sections (requestlog.Filter.Exposed).
 func TestCmdRoutingReport_RouteFilter(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now().UTC()

@@ -8,7 +8,7 @@ import (
 // TestDiskGuardDefaults: an absent disk_guard block keeps the built-in
 // defaults — guard on, 50GiB free floor, 95% usage ceiling.
 func TestDiskGuardDefaults(t *testing.T) {
-	cfg, err := parseConfigBytes("config.yaml", []byte("listen: 127.0.0.1:15721\n"))
+	cfg, err := parseConfigBytes([]byte("listen: 127.0.0.1:15721\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +24,7 @@ func TestDiskGuardDefaults(t *testing.T) {
 // TestDiskGuardExplicitOverrides: every knob is overridable; a 0 condition
 // disarms only that condition; enabled: false disarms the whole guard.
 func TestDiskGuardExplicitOverrides(t *testing.T) {
-	cfg, err := parseConfigBytes("config.yaml", []byte(`
+	cfg, err := parseConfigBytes([]byte(`
 listen: 127.0.0.1:15721
 request_log:
   disk_guard:
@@ -42,7 +42,7 @@ request_log:
 		t.Fatalf("GuardArmed() = false, want armed via the percent condition alone")
 	}
 
-	cfg, err = parseConfigBytes("config.yaml", []byte(`
+	cfg, err = parseConfigBytes([]byte(`
 listen: 127.0.0.1:15721
 request_log:
   disk_guard:
@@ -59,7 +59,7 @@ request_log:
 // TestLogRotateDefaults: absent keys rotate serve.log at 128MiB keeping 4
 // archives; an explicit 0 max size disables rotation.
 func TestLogRotateDefaults(t *testing.T) {
-	cfg, err := parseConfigBytes("config.yaml", []byte("listen: 127.0.0.1:15721\n"))
+	cfg, err := parseConfigBytes([]byte("listen: 127.0.0.1:15721\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestLogRotateDefaults(t *testing.T) {
 		t.Fatalf("rotate defaults = %d/%d, want 128MiB/4", cfg.LogRotateMaxSize, cfg.LogRotateKeep)
 	}
 
-	cfg, err = parseConfigBytes("config.yaml", []byte(`
+	cfg, err = parseConfigBytes([]byte(`
 listen: 127.0.0.1:15721
 log_rotate_max_size: 0
 log_rotate_keep: 2
@@ -87,7 +87,7 @@ func TestLogRotateNegativeRejected(t *testing.T) {
 		"listen: 127.0.0.1:15721\nlog_rotate_max_size: -1\n",
 		"listen: 127.0.0.1:15721\nlog_rotate_keep: -2\n",
 	} {
-		_, err := parseConfigBytes("config.yaml", []byte(doc))
+		_, err := parseConfigBytes([]byte(doc))
 		if err == nil || !strings.Contains(err.Error(), "log_rotate_") {
 			t.Fatalf("parse(%q) err = %v, want a log_rotate_ key error", doc, err)
 		}

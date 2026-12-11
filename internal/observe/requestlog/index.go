@@ -638,13 +638,14 @@ func (x *Indexer) insertBatch(name string, batch []recordRow, cursor, mtime int6
 }
 
 // filterSQL maps Filter onto SQL with the exact matches() semantics: model is
-// a case-insensitive substring across the three model fields, provider a
-// case-insensitive substring, agent an exact match, status exact, errors the
-// >= 400 band, shadow the only/exclude tri-state. With a time bound present, matches drops records
-// whose Ts fails to parse — they index as ts_ms = 0, so the bound requires
-// ts_ms > 0. Bounds compare whole milliseconds (ts is stored truncated); the
-// web layer passes whole-second times, and sub-millisecond boundary records
-// are the only divergence from the scan's full-precision instant compare.
+// a case-insensitive substring across the three model fields, exposed is an
+// exact route-name match, provider a case-insensitive substring, agent an exact
+// match, status exact, errors the >= 400 band, shadow the only/exclude tri-state.
+// With a time bound present, matches drops records whose Ts fails to parse —
+// they index as ts_ms = 0, so the bound requires ts_ms > 0. Bounds compare whole
+// milliseconds (ts is stored truncated); the web layer passes whole-second
+// times, and sub-millisecond boundary records are the only divergence from the
+// scan's full-precision instant compare.
 func filterSQL(filter Filter) (string, []any) {
 	var clauses []string
 	var args []any
@@ -655,6 +656,10 @@ func filterSQL(filter Filter) (string, []any) {
 	if filter.Session != "" {
 		clauses = append(clauses, `session_id = ?`)
 		args = append(args, filter.Session)
+	}
+	if filter.Exposed != "" {
+		clauses = append(clauses, `exposed = ?`)
+		args = append(args, filter.Exposed)
 	}
 	if filter.Model != "" {
 		clauses = append(clauses, `(instr(lower(called_model), lower(?)) > 0 OR instr(lower(upstream_model), lower(?)) > 0 OR instr(lower(exposed), lower(?)) > 0)`)

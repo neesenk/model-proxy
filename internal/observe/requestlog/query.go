@@ -19,9 +19,12 @@ import (
 // bodies (max_body_bytes is 5MiB per side by default, so N=2000 full records
 // could transiently pin gigabytes).
 type Filter struct {
-	Model      string
-	Provider   string
-	Agent      string
+	Model    string
+	Provider string
+	Agent    string
+	// Exposed is an exact route-name match, distinct from Model's substring
+	// match across called/upstream/exposed model fields.
+	Exposed    string
 	Status     int
 	ErrorsOnly bool
 	RequestID  string
@@ -41,6 +44,9 @@ func (f Filter) matches(record Record) bool {
 		return false
 	}
 	if f.Session != "" && record.SessionID != f.Session {
+		return false
+	}
+	if f.Exposed != "" && record.Exposed != f.Exposed {
 		return false
 	}
 	switch f.Kind {

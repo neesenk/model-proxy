@@ -1,11 +1,10 @@
 package diag
 
 import (
-	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -15,8 +14,6 @@ import (
 	"model-proxy/internal/display"
 	"model-proxy/internal/observe/requestlog"
 	"model-proxy/internal/pricing"
-
-	_ "modernc.org/sqlite"
 )
 
 // CmdRouting dispatches `model-proxy routing <subcommand>`.
@@ -47,24 +44,24 @@ func CmdRoutingReport(args []string, cfg *configdomain.Config) {
 		os.Exit(1)
 	}
 
-	indexPath := filepath.Join(dir, "index.db")
-	if _, err := os.Stat(indexPath); err != nil {
-		if os.IsNotExist(err) {
+	records, err := requestlog.QueryIndexedMetadata(dir, requestlog.Filter{
+		From:    opts.Since,
+		Exposed: opts.Route,
+	})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			fmt.Println("(no request log index yet — routing data will appear after the indexer runs)")
 			return
 		}
-		fmt.Fprintf(os.Stderr, "%s cannot stat request log index: %v\n", display.Red("✗"), err)
-		os.Exit(1)
-	}
-
-	db, err := openRoutingIndexDBReadOnly(indexPath)
-	if err != nil {
+		if requestlog.IsIndexQueryError(err) {
+			fmt.Fprintf(os.Stderr, "%s query request log index: %v\n", display.Red("✗"), err)
+			os.Exit(1)
+		}
 		fmt.Fprintf(os.Stderr, "%s cannot open request log index: %v\n", display.Red("✗"), err)
 		os.Exit(1)
 	}
-	defer db.Close()
 
-	rows, err := queryRoutingRows(dir, db, opts)
+	rows, err := routingRowsFromRecords(records)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s query request log index: %v\n", display.Red("✗"), err)
 		os.Exit(1)
@@ -140,20 +137,6 @@ func parseRoutingReportTime(s string) time.Time {
 	return time.Time{}
 }
 
-func openRoutingIndexDBReadOnly(path string) (*sql.DB, error) {
-	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", path)
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	return db, nil
-}
-
 type routingRow struct {
 	RequestID     string
 	Ts            time.Time
@@ -173,77 +156,33 @@ type routingRow struct {
 	Diagnostics   []requestlog.ConversionDiagnostic
 }
 
-func queryRoutingRows(dir string, db *sql.DB, opts routingReportOptions) ([]routingRow, error) {
-	query := `SELECT request_id, ts_ms, status, response_size, session_id, turn_key, routing,
-		exposed, provider, upstream_model, input, output, cache_read, cache_creation, latency_ms,
-		file, "offset", length
-		FROM records WHERE ts_ms > 0 AND ts_ms >= ?`
-	args := []any{opts.Since.UnixMilli()}
-	if opts.Route != "" {
-		query += ` AND exposed = ?`
-		args = append(args, opts.Route)
-	}
-	query += ` ORDER BY ts_ms ASC`
-
-	rows, err := db.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []routingRow
-	for rows.Next() {
-		var r routingRow
-		var tsMs int64
-		var routingJSON sql.NullString
-		var loc fileLocation
-		if err := rows.Scan(
-			&r.RequestID, &tsMs, &r.Status, &r.ResponseSize,
-			&r.SessionID, &r.TurnKey, &routingJSON,
-			&r.Exposed, &r.Provider, &r.UpstreamModel,
-			&r.Input, &r.Output, &r.CacheRead, &r.CacheCreation, &r.LatencyMs,
-			&loc.file, &loc.offset, &loc.length,
-		); err != nil {
-			return nil, err
+func routingRowsFromRecords(records []requestlog.Record) ([]routingRow, error) {
+	out := make([]routingRow, 0, len(records))
+	for _, record := range records {
+		ts, err := time.Parse(time.RFC3339, record.Ts)
+		if err != nil {
+			return nil, fmt.Errorf("parse record %s timestamp: %w", record.RequestID, err)
 		}
-		r.Ts = time.UnixMilli(tsMs).UTC()
-		if routingJSON.Valid && routingJSON.String != "" {
-			var rd configdomain.RoutingDecision
-			if err := json.Unmarshal([]byte(routingJSON.String), &rd); err == nil {
-				r.Routing = &rd
-			}
-		}
-		r.Diagnostics = readRecordDiagnostics(dir, loc)
-		out = append(out, r)
+		out = append(out, routingRow{
+			RequestID:     record.RequestID,
+			Ts:            ts,
+			Status:        record.Status,
+			ResponseSize:  record.ResponseSize,
+			SessionID:     record.SessionID,
+			TurnKey:       record.TurnKey,
+			Routing:       record.Routing,
+			Exposed:       record.Exposed,
+			Provider:      record.Provider,
+			UpstreamModel: record.UpstreamModel,
+			Input:         record.ParsedUsage.Input,
+			Output:        record.ParsedUsage.Output,
+			CacheRead:     record.ParsedUsage.CacheRead,
+			CacheCreation: record.ParsedUsage.CacheCreation,
+			LatencyMs:     record.LatencyMs,
+			Diagnostics:   record.Diagnostics,
+		})
 	}
-	return out, rows.Err()
-}
-
-type fileLocation struct {
-	file   string
-	offset int64
-	length int64
-}
-
-func readRecordDiagnostics(dir string, loc fileLocation) []requestlog.ConversionDiagnostic {
-	if loc.length <= 0 {
-		return nil
-	}
-	path := filepath.Join(dir, loc.file)
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	buf := make([]byte, loc.length)
-	if _, err := f.ReadAt(buf, loc.offset); err != nil {
-		return nil
-	}
-	var rec requestlog.Record
-	if err := json.Unmarshal(buf, &rec); err != nil {
-		return nil
-	}
-	return rec.Diagnostics
+	return out, nil
 }
 
 type routingReport struct {

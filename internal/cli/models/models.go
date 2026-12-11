@@ -256,31 +256,24 @@ func FetchProviderModels(cfg *configdomain.Config, provName string) ([]ModelEntr
 	return entries, nil
 }
 
-// probeAndWriteModels runs the shared policy-filter + endpoint-probe + display +
-// write-back tail used by `models refresh`. `merged` is the candidate id list
-// (already deduped with the provider's existing config ids - from FetchModels on
-// the normal path, or from routes on the no-/models fallback); `existing` is the
-// provider's current config models (for the change-diff + skip-write-if-unchanged).
+// ProbeAndWriteModelsWithUpstream runs the shared policy-filter + endpoint-probe +
+// display + write-back tail used by `models refresh`. `merged` is the candidate
+// id list (already deduped with the provider's existing config ids - from
+// FetchModels on the normal path, or from routes on the no-/models fallback);
+// `existing` is the provider's current config models (for the change-diff +
+// skip-write-if-unchanged).
 //
 // It policy-filters the candidates, probes each with the 3-protocol matrix
 // (chat/anthropic/responses, keeping a model when ANY leg classifies Yes —
 // or when no PROBED leg classifies No, since an all-inconclusive sweep holds
-// no negative information),
-// prints the kept list + a drop summary, and overwrites `models:` with the
-// callable subset (hot-reloading a running daemon) when it changed.
+// no negative information), prints the kept list + a drop summary, and
+// overwrites `models:` with the callable subset (hot-reloading a running
+// daemon) when it changed.
 //
 // Safety nets: if the probe infra is unavailable (perr != nil) or EVERY probe
 // failed (allProbeFailed - likely not-logged-in / network), the candidate set is
 // kept unvalidated rather than wiping `models:`; the latter still surfaces the
 // failures as a warning via printFilterSummary.
-func ProbeAndWriteModels(cfg *configdomain.Config, provName string, merged, existing []string, upstreamNames map[string]string, args []string, configFile string) {
-	if err := probeAndWriteModels(cfg, provName, merged, existing, upstreamNames, args, configFile, productionProbeAndWriteModelsOps()); err != nil {
-		log.Fatal(err)
-	}
-}
-
-// ProbeAndWriteModelsWithUpstream is ProbeAndWriteModels with the successful
-// live-list evidence needed for the immediate diff and persistent ledger.
 func ProbeAndWriteModelsWithUpstream(cfg *configdomain.Config, provName string, merged, existing []string, upstreamNames map[string]string, args []string, configFile string, fetched []string, liveList bool) {
 	if err := probeAndWriteModelsWithUpstream(cfg, provName, merged, existing, upstreamNames, args, configFile, fetched, liveList, productionProbeAndWriteModelsOps()); err != nil {
 		log.Fatal(err)

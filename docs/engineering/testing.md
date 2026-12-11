@@ -213,7 +213,10 @@ store 和 task owner 测试归 `internal/web/*_test.go`；`internal/app` 只保�
 zstd 冷层归档单测归 `internal/observe/logfile/*_test.go`；其上的 Logger 包装（入队丢弃、
 关停排空、热窗透传）、Record 构造、header allowlist、top-K 查询、Summary 脱敏与查询
 聚合单测归 `internal/observe/requestlog/*_test.go`；通用有界流捕获归
-`internal/transport/bodycapture/reader_test.go`。`internal/app` 只保留原始请求体与上游改写
+`internal/transport/bodycapture/reader_test.go`。`QueryIndexedMetadata` 的索引过滤、usage
+投影、diagnostics/routing 保留与 body/header 剥离由 `index_query_test.go` 覆盖；CLI
+`routing report` 只保留报告聚合测试，`internal/archtest` 禁止 `internal/cli/diag` 直接
+import SQLite。`internal/app` 只保留原始请求体与上游改写
 body 的映射、协议转换后客户端字节、HTTP list/detail 脱敏、replay 拒绝截断、
 历史 Shadow 记录兼容以及 shutdown drain 顺序的集成测试。列表测试必须同时断言
 request body、response body、response headers 均不出现，不能只检查其中一项。

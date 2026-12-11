@@ -1308,13 +1308,12 @@ func LoadConfig(path string) (*Config, error) {
 	return LoadConfigFromBytes(path, data)
 }
 
-// LoadConfigFromBytes parses + validates config bytes. path only identifies
-// the file for the caller's own messages: the parse reads nothing from it
-// (a YAML syntax error carries its line number, not the file name), which is
-// why the web layer's validate-before-write passes "". Shared by LoadConfig
-// (disk) and that in-memory YAML edit.
-func LoadConfigFromBytes(path string, data []byte) (*Config, error) {
-	cfg, err := parseConfigBytes(path, data)
+// LoadConfigFromBytes parses + validates config bytes. The path is retained for
+// call-site symmetry with LoadConfig; parsing reads nothing from it and current
+// diagnostics do not include the file name. Shared by disk loads and the web
+// layer's validate-before-write path (which passes "").
+func LoadConfigFromBytes(_ string, data []byte) (*Config, error) {
+	cfg, err := parseConfigBytes(data)
 	if err != nil {
 		return nil, err
 	}
@@ -1327,7 +1326,7 @@ func LoadConfigFromBytes(path string, data []byte) (*Config, error) {
 // parseConfigBytes is the parse+normalize half without validation, shared by
 // LoadConfigFromBytes and LoadConfigEffective (which swaps in the store's
 // provider set before validating).
-func parseConfigBytes(path string, data []byte) (*Config, error) {
+func parseConfigBytes(data []byte) (*Config, error) {
 	cfg := &Config{}
 	type rawConfig struct {
 		Listen   string `yaml:"listen"`
@@ -1506,8 +1505,8 @@ func parseConfigBytes(path string, data []byte) (*Config, error) {
 // cross-provider checks (route targets and policies referencing providers, the
 // at-least-one-provider rule) run against the effective set. external may be
 // nil for a strict-equivalent load.
-func LoadConfigEffective(path string, data []byte, external map[string]Provider) (*Config, error) {
-	cfg, err := parseConfigBytes(path, data)
+func LoadConfigEffective(_ string, data []byte, external map[string]Provider) (*Config, error) {
+	cfg, err := parseConfigBytes(data)
 	if err != nil {
 		return nil, err
 	}

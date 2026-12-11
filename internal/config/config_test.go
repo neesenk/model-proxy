@@ -20,7 +20,7 @@ func TestConfig_ExampleHasNoProviders(t *testing.T) {
 	if rerr != nil {
 		t.Skipf("repo example unreadable in this checkout: %v", rerr)
 	}
-	cfg, err := parseConfigBytes("config.yaml", example)
+	cfg, err := parseConfigBytes(example)
 	if err != nil {
 		t.Fatalf("parse repo example: %v", err)
 	}

@@ -88,6 +88,7 @@ Close-once 回调，日志 schema、入队与 replay 判断不进入 transport �
   和 response headers，内存边界按 `limit × metadata` 计算，不是
   `limit × max_body`；UI list 上限 1000，只保留 metadata，调用方没有可忘记设置的开关。
 - detail/replay 才调用 `requestlog.QueryRecords` 保留完整 body。
+- `requestlog.QueryIndexedMetadata` 是离线索引查询口（CLI `routing report` 使用）：只读打开 `index.db`，按 `Filter`（含精确 `Exposed` route 过滤）取元坐标与索引 usage，再由本包 seek 回 `diagnostics`/`routing`，返回前强制剥离 request/response body 与 response headers；不启动后台任务，也不回落目录扫描。索引坐标指向的原始行不可读时 fail-closed 报错，不能静默丢掉 diagnostics 而改变弱标签判定。SQLite schema、索引文件名与 JSONL seek 坐标只归 `internal/observe/requestlog`，CLI 不得直接 import `database/sql`/`modernc.org/sqlite` 或重写索引 SQL（`internal/archtest` 的所有权守卫锁定该边界）。
 
 **尾随索引（`/api/requests`、`/api/sessions` 的默认读路径）**：
 `requestlog.Indexer`（`index.go`）把 `requests-*.log` 增量尾随进

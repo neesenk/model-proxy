@@ -248,6 +248,7 @@ func (p *Proxy) scheduleStatus() []byte {
 		poolIndex,
 		RuntimeSnapshot,
 		credentialErrClasses(p.quota.SyncErrors()),
+		p.quotaFreshnessMaxAge(cfg),
 		now,
 	)
 }
@@ -283,6 +284,7 @@ func scheduleStatusFromSnapshot(
 	poolIndex map[string][]string,
 	RuntimeSnapshot runtimestate.DashboardSnapshot,
 	credErrs map[string]string,
+	quotaMaxAge time.Duration,
 	now time.Time,
 ) []byte {
 	avail := func(name string) bool {
@@ -388,7 +390,7 @@ func scheduleStatusFromSnapshot(
 			continue
 		}
 		baseInput := scheduleInput(cfg, exposed, runtimeTargets, routeKeys, now)
-		baseInput.QuotaMaxAge = 3 * cfg.Scheduling.PollInterval()
+		baseInput.QuotaMaxAge = quotaMaxAge
 		baseInput.Generation = RuntimeSnapshot.Generation
 		// Surface an active manual pin (hot-switch) so /debug/schedule shows WHY
 		// a route is narrowed to one provider, plus its expiry. The pin is
@@ -425,7 +427,7 @@ func scheduleStatusFromSnapshot(
 		// blockedReasons) instead of leaving the UI to say just "no
 		// providers".
 		if len(ordered) == 0 {
-			ri.Blocked = blockedReasons(RuntimeSnapshot, runtimeTargets, now, 3*cfg.Scheduling.PollInterval())
+			ri.Blocked = blockedReasons(RuntimeSnapshot, runtimeTargets, now, quotaMaxAge)
 		} else {
 			// Partial chain: surface the targets left OUT of the chain with
 			// their reasons (availability filter — the preview ignores pins,
@@ -444,7 +446,7 @@ func scheduleStatusFromSnapshot(
 				}
 			}
 			if len(skippedTargets) > 0 {
-				ri.Skipped = blockedReasons(RuntimeSnapshot, skippedTargets, now, 3*cfg.Scheduling.PollInterval())
+				ri.Skipped = blockedReasons(RuntimeSnapshot, skippedTargets, now, quotaMaxAge)
 			}
 		}
 		// Track which parents appear in `ordered` so the route-level `pools`

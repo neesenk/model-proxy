@@ -185,7 +185,7 @@ static）零 HTTP、返回本地 Notes snapshot。config 的 `billing:` 标签**
 模型刷新端口的单次快照、旧 fingerprint 拒绝、取消与 config 提交边界见
 [`Web/API — 模型刷新提交边界`](../web-api.md#模型刷新提交边界)。
 
-陈旧超过 `3 × quota_poll_interval` 或带错误的 quota snapshot 视为 `BillingUnknown`，不得误当 pay-as-you-go。
+陈旧超过 `3 × quota_poll_interval` 或带错误的 quota snapshot 视为 `BillingUnknown`，不得误当 pay-as-you-go。这里的 maxAge 唯一来源是 `QuotaTracker.FreshnessMaxAge`（在 tracker `Start()` 时与轮询 cadence 一起冻结）；真实调度、`/debug/schedule`、`/debug/route`、失败分类以及 `blocked`/`skipped` 归因都必须消费同一值，不得用热改后的配置重算。
 
 **新鲜度 = 距上次成功同步的时间**，不是上游观测本身的年龄：tracker 的 `FetchQuota`（`PollAll`/`PollOne`/`RefreshOne` 的共同取数口）把每个返回快照的 `AsOf` 规范化为该次**本地 poll 时刻**，provider 解析器写进 `AsOf` 的上游观测时间（如 step-plan 的 `observed_at_ms`）到不了 runtime 的 aging 判定。因此下文所有 `AsOf+maxAge` 边界（tier 档位、配额耗尽跳过与恢复上界、冷却恢复证明）量的都是「这份测量是多久前成功同步来的」——一份较旧但刚成功取得的观测不会仅因上游时间戳陈旧而 fail-open；反过来，同步持续失败时存量快照按本地时间自然失鲜。上游时间戳只在校验层起作用（step-plan：必须为正、且不得比本地时钟晚超过 1 分钟）。
 

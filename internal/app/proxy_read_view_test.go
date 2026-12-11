@@ -105,6 +105,7 @@ func TestAdminDashboardScheduleUsesCapturedRuntimeSnapshot(t *testing.T) {
 		poolIndex,
 		captured,
 		nil,
+		3*cfg.Scheduling.PollInterval(),
 		now,
 	))
 	if got := old.Models["m"]; got.First != "a" || got.Pin != "a" {
@@ -151,7 +152,7 @@ func TestScheduleStatusAnnotatesRouteStrategy(t *testing.T) {
 	}
 	var payload schedulePayload
 	if err := json.Unmarshal(
-		scheduleStatusFromSnapshot(cfg, expanded, parentOf, poolIndex, snapshot, nil, now),
+		scheduleStatusFromSnapshot(cfg, expanded, parentOf, poolIndex, snapshot, nil, 3*cfg.Scheduling.PollInterval(), now),
 		&payload,
 	); err != nil {
 		t.Fatalf("decode schedule: %v", err)

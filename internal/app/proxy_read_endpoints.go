@@ -498,7 +498,7 @@ func (p *Proxy) serveRoutePreview(w http.ResponseWriter, r *http.Request) {
 	// The live path's affinity and source-of-record rules (forward.ScheduleStickyOff /
 	// forward.ScheduleSourceOf), so the preview orders what a real request gets.
 	input.IgnoreSticky = forward.ScheduleStickyOff(stickyOff, forcedProvider)
-	input.QuotaMaxAge = 3 * cfg.Scheduling.PollInterval()
+	input.QuotaMaxAge = p.quotaFreshnessMaxAge(cfg)
 	input.Generation = dash.Generation
 	decision := dash.PreviewOrder(input)
 	if source := forward.ScheduleSourceOf(decision.Source, forcedProvider); source != "" {

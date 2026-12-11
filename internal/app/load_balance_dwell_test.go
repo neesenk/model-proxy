@@ -77,7 +77,7 @@ func TestScheduleStatusCountsLoadBalanceSessionsByOwnDwell(t *testing.T) {
 			StickySessions int    `json:"sticky_sessions"`
 		} `json:"models"`
 	}
-	if err := json.Unmarshal(scheduleStatusFromSnapshot(cfg, expanded, parentOf, poolIndex, snapshot, nil, now), &payload); err != nil {
+	if err := json.Unmarshal(scheduleStatusFromSnapshot(cfg, expanded, parentOf, poolIndex, snapshot, nil, 3*cfg.Scheduling.PollInterval(), now), &payload); err != nil {
 		t.Fatalf("decode schedule: %v", err)
 	}
 	if got := payload.Models["m"]; got.StickySessions != 1 {

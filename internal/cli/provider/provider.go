@@ -102,7 +102,7 @@ func CmdProvider(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "rm", "remove":
 		return runRemove(args, pos[1:], stdin, stdout, stderr)
 	case "set", "edit":
-		return runSet(args, pos[1:], stdin, stdout, stderr)
+		return runSet(args, pos[1:], stdout, stderr)
 	default:
 		usage(stderr)
 		return 1
@@ -336,7 +336,7 @@ func runRemove(args, pos []string, stdin io.Reader, stdout, stderr io.Writer) in
 
 // runSet implements `provider set <name> [--base-url ...] [--model M ...]`:
 // only the PRESENT flags change the entry; --model replaces the whole list.
-func runSet(args, pos []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func runSet(args, pos []string, stdout, stderr io.Writer) int {
 	cfgPath, ok := configGuard(args, stderr)
 	if !ok {
 		return 1

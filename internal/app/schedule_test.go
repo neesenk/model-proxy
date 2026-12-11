@@ -668,7 +668,7 @@ func TestScheduleStatus_CredentialBadge(t *testing.T) {
 		} `json:"models"`
 	}
 	data := scheduleStatusFromSnapshot(cfg, expanded, parentOf, poolIndex, snapshot,
-		map[string]string{"dead": "session-expired", "blip": ""}, now)
+		map[string]string{"dead": "session-expired", "blip": ""}, 3*cfg.Scheduling.PollInterval(), now)
 	if err := json.Unmarshal(data, &st); err != nil {
 		t.Fatal(err)
 	}

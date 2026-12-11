@@ -1220,7 +1220,7 @@ guard disallow <content-hash> [--config PATH]
 routing report [--route NAME] [--since DUR|TIME] [--retry-window DUR] [--json] [--config PATH]
 ```
 
-逻辑（`internal/cli/diag/routing_report.go` 的 `CmdRouting` -> `CmdRoutingReport`）：离线只读请求日志索引（`<request_log.dir>/index.db`），不访问 daemon；索引只覆盖热窗（`request_log.hot_retention`），`--since` 超出热窗的部分没有数据。输出四类报告：
+逻辑（`internal/cli/diag/routing_report.go` 的 `CmdRouting` -> `CmdRoutingReport`）：经 `requestlog.QueryIndexedMetadata` 离线只读请求日志索引（`<request_log.dir>/index.db`），不访问 daemon；CLI 不直接持有 SQLite schema 或 JSONL seek 逻辑。索引只覆盖热窗（`request_log.hot_retention`），`--since` 超出热窗的部分没有数据。输出四类报告：
 
 1. **弱标签成功率**：按 (route, grade) 汇总 `ok`（HTTP 200 + response_size>0 + 无错误类 diagnostics）、`no_retry`（同 SessionID+TurnKey 在 retry-window 内无重发）、`no_escalation`（同 SessionID 后续未触发 latch 升级）；三者全过 = `weak_ok`。
 2. **Selector 混淆矩阵**：预测档（`routing.selector.choice`） vs 实际生效档（`routing.grade`），按 difficulty 分桶（low<0.3 / mid<0.7 / high≥0.7），`enforced=true` 与 shadow 分组。

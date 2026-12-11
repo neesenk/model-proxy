@@ -345,6 +345,7 @@ func (p *Proxy) adminPorts(
 					poolIndex,
 					runtimeSnapshot,
 					credentialErrClasses(syncErrs),
+					p.quotaFreshnessMaxAge(cfg),
 					now,
 				),
 			}
