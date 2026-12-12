@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	sonic "github.com/bytedance/sonic"
 	_ "modernc.org/sqlite"
 )
 
@@ -25,6 +26,11 @@ const (
 	syncBatchMaxBytes  = 64 << 20
 	indexDetailLimit   = 50
 	sessionRankScanCap = 100000
+	// freelistVacuumMinPages triggers a one-time VACUUM / incremental_vacuum on
+	// open when an existing DB has accumulated >16 MiB of dead freelist pages
+	// accounting for >50% of the file (e.g. legacy auto_vacuum=0 DBs).
+	freelistVacuumMinPages = 4096
+	incrementalVacuumPages = 2000
 )
 
 // Index is the SQLite derived index for one request-log directory (<dir>/index.db).
@@ -49,6 +55,17 @@ type indexEntry struct {
 // matching <filePrefix>*.log and runs one initial Sync to catch up any
 // pre-existing logs.
 func OpenIndex(dir, filePrefix string) (*Index, error) {
+	return openIndex(dir, filePrefix, true)
+}
+
+// OpenIndexDeferred opens (or creates/rebuilds) the index database and ensures
+// its schema without blocking on Sync; the caller (e.g. Logger.Run) performs
+// the initial Sync asynchronously after the HTTP listener is already serving.
+func OpenIndexDeferred(dir, filePrefix string) (*Index, error) {
+	return openIndex(dir, filePrefix, false)
+}
+
+func openIndex(dir, filePrefix string, syncNow bool) (*Index, error) {
 	if filePrefix == "" {
 		filePrefix = DefaultFilePrefix
 	}
@@ -56,10 +73,10 @@ func OpenIndex(dir, filePrefix string) (*Index, error) {
 		return nil, fmt.Errorf("request log index dir: %w", err)
 	}
 	path := filepath.Join(dir, indexFileNameForPrefix(filePrefix))
-	idx, err := openAndInitIndex(path, dir, filePrefix)
+	idx, err := openAndInitIndex(path, dir, filePrefix, syncNow)
 	if err != nil {
 		removeIndexFiles(path)
-		idx, err = openAndInitIndex(path, dir, filePrefix)
+		idx, err = openAndInitIndex(path, dir, filePrefix, syncNow)
 		if err != nil {
 			return nil, err
 		}
@@ -74,7 +91,7 @@ func indexFileNameForPrefix(filePrefix string) string {
 	return filePrefix + indexFileName
 }
 
-func openAndInitIndex(path, dir, filePrefix string) (*Index, error) {
+func openAndInitIndex(path, dir, filePrefix string, syncNow bool) (*Index, error) {
 	db, err := openIndexDB(path)
 	if err != nil {
 		return nil, err
@@ -85,9 +102,15 @@ func openAndInitIndex(path, dir, filePrefix string) (*Index, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("request log index schema: %w", err)
 	}
-	if err := idx.Sync(); err != nil {
+	if err := idx.reclaimFreelistIfBloated(); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("request log index sync: %w", err)
+		return nil, fmt.Errorf("request log index reclaim: %w", err)
+	}
+	if syncNow {
+		if err := idx.Sync(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("request log index sync: %w", err)
+		}
 	}
 	return idx, nil
 }
@@ -100,15 +123,17 @@ func removeIndexFiles(path string) {
 
 func openIndexDB(path string) (*sql.DB, error) {
 	dsn := fmt.Sprintf(
-		"file:%s?_pragma=busy_timeout(250)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)",
+		"file:%s?_pragma=busy_timeout(5000)&_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)",
 		path,
 	)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open request log index: %w", err)
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
+	// WAL allows concurrent readers alongside one writer without serializing
+	// Web UI / CLI queries behind write-through batches.
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping request log index: %w", err)
@@ -124,9 +149,19 @@ func (x *Index) ensureSchema() error {
 	if ver == indexSchemaVersion {
 		return nil
 	}
-	_, err := x.db.Exec(`
+	if _, err := x.db.Exec(`
+	PRAGMA auto_vacuum = INCREMENTAL;
 	DROP TABLE IF EXISTS records;
-	DROP TABLE IF EXISTS files;
+	DROP TABLE IF EXISTS files;`); err != nil {
+		return err
+	}
+	// Reclaim pages freed by DROP TABLE and ensure auto_vacuum=INCREMENTAL
+	// takes effect even if journal_mode(WAL) already initialized page 1; empty
+	// tables make VACUUM near-instant.
+	if _, err := x.db.Exec(`VACUUM`); err != nil {
+		return err
+	}
+	_, err := x.db.Exec(`
 	CREATE TABLE records (
 		request_id     TEXT NOT NULL,
 		ts             TEXT NOT NULL,
@@ -173,6 +208,31 @@ func (x *Index) ensureSchema() error {
 		size_indexed INTEGER NOT NULL
 	);
 	PRAGMA user_version = ` + fmt.Sprintf("%d", indexSchemaVersion) + `;`)
+	return err
+}
+
+func (x *Index) reclaimFreelistIfBloated() error {
+	var pageCount, freelistCount, autoVacuum int
+	if err := x.db.QueryRow(`PRAGMA page_count`).Scan(&pageCount); err != nil {
+		return err
+	}
+	if err := x.db.QueryRow(`PRAGMA freelist_count`).Scan(&freelistCount); err != nil {
+		return err
+	}
+	if err := x.db.QueryRow(`PRAGMA auto_vacuum`).Scan(&autoVacuum); err != nil {
+		return err
+	}
+	if freelistCount < freelistVacuumMinPages || freelistCount*2 <= pageCount {
+		return nil
+	}
+	if autoVacuum == 2 {
+		_, err := x.db.Exec(`PRAGMA incremental_vacuum`)
+		return err
+	}
+	if _, err := x.db.Exec(`PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+		return err
+	}
+	_, err := x.db.Exec(`VACUUM`)
 	return err
 }
 
@@ -277,7 +337,11 @@ func (x *Index) DeleteFile(name string) error {
 	if _, err := tx.Exec(`DELETE FROM files WHERE path = ?`, name); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_, _ = x.db.Exec(fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, incrementalVacuumPages))
+	return nil
 }
 
 // PruneMissing drops rows belonging to log files that no longer exist on disk.
@@ -384,6 +448,65 @@ func (x *Index) loadCursors() (map[string]int64, error) {
 	return out, rows.Err()
 }
 
+// indexMetaRecord mirrors Record's indexed metadata fields without
+// request_body/response_body/response_headers so Sync skips allocating multi-MB
+// body strings when re-indexing or catching up rotated JSONL files.
+type indexMetaRecord struct {
+	Ts            string            `json:"ts"`
+	AttemptOnly   bool              `json:"attempt_only,omitempty"`
+	Kind          string            `json:"kind,omitempty"`
+	RequestID     string            `json:"request_id"`
+	SessionID     string            `json:"session_id"`
+	Protocol      string            `json:"protocol"`
+	Method        string            `json:"method"`
+	Path          string            `json:"path"`
+	Tool          string            `json:"tool,omitempty"`
+	CalledModel   string            `json:"called_model"`
+	UpstreamModel string            `json:"upstream_model"`
+	Exposed       string            `json:"exposed"`
+	Provider      string            `json:"provider"`
+	Agent         string            `json:"agent"`
+	APIKeyID      string            `json:"api_key,omitempty"`
+	Attempt       int               `json:"attempt"`
+	Status        int               `json:"status"`
+	LatencyMs     int64             `json:"latency_ms"`
+	TTFTMs        int64             `json:"ttft_ms,omitempty"`
+	RequestSize   int               `json:"request_size"`
+	ResponseSize  int64             `json:"response_size"`
+	TurnKey       string            `json:"turn_key,omitempty"`
+	Schedule      *ScheduleDecision `json:"schedule,omitempty"`
+	Usage         *RecordUsage      `json:"usage,omitempty"`
+}
+
+func (m indexMetaRecord) toRecord() Record {
+	return Record{
+		Ts:            m.Ts,
+		AttemptOnly:   m.AttemptOnly,
+		Kind:          m.Kind,
+		RequestID:     m.RequestID,
+		SessionID:     m.SessionID,
+		Protocol:      m.Protocol,
+		Method:        m.Method,
+		Path:          m.Path,
+		Tool:          m.Tool,
+		CalledModel:   m.CalledModel,
+		UpstreamModel: m.UpstreamModel,
+		Exposed:       m.Exposed,
+		Provider:      m.Provider,
+		Agent:         m.Agent,
+		APIKeyID:      m.APIKeyID,
+		Attempt:       m.Attempt,
+		Status:        m.Status,
+		LatencyMs:     m.LatencyMs,
+		TTFTMs:        m.TTFTMs,
+		RequestSize:   m.RequestSize,
+		ResponseSize:  m.ResponseSize,
+		TurnKey:       m.TurnKey,
+		Schedule:      m.Schedule,
+		Usage:         m.Usage,
+	}
+}
+
 func (x *Index) syncFileTail(name string, cursor int64) error {
 	f, err := os.Open(filepath.Join(x.dir, name))
 	if err != nil {
@@ -414,10 +537,10 @@ func (x *Index) syncFileTail(name string, cursor int64) error {
 			lineOffset := offset
 			offset += int64(len(line))
 			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
-				var rec Record
-				if json.Unmarshal(trimmed, &rec) == nil {
+				var meta indexMetaRecord
+				if sonic.Unmarshal(trimmed, &meta) == nil {
 					batch = append(batch, indexEntry{
-						record: stripBodies(rec),
+						record: meta.toRecord(),
 						file:   name,
 						offset: lineOffset,
 						length: int64(len(line)),

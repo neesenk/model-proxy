@@ -354,6 +354,10 @@ func (l *Logger) currentArchivingFile() string {
 }
 
 func (l *Logger) writeRecord(writer *fileWriter, rec *Record, now time.Time) (indexEntry, bool) {
+	if rec.turnKeyPending && rec.TurnKey == "" {
+		rec.TurnKey = computeTurnKeyString(rec.RequestBody)
+		rec.turnKeyPending = false
+	}
 	l.aggregateStream(rec)
 	line := appendRecordLine(l.line[:0], rec)
 	l.line = line

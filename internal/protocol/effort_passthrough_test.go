@@ -140,6 +140,33 @@ func TestMapChatReasoningEffortLargeBody(t *testing.T) {
 	}
 }
 
+func TestScanTopLevelStringValueMatchesDecoderOnNestedAndEscapes(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"nested messages with escapes", `{"messages":[{"role":"user","content":"line1\n\"quoted\"\\path\u0041"}],"reasoning_effort":"none"}`},
+		{"nested empty containers", `{"a":{},"b":[],"c":[{},{"k":[1,-2.5e+3,true,false,null]}],"reasoning_effort":"high"}`},
+		{"malformed trailing comma before key", `{"messages":[1,],"reasoning_effort":"none"}`},
+		{"malformed escape before key", `{"messages":["bad\x"],"reasoning_effort":"none"}`},
+		{"malformed unicode escape", `{"messages":["bad\u12"],"reasoning_effort":"none"}`},
+		{"raw control byte in nested string", "{\"messages\":[\"a\nb\"],\"reasoning_effort\":\"none\"}"},
+		{"unclosed array", `{"messages":["a","reasoning_effort":"none"}`},
+		{"escaped top-level key", `{"messages":[],"\u0072easoning_effort":"none"}`},
+		{"deep nesting beyond cap", `{"a":` + strings.Repeat("[", 70) + "1" + strings.Repeat("]", 70) + `,"reasoning_effort":"none"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := []byte(tc.body)
+			ds, de, dok := decodeTopLevelStringValue(b, chatReasoningEffortKey)
+			ls, le, lok := locateTopLevelStringValue(b, chatReasoningEffortKey)
+			if ls != ds || le != de || lok != dok {
+				t.Errorf("locate=(%d,%d,%v) != decode=(%d,%d,%v)", ls, le, lok, ds, de, dok)
+			}
+		})
+	}
+}
+
 func BenchmarkMapChatReasoningEffort(b *testing.B) {
 	big := strings.Repeat("x", 256<<10)
 	noKey := []byte(`{"messages":[{"role":"user","content":"` + big + `"}]}`)

@@ -1,31 +1,64 @@
 package requestlog
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"regexp"
 	"strings"
+
+	sonic "github.com/bytedance/sonic"
 )
+
+const maxTurnKeyBodyBytes = 1500000
+
+type turnKeyMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
+type turnKeyBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
 
 // ComputeTurnKey returns a fingerprint identifying one conversational turn
 // (real-user-text message count + last real user text, skipping tool_result
 // blocks and agent-injected <system-reminder>/<git-context> envelopes).
 func ComputeTurnKey(body []byte) string {
-	if len(body) == 0 || len(body) > 1500000 {
+	if len(body) == 0 || len(body) > maxTurnKeyBodyBytes {
 		return ""
 	}
 	var doc struct {
 		Input    json.RawMessage `json:"input"`
 		Messages json.RawMessage `json:"messages"`
 	}
-	if err := json.Unmarshal(body, &doc); err != nil {
+	if err := sonic.Unmarshal(body, &doc); err != nil {
 		return ""
 	}
+	return computeTurnKeyFromDoc(doc.Input, doc.Messages)
+}
+
+func computeTurnKeyString(body string) string {
+	if len(body) == 0 || len(body) > maxTurnKeyBodyBytes {
+		return ""
+	}
+	var doc struct {
+		Input    json.RawMessage `json:"input"`
+		Messages json.RawMessage `json:"messages"`
+	}
+	if err := sonic.UnmarshalString(body, &doc); err != nil {
+		return ""
+	}
+	return computeTurnKeyFromDoc(doc.Input, doc.Messages)
+}
+
+func computeTurnKeyFromDoc(inputRaw, messagesRaw json.RawMessage) string {
 	// Responses string input wins over any messages array (even if empty).
-	if len(doc.Input) > 0 && doc.Input[0] == '"' {
+	if len(inputRaw) > 0 && inputRaw[0] == '"' {
 		var s string
-		if err := json.Unmarshal(doc.Input, &s); err != nil {
+		if err := sonic.Unmarshal(inputRaw, &s); err != nil {
 			return ""
 		}
 		if text := strings.TrimSpace(s); text != "" {
@@ -33,14 +66,14 @@ func ComputeTurnKey(body []byte) string {
 		}
 		return ""
 	}
-	var msgs []json.RawMessage
+	var msgs []turnKeyMessage
 	switch {
-	case len(doc.Messages) > 0 && doc.Messages[0] == '[':
-		if err := json.Unmarshal(doc.Messages, &msgs); err != nil {
+	case len(messagesRaw) > 0 && messagesRaw[0] == '[':
+		if err := sonic.Unmarshal(messagesRaw, &msgs); err != nil {
 			return ""
 		}
-	case len(doc.Input) > 0 && doc.Input[0] == '[':
-		if err := json.Unmarshal(doc.Input, &msgs); err != nil {
+	case len(inputRaw) > 0 && inputRaw[0] == '[':
+		if err := sonic.Unmarshal(inputRaw, &msgs); err != nil {
 			return ""
 		}
 	default:
@@ -48,15 +81,11 @@ func ComputeTurnKey(body []byte) string {
 	}
 	textCount := 0
 	text := ""
-	for _, raw := range msgs {
-		var m struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		}
-		if err := json.Unmarshal(raw, &m); err != nil || m.Role != "user" {
+	for i := range msgs {
+		if msgs[i].Role != "user" {
 			continue
 		}
-		if t := lastUserText(m.Content); t != "" {
+		if t := lastUserText(msgs[i].Content); t != "" {
 			textCount++
 			text = t
 		}
@@ -67,13 +96,18 @@ func ComputeTurnKey(body []byte) string {
 	return hashTurnKey(textCount, text)
 }
 
+var (
+	textBlockTypeNeedle = []byte(`"text"`)
+	unicodeEscapeNeedle = []byte(`\u`)
+)
+
 func lastUserText(content json.RawMessage) string {
 	if len(content) == 0 {
 		return ""
 	}
 	if content[0] == '"' {
 		var s string
-		if err := json.Unmarshal(content, &s); err != nil {
+		if err := sonic.Unmarshal(content, &s); err != nil {
 			return ""
 		}
 		return strings.TrimSpace(stripInjectedEnvelopes(s))
@@ -81,20 +115,33 @@ func lastUserText(content json.RawMessage) string {
 	if content[0] != '[' {
 		return ""
 	}
-	var blocks []json.RawMessage
-	if err := json.Unmarshal(content, &blocks); err != nil {
+	// Fast path: tool_result-only user messages cannot carry a {"type":"text"}
+	// block unless "text" (or a \u escape) appears in the raw array bytes.
+	if !bytes.Contains(content, textBlockTypeNeedle) && !bytes.Contains(content, unicodeEscapeNeedle) {
 		return ""
 	}
-	var parts []string
-	for _, raw := range blocks {
-		var block struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+	var blocks []turnKeyBlock
+	if err := sonic.Unmarshal(content, &blocks); err != nil {
+		// Fall back per-element so one malformed sibling block does not discard
+		// valid text blocks in the same array.
+		var rawBlocks []json.RawMessage
+		if err := sonic.Unmarshal(content, &rawBlocks); err != nil {
+			return ""
 		}
-		if err := json.Unmarshal(raw, &block); err != nil || block.Type != "text" {
+		blocks = make([]turnKeyBlock, 0, len(rawBlocks))
+		for _, raw := range rawBlocks {
+			var block turnKeyBlock
+			if sonic.Unmarshal(raw, &block) == nil {
+				blocks = append(blocks, block)
+			}
+		}
+	}
+	var parts []string
+	for i := range blocks {
+		if blocks[i].Type != "text" {
 			continue
 		}
-		if s := strings.TrimSpace(stripInjectedEnvelopes(block.Text)); s != "" {
+		if s := strings.TrimSpace(stripInjectedEnvelopes(blocks[i].Text)); s != "" {
 			parts = append(parts, s)
 		}
 	}
@@ -104,6 +151,9 @@ func lastUserText(content json.RawMessage) string {
 var injectedEnvelopeRE = regexp.MustCompile(`(?s)<(?:system-reminder|git-context)(?:\s[^>]*)?>.*?(?:</(?:system-reminder|git-context)\s*>|$)`)
 
 func stripInjectedEnvelopes(s string) string {
+	if !strings.Contains(s, "<system-reminder") && !strings.Contains(s, "<git-context") {
+		return s
+	}
 	return injectedEnvelopeRE.ReplaceAllString(s, " ")
 }
 

@@ -93,5 +93,5 @@ func Complete(
 	input.ResponseBody = responseBody
 	input.ResponseSize = responseSize
 	input.ResponseTruncated = truncated
-	logger.Enqueue(logger.BuildRecord(input))
+	logger.Enqueue(logger.buildRecord(input, false))
 }

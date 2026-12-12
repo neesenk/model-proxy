@@ -352,11 +352,12 @@ func decodeTopLevelStringValue(body []byte, key string) (start, end int, ok bool
 }
 
 // scanTopLevelStringValue is the decoder walk's fast path over the members
-// real upstream payloads carry before "model": keys without escapes and
-// scalar values (escape- and control-free strings, numbers, true/false/null).
-// Whenever it reaches a verdict (decided) the verdict is exactly the decoder
-// walk's; anything outside that grammar met before the verdict — an escape, a
-// container, a malformed token — leaves the decision to the decoder.
+// real payloads carry before the target key: top-level keys without escapes and
+// any valid RFC 8259 values (including nested objects/arrays and escaped
+// strings inside skipped members). Whenever it reaches a verdict (decided) the
+// verdict is exactly the decoder walk's; anything outside that grammar met
+// before the verdict — an escaped top-level key/value, deep nesting, or a
+// malformed token — leaves the decision to the decoder.
 func scanTopLevelStringValue(body []byte, key string) (start, end int, ok, decided bool) {
 	i := skipJSONSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
@@ -390,8 +391,8 @@ func scanTopLevelStringValue(body []byte, key string) (start, end int, ok, decid
 			}
 			return i, valueEnd, true, true
 		}
-		next, scalar := skipSimpleJSONScalar(body, i)
-		if !scalar {
+		next, valid := scanJSONValue(body, i, 0)
+		if !valid {
 			return 0, 0, false, false
 		}
 		i = skipJSONSpace(body, next)
@@ -407,6 +408,128 @@ func scanTopLevelStringValue(body []byte, key string) (start, end int, ok, decid
 			return 0, 0, false, false
 		}
 	}
+}
+
+const maxFastJSONDepth = 64
+
+// scanJSONString returns the index just past a valid RFC 8259 string token at
+// i (supporting standard escapes and \uXXXX), or ok=false on malformed input.
+func scanJSONString(body []byte, i int) (end int, ok bool) {
+	if i >= len(body) || body[i] != '"' {
+		return 0, false
+	}
+	for j := i + 1; j < len(body); j++ {
+		c := body[j]
+		if c == '"' {
+			return j + 1, true
+		}
+		if c < 0x20 {
+			return 0, false
+		}
+		if c == '\\' {
+			j++
+			if j >= len(body) {
+				return 0, false
+			}
+			switch body[j] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			case 'u':
+				if j+4 >= len(body) {
+					return 0, false
+				}
+				for k := 1; k <= 4; k++ {
+					if !isHexDigit(body[j+k]) {
+						return 0, false
+					}
+				}
+				j += 4
+			default:
+				return 0, false
+			}
+		}
+	}
+	return 0, false
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// scanJSONValue validates and skips one RFC 8259 JSON value at i without
+// allocating, bounded by maxFastJSONDepth. Any syntax error or depth overflow
+// returns ok=false so the caller defers to decodeTopLevelStringValue.
+func scanJSONValue(body []byte, i, depth int) (next int, ok bool) {
+	if i >= len(body) || depth > maxFastJSONDepth {
+		return 0, false
+	}
+	switch c := body[i]; {
+	case c == '"':
+		return scanJSONString(body, i)
+	case c == '{':
+		i = skipJSONSpace(body, i+1)
+		if i < len(body) && body[i] == '}' {
+			return i + 1, true
+		}
+		for {
+			i, ok = scanJSONString(body, i)
+			if !ok {
+				return 0, false
+			}
+			i = skipJSONSpace(body, i)
+			if i >= len(body) || body[i] != ':' {
+				return 0, false
+			}
+			i = skipJSONSpace(body, i+1)
+			i, ok = scanJSONValue(body, i, depth+1)
+			if !ok {
+				return 0, false
+			}
+			i = skipJSONSpace(body, i)
+			if i >= len(body) {
+				return 0, false
+			}
+			switch body[i] {
+			case ',':
+				i = skipJSONSpace(body, i+1)
+			case '}':
+				return i + 1, true
+			default:
+				return 0, false
+			}
+		}
+	case c == '[':
+		i = skipJSONSpace(body, i+1)
+		if i < len(body) && body[i] == ']' {
+			return i + 1, true
+		}
+		for {
+			i, ok = scanJSONValue(body, i, depth+1)
+			if !ok {
+				return 0, false
+			}
+			i = skipJSONSpace(body, i)
+			if i >= len(body) {
+				return 0, false
+			}
+			switch body[i] {
+			case ',':
+				i = skipJSONSpace(body, i+1)
+			case ']':
+				return i + 1, true
+			default:
+				return 0, false
+			}
+		}
+	case c == '-' || (c >= '0' && c <= '9'):
+		return scanJSONNumber(body, i)
+	case bytes.HasPrefix(body[i:], []byte("true")):
+		return i + len("true"), true
+	case bytes.HasPrefix(body[i:], []byte("false")):
+		return i + len("false"), true
+	case bytes.HasPrefix(body[i:], []byte("null")):
+		return i + len("null"), true
+	}
+	return 0, false
 }
 
 func skipJSONSpace(body []byte, i int) int {
@@ -430,25 +553,6 @@ func scanSimpleJSONString(body []byte, i int) (end int, simple bool) {
 		case c == '\\' || c < 0x20:
 			return 0, false
 		}
-	}
-	return 0, false
-}
-
-// skipSimpleJSONScalar returns the index just past a simple scalar value at
-// i (see scanSimpleJSONString; numbers per the JSON grammar; the three
-// literals). Containers and anything else report scalar=false.
-func skipSimpleJSONScalar(body []byte, i int) (next int, scalar bool) {
-	switch c := body[i]; {
-	case c == '"':
-		return scanSimpleJSONString(body, i)
-	case c == '-' || (c >= '0' && c <= '9'):
-		return scanJSONNumber(body, i)
-	case bytes.HasPrefix(body[i:], []byte("true")):
-		return i + len("true"), true
-	case bytes.HasPrefix(body[i:], []byte("false")):
-		return i + len("false"), true
-	case bytes.HasPrefix(body[i:], []byte("null")):
-		return i + len("null"), true
 	}
 	return 0, false
 }

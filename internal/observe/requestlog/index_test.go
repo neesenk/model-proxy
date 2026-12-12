@@ -424,3 +424,132 @@ func TestSessionSummariesExcludesMCPAndEmptyProviderOrModel(t *testing.T) {
 		t.Fatalf("s-unrouted = %+v, want empty Providers and Models (no empty strings)", unrouted)
 	}
 }
+
+func TestOpenIndexDeferredAndFreelistReclaim(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "requests-20260728-0001.log")
+	writeJSONL(t, logPath, Record{
+		Ts: "2026-07-28T10:00:00Z", RequestID: "r-def", SessionID: "s1",
+		CalledModel: "glm", UpstreamModel: "glm-5", Provider: "p1", Status: 200,
+		RequestBody: `{"messages":[{"role":"user","content":"hello"}]}`,
+		TurnKey:     "tk-1",
+		Schedule:    &ScheduleDecision{Source: "quota", Note: "ok"},
+		Usage:       &RecordUsage{Input: 10, Output: 5, CacheRead: 3, CacheCreation: 1},
+	})
+
+	// OpenIndexDeferred must NOT run Sync synchronously.
+	idx, err := OpenIndexDeferred(dir, "")
+	if err != nil {
+		t.Fatalf("OpenIndexDeferred: %v", err)
+	}
+	defer idx.Close()
+	summaries, _, err := idx.SummariesWithFacets(Filter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(summaries) != 0 {
+		t.Fatalf("expected 0 rows before Sync, got %d", len(summaries))
+	}
+	// Newly created DB must have auto_vacuum = INCREMENTAL (2).
+	var autoVac int
+	if err := idx.db.QueryRow(`PRAGMA auto_vacuum`).Scan(&autoVac); err != nil || autoVac != 2 {
+		t.Fatalf("auto_vacuum = %d (err=%v), want 2 (INCREMENTAL)", autoVac, err)
+	}
+	// Sync populates metadata cleanly via indexMetaRecord.
+	if err := idx.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	summaries, _, err = idx.SummariesWithFacets(Filter{Limit: 10, UsageOnly: true})
+	if err != nil || len(summaries) != 1 {
+		t.Fatalf("after Sync summaries=%+v err=%v, want 1 row", summaries, err)
+	}
+	got := summaries[0]
+	if got.RequestID != "r-def" || got.TurnKey != "tk-1" || got.Input != 10 || got.Output != 5 || got.CacheRead != 3 || got.CacheCreation != 1 {
+		t.Fatalf("synced summary lost metadata: %+v", got)
+	}
+
+	// Simulate a legacy auto_vacuum=0 DB with >50% dead freelist pages (>4096 pages)
+	// and confirm OpenIndexDeferred automatically migrates + compacts it.
+	legacyDir := t.TempDir()
+	dbPath := filepath.Join(legacyDir, indexFileName)
+	legacyDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Force legacy auto_vacuum=0 schema, create >20 MiB of pages, then drop them.
+	if _, err := legacyDB.Exec(`
+		PRAGMA auto_vacuum = NONE;
+		CREATE TABLE records (request_id TEXT NOT NULL, ts TEXT NOT NULL, ts_ms INTEGER NOT NULL, session_id TEXT NOT NULL, agent TEXT NOT NULL, protocol TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, tool TEXT NOT NULL DEFAULT '', called_model TEXT NOT NULL, upstream_model TEXT NOT NULL, exposed TEXT NOT NULL, provider TEXT NOT NULL, attempt INTEGER NOT NULL, status INTEGER NOT NULL, latency_ms INTEGER NOT NULL, ttft_ms INTEGER NOT NULL DEFAULT 0, request_size INTEGER NOT NULL, response_size INTEGER NOT NULL, turn_key TEXT NOT NULL DEFAULT '', schedule TEXT, kind TEXT NOT NULL DEFAULT '', attempt_only INTEGER NOT NULL DEFAULT 0, input INTEGER NOT NULL, output INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_creation INTEGER NOT NULL, api_key TEXT NOT NULL DEFAULT '', file TEXT NOT NULL, "offset" INTEGER NOT NULL, length INTEGER NOT NULL);
+		CREATE TABLE files (path TEXT PRIMARY KEY, size_indexed INTEGER NOT NULL);
+		CREATE TABLE bloat (pad BLOB);
+		PRAGMA user_version = 2;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	blob := make([]byte, 64<<10)
+	tx, _ := legacyDB.Begin()
+	for i := 0; i < 320; i++ {
+		if _, err := tx.Exec(`INSERT INTO bloat(pad) VALUES (?)`, blob); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyDB.Exec(`DROP TABLE bloat`); err != nil {
+		t.Fatal(err)
+	}
+	var beforeFree, beforeAV int
+	_ = legacyDB.QueryRow(`PRAGMA freelist_count`).Scan(&beforeFree)
+	_ = legacyDB.QueryRow(`PRAGMA auto_vacuum`).Scan(&beforeAV)
+	if beforeAV != 0 || beforeFree < freelistVacuumMinPages {
+		t.Fatalf("legacy fixture setup failed: auto_vacuum=%d freelist=%d", beforeAV, beforeFree)
+	}
+	_ = legacyDB.Close()
+
+	reclaimed, err := OpenIndexDeferred(legacyDir, "")
+	if err != nil {
+		t.Fatalf("OpenIndexDeferred on bloated DB: %v", err)
+	}
+	defer reclaimed.Close()
+	var afterPages, afterFree, afterAV int
+	_ = reclaimed.db.QueryRow(`PRAGMA page_count`).Scan(&afterPages)
+	_ = reclaimed.db.QueryRow(`PRAGMA freelist_count`).Scan(&afterFree)
+	_ = reclaimed.db.QueryRow(`PRAGMA auto_vacuum`).Scan(&afterAV)
+	if afterAV != 2 || afterFree != 0 || afterPages > 200 {
+		t.Fatalf("bloated DB not compacted: pages=%d freelist=%d auto_vacuum=%d", afterPages, afterFree, afterAV)
+	}
+}
+
+func TestCompleteDefersTurnKeyToWriterAndIndex(t *testing.T) {
+	dir := t.TempDir()
+	idx, err := OpenIndexDeferred(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	logger := New(Options{Directory: dir, MaxBodyBytes: 1 << 20, Index: idx})
+	go logger.Run()
+	body := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"ship it"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"big output"}]}]}`)
+	Complete(logger, Input{
+		RequestID:   "r-turn",
+		SessionID:   "s-turn",
+		Protocol:    "anthropic",
+		Method:      "POST",
+		Path:        "/v1/messages",
+		CalledModel: "claude",
+		Provider:    "p1",
+		Status:      200,
+		RequestBody: body,
+	}, []byte(`{"ok":true}`), 11, false)
+	logger.Shutdown()
+
+	summaries, _, err := idx.SummariesWithFacets(Filter{RequestID: "r-turn", Limit: 5})
+	if err != nil || len(summaries) != 1 {
+		t.Fatalf("summaries=%+v err=%v, want 1 row", summaries, err)
+	}
+	want := ComputeTurnKey(body)
+	if summaries[0].TurnKey != want || want == "" {
+		t.Fatalf("persisted TurnKey = %q, want %q", summaries[0].TurnKey, want)
+	}
+}

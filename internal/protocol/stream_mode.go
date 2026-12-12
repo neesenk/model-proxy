@@ -1,8 +1,8 @@
 package protocol
 
 import (
-	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -15,6 +15,11 @@ import (
 type wireSSEEvent struct {
 	event string
 	data  string
+}
+
+type rawWireSSEEvent struct {
+	event string
+	data  []byte
 }
 
 // WantsStream reads the single top-level "stream" boolean. It runs on
@@ -40,97 +45,152 @@ func WantsStream(body []byte) bool {
 }
 
 func parseWireSSE(raw []byte) ([]wireSSEEvent, error) {
-	return parseWireSSEWithWarn(raw, true)
+	rawEvents, err := parseRawWireSSEWithWarn(raw, true)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]wireSSEEvent, len(rawEvents))
+	for i, e := range rawEvents {
+		out[i] = wireSSEEvent{event: e.event, data: string(e.data)}
+	}
+	return out, nil
 }
 
-func parseWireSSEWithWarn(raw []byte, warn bool) ([]wireSSEEvent, error) {
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 64<<10), 64<<20)
-	var out []wireSSEEvent
+var (
+	sseDataPrefix  = []byte("data:")
+	sseEventPrefix = []byte("event:")
+	sseDoneLiteral = []byte("[DONE]")
+	jsonNullBytes  = []byte("null")
+)
+
+func parseRawWireSSEWithWarn(raw []byte, warn bool) ([]rawWireSSEEvent, error) {
+	var out []rawWireSSEEvent
 	event := ""
-	pend := ""
-	pendOpen := false       // a data: line opened the current frame (an empty one folds to "")
-	var pendEvents []string // event: value current when each folded data: line was read
+	var pend []byte
+	var pendMulti []byte
+	dataLines := 0
+	var pendEvents []string // populated only for multi-line frames
 	dispatch := func() {
-		out = append(out, recoverWireSSEFrames(wireSSEEvent{event: event, data: pend}, pendEvents, warn)...)
-		pend, pendOpen, pendEvents = "", false, nil
+		data := pend
+		if dataLines > 1 {
+			data = pendMulti
+		}
+		out = appendRecoveredWireSSEFrames(out, rawWireSSEEvent{event: event, data: data}, dataLines > 1, pendEvents, warn)
+		pend = nil
+		pendMulti = nil
+		dataLines = 0
+		pendEvents = pendEvents[:0]
 	}
-	for scanner.Scan() {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
+	for rest := raw; len(rest) > 0; {
+		line := rest
+		if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+			line = rest[:nl]
+			rest = rest[nl+1:]
+		} else {
+			rest = nil
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
 		switch {
-		case strings.HasPrefix(line, "data:"):
-			pend = appendSSEData(pend, pendOpen, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-			pendEvents = append(pendEvents, event)
-			pendOpen = true
-		case line == "":
+		case bytes.HasPrefix(line, sseDataPrefix):
+			content := bytes.TrimSpace(line[len(sseDataPrefix):])
+			switch dataLines {
+			case 0:
+				pend = content
+				pendEvents = append(pendEvents[:0], event)
+			case 1:
+				pendMulti = make([]byte, 0, len(pend)+1+len(content))
+				pendMulti = append(pendMulti, pend...)
+				pendMulti = append(pendMulti, '\n')
+				pendMulti = append(pendMulti, content...)
+				pendEvents = append(pendEvents, event)
+			default:
+				pendMulti = append(pendMulti, '\n')
+				pendMulti = append(pendMulti, content...)
+				pendEvents = append(pendEvents, event)
+			}
+			dataLines++
+		case len(line) == 0:
 			// Blank line dispatches the folded frame (multi-line data joins
 			// with "\n" per the SSE spec) and closes its event scope.
-			if pendOpen {
+			if dataLines > 0 {
 				dispatch()
 			}
 			event = ""
-		case strings.HasPrefix(line, "event:"):
-			event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		case bytes.HasPrefix(line, sseEventPrefix):
+			event = string(bytes.TrimSpace(line[len(sseEventPrefix):]))
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
 	// A trailing frame without its final blank line still dispatches.
-	if pendOpen {
+	if dataLines > 0 {
 		dispatch()
 	}
 	return out, nil
 }
 
-// recoverWireSSEFrames gives the aggregation path the same per-data-line
+// appendRecoveredWireSSEFrames gives the aggregation path the same per-data-line
 // recovery the streaming readers get from parseFoldedSSEFrames. A
-// spec-compliant folded frame parses as one payload and passes through
-// untouched; a non-compliant gateway that omits the blank line between frames
-// folds several JSON payloads into one frame, which no longer parses — retry
-// each folded data line as its own frame (keeping the event: value current
-// when that line was read) and, when warn is true (live protocol conversion),
-// log via convertWarn. Offline log compaction (AggregateSSEQuiet) passes
-// warn=false so truncated streams do not emit spurious [convert] WARN lines or
-// consume the process-wide dedup slot. A recovered literal "[DONE]" line is an
-// explicit terminator: later lines of the same folded frame are not processed.
-func recoverWireSSEFrames(frame wireSSEEvent, dataEvents []string, warn bool) []wireSSEEvent {
-	if frame.data == "[DONE]" {
-		return []wireSSEEvent{frame}
+// spec-compliant folded frame validates as one payload and passes through
+// untouched (without allocating a map[string]any); a non-compliant gateway that
+// omits the blank line between frames folds several JSON payloads into one
+// frame, which fails validation — retry each folded data line as its own frame
+// (keeping the event: value current when that line was read) and, when warn is
+// true (live protocol conversion), log via convertWarn. Offline log compaction
+// (AggregateSSEQuiet) passes warn=false so truncated streams do not emit
+// spurious [convert] WARN lines or consume the process-wide dedup slot. A
+// recovered literal "[DONE]" line is an explicit terminator: later lines of
+// the same folded frame are not processed.
+func appendRecoveredWireSSEFrames(dst []rawWireSSEEvent, frame rawWireSSEEvent, multiLine bool, dataEvents []string, warn bool) []rawWireSSEEvent {
+	if bytes.Equal(frame.data, sseDoneLiteral) {
+		return append(dst, frame)
 	}
-	var probe map[string]any
-	if sonic.UnmarshalString(frame.data, &probe) == nil {
-		return []wireSSEEvent{frame}
+	// Single-line frame with warn=false cannot split and cannot warn; skip the
+	// redundant validation pass and let the aggregator unmarshal once.
+	if !multiLine && !warn {
+		return append(dst, frame)
 	}
-	if !strings.Contains(frame.data, "\n") {
+	if sonic.Valid(frame.data) {
+		return append(dst, frame)
+	}
+	if !multiLine {
 		if warn {
 			convertWarn("dropping unparseable SSE data payload")
 		}
-		return []wireSSEEvent{frame}
+		return append(dst, frame)
 	}
-	var out []wireSSEEvent
-	for lineIndex, line := range strings.Split(frame.data, "\n") {
+	startLen := len(dst)
+	lineIndex := 0
+	for rest := frame.data; ; lineIndex++ {
+		line := rest
+		nl := bytes.IndexByte(rest, '\n')
+		if nl >= 0 {
+			line = rest[:nl]
+			rest = rest[nl+1:]
+		}
 		event := foldedSSEFrameEvent(frame.event, dataEvents, lineIndex)
-		if line == "[DONE]" {
-			out = append(out, wireSSEEvent{event: event, data: line})
+		if bytes.Equal(line, sseDoneLiteral) {
+			dst = append(dst, rawWireSSEEvent{event: event, data: line})
 			break
 		}
-		var payload map[string]any
-		if sonic.UnmarshalString(line, &payload) != nil {
-			continue
+		if sonic.Valid(line) {
+			dst = append(dst, rawWireSSEEvent{event: event, data: line})
 		}
-		out = append(out, wireSSEEvent{event: event, data: line})
+		if nl < 0 {
+			break
+		}
 	}
-	if len(out) == 0 {
+	recovered := len(dst) - startLen
+	if recovered == 0 {
 		if warn {
 			convertWarn("dropping unparseable SSE data payload")
 		}
-		return []wireSSEEvent{frame}
+		return append(dst, frame)
 	}
 	if warn {
-		convertWarn(fmt.Sprintf("SSE frames merged by a non-spec gateway (missing blank line between frames); parsed %d frames individually", len(out)))
+		convertWarn(fmt.Sprintf("SSE frames merged by a non-spec gateway (missing blank line between frames); parsed %d frames individually", recovered))
 	}
-	return out
+	return dst
 }
 
 func aggregateSSEToResponse(raw []byte, proto string) ([]byte, error) {
@@ -138,7 +198,7 @@ func aggregateSSEToResponse(raw []byte, proto string) ([]byte, error) {
 }
 
 func aggregateSSEToResponseWithWarn(raw []byte, proto string, warn bool) ([]byte, error) {
-	events, err := parseWireSSEWithWarn(raw, warn)
+	events, err := parseRawWireSSEWithWarn(raw, warn)
 	if err != nil {
 		return nil, err
 	}
@@ -154,17 +214,17 @@ func aggregateSSEToResponseWithWarn(raw []byte, proto string, warn bool) ([]byte
 	}
 }
 
-func aggregateResponsesSSE(events []wireSSEEvent) ([]byte, error) {
+func aggregateResponsesSSE(events []rawWireSSEEvent) ([]byte, error) {
 	var response map[string]any
 	var items []any
 	var text strings.Builder
 	terminal := false
 	for _, event := range events {
-		if event.data == "[DONE]" {
+		if bytes.Equal(event.data, sseDoneLiteral) {
 			continue
 		}
 		var payload map[string]any
-		if sonic.UnmarshalString(event.data, &payload) != nil {
+		if sonic.Unmarshal(event.data, &payload) != nil {
 			continue
 		}
 		typ := firstNonEmpty(strOpt(payload["type"]), event.event)
@@ -212,54 +272,103 @@ func aggregateResponsesSSE(events []wireSSEEvent) ([]byte, error) {
 	return sonic.Marshal(response)
 }
 
-func aggregateChatSSE(events []wireSSEEvent) ([]byte, error) {
+type chatSSEChunk struct {
+	ID                string          `json:"id"`
+	Model             string          `json:"model"`
+	Created           json.RawMessage `json:"created"`
+	SystemFingerprint string          `json:"system_fingerprint"`
+	Usage             json.RawMessage `json:"usage"`
+	Error             json.RawMessage `json:"error"`
+	Choices           []struct {
+		FinishReason json.RawMessage `json:"finish_reason"`
+		Delta        struct {
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			ToolCalls        []struct {
+				Index    int    `json:"index"`
+				ID       string `json:"id"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"delta"`
+	} `json:"choices"`
+}
+
+type chatSSEToolAccum struct {
+	id   string
+	name string
+	args strings.Builder
+}
+
+func nonNullRaw(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, jsonNullBytes)
+}
+
+func aggregateChatSSE(events []rawWireSSEEvent) ([]byte, error) {
 	out := map[string]any{"object": "chat.completion"}
 	message := map[string]any{"role": "assistant"}
 	var content, reasoning strings.Builder
-	tools := map[int]map[string]any{}
-	finish := any(nil)
+	var tools map[int]*chatSSEToolAccum
+	var finish json.RawMessage
+	var chunk chatSSEChunk
 	for _, event := range events {
-		if event.data == "[DONE]" {
+		if bytes.Equal(event.data, sseDoneLiteral) {
 			continue
 		}
-		var payload map[string]any
-		if sonic.UnmarshalString(event.data, &payload) != nil {
+		chunk = chatSSEChunk{}
+		if sonic.Unmarshal(event.data, &chunk) != nil {
 			continue
 		}
-		if payload["error"] != nil {
+		if nonNullRaw(chunk.Error) {
 			// Object AND string forms ({"error":"rate limited"}): either way the
 			// stream terminated with an upstream error — never aggregate a
 			// "successful" response around it.
 			return nil, fmt.Errorf("chat stream terminated with an error")
 		}
-		copyOpt(out, payload, "id", "model", "created", "system_fingerprint", "usage")
-		choices, _ := payload["choices"].([]any)
-		if len(choices) == 0 {
+		if chunk.ID != "" {
+			out["id"] = chunk.ID
+		}
+		if chunk.Model != "" {
+			out["model"] = chunk.Model
+		}
+		if nonNullRaw(chunk.Created) {
+			out["created"] = chunk.Created
+		}
+		if chunk.SystemFingerprint != "" {
+			out["system_fingerprint"] = chunk.SystemFingerprint
+		}
+		if nonNullRaw(chunk.Usage) {
+			out["usage"] = chunk.Usage
+		}
+		if len(chunk.Choices) == 0 {
 			continue
 		}
-		choice := asMap(choices[0])
-		if choice["finish_reason"] != nil {
-			finish = choice["finish_reason"]
+		choice := &chunk.Choices[0]
+		if nonNullRaw(choice.FinishReason) {
+			finish = choice.FinishReason
 		}
-		delta := asMap(choice["delta"])
-		content.WriteString(strOpt(delta["content"]))
-		reasoning.WriteString(strOpt(delta["reasoning_content"]))
-		for _, raw := range anySlice(delta["tool_calls"]) {
-			tc := asMap(raw)
-			index := intOf(tc["index"])
-			current := tools[index]
+		content.WriteString(choice.Delta.Content)
+		reasoning.WriteString(choice.Delta.ReasoningContent)
+		for i := range choice.Delta.ToolCalls {
+			tc := &choice.Delta.ToolCalls[i]
+			if tools == nil {
+				tools = map[int]*chatSSEToolAccum{}
+			}
+			current := tools[tc.Index]
 			if current == nil {
-				current = map[string]any{"type": "function", "function": map[string]any{}}
-				tools[index] = current
+				current = &chatSSEToolAccum{}
+				tools[tc.Index] = current
 			}
-			if id := strOpt(tc["id"]); id != "" {
-				current["id"] = id
+			if tc.ID != "" {
+				current.id = tc.ID
 			}
-			fn, currentFn := asMap(tc["function"]), asMap(current["function"])
-			if name := strOpt(fn["name"]); name != "" {
-				currentFn["name"] = name
+			if tc.Function.Name != "" {
+				current.name = tc.Function.Name
 			}
-			currentFn["arguments"] = strOpt(currentFn["arguments"]) + strOpt(fn["arguments"])
+			current.args.WriteString(tc.Function.Arguments)
 		}
 	}
 	if content.Len() > 0 {
@@ -278,25 +387,88 @@ func aggregateChatSSE(events []wireSSEEvent) ([]byte, error) {
 		sort.Ints(indexes)
 		calls := make([]map[string]any, 0, len(indexes))
 		for _, index := range indexes {
-			calls = append(calls, tools[index])
+			t := tools[index]
+			fn := map[string]any{"arguments": t.args.String()}
+			if t.name != "" {
+				fn["name"] = t.name
+			}
+			call := map[string]any{"type": "function", "function": fn}
+			if t.id != "" {
+				call["id"] = t.id
+			}
+			calls = append(calls, call)
 		}
 		message["tool_calls"] = calls
 	}
-	if finish == nil {
+	if len(finish) == 0 {
 		return nil, fmt.Errorf("chat stream ended without finish_reason")
 	}
 	out["choices"] = []map[string]any{{"index": 0, "message": message, "finish_reason": finish}}
 	return sonic.Marshal(out)
 }
 
-func aggregateAnthropicSSE(events []wireSSEEvent) ([]byte, error) {
+type anthropicDeltaEvent struct {
+	Type  string `json:"type"`
+	Index int    `json:"index"`
+	Delta struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		Thinking    string `json:"thinking"`
+		Signature   string `json:"signature"`
+		PartialJSON string `json:"partial_json"`
+	} `json:"delta"`
+}
+
+func aggregateAnthropicSSE(events []rawWireSSEEvent) ([]byte, error) {
 	var message map[string]any
 	blocks := map[int]map[string]any{}
-	partialJSON := map[int]string{}
+	textBufs := map[int]*strings.Builder{}
+	thinkBufs := map[int]*strings.Builder{}
+	sigBufs := map[int]*strings.Builder{}
+	jsonBufs := map[int]*strings.Builder{}
+	builderFor := func(m map[int]*strings.Builder, idx int, seed string) *strings.Builder {
+		b := m[idx]
+		if b == nil {
+			b = &strings.Builder{}
+			if seed != "" {
+				b.WriteString(seed)
+			}
+			m[idx] = b
+		}
+		return b
+	}
 	terminal := false
 	for _, event := range events {
+		// Fast path for the 99% hot event: content_block_delta avoids map[string]any.
+		if event.event == "content_block_delta" || bytes.Contains(event.data, []byte(`"content_block_delta"`)) {
+			var ev anthropicDeltaEvent
+			if sonic.Unmarshal(event.data, &ev) != nil {
+				continue
+			}
+			if firstNonEmpty(ev.Type, event.event) == "content_block_delta" {
+				block := blocks[ev.Index]
+				if block == nil {
+					block = map[string]any{}
+					blocks[ev.Index] = block
+				}
+				switch ev.Delta.Type {
+				case "text_delta":
+					block["type"] = "text"
+					builderFor(textBufs, ev.Index, strOpt(block["text"])).WriteString(ev.Delta.Text)
+				case "thinking_delta":
+					block["type"] = "thinking"
+					builderFor(thinkBufs, ev.Index, strOpt(block["thinking"])).WriteString(ev.Delta.Thinking)
+				case "signature_delta":
+					block["signature"] = strOpt(block["signature"])
+					builderFor(sigBufs, ev.Index, strOpt(block["signature"])).WriteString(ev.Delta.Signature)
+				case "input_json_delta":
+					builderFor(jsonBufs, ev.Index, "").WriteString(ev.Delta.PartialJSON)
+				}
+				continue
+			}
+		}
 		var payload map[string]any
-		if sonic.UnmarshalString(event.data, &payload) != nil {
+		if sonic.Unmarshal(event.data, &payload) != nil {
 			continue
 		}
 		typ := firstNonEmpty(strOpt(payload["type"]), event.event)
@@ -305,30 +477,10 @@ func aggregateAnthropicSSE(events []wireSSEEvent) ([]byte, error) {
 			message = asMap(payload["message"])
 		case "content_block_start":
 			blocks[intOf(payload["index"])] = asMap(payload["content_block"])
-		case "content_block_delta":
-			index := intOf(payload["index"])
-			block := blocks[index]
-			if block == nil {
-				block = map[string]any{}
-				blocks[index] = block
-			}
-			delta := asMap(payload["delta"])
-			switch strOpt(delta["type"]) {
-			case "text_delta":
-				block["type"] = "text"
-				block["text"] = strOpt(block["text"]) + strOpt(delta["text"])
-			case "thinking_delta":
-				block["type"] = "thinking"
-				block["thinking"] = strOpt(block["thinking"]) + strOpt(delta["thinking"])
-			case "signature_delta":
-				block["signature"] = strOpt(block["signature"]) + strOpt(delta["signature"])
-			case "input_json_delta":
-				partialJSON[index] += strOpt(delta["partial_json"])
-			}
 		case "content_block_stop":
 			index := intOf(payload["index"])
-			if raw := partialJSON[index]; raw != "" {
-				blocks[index]["input"] = parseToolArgs(raw, nil)
+			if b := jsonBufs[index]; b != nil && b.Len() > 0 {
+				blocks[index]["input"] = parseToolArgs(b.String(), nil)
 			}
 		case "message_delta":
 			if message == nil {
@@ -355,6 +507,15 @@ func aggregateAnthropicSSE(events []wireSSEEvent) ([]byte, error) {
 	}
 	if !terminal || message == nil {
 		return nil, fmt.Errorf("anthropic stream ended without message_stop")
+	}
+	for idx, b := range textBufs {
+		blocks[idx]["text"] = b.String()
+	}
+	for idx, b := range thinkBufs {
+		blocks[idx]["thinking"] = b.String()
+	}
+	for idx, b := range sigBufs {
+		blocks[idx]["signature"] = b.String()
 	}
 	indexes := make([]int, 0, len(blocks))
 	for index := range blocks {

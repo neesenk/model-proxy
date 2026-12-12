@@ -43,7 +43,9 @@ func (p *Proxy) initRequestLog(config configdomain.RequestLogConfig) {
 	}
 	// Open the write-through SQLite index before constructing the logger so
 	// every written record is indexed immediately without a separate tailer.
-	indexer, err := requestlog.OpenIndex(config.ResolvedDir(), "")
+	// Use deferred sync so startup binds the listening port immediately while
+	// Logger.Run catches up any unindexed tail asynchronously.
+	indexer, err := requestlog.OpenIndexDeferred(config.ResolvedDir(), "")
 	if err != nil {
 		logx.Warnf("[request_log] index unavailable: %v", err)
 	} else {
@@ -63,7 +65,7 @@ func (p *Proxy) initRequestLog(config configdomain.RequestLogConfig) {
 	// The split MCP stream: same policy values, its own directory, mcp- file
 	// prefix, and its own write-through SQLite index.
 	if config.MCPSplit {
-		mcpIdx, err := requestlog.OpenIndex(config.ResolvedMCPDir(), requestlog.MCPFilePrefix)
+		mcpIdx, err := requestlog.OpenIndexDeferred(config.ResolvedMCPDir(), requestlog.MCPFilePrefix)
 		if err != nil {
 			logx.Warnf("[request_log] mcp index unavailable: %v", err)
 		} else {

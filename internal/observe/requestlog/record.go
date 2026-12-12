@@ -62,6 +62,9 @@ type Record struct {
 	// responseTruncated tracks whether capture hit max_body_bytes; never
 	// serialized (incomplete streams are not aggregated).
 	responseTruncated bool
+	// turnKeyPending defers ComputeTurnKey off the HTTP handler goroutine into
+	// the logger's background writer when RequestBody was kept untruncated.
+	turnKeyPending bool
 }
 
 // EffectiveUsage returns the record's persisted token usage (zero when absent).
@@ -147,6 +150,10 @@ func (r Record) RequestBodyTruncated() bool {
 
 // BuildRecord creates one JSONL record from detached input.
 func (l *Logger) BuildRecord(in Input) *Record {
+	return l.buildRecord(in, true)
+}
+
+func (l *Logger) buildRecord(in Input, computeTurnKeyNow bool) *Record {
 	now := in.Timestamp
 	if now.IsZero() {
 		now = time.Now()
@@ -183,7 +190,8 @@ func (l *Logger) BuildRecord(in Input) *Record {
 	}
 
 	rec.RequestSize = len(in.RequestBody)
-	if l != nil && l.maxBodyBytes > 0 && len(in.RequestBody) > l.maxBodyBytes {
+	reqTruncated := l != nil && l.maxBodyBytes > 0 && len(in.RequestBody) > l.maxBodyBytes
+	if reqTruncated {
 		rec.RequestBody = string(in.RequestBody[:l.maxBodyBytes]) + truncationMarker
 	} else {
 		rec.RequestBody = string(in.RequestBody)
@@ -201,7 +209,13 @@ func (l *Logger) BuildRecord(in Input) *Record {
 			CacheCreation: in.Usage.CacheCreation,
 		}
 	}
-	rec.TurnKey = ComputeTurnKey(in.RequestBody)
+	if len(in.RequestBody) > 0 && len(in.RequestBody) <= maxTurnKeyBodyBytes {
+		if computeTurnKeyNow || reqTruncated {
+			rec.TurnKey = ComputeTurnKey(in.RequestBody)
+		} else {
+			rec.turnKeyPending = true
+		}
+	}
 	return rec
 }
 
