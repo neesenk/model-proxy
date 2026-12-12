@@ -111,7 +111,7 @@ test('settings form spec matches documented edit kinds and settings keys', () =>
   const spec = appJs.slice(start, end);
 
   const kinds = [...new Set([...spec.matchAll(/kind: '([a-z_]+)'/g)].map((m) => m[1]))].sort();
-  assert.deepEqual(kinds, ['general', 'guard', 'request_log', 'scheduling', 'stats']);
+  assert.deepEqual(kinds, ['general', 'request_log', 'scheduling', 'stats']);
   const keys = [...new Set([...spec.matchAll(/key: '([a-z0-9_]+)'/g)].map((m) => m[1]))];
   assert.ok(keys.length > 0, 'SETTINGS_GROUPS declares no field keys — contract is blind');
 
@@ -162,7 +162,9 @@ test('request-log miss copy keeps up with the documented hot window', () => {
   // The 404 hint of the Security drill card (applyRequestDrill).
   const drillStart = appJs.indexOf('async function applyRequestDrill(');
   assert.ok(drillStart >= 0, 'app.js has no applyRequestDrill — contract is blind');
-  const drill = appJs.slice(drillStart, appJs.indexOf('\n}\n', drillStart));
+  const drillEnd = appJs.indexOf('\n}\n', drillStart);
+  assert.ok(drillEnd > drillStart, 'applyRequestDrill closing brace not found — contract is blind');
+  const drill = appJs.slice(drillStart, drillEnd);
   const miss = drill.match(/is not in the request log \(([^)]*)\)/);
   assert.ok(miss, 'applyRequestDrill has no 404 "is not in the request log (…)" hint — contract is blind');
   assert.ok(miss[1].includes('hot window'), `drill 404 hint omits the hot window: ${miss[1]}`);
@@ -173,7 +175,9 @@ test('request-log miss copy keeps up with the documented hot window', () => {
   // "did not commit" is the wrong story for a row archived past the hot window.
   const expandStart = appJs.indexOf('async function toggleRequestDetail(');
   assert.ok(expandStart >= 0, 'app.js has no toggleRequestDetail — contract is blind');
-  const expand = appJs.slice(expandStart, appJs.indexOf('\n}\n', expandStart));
+  const expandEnd = appJs.indexOf('\n}\n', expandStart);
+  assert.ok(expandEnd > expandStart, 'toggleRequestDetail closing brace not found — contract is blind');
+  const expand = appJs.slice(expandStart, expandEnd);
   const expandMiss = expand.match(/msg hint">not logged — ([^<]*)</);
   assert.ok(expandMiss, 'toggleRequestDetail has no 404 "not logged — …" hint — contract is blind');
   assert.ok(expandMiss[1].includes('left the online request log'),
@@ -185,7 +189,10 @@ test('request-log miss copy keeps up with the documented hot window', () => {
   // The settings form's mcp_dir help: the split stream shares hot_retention
   // and archives past the hot window as mcp-*.log.zst.
   const specStart = appJs.indexOf('const SETTINGS_GROUPS = [');
-  const spec = appJs.slice(specStart, appJs.indexOf('\n];', specStart));
+  assert.ok(specStart >= 0, 'app.js has no SETTINGS_GROUPS — contract is blind');
+  const specEnd = appJs.indexOf('\n];', specStart);
+  assert.ok(specEnd > specStart, 'SETTINGS_GROUPS closing bracket not found — contract is blind');
+  const spec = appJs.slice(specStart, specEnd);
   const field = /\{\s*key: 'mcp_dir'[^}]*\}/.exec(spec);
   assert.ok(field, 'SETTINGS_GROUPS has no mcp_dir field — contract is blind');
   const help = /help:\s*'([^']*)'/.exec(field[0]);

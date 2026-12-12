@@ -12,8 +12,6 @@ package protocol
 
 import (
 	"strings"
-
-	"model-proxy/internal/protocol/wire"
 )
 
 // PairCapabilities declares one conversion pair's request-side contract.
@@ -78,7 +76,7 @@ var conversionCapabilityMatrix = map[conversionPair]PairCapabilities{
 // ConversionCapabilities returns the declared capability view for one
 // conversion direction. ok=false means no conversion exists (same protocol
 // needs none; the pair is outside the registry).
-func ConversionCapabilities(from, to wire.Protocol) (PairCapabilities, bool) {
+func ConversionCapabilities(from, to Protocol) (PairCapabilities, bool) {
 	if from == to {
 		return PairCapabilities{}, false
 	}
@@ -88,14 +86,14 @@ func ConversionCapabilities(from, to wire.Protocol) (PairCapabilities, bool) {
 
 // inboundProtocols are the client protocols the proxy serves; ConversionDoctorLines
 // reports the per-direction capability summary for one backend protocol.
-var inboundProtocols = []wire.Protocol{protocolAnthropic, protocolOpenAI, protocolResponses}
+var inboundProtocols = []Protocol{protocolAnthropic, protocolOpenAI, protocolResponses}
 
 // ConversionDoctorLines renders the doctor-facing capability summary for one
 // backend protocol: one line per inbound client protocol that would convert,
 // listing the scanner refusals (fail-closed) and documented degradations.
 // Same-protocol clients need no conversion and are omitted.
 func ConversionDoctorLines(backend string) []string {
-	target := wire.Protocol(backend)
+	target := Protocol(backend)
 	var lines []string
 	for _, from := range inboundProtocols {
 		if from == target {

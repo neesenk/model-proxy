@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"model-proxy/internal/provider"
 )
 
 // fakeUpstream records every request body, path and parsed model field, and
@@ -63,14 +65,6 @@ func (f *fakeUpstream) models() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.seenModels...)
-}
-
-func (f *fakeUpstream) reset() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.bodies = nil
-	f.seenModels = nil
-	f.paths = nil
 }
 
 func (f *fakeUpstream) lastBody() string {
@@ -134,4 +128,18 @@ func respondScripted(scripts ...respScript) func(hit int, w http.ResponseWriter,
 		}
 		w.Write([]byte(s.body))
 	}
+}
+
+// vendorDialectProv is the harness provider answering in a vendor's error
+// dialect: the neutral double with that vendor's REAL translator embedded,
+// the way the vendor's provider itself carries it.
+type vendorDialectProv struct {
+	testProv
+	provider.ErrorTranslator
+}
+
+// dialectProv builds the harness provider that authenticates with key and
+// answers in the error dialect the given translator renders.
+func dialectProv(key string, translator provider.ErrorTranslator) provider.Provider {
+	return &vendorDialectProv{testProv: testProv{key: key}, ErrorTranslator: translator}
 }

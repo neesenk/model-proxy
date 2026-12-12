@@ -147,9 +147,9 @@ func (p *Proxy) probeAllModelCaps(ctx context.Context) {
 			// marks the hinted leg; decisions has no probe leg (hint resolves
 			// it before caps are ever consulted), so all three legs record No.
 			// Synthesis is free (no network), so disabled models are covered too.
-			verdict := runtimewire.ModelProtocols{Chat: triNo, Anthropic: triNo, Responses: triNo}
+			verdict := runtimewire.ModelProtocols{Chat: runtimewire.No, Anthropic: runtimewire.No, Responses: runtimewire.No}
 			if hint == "responses" {
-				verdict.Responses = triYes
+				verdict.Responses = runtimewire.Yes
 			}
 			if _, ok := p.modelCaps.ProviderFingerprint(name); !ok || len(models) > 0 {
 				for _, m := range models {

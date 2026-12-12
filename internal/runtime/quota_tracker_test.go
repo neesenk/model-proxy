@@ -30,11 +30,26 @@ func TestPollAllMergesAndPersists(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.json")
 	tr := NewQuotaTracker(path,
 		func() *configdomain.Config { return &configdomain.Config{} },
-		func() map[string]provider.Provider { return map[string]provider.Provider{"x": planQuota(0.5)} },
+		func() map[string]provider.Provider {
+			return map[string]provider.Provider{
+				"x":     planQuota(0.5),
+				"ghost": planQuota(0.8),
+			}
+		},
 		newTestManager(0))
 	tr.PollAll(time.Now())
 	if s := tr.Snapshot("x"); s == nil || s.RemainingPct != 0.5 {
-		t.Fatalf("PollAll snapshot = %+v", s)
+		t.Fatalf("PollAll snapshot x = %+v", s)
+	}
+	if s := tr.Snapshot("ghost"); s == nil || s.RemainingPct != 0.8 {
+		t.Fatalf("PollAll snapshot ghost = %+v", s)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "ghost") {
+		t.Fatalf("precondition failed: ghost was not persisted to %s: %s", path, raw)
 	}
 
 	// Load restores only keys that exist in the CURRENT provider set (the

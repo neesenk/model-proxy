@@ -22,18 +22,23 @@ func TestStatsConfigAccessors(t *testing.T) {
 		t.Errorf("default db path = %q", got)
 	}
 
+	assertRetentionDurationCases(t, func(raw string) time.Duration { return (StatsConfig{Retention: raw}).RetentionDuration() }, "48h", 48*time.Hour)
+}
+
+func assertRetentionDurationCases(t *testing.T, eval func(string) time.Duration, validRaw string, validWant time.Duration) {
+	t.Helper()
 	for _, tc := range []struct {
 		name string
-		cfg  StatsConfig
+		raw  string
 		want time.Duration
 	}{
-		{name: "default", want: 720 * time.Hour},
-		{name: "zero", cfg: StatsConfig{Retention: "0"}, want: 0},
-		{name: "valid", cfg: StatsConfig{Retention: "48h"}, want: 48 * time.Hour},
-		{name: "invalid", cfg: StatsConfig{Retention: "bad"}, want: 720 * time.Hour},
+		{name: "default", raw: "", want: 720 * time.Hour},
+		{name: "zero", raw: "0", want: 0},
+		{name: "valid", raw: validRaw, want: validWant},
+		{name: "invalid", raw: "bad", want: 720 * time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.cfg.RetentionDuration(); got != tc.want {
+			if got := eval(tc.raw); got != tc.want {
 				t.Errorf("RetentionDuration() = %v, want %v", got, tc.want)
 			}
 		})
@@ -108,22 +113,7 @@ func TestRequestLogConfigAccessors(t *testing.T) {
 		t.Errorf("negative max body fallback = %d", got)
 	}
 
-	for _, tc := range []struct {
-		name string
-		cfg  RequestLogConfig
-		want time.Duration
-	}{
-		{name: "default", want: 720 * time.Hour},
-		{name: "zero", cfg: RequestLogConfig{Retention: "0"}, want: 0},
-		{name: "valid", cfg: RequestLogConfig{Retention: "12h"}, want: 12 * time.Hour},
-		{name: "invalid", cfg: RequestLogConfig{Retention: "bad"}, want: 720 * time.Hour},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.cfg.RetentionDuration(); got != tc.want {
-				t.Errorf("RetentionDuration() = %v, want %v", got, tc.want)
-			}
-		})
-	}
+	assertRetentionDurationCases(t, func(raw string) time.Duration { return (RequestLogConfig{Retention: raw}).RetentionDuration() }, "12h", 12*time.Hour)
 }
 
 func TestRequestLogSessionHeaders(t *testing.T) {

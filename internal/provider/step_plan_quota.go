@@ -11,7 +11,6 @@ import (
 	"io"
 	"math"
 	"math/big"
-	"net/http"
 	"strings"
 	"time"
 
@@ -253,13 +252,7 @@ func stepPlanTimestamp(ms *int64) (time.Time, error) {
 // Returns "" when neither is set (not configured → Quota reports a sync error
 // without a request).
 func (p *StepPlanProvider) usageURL() string {
-	if p.cfg.UsageURL != "" {
-		return p.cfg.UsageURL
-	}
-	if p.cfg.OpenAIBaseURL == "" {
-		return ""
-	}
-	return strings.TrimRight(p.cfg.OpenAIBaseURL, "/") + "/usage"
+	return derivedUsageURL(p.cfg, "/usage")
 }
 
 // Quota GETs the official usage endpoint and parses the Step Plan usage body.
@@ -270,26 +263,15 @@ func (p *StepPlanProvider) usageURL() string {
 // a successful BillingPlan measurement carrying Allowed=false and the true
 // Credit numbers (ParseStepPlanQuota).
 func (p *StepPlanProvider) Quota() (*QuotaSnapshot, error) {
-	url := p.usageURL()
-	if url == "" {
-		return &QuotaSnapshot{Billing: BillingUnknown, Err: "openai_base_url not set"}, nil
-	}
-	headers := map[string]string{"Accept": "application/json"}
-	for k, v := range p.cfg.Headers {
-		headers[k] = v
-	}
-	body, fail, ok := usageGet(url, p.cfg.ProxyURL, p.AuthHeaders, headers, func(code int) string {
-		if code == http.StatusUnauthorized || code == http.StatusForbidden {
-			return fmt.Sprintf("HTTP %d — check API key", code)
-		}
-		return fmt.Sprintf("HTTP %d", code)
-	})
-	if !ok {
-		return fail, nil
-	}
-	s, err := ParseStepPlanQuota(body, time.Now())
-	if err != nil {
-		return quotaFormatSnapshot("not step-plan usage format: "+err.Error(), body), nil
-	}
-	return s, nil
+	return fetchJSONQuota(
+		p.usageURL(),
+		p.cfg.ProxyURL,
+		p.AuthHeaders,
+		p.cfg.Headers,
+		"",
+		"not step-plan usage format",
+		func(body []byte, _ string) (*QuotaSnapshot, error) {
+			return ParseStepPlanQuota(body, time.Now())
+		},
+	)
 }

@@ -99,6 +99,7 @@ func TestUC_401RefreshFailsFailover(t *testing.T) {
 func TestUC_ClientDisconnectStopsUpstream(t *testing.T) {
 	var upstreamRead int64
 	var upstreamBroken int32
+	firstChunkSent := make(chan struct{}, 1)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Stream slowly; detect when the proxy closes the connection.
 		w.Header().Set("content-type", "text/event-stream")
@@ -113,7 +114,18 @@ func TestUC_ClientDisconnectStopsUpstream(t *testing.T) {
 			if fl != nil {
 				fl.Flush()
 			}
-			time.Sleep(20 * time.Millisecond)
+			if i == 0 {
+				select {
+				case firstChunkSent <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-r.Context().Done():
+				atomic.StoreInt32(&upstreamBroken, 1)
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
 		}
 	}))
 	defer up.Close()
@@ -130,23 +142,28 @@ func TestUC_ClientDisconnectStopsUpstream(t *testing.T) {
 	px := httptest.NewServer(http.HandlerFunc(p.Handler))
 	defer px.Close()
 
-	// Client cancels its request almost immediately.
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	// Cancel deterministically once upstream has started streaming.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "POST", px.URL+"/v1/responses", stringReader(`{"model":"gpt-5.5","input":[]}`))
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		// context deadline exceeded during the dial/read is fine — the point is
-		// the proxy should stop pulling upstream shortly after.
-		if resp != nil {
-			resp.Body.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req, _ := http.NewRequestWithContext(ctx, "POST", px.URL+"/v1/responses", stringReader(`{"model":"gpt-5.5","input":[]}`))
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
 		}
-	} else {
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
+	}()
+	select {
+	case <-firstChunkSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream never started streaming")
 	}
+	cancel()
+	<-done
 
-	// The upstream write error is observable — poll for it instead of
+	// The upstream disconnect is observable — poll for it instead of
 	// sleeping a fixed 300ms (AGENTS.md: no fixed sleeps to prove timing).
 	waitUntil(t, "upstream to see the disconnect write error", func() bool {
 		return atomic.LoadInt32(&upstreamBroken) == 1
@@ -308,10 +325,8 @@ func (f *fakeProviderImpl) RewriteRequest(targetURL string, body []byte, path st
 	f.mu.Unlock()
 	return targetURL, body
 }
-func (f *fakeProviderImpl) Refresh() error                 { return nil }
-func (f *fakeProviderImpl) Logout() error                  { return nil }
-func (f *fakeProviderImpl) Usage() error                   { return nil }
-func (f *fakeProviderImpl) FetchModels() ([]string, error) { return nil, nil }
+func (f *fakeProviderImpl) Refresh() error                                { return nil }
+func (f *fakeProviderImpl) FetchModels(context.Context) ([]string, error) { return nil, nil }
 func (f *fakeProviderImpl) Quota() (*provider.QuotaSnapshot, error) {
 	return &provider.QuotaSnapshot{Billing: provider.BillingUnknown}, nil
 }
@@ -354,11 +369,29 @@ func setPoolHome(t *testing.T, dir string) {
 	t.Setenv("HOME", dir)
 }
 
-// legacyPoolPath is test support for constructing compatibility fixtures. The
-// production adapter intentionally exposes no legacy-path wrapper; fallback
-// ownership remains inside accounts.Store.LoadSnapshot.
-func legacyPoolPath(name string) string {
-	return accounts.NewStore(accounts.HomeDir()).LegacyPath(name)
+// writeOAuthPoolFile writes a 1-account plural OAuth pool under the current
+// test HOME (used by OAuth forward/guard/refresh/web integration tests).
+func writeOAuthPoolFile(t *testing.T, name, providerID, upstreamID, email, blob string) string {
+	t.Helper()
+	id := accounts.OAuthAccountID(upstreamID)
+	label := email
+	if label == "" {
+		label = upstreamID
+	}
+	if err := accounts.NewStore(accounts.HomeDir()).Save(name, providerID, accounts.Pool{
+		Version: 1,
+		Accounts: []accounts.Account{{
+			ID:      id,
+			Kind:    accounts.AccountKindOAuth,
+			Label:   label,
+			Email:   email,
+			OAuth:   []byte(blob),
+			AddedAt: "2026-07-15T00:00:00Z",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
 
 // useStaticProviderPools prepares real plural credentials for tests that load

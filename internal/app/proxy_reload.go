@@ -8,7 +8,6 @@ import (
 	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/provider"
 	"model-proxy/internal/providerbuild"
-	"model-proxy/internal/providerstore"
 	"model-proxy/internal/routing"
 	runtimewire "model-proxy/internal/runtime/wirecap"
 	"model-proxy/internal/upstreamproxy"
@@ -31,24 +30,14 @@ func (p *Proxy) Reload(configPath string) error {
 	// deadlock against a mutation flow that holds the lock across its reload
 	// callback. Unabsorbed yaml entries still take effect immediately (they
 	// win the merge) and converge into the store at the next boot/mutation.
-	cfg, err := providerstore.LoadEffectiveConfig(configPath, false)
+	cfg, err := configdomain.LoadEffectiveConfig(configPath)
 	if err != nil {
 		return err
 	}
-	// Re-apply the credentials mode (pools + OAuth) before any pool I/O (same
-	// as the constructor): a `credentials:` change takes effect on this reload.
+	// Re-apply the credentials mode before any pool I/O (same as the
+	// constructor): a `credentials:` change takes effect on this reload.
 	accounts.SetProcessCredentialsMode(cfg.CredentialsMode())
-	if note := accounts.CredentialMismatchNote(cfg.Credentials); note != "" {
-		logx.Warnf("[reload] ⚠ %s", note)
-	}
 	built := providerbuild.BuildProviders(cfg, accounts.NewStore(accounts.HomeDir()), providerbuild.BuildOpts())
-	// Provider-key renames (legacy bare-name history → pooled virtual keys)
-	// apply at RELOAD time too, not only at startup: the conversion point of
-	// an OAuth provider is its first re-login, which happens at an arbitrary
-	// runtime moment. The stats pipeline rename runs after the swap (below),
-	// once bare-key writers have stopped; the quota-side rename is applied
-	// right before the lock (see there).
-	renames := providerKeyRenames(built.PoolAccounts)
 	// Re-read model_caps.json from disk BEFORE the lock (file I/O must not
 	// happen under p.mu — red line 2). The CLI `models refresh` writes fresh
 	// verdicts to this file directly; reloading from the daemon's own snapshot
@@ -83,26 +72,8 @@ func (p *Proxy) Reload(configPath string) error {
 	// swaps immutable pointers).
 	notReady := authNotReady(built.Providers)
 	// Build the guard scanner OUTSIDE the lock (regexp compilation + secret
-	// variant precomputation); the lock below only swaps the immutable pointer.
-	// Fail-closed: a scanner that cannot be built rejects the whole reload, so
-	// a generation never runs with less protection than its config declares
-	// (validate rejects bad extra_patterns before this point).
-	scanner, err := buildGuardScanner(cfg, built.Secrets)
-	if err != nil {
-		return fmt.Errorf("build guard scanner: %w", err)
-	}
-	bases, fingerprints := providerBaseURLs(cfg), protocolFingerprints(cfg)
+	fingerprints := protocolFingerprints(cfg)
 	newDerived := routing.DeriveRoutesFrom(cfg)
-	// Quota snapshots carry over BEFORE the generation swap prunes the bare
-	// key — and only once the reload can no longer abort: this renames the
-	// live quota cache while the OLD generation is still current, so it must
-	// follow every fallible pre-lock step (the guard scanner build above is
-	// the last one; nothing between here and the swap can return early).
-	// Applied earlier, a reload aborted by a scanner build failure left the
-	// bare key renamed while the old generation's providers kept polling
-	// quota under it — the account dropped to the unmeasured tier until the
-	// next successful poll.
-	p.runtimeState.RenameQuotaKeys(renames)
 	// Switch config and runtime state as one generation. Persist snapshots take
 	// the same lock order, and request mutations carry the generation captured by
 	// forward, so an old in-flight request cannot repopulate the cleared maps.
@@ -115,23 +86,14 @@ func (p *Proxy) Reload(configPath string) error {
 	// the read lock) see a consistent cfg/providers/poolIndex/expandedRoutes.
 	p.poolIndex = built.PoolIndex
 	p.parentOf = built.ParentOf
-	p.poolAccounts = built.PoolAccounts
 	p.derivedRoutes = newDerived
 	p.expandedRoutes = p.buildExpandedRoutes(notReady)
 	p.routeKeys = routeKeySet(p.expandedRoutes)
 	hw := routing.ConfigRoutingWarnings(cfg, p.expandedRoutes)
 	p.routeWarnings = hw
-	// Swap the guard scanner with the same generation: in-flight requests keep
-	// their snapshot's scanner; new requests see the new credential set
-	// (login adds protection, logout drops it, immediately at reload). The
-	// pool/OAuth secret subsets are stored alongside so the refresh loop's
-	// in-place re-syncs always rebuild from THIS generation's build.
-	p.guardScanner = scanner
 	// S2 auth sources follow the config generation (validate guarantees both
 	// files exist for non-loopback listens; loopback may have either unset).
 	p.applyAuthSources(cfg)
-	p.guardPoolSecrets = built.PoolSecrets
-	p.guardOAuthSecrets = built.OAuthSecrets
 	liveKeys := providerKeySet(p.providers)
 	p.runtimeState.ReplaceGeneration(generation, liveKeys)
 	// Quota snapshots are backend-synced observations, not config-derived
@@ -151,7 +113,6 @@ func (p *Proxy) Reload(configPath string) error {
 	// in-flight pre-reload probe pass cannot write its verdicts back. The
 	// restore source is the DISK re-read above, so CLI-written verdicts reach
 	// the running daemon on the refresh-triggered SIGHUP.
-	p.wireCaps.Reconfigure(bases)
 	p.modelCaps.Restore(modelCapsOnDisk, fingerprints)
 	p.mu.Unlock()
 	// Prune tracker-side failed-sync records (SyncErrors / credential_alerts)
@@ -159,24 +120,6 @@ func (p *Proxy) Reload(configPath string) error {
 	// Manager.quotas and Manager.denials, while syncErrs lives on QuotaTracker
 	// and would otherwise keep advertising a deleted account/provider forever.
 	p.quota.PruneSyncErrors(generation, liveKeys)
-	// Stats-side of the reload key migration (see the renames comment above):
-	// durable buckets, cumulative counters, diff baselines, and pending
-	// batches move together so /api/tokens and range queries agree on the new
-	// key without a restart. In-flight old-generation commits that land on the
-	// bare key after this point are absorbed by the next rename pass
-	// (idempotent).
-	if p.stats != nil && p.flusher != nil {
-		for from, to := range renames {
-			moved, err := p.flusher.RenameProviderKeyLive(p.stats, from, to)
-			if err != nil {
-				logx.Warnf("[reload] ⚠ stats provider key migration %s → %s failed: %v (history stays under %s until the next pass)", from, to, err, from)
-				continue
-			}
-			if moved > 0 {
-				logx.Infof("[reload] stats migrated %d bucket row(s) from provider key %s → %s", moved, from, to)
-			}
-		}
-	}
 	// Re-publish the config-level global proxy for the automatic chain used by
 	// non-forwarding outbound calls (see NewProxyWithStatePath).
 	upstreamproxy.SetDefaultProxy(cfg.Proxy)
@@ -215,11 +158,6 @@ func (p *Proxy) Reload(configPath string) error {
 	if cfg.RequestLog.Enabled && p.reqLog == nil {
 		logx.Warnf("[reload] request_log.enabled is true but logging is not active (reload cannot start it); restart the daemon to enable request logging")
 	}
-	// The security audit log IS reload-owned (unlike request_log): reconcile
-	// the logger with the new generation — audit off→on starts it now, on→off
-	// drains+stops it, an audit_path change swaps to the new file. In-flight
-	// requests keep their snapshot's logger until it drains.
-	p.reconcileSecLog(cfg)
 	return appliedWarning
 }
 
@@ -298,7 +236,7 @@ func providerKeySet(providers map[string]provider.Provider) map[string]bool {
 // is evaluated by authNotReady OUTSIDE the write lock (it may do credential
 // I/O); this function only reads the precomputed notReady set.
 func (p *Proxy) expandTarget(t configdomain.RouteTarget, notReady map[string]bool) []configdomain.RouteTarget {
-	expanded := newResolver(p, p.providers, p.poolIndex).Expand(t)
+	expanded := newResolver(p.poolIndex).Expand(t)
 	kept := expanded[:0]
 	for _, rt := range expanded {
 		impl := p.providers[rt.Provider]

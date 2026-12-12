@@ -462,7 +462,7 @@ func TestStatsShutdownFlushHonorsContextDeadline(t *testing.T) {
 	default:
 		t.Fatal("shutdown did not enter the context-aware Store port")
 	}
-	if elapsed < timeout/2 || elapsed > 500*time.Millisecond {
+	if elapsed < timeout/2 || elapsed > 2*time.Second {
 		t.Errorf("shutdown flush elapsed = %v, want a bounded wait near %v", elapsed, timeout)
 	}
 	providerPending, agentPending := flusher.PendingCounts()

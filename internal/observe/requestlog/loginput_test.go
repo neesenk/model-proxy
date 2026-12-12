@@ -49,13 +49,13 @@ func TestBuildInputSessionIDPrefersLogCtx(t *testing.T) {
 	if in.SessionID != "from-ctx" {
 		t.Errorf("session id = %q, want from-ctx", in.SessionID)
 	}
-	// An empty LogCtx.SessionID keeps the legacy header fallback for callers
-	// that predate the allowlist.
+	// Empty LogCtx.SessionID stays empty so BuildInput never bypasses the
+	// caller's session_headers allowlist.
 	in2 := BuildInput(
 		LogCtx{RequestID: "r2"},
 		r, "anthropic", "m", configdomain.RouteTarget{}, resp, time.Now(), nil,
 	)
-	if in2.SessionID != "from-header" {
-		t.Errorf("legacy fallback session id = %q, want from-header", in2.SessionID)
+	if in2.SessionID != "" {
+		t.Errorf("empty LogCtx session id = %q, want empty", in2.SessionID)
 	}
 }

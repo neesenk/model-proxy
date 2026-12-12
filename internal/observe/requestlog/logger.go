@@ -1,150 +1,155 @@
 package requestlog
 
 import (
-	"model-proxy/internal/observe/logfile"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
+
+	"model-proxy/internal/observe/logx"
 )
 
 const (
-	// filePrefix names both the active per-day file and its size-rotated
-	// archives inside Directory for the default (LLM) stream.
-	filePrefix = "requests-"
-	// MCPFilePrefix names the split MCP gateway stream's files (mcp-).
+	// DefaultFilePrefix names the default (LLM) request-log stream files.
+	DefaultFilePrefix = "requests-"
+	// MCPFilePrefix names the split MCP gateway stream's files.
 	MCPFilePrefix = "mcp-"
+
+	dayFileLayout  = "20060102"
+	dayCheckLayout = "2006-01-02"
+	fileExtension  = ".log"
+	zstdSuffix     = ".zst"
+	zstdTmpSuffix  = ".zst.tmp"
+	logFileMode    = 0o600
+	dirMode        = 0o700
+
+	DefaultQueueCapacity = 2048
+	DefaultMaxBytes      = 16 << 20 // 16 MiB
+	SweepInterval        = time.Hour
+	writeBatchMax        = 64
 )
 
-// Options contains already-resolved request-log policy values. FilePrefix
-// selects the stream's file naming ("" = requests-; requestlog.MCPFilePrefix
-// for the split MCP stream) — the query side must scan with the same prefix.
-// MinFreeBytes/MaxUsedPercent arm the underlying logfile sink's disk guard
-// (both <= 0 = unarmed).
+// Options configures a request-log Logger.
 type Options struct {
 	Directory      string
 	FilePrefix     string
 	MaxFileSize    int64
 	MaxBodyBytes   int
 	Retention      time.Duration
+	HotRetention   time.Duration
 	MinFreeBytes   int64
 	MaxUsedPercent int
-	// OnChange is the sink's directory-change hook (logfile.Options.OnChange):
-	// the composition root wires the tailing index's Notify here.
-	OnChange func()
+	QueueCapacity  int
+	// Index, when non-nil, receives write-through metadata rows directly from
+	// the writer goroutine and deletion notices from sweep/guard/archive.
+	Index *Index
 	// AggregateStream, when set (request_log.aggregate_streams), folds a
-	// completed SSE response of the given client protocol into its JSON
-	// response; the composition root injects the protocol package's
-	// aggregator (this package does not depend on it). See aggregateStream.
+	// completed 2xx LLM SSE body into its aggregated JSON response.
 	AggregateStream func(protocol string, body []byte) ([]byte, error)
-	// HotRetention, when > 0, zstd-archives rotated files older than the
-	// window (see logfile.Options.HotRetention): indexed queries, the scan
-	// fallback and the Requests page then cover hot files only — archives
-	// are offline analysis data. 0 keeps all files plain. Restart-only.
-	HotRetention time.Duration
 }
 
-// Logger owns the non-blocking queue and its single JSONL writer goroutine.
-// Persistence (queue, rotation, retention, permissions) is delegated to the
-// shared observe/logfile sink; this wrapper only binds the request-log record
-// encoding and accessors. The application lifecycle must stop producers
-// before calling Shutdown.
+// Logger owns the non-blocking record queue, single JSONL writer goroutine
+// (with non-renaming size/day rotation), write-through SQLite indexing,
+// retention + disk-space guard sweeps, and cold zstd archiving.
 type Logger struct {
-	sink         *logfile.Logger
-	maxBodyBytes int
-	aggregate    func(protocol string, body []byte) ([]byte, error)
+	opts      Options
+	encodes   chan *Record
+	done      chan struct{}
+	closed    chan struct{}
+	dropped   atomic.Uint64
+	writeErrs atomic.Uint64
+	stopOnce  sync.Once
+	// stopMu serializes Enqueue's closed-check+send against Run's close+drain.
+	stopMu sync.Mutex
+
+	// Test seams (nil/default in production).
+	freeSpace func(dir string) (free, total int64, err error)
+	archiveFn func(src string) error
+	nowFn     func() time.Time
+
+	line          []byte
+	maxBodyBytes  int
+	activeMu      sync.Mutex
+	activeName    atomic.Pointer[string]
+	archivingFile string
+	archiveWake   chan struct{}
+	archiveStop   chan struct{}
+	archiveDone   chan struct{}
 }
 
-// New returns a logger. Run must be started exactly once before Shutdown.
-func New(options Options) *Logger {
-	prefix := options.FilePrefix
-	if prefix == "" {
-		prefix = filePrefix
+// New returns a Logger. Run must be started once before Shutdown.
+func New(opts Options) *Logger {
+	if opts.FilePrefix == "" {
+		opts.FilePrefix = DefaultFilePrefix
+	}
+	if opts.QueueCapacity <= 0 {
+		opts.QueueCapacity = DefaultQueueCapacity
+	}
+	if opts.MaxFileSize <= 0 {
+		opts.MaxFileSize = DefaultMaxBytes
 	}
 	return &Logger{
-		sink: logfile.New(logfile.Options{
-			Directory:      options.Directory,
-			FilePrefix:     prefix,
-			MaxBytes:       options.MaxFileSize,
-			Retention:      options.Retention,
-			HotRetention:   options.HotRetention,
-			MinFreeBytes:   options.MinFreeBytes,
-			MaxUsedPercent: options.MaxUsedPercent,
-			Tag:            "request_log",
-			OnChange:       options.OnChange,
-		}),
-		maxBodyBytes: options.MaxBodyBytes,
-		aggregate:    options.AggregateStream,
+		opts:         opts,
+		encodes:      make(chan *Record, opts.QueueCapacity),
+		done:         make(chan struct{}),
+		closed:       make(chan struct{}),
+		freeSpace:    volumeFreeSpace,
+		archiveFn:    archiveZstd,
+		nowFn:        time.Now,
+		maxBodyBytes: opts.MaxBodyBytes,
+		archiveWake:  make(chan struct{}, 1),
+		archiveStop:  make(chan struct{}),
+		archiveDone:  make(chan struct{}),
 	}
 }
 
-// Enqueue offers a record without blocking the request path; a full queue
-// drops the record and counts it in Dropped.
+// Enqueue offers one record without blocking the request path.
 func (l *Logger) Enqueue(record *Record) {
 	if l == nil || record == nil {
 		return
 	}
-	l.sink.Enqueue(func(_ time.Time, buf []byte) ([]byte, error) {
-		l.aggregateStream(record)
-		return appendRecordLine(buf[:0], record), nil
-	})
+	l.stopMu.Lock()
+	select {
+	case <-l.closed:
+		l.stopMu.Unlock()
+		l.countDropped("logger stopped")
+		return
+	case <-l.done:
+		l.stopMu.Unlock()
+		l.countDropped("logger stopped")
+		return
+	default:
+	}
+	select {
+	case l.encodes <- record:
+		l.stopMu.Unlock()
+	default:
+		l.stopMu.Unlock()
+		l.countDropped("queue full")
+	}
 }
 
-// aggregateStream stores a completed LLM stream as its aggregated JSON
-// response when an aggregator is wired. It runs on the writer goroutine (the
-// fold is CPU work the request path never pays) and only replaces bytes that
-// are not evidence: a 2xx, untruncated, LLM (not MCP) SSE body the aggregator
-// folds cleanly (it rejects streams with no terminal or an in-stream error),
-// and only when the fold yields the same usage the index and session costs
-// derive from the body. Anything else keeps the raw stream.
-func (l *Logger) aggregateStream(record *Record) {
-	if l.aggregate == nil || record.Kind != "" || record.Status < 200 || record.Status >= 300 ||
-		record.responseTruncated || !looksLikeSSE(record.ResponseBody) {
-		return
+func (l *Logger) countDropped(cause string) {
+	n := l.dropped.Add(1)
+	if n == 1 || n%1000 == 0 {
+		logx.Warnf("[request_log] %s, dropped %d records total", cause, n)
 	}
-	folded, err := l.aggregate(record.Protocol, []byte(record.ResponseBody))
-	if err != nil || len(folded) == 0 {
-		return
-	}
-	if ExtractUsage(string(folded)) != ExtractUsage(record.ResponseBody) {
-		return
-	}
-	record.ResponseBody = string(folded)
-	record.ResponseAggregated = true
 }
 
-// looksLikeSSE reports whether a body opens with an SSE field line (after
-// leading whitespace) — a JSON response never does.
-func looksLikeSSE(body string) bool {
-	body = strings.TrimLeft(body, " \t\r\n")
-	for _, field := range []string{"data:", "event:", "id:", "retry:", ":"} {
-		if strings.HasPrefix(body, field) {
-			return true
-		}
-	}
-	return false
-}
-
-// Run drains queued records until Shutdown asks it to finish.
-func (l *Logger) Run() {
-	if l == nil {
-		return
-	}
-	l.sink.Run()
-}
-
-// Shutdown drains accepted records and waits for Run to close the file.
-func (l *Logger) Shutdown() {
-	if l == nil {
-		return
-	}
-	l.sink.Shutdown()
-}
-
-// Dropped returns how many records a full queue has discarded.
+// Dropped returns how many records were dropped (queue full or after stop).
 func (l *Logger) Dropped() uint64 {
 	if l == nil {
 		return 0
 	}
-	return l.sink.Dropped()
+	return l.dropped.Load()
 }
 
 // WriteErrors returns how many records failed to persist.
@@ -152,7 +157,7 @@ func (l *Logger) WriteErrors() uint64 {
 	if l == nil {
 		return 0
 	}
-	return l.sink.WriteErrors()
+	return l.writeErrs.Load()
 }
 
 // Directory returns the JSONL directory.
@@ -160,7 +165,7 @@ func (l *Logger) Directory() string {
 	if l == nil {
 		return ""
 	}
-	return l.sink.Directory()
+	return l.opts.Directory
 }
 
 // MaxBodyBytes returns the configured capture limit.
@@ -176,5 +181,833 @@ func (l *Logger) HotRetention() time.Duration {
 	if l == nil {
 		return 0
 	}
-	return l.sink.HotRetention()
+	return l.opts.HotRetention
+}
+
+// Index returns the attached SQLite index, if any.
+func (l *Logger) Index() *Index {
+	if l == nil {
+		return nil
+	}
+	return l.opts.Index
+}
+
+// Shutdown drains queued records, flushes the index, stops the archive worker,
+// and waits for Run to exit.
+func (l *Logger) Shutdown() {
+	if l == nil {
+		return
+	}
+	l.stopOnce.Do(func() { close(l.done) })
+	<-l.closed
+}
+
+// Run drains queued records until Shutdown asks it to finish.
+func (l *Logger) Run() {
+	if l == nil {
+		return
+	}
+	defer func() {
+		l.stopMu.Lock()
+		defer l.stopMu.Unlock()
+		close(l.closed)
+		for {
+			select {
+			case <-l.encodes:
+				l.countDropped("logger stopped")
+			default:
+				return
+			}
+		}
+	}()
+	if err := EnsureDir(l.opts.Directory); err != nil {
+		logx.Warnf("[request_log] mkdir %s: %v - logging disabled", l.opts.Directory, err)
+		return
+	}
+	if l.opts.Index != nil {
+		if err := l.opts.Index.Sync(); err != nil {
+			logx.Warnf("[request_log] startup index sync failed: %v", err)
+		}
+	}
+	writer := newWriter(l.opts.Directory, l.opts.FilePrefix, l.opts.MaxFileSize, func(name string) {
+		l.setActiveName(name)
+	})
+	writer.coordMu = &l.activeMu
+	writer.skipFile = func(name string) bool {
+		return l.archivingFile != "" && name == l.archivingFile
+	}
+	defer writer.Close()
+
+	archiveStarted := false
+	if l.opts.HotRetention > 0 {
+		archiveStarted = true
+		go l.archiveWorker()
+	}
+
+	ticker := time.NewTicker(SweepInterval)
+	defer ticker.Stop()
+	l.sweepAndGuard(l.nowFn(), writer.Path())
+
+	batch := make([]indexEntry, 0, writeBatchMax)
+	indexSyncNeeded := false
+	flushBatch := func() {
+		if l.opts.Index == nil {
+			batch = batch[:0]
+			return
+		}
+		if indexSyncNeeded {
+			batch = batch[:0]
+			if err := l.opts.Index.Sync(); err != nil {
+				logx.Warnf("[request_log] index sync recovery failed: %v", err)
+				return
+			}
+			indexSyncNeeded = false
+			return
+		}
+		if len(batch) == 0 {
+			return
+		}
+		if err := l.opts.Index.InsertBatch(batch); err != nil {
+			logx.Warnf("[request_log] index insert failed: %v", err)
+			indexSyncNeeded = true
+		}
+		batch = batch[:0]
+	}
+	writeOne := func(rec *Record) {
+		if entry, ok := l.writeRecord(writer, rec, l.nowFn()); ok && l.opts.Index != nil {
+			batch = append(batch, entry)
+		}
+	}
+
+	drainAndStop := func() {
+		for {
+			select {
+			case rec := <-l.encodes:
+				writeOne(rec)
+				if len(batch) >= writeBatchMax {
+					flushBatch()
+				}
+			default:
+				if archiveStarted {
+					close(l.archiveStop)
+					<-l.archiveDone
+				}
+				flushBatch()
+				l.sweep(l.nowFn(), writer.Path())
+				return
+			}
+		}
+	}
+
+	for {
+		select {
+		case rec := <-l.encodes:
+			writeOne(rec)
+			// Coalesce immediately available records into one SQLite transaction,
+			// bounded by iteration count so Index==nil or write failures never
+			// starve ticker.C or Shutdown.
+			for count := 1; count < writeBatchMax; count++ {
+				select {
+				case <-l.done:
+					drainAndStop()
+					return
+				default:
+				}
+				select {
+				case next := <-l.encodes:
+					writeOne(next)
+				default:
+					goto drained
+				}
+			}
+		drained:
+			flushBatch()
+		case <-ticker.C:
+			if indexSyncNeeded {
+				flushBatch()
+			}
+			l.sweepAndGuard(l.nowFn(), writer.Path())
+		case <-l.done:
+			drainAndStop()
+			return
+		}
+	}
+}
+
+func (l *Logger) setActiveName(name string) {
+	cp := name
+	l.activeName.Store(&cp)
+}
+
+func (l *Logger) currentActiveName() string {
+	if p := l.activeName.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func (l *Logger) currentArchivingFile() string {
+	l.activeMu.Lock()
+	name := l.archivingFile
+	l.activeMu.Unlock()
+	return name
+}
+
+func (l *Logger) writeRecord(writer *fileWriter, rec *Record, now time.Time) (indexEntry, bool) {
+	l.aggregateStream(rec)
+	line := appendRecordLine(l.line[:0], rec)
+	l.line = line
+	fileName, offset, length, err := writer.WriteLine(line, now)
+	if err != nil {
+		n := l.writeErrs.Add(1)
+		if n == 1 || n%1000 == 0 {
+			logx.Warnf("[request_log] write failed (lost %d records total): %v", n, err)
+		}
+		return indexEntry{}, false
+	}
+	return indexEntry{
+		record: stripBodies(*rec),
+		file:   fileName,
+		offset: offset,
+		length: length,
+	}, true
+}
+
+func stripBodies(rec Record) Record {
+	rec.RequestBody = ""
+	rec.ResponseBody = ""
+	rec.ResponseHeaders = ""
+	return rec
+}
+
+func (l *Logger) aggregateStream(record *Record) {
+	if l.opts.AggregateStream == nil || record.Kind != "" || record.Status < 200 || record.Status >= 300 ||
+		record.responseTruncated || !looksLikeSSE(record.ResponseBody) {
+		return
+	}
+	folded, err := l.opts.AggregateStream(record.Protocol, []byte(record.ResponseBody))
+	if err != nil || len(folded) == 0 {
+		return
+	}
+	record.ResponseBody = string(folded)
+	record.ResponseAggregated = true
+}
+
+func looksLikeSSE(body string) bool {
+	body = strings.TrimLeft(body, " \t\r\n")
+	for _, field := range []string{"data:", "event:", "id:", "retry:", ":"} {
+		if strings.HasPrefix(body, field) {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *Logger) sweepAndGuard(now time.Time, activePath string) {
+	l.sweep(now, activePath)
+	l.guard(activePath)
+	if l.opts.HotRetention > 0 {
+		select {
+		case l.archiveWake <- struct{}{}:
+		default:
+		}
+	} else {
+		l.reapOrphanTmps()
+	}
+	if l.opts.Index != nil {
+		_ = l.opts.Index.PruneMissing()
+	}
+}
+
+func (l *Logger) sweep(now time.Time, activePath string) {
+	if l.opts.Retention <= 0 {
+		return
+	}
+	cutoff := now.Add(-l.opts.Retention)
+	entries, err := os.ReadDir(l.opts.Directory)
+	if err != nil {
+		logx.Warnf("[request_log] sweep readdir %s: %v", l.opts.Directory, err)
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if archiving := l.currentArchivingFile(); archiving != "" && name == archiving {
+			continue
+		}
+		path := filepath.Join(l.opts.Directory, name)
+		if activePath != "" && path == activePath {
+			continue
+		}
+		var expired, plainLog bool
+		switch {
+		case isLogFile(name, l.opts.FilePrefix):
+			info, err := entry.Info()
+			if err != nil {
+				continue
+			}
+			expired = info.ModTime().Before(cutoff)
+			plainLog = true
+		case isZstdFile(name, l.opts.FilePrefix):
+			if day, ok := archiveDay(name, l.opts.FilePrefix, now.Location()); ok {
+				expired = day.Before(cutoff)
+			}
+		default:
+			continue
+		}
+		if !expired {
+			continue
+		}
+		if archiving := l.currentArchivingFile(); archiving != "" && name == archiving {
+			continue
+		}
+		if err := os.Remove(path); err != nil {
+			logx.Warnf("[request_log] sweep remove %s: %v", name, err)
+			continue
+		}
+		if plainLog && l.opts.Index != nil {
+			_ = l.opts.Index.DeleteFile(name)
+		}
+	}
+}
+
+func (l *Logger) guard(activePath string) {
+	if l.opts.MinFreeBytes <= 0 && l.opts.MaxUsedPercent <= 0 {
+		return
+	}
+	free, total, err := l.freeSpace(l.opts.Directory)
+	if err != nil {
+		logx.Warnf("[request_log] disk guard: volume stats %s: %v", l.opts.Directory, err)
+		return
+	}
+	if !l.guardTriggered(free, total) {
+		return
+	}
+	activeName := ""
+	if activePath != "" {
+		activeName = filepath.Base(activePath)
+	}
+	candidates, inFlightBytes, inFlightCount, err := rotatedFiles(l.opts.Directory, l.opts.FilePrefix, activeName, l.currentArchivingFile())
+	if err != nil {
+		logx.Warnf("[request_log] disk guard: list %s: %v", l.opts.Directory, err)
+		return
+	}
+	inFlightNote := ""
+	if inFlightCount > 0 {
+		inFlightNote = fmt.Sprintf("; %d unfinished archive(s) hold %s in .zst.tmp (never deleted)", inFlightCount, formatGiB(inFlightBytes))
+	}
+	var removed int
+	var freed int64
+	for _, tgt := range candidates {
+		if !l.guardTriggered(free, total) {
+			break
+		}
+		if archiving := l.currentArchivingFile(); archiving != "" && tgt.Name == archiving {
+			continue
+		}
+		if err := os.Remove(filepath.Join(l.opts.Directory, tgt.Name)); err != nil {
+			logx.Warnf("[request_log] disk guard: remove %s: %v", tgt.Name, err)
+			break
+		}
+		if isLogFile(tgt.Name, l.opts.FilePrefix) && l.opts.Index != nil {
+			_ = l.opts.Index.DeleteFile(tgt.Name)
+		}
+		removed++
+		freed += tgt.Size
+		free += tgt.Size
+	}
+	if removed == 0 {
+		logx.Warnf("[request_log] disk guard: triggered but no rotated file is deletable (the active file and index are never removed)%s", inFlightNote)
+		return
+	}
+	logx.Infof("[request_log] disk guard: deleted %d rotated file(s) (%s), volume free now ~%s%s",
+		removed, formatGiB(freed), formatGiB(free), inFlightNote)
+}
+
+func (l *Logger) guardTriggered(free, total int64) bool {
+	if l.opts.MinFreeBytes > 0 && free < l.opts.MinFreeBytes {
+		return true
+	}
+	if l.opts.MaxUsedPercent > 0 && total > 0 && (total-free)*100 >= total*int64(l.opts.MaxUsedPercent) {
+		return true
+	}
+	return false
+}
+
+func rotatedFiles(dir, prefix, activeName, archivingName string) (deletable []PruneTarget, inFlightBytes int64, inFlightCount int, err error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if isZstdTmpFile(name, prefix) {
+			if info, err := entry.Info(); err == nil {
+				inFlightBytes += info.Size()
+				inFlightCount++
+			}
+			continue
+		}
+		if (activeName != "" && name == activeName) || (archivingName != "" && name == archivingName) || !(isLogFile(name, prefix) || isZstdFile(name, prefix)) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		deletable = append(deletable, PruneTarget{Name: name, Size: info.Size()})
+	}
+	sort.Slice(deletable, func(i, j int) bool { return deletable[i].Name < deletable[j].Name })
+	return deletable, inFlightBytes, inFlightCount, nil
+}
+
+func formatGiB(n int64) string { return fmt.Sprintf("%.1fGiB", float64(n)/(1<<30)) }
+
+// ---- Cold zstd archiving ----
+
+func (l *Logger) reapOrphanTmps() {
+	entries, err := os.ReadDir(l.opts.Directory)
+	if err != nil {
+		return
+	}
+	archiving := l.opts.HotRetention > 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !isZstdTmpFile(name, l.opts.FilePrefix) {
+			continue
+		}
+		if archiving {
+			srcName := strings.TrimSuffix(strings.TrimSuffix(name, ".tmp"), zstdSuffix)
+			if _, statErr := os.Stat(filepath.Join(l.opts.Directory, srcName)); !os.IsNotExist(statErr) {
+				continue
+			}
+		}
+		_ = os.Remove(filepath.Join(l.opts.Directory, name))
+	}
+}
+
+func (l *Logger) archiveWorker() {
+	defer close(l.archiveDone)
+	for {
+		select {
+		case <-l.archiveStop:
+			return
+		case <-l.archiveWake:
+			l.reapOrphanTmps()
+			l.archivePass()
+		}
+	}
+}
+
+func (l *Logger) archivePass() {
+	entries, err := os.ReadDir(l.opts.Directory)
+	if err != nil {
+		return
+	}
+	cutoff := l.nowFn().Add(-l.opts.HotRetention)
+	active := l.currentActiveName()
+	var cold []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !isLogFile(name, l.opts.FilePrefix) || name == active {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		cold = append(cold, name)
+	}
+	sort.Strings(cold)
+	for _, name := range cold {
+		select {
+		case <-l.archiveStop:
+			return
+		default:
+		}
+		l.archiveOne(name)
+	}
+}
+
+func (l *Logger) archiveOne(name string) {
+	l.activeMu.Lock()
+	if name == l.currentActiveName() {
+		l.activeMu.Unlock()
+		return
+	}
+	l.archivingFile = name
+	l.activeMu.Unlock()
+
+	defer func() {
+		l.activeMu.Lock()
+		l.archivingFile = ""
+		l.activeMu.Unlock()
+	}()
+
+	src := filepath.Join(l.opts.Directory, name)
+	if err := l.archiveFn(src); err != nil {
+		if !os.IsNotExist(err) {
+			logx.Warnf("[request_log] archive %s failed (kept plain; retried next sweep): %v", name, err)
+		}
+		return
+	}
+	if l.opts.Index != nil {
+		_ = l.opts.Index.DeleteFile(name)
+	}
+}
+
+func archiveZstd(src string) error {
+	dst := src + zstdSuffix
+	if _, err := os.Stat(dst); err == nil {
+		return os.Remove(src)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	tmp := dst + ".tmp"
+	if err := compressZstd(src, tmp); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Remove(src); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func compressZstd(src, tmp string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, logFileMode)
+	if err != nil {
+		return err
+	}
+	enc, err := zstd.NewWriter(out)
+	if err != nil {
+		_ = out.Close()
+		return err
+	}
+	if _, err := io.Copy(enc, in); err != nil {
+		_ = enc.Close()
+		_ = out.Close()
+		return err
+	}
+	_ = in.Close()
+	if err := enc.Close(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// ---- One-shot Prune (CLI `model-proxy prune`) ----
+
+// Prunable returns rotated .log and .log.zst files in dir older than cutoff,
+// oldest first, never including today's active file or non-log entries.
+func Prunable(dir, filePrefix string, cutoff, now time.Time) ([]PruneTarget, error) {
+	if filePrefix == "" {
+		filePrefix = DefaultFilePrefix
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	todayDayPrefix := filePrefix + now.Format(dayFileLayout) + "-"
+	legacyTodayName := filePrefix + now.Format(dayFileLayout) + fileExtension
+	activeName := ""
+	bestSeq := 0
+	hasLegacyToday := false
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !isLogFile(name, filePrefix) {
+			continue
+		}
+		if name == legacyTodayName {
+			hasLegacyToday = true
+			continue
+		}
+		if !strings.HasPrefix(name, todayDayPrefix) {
+			continue
+		}
+		mid := strings.TrimSuffix(strings.TrimPrefix(name, todayDayPrefix), fileExtension)
+		n, err := strconv.Atoi(mid)
+		if err != nil || n < 1 {
+			continue
+		}
+		if n > bestSeq {
+			bestSeq = n
+			activeName = name
+		}
+	}
+	if activeName == "" && hasLegacyToday {
+		activeName = legacyTodayName
+	}
+	var targets []PruneTarget
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || name == activeName {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		var aged bool
+		switch {
+		case isLogFile(name, filePrefix):
+			aged = info.ModTime().Before(cutoff)
+		case isZstdFile(name, filePrefix):
+			if day, ok := archiveDay(name, filePrefix, now.Location()); ok {
+				aged = day.Before(cutoff)
+			}
+		default:
+			continue
+		}
+		if aged {
+			targets = append(targets, PruneTarget{Name: name, Size: info.Size()})
+		}
+	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i].Name < targets[j].Name })
+	return targets, nil
+}
+
+// Prune deletes the files Prunable lists and returns what was removed.
+func Prune(dir, filePrefix string, cutoff, now time.Time) ([]PruneTarget, error) {
+	targets, err := Prunable(dir, filePrefix, cutoff, now)
+	if err != nil {
+		return nil, err
+	}
+	removed := make([]PruneTarget, 0, len(targets))
+	for _, tgt := range targets {
+		if err := os.Remove(filepath.Join(dir, tgt.Name)); err != nil {
+			return removed, err
+		}
+		removed = append(removed, tgt)
+	}
+	return removed, nil
+}
+
+// EnsureDir creates dir with owner-only permissions (0700).
+func EnsureDir(dir string) error {
+	if err := os.MkdirAll(dir, dirMode); err != nil {
+		return err
+	}
+	return os.Chmod(dir, dirMode)
+}
+
+func isLogFile(name, prefix string) bool {
+	return strings.HasPrefix(name, prefix) && strings.HasSuffix(name, fileExtension)
+}
+
+func isZstdFile(name, prefix string) bool {
+	return strings.HasPrefix(name, prefix) && strings.HasSuffix(name, zstdSuffix)
+}
+
+func isZstdTmpFile(name, prefix string) bool {
+	return strings.HasPrefix(name, prefix) && strings.HasSuffix(name, zstdTmpSuffix)
+}
+
+func archiveDay(name, prefix string, loc *time.Location) (time.Time, bool) {
+	if !strings.HasPrefix(name, prefix) {
+		return time.Time{}, false
+	}
+	rest := name[len(prefix):]
+	if len(rest) < 8 {
+		return time.Time{}, false
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	day, err := time.ParseInLocation(dayFileLayout, rest[:8], loc)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return day, true
+}
+
+// ---- Non-renaming daily/size-rotating JSONL fileWriter ----
+
+// fileWriter appends JSONL lines to <prefix>YYYYMMDD-NNNN.log.
+// Size rotation opens the next sequence number without renaming existing files,
+// so indexed (file, offset, length) coordinates never move.
+type fileWriter struct {
+	dir      string
+	prefix   string
+	maxSize  int64
+	onOpen   func(name string)
+	coordMu  *sync.Mutex
+	skipFile func(name string) bool
+	file     *os.File
+	path     string
+	name     string
+	day      string
+	dayKey   string
+	seq      int
+	size     int64
+}
+
+func newWriter(dir, prefix string, maxSize int64, onOpen func(name string)) *fileWriter {
+	if maxSize <= 0 {
+		maxSize = DefaultMaxBytes
+	}
+	return &fileWriter{dir: dir, prefix: prefix, maxSize: maxSize, onOpen: onOpen}
+}
+
+func (w *fileWriter) Path() string { return w.path }
+
+func (w *fileWriter) openDay(now time.Time) error {
+	if w.coordMu != nil {
+		w.coordMu.Lock()
+		defer w.coordMu.Unlock()
+	}
+	w.day = now.Format(dayFileLayout)
+	w.dayKey = now.Format(dayCheckLayout)
+	// Resume today's highest-numbered segment if still under maxSize and not
+	// currently being archived; otherwise start the next sequence number.
+	maxSeq := 0
+	bestSeq := 0
+	bestName := ""
+	bestSize := int64(0)
+	dayPrefix := w.prefix + w.day + "-"
+	if entries, err := os.ReadDir(w.dir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if !strings.HasPrefix(name, dayPrefix) {
+				continue
+			}
+			switch {
+			case isLogFile(name, w.prefix):
+				mid := strings.TrimSuffix(strings.TrimPrefix(name, dayPrefix), fileExtension)
+				n, err := strconv.Atoi(mid)
+				if err != nil || n < 1 {
+					continue
+				}
+				if n > maxSeq {
+					maxSeq = n
+				}
+				if w.skipFile != nil && w.skipFile(name) {
+					continue
+				}
+				if n >= bestSeq {
+					bestSeq = n
+					bestName = name
+					if info, err := e.Info(); err == nil {
+						bestSize = info.Size()
+					}
+				}
+			case isZstdFile(name, w.prefix):
+				mid := strings.TrimSuffix(strings.TrimPrefix(name, dayPrefix), fileExtension+zstdSuffix)
+				if n, err := strconv.Atoi(mid); err == nil && n > maxSeq {
+					maxSeq = n
+				}
+			case isZstdTmpFile(name, w.prefix):
+				mid := strings.TrimSuffix(strings.TrimPrefix(name, dayPrefix), fileExtension+zstdTmpSuffix)
+				if n, err := strconv.Atoi(mid); err == nil && n > maxSeq {
+					maxSeq = n
+				}
+			}
+		}
+	}
+	seq := maxSeq + 1
+	if seq < 1 {
+		seq = 1
+	}
+	if bestName != "" && bestSeq == maxSeq && bestSize < w.maxSize {
+		seq = bestSeq
+	}
+	return w.openSeqLocked(seq)
+}
+
+func (w *fileWriter) openSeq(seq int) error {
+	if w.coordMu != nil {
+		w.coordMu.Lock()
+		defer w.coordMu.Unlock()
+	}
+	return w.openSeqLocked(seq)
+}
+
+func (w *fileWriter) openSeqLocked(seq int) error {
+	for w.skipFile != nil && w.skipFile(fmt.Sprintf("%s%s-%04d%s", w.prefix, w.day, seq, fileExtension)) {
+		seq++
+	}
+	w.seq = seq
+	w.name = fmt.Sprintf("%s%s-%04d%s", w.prefix, w.day, seq, fileExtension)
+	w.path = filepath.Join(w.dir, w.name)
+	file, err := os.OpenFile(w.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, logFileMode)
+	if err != nil {
+		return fmt.Errorf("requestlog: open %s: %w", w.path, err)
+	}
+	if err := file.Chmod(logFileMode); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("requestlog: chmod %s: %w", w.path, err)
+	}
+	w.file = file
+	if info, err := file.Stat(); err == nil {
+		w.size = info.Size()
+	} else {
+		w.size = 0
+	}
+	if w.onOpen != nil {
+		w.onOpen(w.name)
+	}
+	return nil
+}
+
+func (w *fileWriter) WriteLine(line []byte, now time.Time) (fileName string, offset, length int64, err error) {
+	if w.file == nil {
+		if err := w.openDay(now); err != nil {
+			return "", 0, 0, err
+		}
+	}
+	if now.Format(dayCheckLayout) != w.dayKey {
+		prevPath := w.path
+		prevSize := w.size
+		w.Close()
+		if prevSize == 0 && prevPath != "" {
+			_ = os.Remove(prevPath)
+		}
+		if err := w.openDay(now); err != nil {
+			return "", 0, 0, err
+		}
+	} else if w.size > 0 && w.size+int64(len(line))+1 > w.maxSize {
+		w.Close()
+		if err := w.openSeq(w.seq + 1); err != nil {
+			return "", 0, 0, err
+		}
+	}
+	offset = w.size
+	n, err := w.file.Write(append(line, '\n'))
+	w.size += int64(n)
+	return w.name, offset, int64(n), err
+}
+
+func (w *fileWriter) Close() {
+	if w.file != nil {
+		_ = w.file.Close()
+		w.file = nil
+	}
 }

@@ -129,9 +129,9 @@ type cancelOnFirstStateRead struct {
 	once  sync.Once
 }
 
-func (s *cancelOnFirstStateRead) CooldownState(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) (bool, bool, time.Time) {
+func (s *cancelOnFirstStateRead) EvaluateWaitState(targets []RouteTarget, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) WaitState {
 	s.once.Do(s.leave)
-	return s.fakeRouteState.CooldownState(targets, now, quotaMaxAge)
+	return s.fakeRouteState.EvaluateWaitState(targets, tried, now, quotaMaxAge)
 }
 
 // serveAbandonedAcrossPasses runs one request over failingPasses+1 passes:

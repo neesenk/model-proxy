@@ -89,7 +89,6 @@ func TestUsageLedgerConsistency_SSE(t *testing.T) {
 			sc := scannerUsage(t, tc.sse)
 			gotScanner := requestlog.Usage{Input: sc.Input, Output: sc.Output, CacheRead: sc.CacheRead, CacheCreation: sc.CacheCreation}
 			assertUsageEqual(t, "scanner", gotScanner, tc.want)
-			assertUsageEqual(t, "requestlog", requestlog.ExtractUsage(tc.sse), tc.want)
 		})
 	}
 }
@@ -128,7 +127,6 @@ func TestUsageLedgerConsistency_JSON(t *testing.T) {
 			sc := scannerUsage(t, tc.body)
 			gotScanner := requestlog.Usage{Input: sc.Input, Output: sc.Output, CacheRead: sc.CacheRead, CacheCreation: sc.CacheCreation}
 			assertUsageEqual(t, "scanner", gotScanner, tc.want)
-			assertUsageEqual(t, "requestlog", requestlog.ExtractUsage(tc.body), tc.want)
 		})
 	}
 }

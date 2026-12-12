@@ -30,8 +30,8 @@ import (
 // with no matching pair does nothing — and a whole-config fingerprint gate
 // would wipe the operator's set on any provider edit.
 
-// DisabledModelsFileVersion is the current file format version.
-const DisabledModelsFileVersion = 1
+// disabledModelsFileVersion is the current file format version.
+const disabledModelsFileVersion = 1
 
 // DisabledModelsPath derives the disabled_models.json path as a sibling of
 // the quota state file (mirrors ModelCapsPath).
@@ -68,7 +68,7 @@ func LoadDisabledModelsFile(path string) (map[string][]string, error) {
 	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, fmt.Errorf("disabled models file %s: %w", path, err)
 	}
-	if f.Version != DisabledModelsFileVersion {
+	if f.Version != disabledModelsFileVersion {
 		// Format semantics changed across versions — treat the file as
 		// absent (not corrupt), same policy as model_caps version bumps.
 		return nil, nil
@@ -76,52 +76,18 @@ func LoadDisabledModelsFile(path string) (map[string][]string, error) {
 	return f.Disabled, nil
 }
 
-// SaveDisabledModelsFile persists the override atomically: unique temp file
-// in the target directory + fsync + rename + parent-dir fsync (the
-// quota_tracker pattern — no fixed .tmp name, so concurrent processes never
-// clobber each other). Models are sorted within each provider for stable
-// files.
+// SaveDisabledModelsFile persists the override atomically. Models are sorted
+// within each provider for stable files.
 func SaveDisabledModelsFile(path string, disabled map[string][]string) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	sorted := make(map[string][]string, len(disabled))
 	for provider, models := range disabled {
 		ids := append([]string(nil), models...)
 		sort.Strings(ids)
 		sorted[provider] = ids
 	}
-	data, err := json.MarshalIndent(disabledModelsFile{Version: DisabledModelsFileVersion, Disabled: sorted}, "", "  ")
+	data, err := json.MarshalIndent(disabledModelsFile{Version: disabledModelsFileVersion, Disabled: sorted}, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".disabled_models-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := func(err error) error {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return cleanup(err)
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		return cleanup(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return cleanup(err)
-	}
-	if err := tmp.Close(); err != nil {
-		return cleanup(err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	SyncParentDir(dir)
-	return nil
+	return WriteFileAtomic(path, ".disabled_models-*.tmp", data, 0o644)
 }

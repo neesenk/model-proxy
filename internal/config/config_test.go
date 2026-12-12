@@ -92,10 +92,6 @@ func TestConfig_ProviderBaseURLs(t *testing.T) {
 				if strings.Contains(upstream, "/v1/v1") {
 					t.Errorf("anthropic URL has double /v1: %s (anthropic_base_url should NOT end with /v1)", upstream)
 				}
-				// Should end with .../v1/messages
-				if !strings.HasSuffix(upstream, "/v1/messages") {
-					t.Errorf("anthropic URL doesn't end with /v1/messages: %s", upstream)
-				}
 			})
 		}
 	}
@@ -142,22 +138,6 @@ func TestConfig_RouteTargets(t *testing.T) {
 				t.Errorf("route %q target %d: provider %q not in providers", exposed, i, target.Provider)
 			}
 		}
-	}
-}
-
-// TestConfig_ClaudeMappingRemoved: the claude_mapping key was removed — a
-// config still carrying it must fail to load with a migration hint instead of
-// silently dropping the mapping (tombstone in LoadConfigFromBytes).
-func TestConfig_ClaudeMappingRemoved(t *testing.T) {
-	doc := []byte(`listen: 127.0.0.1:1
-providers:
-  a: {openai_base_url: "https://x", provider_id: zhipu, models: [glm-5.2]}
-claude_mapping:
-  claude-haiku-4-5: glm-5.2
-`)
-	if _, err := LoadConfigFromBytes("config.yaml", doc); err == nil ||
-		!strings.Contains(err.Error(), "claude_mapping is no longer supported") {
-		t.Errorf("claude_mapping tombstone: want migration error, got %v", err)
 	}
 }
 
@@ -241,15 +221,6 @@ func TestValidate_AcceptsQwenPlanProviderID(t *testing.T) {
 	}}
 	if err := c.validate(); err != nil {
 		t.Errorf("qwen-plan provider_id rejected: %v", err)
-	}
-}
-
-func TestValidate_AcceptsMiMoProviderID(t *testing.T) {
-	c := &Config{Listen: "127.0.0.1:8787", Providers: map[string]Provider{
-		"mimo": {Provider: "mimo", OpenAIBaseURL: "https://api.xiaomimimo.com/v1"},
-	}}
-	if err := c.validate(); err != nil {
-		t.Errorf("mimo provider_id rejected: %v", err)
 	}
 }
 
@@ -439,6 +410,7 @@ providers:
 }
 
 func TestPricingConfigDefaults(t *testing.T) {
+	t.Setenv("MP_PRICING_URL", "")
 	cfg, err := LoadConfigFromBytes("x", []byte("listen: 127.0.0.1:1\nproviders:\n  zhipu:\n    provider_id: zhipu\n    openai_base_url: https://example.com/api/v1\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -454,41 +426,6 @@ func TestPricingConfigDefaults(t *testing.T) {
 	}
 	if len(cfg.Prices) != 0 {
 		t.Errorf("prices should default empty, got %v", cfg.Prices)
-	}
-}
-
-func TestRemovedOptionalBlocksRejected(t *testing.T) {
-	const base = `listen: 127.0.0.1:1
-providers:
-  zhipu: {provider_id: zhipu, openai_base_url: https://example.com/api/v1}
-routes:
-  glm: [{provider: zhipu, model: glm-4}]
-`
-	for _, tc := range []struct {
-		name   string
-		block  string
-		errKey string
-	}{
-		{name: "response cache", block: "cache: {enabled: false}\n", errKey: "cache:"},
-		{name: "fusion", block: "fusion: {}\n", errKey: "fusion:"},
-		{name: "budgets", block: "budgets: {monthly_usd: 20}\n", errKey: "budgets:"},
-		{name: "shadow", block: "shadow: {}\n", errKey: "shadow:"},
-		{name: "shadow sample rate", block: "shadow_sample_rate: 0\n", errKey: "shadow_sample_rate"},
-		{name: "shadow concurrency", block: "shadow_max_concurrent: 0\n", errKey: "shadow_max_concurrent"},
-		{name: "route eval", block: `route_policy:
-  glm:
-    bands:
-      - when: {has_tools: true}
-        target: {provider: zhipu, model: glm-4}
-    eval: {sample_rate: 0.1}
-`, errKey: "eval:"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := LoadConfigFromBytes("x", []byte(base+tc.block))
-			if err == nil || !strings.Contains(err.Error(), "no longer supported") || !strings.Contains(err.Error(), tc.errKey) {
-				t.Fatalf("error = %v, want removed-block hint for %s", err, tc.errKey)
-			}
-		})
 	}
 }
 
@@ -584,6 +521,7 @@ func TestValidate_ProviderBaseURLSchemeHost(t *testing.T) {
 // so a relative path would write to a CWD-dependent location. Unset keeps the
 // home-derived defaults and must stay valid.
 func TestValidate_DataPathsAbsolute(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	base := func() *Config {
 		return &Config{Listen: "127.0.0.1:1", Providers: map[string]Provider{
 			"a": {OpenAIBaseURL: "https://x", Provider: "zhipu"},

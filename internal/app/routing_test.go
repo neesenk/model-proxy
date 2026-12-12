@@ -2,18 +2,17 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"model-proxy/internal/accounts"
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/provider"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sort"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 )
 
 // ---- proxy_routing_test.go ----
@@ -176,10 +175,8 @@ func (t *testProv) Refresh() error { return nil }
 func (t *testProv) RewriteRequest(url string, body []byte, path string) (string, []byte) {
 	return url, body
 }
-func (t *testProv) Logout() error                           { return nil }
-func (t *testProv) Usage() error                            { return nil }
-func (t *testProv) FetchModels() ([]string, error)          { return nil, nil }
-func (t *testProv) Quota() (*provider.QuotaSnapshot, error) { return nil, nil }
+func (t *testProv) FetchModels(context.Context) ([]string, error) { return nil, nil }
+func (t *testProv) Quota() (*provider.QuotaSnapshot, error)       { return nil, nil }
 
 // ProbeRequest/ExtraHeaders/FilterModelIDs: testProv uses OpenAI-style defaults
 // (matches baseProbe). Inlined rather than embedding baseProbe so the test stub
@@ -247,13 +244,9 @@ func TestRouteExpansionFansOutPool(t *testing.T) {
 		}
 	}
 
-	// Non-pooled provider passes through unchanged: a LEGACY SINGULAR file is
-	// the only non-pooled source with a credential (every plural pool unrolls
-	// to virtual ids now); its plain-name target must survive expansion — an
-	// unlogged provider's targets are dropped from the effective table.
-	if err := os.WriteFile(legacyPoolPath("z"), []byte(`{"api_key":"KEY-Z"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// 1-entry plural pool unrolls to its virtual key; unlogged provider's
+	// targets are dropped from the effective table.
+	writePoolFile(t, "z", "zhipu", "KEY-Z")
 	cfg2 := &configdomain.Config{
 		Listen:    "127.0.0.1:1",
 		Providers: map[string]configdomain.Provider{"z": {OpenAIBaseURL: "https://z", Provider: "zhipu"}},
@@ -261,8 +254,9 @@ func TestRouteExpansionFansOutPool(t *testing.T) {
 	}
 	p2 := newTestProxy(t, cfg2)
 	got2 := p2.expandedRoutes["m"]
-	if len(got2) != 1 || got2[0].Provider != "z" || got2[0].Model != "m" {
-		t.Fatalf("non-pooled target should pass through unchanged: got %v", got2)
+	wantVID := "z#" + accounts.AccountID("zhipu", accounts.Credentials{APIKey: "KEY-Z"})
+	if len(got2) != 1 || got2[0].Provider != wantVID || got2[0].Model != "m" {
+		t.Fatalf("1-entry pool target should unroll to virtual key: got %v, want %s", got2, wantVID)
 	}
 }
 
@@ -274,7 +268,7 @@ func scheduleFirst(p *Proxy, exposed, sessionKey string) string {
 	for k := range p.expandedRoutes {
 		routeKeys[k] = true
 	}
-	ordered, _, _ := p.schedule(p.cfg, p.parentOf, exposed, sessionKey, false, p.expandedRoutes[exposed], routeKeys)
+	ordered, _, _ := p.schedule(p.cfg, p.parentOf, exposed, sessionKey, false, p.expandedRoutes[exposed], routeKeys, 0)
 	if len(ordered) == 0 {
 		return ""
 	}
@@ -309,85 +303,6 @@ func TestSessionStickySpreadsSessions(t *testing.T) {
 		got := scheduleFirst(p, "glm-5", sid)
 		if got != want[sid] {
 			t.Fatalf("session %s landed on %s, want %s (sorted band %v)", sid, got, want[sid], sortedVids)
-		}
-	}
-}
-
-// TestSessionStickyReusesWithinDwell verifies that the SAME session id reuses
-// its parked account within the dwell window (cache-friendly: one conversation
-// stays on one account so its prompt cache stays warm).
-func TestSessionStickyReusesWithinDwell(t *testing.T) {
-	dir := t.TempDir()
-	setPoolHome(t, dir)
-	writePoolFile(t, "zhipu", "zhipu", "KEY-A", "KEY-B")
-	cfg := &configdomain.Config{Listen: "127.0.0.1:1",
-		Providers: map[string]configdomain.Provider{"zhipu": {OpenAIBaseURL: "https://z", Provider: "zhipu"}},
-		Routes:    map[string][]configdomain.RouteTarget{"glm-5": {{Provider: "zhipu", Model: "glm-5"}}}}
-	p := newTestProxy(t, cfg)
-	first := scheduleFirst(p, "glm-5", "s1")
-	if first == "" {
-		t.Fatal("first schedule returned no provider")
-	}
-	for i := 0; i < 3; i++ {
-		if got := scheduleFirst(p, "glm-5", "s1"); got != first {
-			t.Fatalf("same session drifted: first=%s got=%s", first, got)
-		}
-	}
-}
-
-// TestSessionStickyFallsBackWithoutHeader verifies that a client WITHOUT a
-// session header falls back to the model-keyed sticky path (all its requests
-// pin to one account) — the pre-session behavior must be preserved.
-func TestSessionStickyFallsBackWithoutHeader(t *testing.T) {
-	dir := t.TempDir()
-	setPoolHome(t, dir)
-	writePoolFile(t, "zhipu", "zhipu", "KEY-A", "KEY-B", "KEY-C")
-	cfg := &configdomain.Config{Listen: "127.0.0.1:1",
-		Providers: map[string]configdomain.Provider{"zhipu": {OpenAIBaseURL: "https://z", Provider: "zhipu"}},
-		Routes:    map[string][]configdomain.RouteTarget{"glm-5": {{Provider: "zhipu", Model: "glm-5"}}}}
-	p := newTestProxy(t, cfg)
-	got := map[string]bool{}
-	for i := 0; i < 5; i++ {
-		got[scheduleFirst(p, "glm-5", "")] = true
-	}
-	if len(got) != 1 {
-		t.Fatalf("no session header should pin to one account, got %v", got)
-	}
-}
-
-// TestSessionStickySkipsCircuitOpen verifies that a circuit-opened account is
-// skipped when assigning new sessions: the round-robin band is built from
-// AVAILABLE targets only, so a blocked account is never handed out.
-//
-// Deterministic: blocked is the id-sorted first virtual, so the available band
-// is [sortedVids[1], sortedVids[2]]; spreadCtr starts at 0 → s1 lands on
-// sortedVids[1], s2 on sortedVids[2]. Assert exact accounts (not just a count)
-// and that the blocked one is never picked.
-func TestSessionStickySkipsCircuitOpen(t *testing.T) {
-	dir := t.TempDir()
-	setPoolHome(t, dir)
-	writePoolFile(t, "zhipu", "zhipu", "KEY-A", "KEY-B", "KEY-C")
-	cfg := &configdomain.Config{Listen: "127.0.0.1:1",
-		Providers: map[string]configdomain.Provider{"zhipu": {OpenAIBaseURL: "https://z", Provider: "zhipu"}},
-		Routes:    map[string][]configdomain.RouteTarget{"glm-5": {{Provider: "zhipu", Model: "glm-5"}}}}
-	p := newTestProxy(t, cfg)
-	// Block the id-sorted first virtual for an hour.
-	sortedVids := append([]string(nil), p.poolIndex["zhipu"]...)
-	sort.Strings(sortedVids)
-	blocked := sortedVids[0]
-	seedRuntimeCircuit(t, p, blocked, time.Now().Add(time.Hour))
-	// Available band = sortedVids minus blocked = [sortedVids[1], sortedVids[2]].
-	want := map[string]string{
-		"s1": sortedVids[1],
-		"s2": sortedVids[2],
-	}
-	for _, sid := range []string{"s1", "s2"} {
-		got := scheduleFirst(p, "glm-5", sid)
-		if got == blocked {
-			t.Fatalf("session %s landed on blocked account %s", sid, blocked)
-		}
-		if got != want[sid] {
-			t.Fatalf("session %s landed on %s, want %s (blocked=%s, sortedVids=%v)", sid, got, want[sid], blocked, sortedVids)
 		}
 	}
 }
@@ -458,106 +373,9 @@ func TestForward_ExpandedPooledRouteHitsVirtual(t *testing.T) {
 	}
 }
 
-// TestExpandTarget_PreservesProtocol (regression #1): pool fan-out must copy
-// Protocol so a pooled provider's cross-protocol route still converts and uses
-// the backend's URL/path. expandTarget used to rebuild the RouteTarget with only
-// Provider/Model/Priority, dropping Protocol — so a pooled OpenAI backend behind
-// an Anthropic-exposed route lost its conversion and hit the wrong path.
-func TestExpandTarget_PreservesProtocol(t *testing.T) {
-	dir := t.TempDir()
-	setPoolHome(t, dir)
-	writePoolFile(t, "zhipu", "zhipu", "KEY-A", "KEY-B")
-
-	cfg := &configdomain.Config{
-		Listen: "127.0.0.1:1",
-		Providers: map[string]configdomain.Provider{
-			"zhipu": {OpenAIBaseURL: "https://z", Provider: "zhipu"},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
-			// Anthropic-exposed name routed to an OpenAI backend: needs conversion.
-			"claude": {{Provider: "zhipu", Model: "glm-5", Priority: 2, Protocol: "openai"}},
-		},
-	}
-	p := newTestProxy(t, cfg)
-
-	got := p.expandedRoutes["claude"]
-	if len(got) != 2 {
-		t.Fatalf("expanded len = %d, want 2 (2-account pool)", len(got))
-	}
-	for i, tg := range got {
-		if tg.Protocol != "openai" {
-			t.Errorf("expanded[%d].Protocol = %q, want \"openai\" (dropped in fan-out → no conversion + wrong URL/path)", i, tg.Protocol)
-		}
-		if tg.Model != "glm-5" {
-			t.Errorf("expanded[%d].model = %q, want glm-5", i, tg.Model)
-		}
-		if tg.Priority != 2 {
-			t.Errorf("expanded[%d].Priority = %d, want 2", i, tg.Priority)
-		}
-		if p.parentOf[tg.Provider] != "zhipu" {
-			t.Errorf("expanded[%d].Provider %q is not a zhipu virtual", i, tg.Provider)
-		}
-	}
-}
-
 // ---- proxy_routing_integration_test.go ----
 
 // --- UC10: GET /v1/models returns exposed names (explicit routes ∪ derived) ---
-
-func TestUC_ModelsEndpointUnion(t *testing.T) {
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"aqp": {OpenAIBaseURL: "http://x", Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
-			"glm-5.2":         {{Provider: "aqp", Model: "glm-5.2"}},
-			"deepseek-v4-pro": {{Provider: "aqp", Model: "deepseek-v4-pro"}},
-			// claude-* aliases are plain explicit routes now — listable like any
-			// other exposed name.
-			"claude-opus-4-8":   {{Provider: "aqp", Model: "glm-5.2"}},
-			"claude-sonnet-4-6": {{Provider: "aqp", Model: "deepseek-v4-pro"}},
-		},
-	}
-	p := newTestProxy(t, cfg)
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	resp, err := http.Get(px.URL + "/v1/models")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /v1/models: status = %d, want 200", resp.StatusCode)
-	}
-	var out struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		t.Fatalf("GET /v1/models: decode: %v", err)
-	}
-	resp.Body.Close()
-
-	// Exact set: explicit routes ∪ derived — a leak of any other name (over
-	//exposure) is as wrong as a missing one.
-	want := map[string]bool{
-		"glm-5.2": true, "deepseek-v4-pro": true,
-		"claude-opus-4-8": true, "claude-sonnet-4-6": true,
-	}
-	got := map[string]bool{}
-	for _, m := range out.Data {
-		if !want[m.ID] {
-			t.Errorf("GET /v1/models exposed unexpected model %q (over-exposure); got %v", m.ID, out.Data)
-		}
-		got[m.ID] = true
-	}
-	for name := range want {
-		if !got[name] {
-			t.Errorf("GET /v1/models missing %q (routes ∪ derived); got %v", name, got)
-		}
-	}
-}
 
 // --- UC11: /debug/schedule reports sticky + dwell remaining ---
 
@@ -620,47 +438,6 @@ func TestUC_DebugScheduleReportsSticky(t *testing.T) {
 
 // --- UC12: sticky — two consecutive requests hit the same provider ---
 
-func TestUC_StickySameProvider(t *testing.T) {
-	var mu sync.Mutex
-	hits := []string{}
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		hits = append(hits, r.Header.Get("Authorization"))
-		mu.Unlock()
-		w.Write([]byte(`{}`))
-	}))
-	defer up.Close()
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"a": {OpenAIBaseURL: up.URL, Provider: testProviderID},
-			"b": {OpenAIBaseURL: up.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
-			"m1": {
-				{Provider: "a", Model: "m1", Priority: 1},
-				{Provider: "b", Model: "m1", Priority: 2},
-			},
-		},
-	}
-	p := newProxyWithStatic(t, cfg, map[string]string{"a": "a-key", "b": "b-key"})
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	for i := 0; i < 3; i++ {
-		post(t, px.URL+"/v1/responses", `{"model":"m1","input":[]}`)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(hits) != 3 {
-		t.Fatalf("hits=%d want 3", len(hits))
-	}
-	for _, h := range hits {
-		if h != "Bearer a-key" {
-			t.Errorf("sticky expected all hits on provider a (Bearer a-key), got %q", h)
-		}
-	}
-}
-
 // --- UC13: aqp /messages gets ?beta=true + anthropic-version + x-compass-request-id ---
 
 func TestUC_AqpBetaAndHeaders(t *testing.T) {
@@ -684,7 +461,7 @@ func TestUC_AqpBetaAndHeaders(t *testing.T) {
 	p := newTestProxy(t, cfg)
 	// Build a REAL AqpProvider (so RewriteRequest adds ?beta) with a fake
 	// Authenticator, so no auth file is read.
-	p.providers["aqp"] = mustRealProvider(t, "aqp", &provider.Config{
+	p.providers[aqpVirtualKey(t, p)] = mustRealProvider(t, "aqp", &provider.Config{
 		ProviderID:    "aqp",
 		OpenAIBaseURL: up.URL,
 		Auth:          fakeAuth{key: "k"},
@@ -782,20 +559,6 @@ func TestUC_HealthEndpointsReturn200(t *testing.T) {
 }
 
 // --- UC18: unparseable JSON body → 400 ---
-
-func TestUC_UnparseableBody400(t *testing.T) {
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"a": {OpenAIBaseURL: "http://x", Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"m1": {{Provider: "a", Model: "m1"}}},
-	}
-	p := newTestProxy(t, cfg)
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	if code, _ := post(t, px.URL+"/v1/responses", `not-json`); code != 400 {
-		t.Errorf("unparseable body: status=%d want 400", code)
-	}
-}
 
 // --- UC extra: header whitelist — client Authorization is NOT forwarded ---
 

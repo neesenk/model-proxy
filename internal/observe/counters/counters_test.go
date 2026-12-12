@@ -127,10 +127,6 @@ func TestMetricsStoreFirstByteSamples(t *testing.T) {
 	if got := s.Snapshot()[PMKey{Provider: "p", Model: "m"}].FirstByteCount; got != 4 {
 		t.Errorf("after Seed FirstByteCount = %d, want 4", got)
 	}
-	s.AdoptProviderKey("p", "q")
-	if got := s.Snapshot()[PMKey{Provider: "q", Model: "m"}].FirstByteCount; got != 4 {
-		t.Errorf("after AdoptProviderKey FirstByteCount = %d, want the 4 moved samples", got)
-	}
 	s.Reset()
 	if len(s.Snapshot()) != 0 {
 		t.Error("Reset must clear all entries")

@@ -24,6 +24,12 @@ import (
 //   - FilterModelIDs: passthrough (no static drops)
 type baseProbe struct{}
 
+// RewriteRequest is a no-op by default. Providers that reshape upstream URL or
+// body (aqp, codex) override it.
+func (baseProbe) RewriteRequest(targetURL string, body []byte, _ string) (string, []byte) {
+	return targetURL, body
+}
+
 // ProbeRequest returns the default OpenAI-style probe: POST /chat/completions
 // with a minimal non-streaming chat body. Providers that speak a different chat
 // shape (codex /responses, aqp /v1/messages) override this.

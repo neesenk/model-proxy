@@ -45,20 +45,18 @@ const (
 // flow so the SSO_A bootstrap cookie and the SSO_C session cookie (set by the
 // auth/info poll's 200 after login) are retained.
 type AqpClient struct {
-	HTTP      *http.Client
-	Jar       http.CookieJar
-	StorePath string
-	Base      string // base URL (aqpBase in production; overridable for tests)
+	HTTP *http.Client
+	Jar  http.CookieJar
+	Base string // base URL (aqpBase in production; overridable for tests)
 }
 
-// newAqpClient builds a AQP client backed by the given store file.
-func NewAqpClient(storePath string) *AqpClient {
+// NewAqpClient builds an AQP SSO login client with a fresh cookie jar.
+func NewAqpClient() *AqpClient {
 	jar, _ := cookiejar.New(nil)
 	return &AqpClient{
-		HTTP:      &http.Client{Timeout: 30 * time.Second, Transport: upstreamproxy.AutoTransport(), Jar: jar},
-		Jar:       jar,
-		StorePath: storePath,
-		Base:      provider.AqpBase,
+		HTTP: &http.Client{Timeout: 30 * time.Second, Transport: upstreamproxy.AutoTransport(), Jar: jar},
+		Jar:  jar,
+		Base: provider.AqpBase,
 	}
 }
 
@@ -88,14 +86,8 @@ type AuthInfoData struct {
 	SSOSessionCookie string
 }
 
-// BootstrapLoginURL hits auth/login expecting 401, extracts the login URL from
-// the `result` field, and retains the SSO_A cookie in the jar.
-func (c *AqpClient) BootstrapLoginURL() (string, error) {
-	return c.BootstrapLoginURLContext(context.Background())
-}
-
-// BootstrapLoginURLContext is BootstrapLoginURL with caller-controlled
-// cancellation of the bootstrap HTTP request.
+// BootstrapLoginURLContext hits auth/login expecting 401, extracts the login
+// URL from the `result` field, and retains the SSO_A cookie in the jar.
 func (c *AqpClient) BootstrapLoginURLContext(ctx context.Context) (string, error) {
 	return c.BootstrapAtContext(ctx, c.Base+AqpAuthLoginPath)
 }
@@ -125,14 +117,9 @@ func (c *AqpClient) BootstrapAtContext(ctx context.Context, endpoint string) (st
 	return loginURL, nil
 }
 
-// PollSession polls auth/info (using the jar's cookies) until retcode==0 && hasAccess.
-// After a successful login the response sets the SSO_C cookie, captured by the jar.
-func (c *AqpClient) PollSession(timeout time.Duration) (*AuthInfoData, error) {
-	return c.PollSessionContext(context.Background(), timeout)
-}
-
-// PollSessionContext is PollSession with caller-controlled cancellation. The
-// context covers both each auth/info HTTP request and the wait between polls.
+// PollSessionContext polls auth/info (using the jar's cookies) until
+// retcode==0 && hasAccess. The context covers both each auth/info HTTP request
+// and the wait between polls.
 func (c *AqpClient) PollSessionContext(ctx context.Context, timeout time.Duration) (*AuthInfoData, error) {
 	return c.PollAtContext(ctx, c.Base+AqpAuthInfoPath, timeout)
 }
@@ -224,10 +211,12 @@ func (c *AqpClient) SessionCookie() string {
 	if c.Jar == nil {
 		return ""
 	}
-	u, _ := url.Parse(c.Base)
-	for _, ck := range c.Jar.Cookies(u) {
-		if ck.Name == provider.SsoCookieName {
-			return fmt.Sprintf("%s=%s", ck.Name, ck.Value)
+	for _, raw := range []string{c.Base, c.Base + AqpAuthInfoPath} {
+		u, _ := url.Parse(raw)
+		for _, ck := range c.Jar.Cookies(u) {
+			if ck.Name == provider.SsoCookieName {
+				return fmt.Sprintf("%s=%s", ck.Name, ck.Value)
+			}
 		}
 	}
 	return ""
@@ -255,26 +244,14 @@ type APIKeyData struct {
 	BusinessName   string `json:"business_name"`
 }
 
-// fetchAPIKey calls get_or_generate with the persisted/jar SSO cookie.
+// FetchAPIKeyContext calls get_or_generate with the persisted/jar SSO cookie.
 // Returns the full APIKeyData (api_key + project_id + employee identity).
-func (c *AqpClient) FetchAPIKey() (*APIKeyData, error) {
-	return c.FetchAPIKeyContext(context.Background())
-}
-
-// fetchAPIKeyContext is fetchAPIKey with caller-controlled cancellation.
 func (c *AqpClient) FetchAPIKeyContext(ctx context.Context) (*APIKeyData, error) {
 	return c.FetchAPIKeyAtContext(ctx, c.Base+AqpAPIKeyGetGenPath)
 }
 
 func (c *AqpClient) FetchAPIKeyAtContext(ctx context.Context, endpoint string) (*APIKeyData, error) {
-	a, _ := provider.LoadAqpAccount(c.StorePath) // absent file is non-fatal: post-login uses the jar
 	cookie := c.SessionCookie()
-	if a == nil {
-		a = &provider.AqpAccountData{}
-	}
-	if cookie == "" {
-		cookie = a.SSOSessionCookie
-	}
 	if cookie == "" {
 		//lint:ignore ST1005 full-sentence user guidance; the trailing period is deliberate
 		return nil, fmt.Errorf("not logged in. Please login with your company Google account first.")

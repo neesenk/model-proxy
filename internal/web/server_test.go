@@ -3,19 +3,31 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
-
-	"model-proxy/internal/appapi"
-	"model-proxy/internal/observe/requestlog"
-	observestats "model-proxy/internal/observe/stats"
-	"model-proxy/internal/presets"
-	"model-proxy/internal/pricing"
 )
+
+// TestMain keeps web tests offline by default: takeover/catalog handlers that
+// fall through to models.dev or pricing on a fresh temp HOME fail fast instead
+// of stalling 10s against the live internet. Tests serving a mock catalog
+// override MP_MODELSDEV_URL / MP_PRICING_URL via t.Setenv.
+func TestMain(m *testing.M) {
+	if os.Getenv("MP_MODELSDEV_URL") == "" {
+		os.Setenv("MP_MODELSDEV_URL", "http://127.0.0.1:1")
+	}
+	if os.Getenv("MP_PRICING_URL") == "" {
+		os.Setenv("MP_PRICING_URL", "http://127.0.0.1:1")
+	}
+	os.Exit(m.Run())
+}
 
 // permissiveAssetFS deliberately accepts every Open path. It makes the
 // traversal test prove serveUI rejects before relying on an FS implementation.
@@ -26,135 +38,15 @@ func (assets *permissiveAssetFS) Open(name string) (fs.File, error) {
 	return fstest.MapFS{"asset": {Data: []byte("SECRET")}}.Open("asset")
 }
 
-type testReadAPI struct{}
-
-func (testReadAPI) Dashboard(time.Time) appapi.Dashboard                   { return appapi.Dashboard{} }
-func (testReadAPI) LogFile() string                                        { return "" }
-func (testReadAPI) RequestLogDirectory() string                            { return "" }
-func (testReadAPI) RequestLogQueries() appapi.RequestLogQueries            { return nil }
-func (testReadAPI) Accounts() []appapi.ProviderAccounts                    { return nil }
-func (testReadAPI) Tokens(int64, int64) ([]appapi.TokenUsage, error)       { return nil, nil }
-func (testReadAPI) Agents(int64, int64) ([]appapi.AgentUsage, error)       { return nil, nil }
-func (testReadAPI) StatsSince() int64                                      { return 0 }
-func (testReadAPI) Stats(appapi.StatsQuery) ([]observestats.Bucket, error) { return nil, nil }
-func (testReadAPI) AgentStats(appapi.AgentStatsQuery) ([]observestats.AgentBucket, error) {
-	return nil, nil
-}
-func (testReadAPI) Analytics(appapi.AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
-	return nil, nil
-}
-func (testReadAPI) AnalyticsAgentNames(appapi.AnalyticsQuery) []string { return nil }
-func (testReadAPI) Pricing() appapi.PricingSnapshot {
-	return appapi.PricingSnapshot{Catalog: &pricing.Catalog{}}
-}
-func (testReadAPI) Pins() []appapi.Pin { return nil }
-func (testReadAPI) Security(appapi.SecurityQuery) (appapi.SecurityResult, error) {
-	return appapi.SecurityResult{}, nil
-}
-func (testReadAPI) SecurityExplain(string, string, []string) (appapi.SecurityExplainResult, error) {
-	return appapi.SecurityExplainResult{}, nil
-}
-func (testReadAPI) SecurityBlocks() []appapi.SecurityBlock    { return nil }
-func (testReadAPI) SecurityAllowed() []appapi.SecurityAllowed { return nil }
-func (testReadAPI) SecurityAdjudications() appapi.SecurityAdjudicationFeed {
-	return appapi.SecurityAdjudicationFeed{Adjudications: []appapi.SecurityAdjudication{}}
-}
-func (testReadAPI) ConfigDocument() (appapi.ConfigDocument, error) {
-	return appapi.ConfigDocument{}, nil
-}
-func (testReadAPI) ModelsDocument() appapi.ModelsDocument { return appapi.ModelsDocument{} }
-
-// Takeover stubs: the takeover surface is owned by another change; these test
-// doubles only need to satisfy the widened appapi interfaces.
-func (testReadAPI) TakeoverSurface(string) (appapi.TakeoverSurface, error) {
-	return appapi.TakeoverSurface{}, nil
-}
-
-func (testReadAPI) PreviewTakeover(appapi.TakeoverRunRequest, bool) (appapi.TakeoverPreview, error) {
-	return appapi.TakeoverPreview{}, nil
-}
-func (testReadAPI) TakeoverTemplate(string) (appapi.TakeoverTemplateDoc, error) {
-	return appapi.TakeoverTemplateDoc{}, nil
-}
-
-type testCommandAPI struct {
-	begin func(context.Context, string) (appapi.LoginStart, error)
-}
-
-func (testCommandAPI) ResetStats() error                   { return nil }
-func (testCommandAPI) APIKeys() (appapi.KeysResult, error) { return appapi.KeysResult{}, nil }
-func (testCommandAPI) CreateAPIKey(string) (appapi.APIKeyCreated, error) {
-	return appapi.APIKeyCreated{}, nil
-}
-func (testCommandAPI) SetAPIKeyLabel(string, string) error { return nil }
-func (testCommandAPI) RevokeAPIKey(string) error           { return nil }
-func (testCommandAPI) APIKeyUsage(string, time.Time, time.Time) ([]requestlog.KeyUsageEntry, error) {
-	return nil, nil
-}
-func (testCommandAPI) RefreshQuota(string) bool                  { return true }
-func (testCommandAPI) QuotaProviderKnown(string) bool            { return true }
-func (testCommandAPI) ResetHealth(string) ([]string, int, error) { return nil, 0, nil }
-func (testCommandAPI) FreezeHealth(string) ([]string, error)     { return nil, nil }
-func (testCommandAPI) SetPin(string, string, time.Duration) (appapi.Pin, bool) {
-	return appapi.Pin{}, true
-}
-func (testCommandAPI) ClearPin(string) bool          { return true }
-func (testCommandAPI) SecurityUnblock(string) error  { return nil }
-func (testCommandAPI) SecurityDisallow(string) error { return nil }
-func (testCommandAPI) SaveConfig([]byte) error       { return nil }
-func (testCommandAPI) ValidateConfig([]byte) []appapi.ValidationIssue {
-	return nil
-}
-func (testCommandAPI) EditConfig(appapi.EditRequest) error { return nil }
-func (testCommandAPI) AddAccount(context.Context, string, appapi.AccountInput) (appapi.MutationResult, error) {
-	return appapi.MutationResult{}, nil
-}
-func (testCommandAPI) ProbeAccount(context.Context, string, string) (appapi.ProbeResult, error) {
-	return appapi.ProbeResult{}, nil
-}
-func (testCommandAPI) RemoveAccount(string, string) (appapi.MutationResult, error) {
-	return appapi.MutationResult{}, nil
-}
-func (testCommandAPI) RenameAccount(string, string, string) (appapi.MutationResult, error) {
-	return appapi.MutationResult{}, nil
-}
-func (api testCommandAPI) BeginLogin(ctx context.Context, name, accountID string) (appapi.LoginStart, error) {
-	if api.begin == nil {
-		return appapi.LoginStart{}, errors.New("not implemented")
-	}
-	return api.begin(ctx, name)
-}
-
-// Takeover stubs: see testReadAPI above.
-func (testCommandAPI) RunTakeover(appapi.TakeoverRunRequest) (appapi.TakeoverRunResult, error) {
-	return appapi.TakeoverRunResult{}, nil
-}
-func (testCommandAPI) RestoreTakeover(string) (appapi.TakeoverRestoreResult, error) {
-	return appapi.TakeoverRestoreResult{}, nil
-}
-func (testCommandAPI) SaveTakeoverTemplate(string, []byte) error { return nil }
-func (testCommandAPI) DeleteTakeoverTemplate(string) error       { return nil }
-func (testCommandAPI) Replay(context.Context, string, string) (appapi.ReplayResult, error) {
-	return appapi.ReplayResult{}, nil
-}
-func (testCommandAPI) TestRoute(context.Context, string) (appapi.RouteTestResult, error) {
-	return appapi.RouteTestResult{}, nil
-}
-func (testCommandAPI) PullModelsCatalog(context.Context) (appapi.ModelsCatalogPull, error) {
-	return appapi.ModelsCatalogPull{}, nil
-}
-
 type completedLogin struct{}
 
-func (completedLogin) Run(context.Context) appapi.LoginUpdate {
-	return appapi.LoginUpdate{State: "done", Result: "account"}
+func (completedLogin) Run(context.Context) LoginUpdate {
+	return LoginUpdate{State: "done", Result: "account"}
 }
 
 func TestServeUITraversalGuard(t *testing.T) {
 	assets := &permissiveAssetFS{}
-	s, err := New(Options{Reads: testReadAPI{}, Commands: testCommandAPI{begin: func(context.Context, string) (appapi.LoginStart, error) {
-		return appapi.LoginStart{Provider: "aqp", LoginURL: "https://login.example", Job: completedLogin{}}, nil
-	}}, Assets: assets})
+	s, err := New(Options{Service: NewAdminService(Ports{}), Assets: assets})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,11 +80,8 @@ func TestServeUITraversalGuard(t *testing.T) {
 
 func TestServeUICacheHeadersOnIndex(t *testing.T) {
 	s, err := New(Options{
-		Reads: testReadAPI{},
-		Commands: testCommandAPI{begin: func(context.Context, string) (appapi.LoginStart, error) {
-			return appapi.LoginStart{}, errors.New("not implemented")
-		}},
-		Assets: fstest.MapFS{"assets/index.html": {Data: []byte("ok")}},
+		Service: NewAdminService(Ports{}),
+		Assets:  fstest.MapFS{"assets/index.html": {Data: []byte("ok")}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -211,51 +100,215 @@ func TestServeUICacheHeadersOnIndex(t *testing.T) {
 	}
 }
 
-func TestServerLoginTransport(t *testing.T) {
-	s, err := New(Options{
-		Reads: testReadAPI{},
-		Commands: testCommandAPI{begin: func(context.Context, string) (appapi.LoginStart, error) {
-			return appapi.LoginStart{Provider: "aqp", LoginURL: "https://login.example", Job: completedLogin{}}, nil
-		}},
-		Assets: fstest.MapFS{"assets/index.html": {Data: []byte("ok")}},
-	})
+func TestWebTaskOwnerCloseCancelsAndWaitsThroughAdmittedCommit(t *testing.T) {
+	owner := newTaskOwner()
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	release := make(chan struct{})
+
+	if !owner.Run(func(ctx context.Context) {
+		close(started)
+		<-ctx.Done()
+		close(cancelled)
+		<-release
+	}) {
+		t.Fatal("task was not admitted before close")
+	}
+	<-started
+
+	closed := make(chan struct{})
+	go func() {
+		owner.Close()
+		close(closed)
+	}()
+
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("close did not cancel the Web task context")
+	}
+	select {
+	case <-closed:
+		t.Fatal("close returned before the admitted Web task finished")
+	default:
+	}
+
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("close did not return after the Web task finished")
+	}
+}
+
+func TestWebTaskOwnerRejectsTasksAfterClose(t *testing.T) {
+	owner := newTaskOwner()
+	owner.Close()
+
+	ran := make(chan struct{})
+	if owner.Run(func(context.Context) { close(ran) }) {
+		t.Fatal("task was admitted after close")
+	}
+	select {
+	case <-ran:
+		t.Fatal("rejected task still ran")
+	default:
+	}
+
+	owner.Close()
+}
+
+func TestLoginSessionStore(t *testing.T) {
+	store := newSessionStore()
+	id := store.Create("codex", "https://verify.invalid")
+	if len(id) != 32 {
+		t.Fatalf("session ID length = %d, want 32", len(id))
+	}
+	update, ok := store.Snapshot(id)
+	if !ok || update != (LoginUpdate{State: "pending", Detail: "https://verify.invalid"}) {
+		t.Fatalf("initial snapshot = %#v, %v", update, ok)
+	}
+	if _, ok := store.Snapshot("nope"); ok {
+		t.Fatal("unknown session unexpectedly exists")
+	}
+
+	want := LoginUpdate{State: "done", Detail: "https://verify.invalid", Result: "user@example.com", Warning: "reload later"}
+	if !store.Update(id, want) {
+		t.Fatal("update rejected known session")
+	}
+	if got, ok := store.Snapshot(id); !ok || got != want {
+		t.Fatalf("updated snapshot = %#v, %v; want %#v", got, ok, want)
+	}
+	if store.Update("nope", want) {
+		t.Fatal("update accepted unknown session")
+	}
+
+	store.GC()
+	if _, ok := store.Snapshot(id); !ok {
+		t.Fatal("fresh session GC'd prematurely")
+	}
+}
+
+func TestLoginSessionGC(t *testing.T) {
+	store := newSessionStore()
+	id := store.Create("aqp", "")
+	store.mu.RLock()
+	session := store.sessions[id]
+	store.mu.RUnlock()
+	session.created = time.Now().Add(-20 * time.Minute)
+
+	store.GC()
+	if _, ok := store.Snapshot(id); !ok {
+		t.Fatal("stale pending session was GC'd while its poll may still be running")
+	}
+	if !store.Update(id, LoginUpdate{State: "error", Detail: "poll timed out"}) {
+		t.Fatal("update rejected stale session")
+	}
+	store.GC()
+	if _, ok := store.Snapshot(id); ok {
+		t.Fatal("stale terminal session was not GC'd")
+	}
+}
+
+func TestContentTypeFor(t *testing.T) {
+	cases := map[string]string{
+		"page.html": "text/html; charset=utf-8",
+		"app.js":    "text/javascript; charset=utf-8",
+		"style.css": "text/css; charset=utf-8",
+		"icon.svg":  "image/svg+xml",
+		"logo.png":  "application/octet-stream",
+		"":          "application/octet-stream",
+	}
+	for name, want := range cases {
+		if got := contentTypeFor(name); got != want {
+			t.Errorf("contentTypeFor(%q)=%q want %q", name, got, want)
+		}
+	}
+}
+
+func TestParseStatsTime(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int64
+		ok   bool
+	}{
+		{"1700000000", 1700000000, true},
+		{"2023-11-14T22:13:20Z", 1700000000, true},
+		{"bogus", 0, false},
+		{"", 0, false},
+	}
+	for _, current := range cases {
+		got, ok := parseStatsTime(current.in)
+		if ok != current.ok || (ok && got != current.want) {
+			t.Errorf(
+				"parseStatsTime(%q)=(%d,%v) want (%d,%v)",
+				current.in,
+				got,
+				ok,
+				current.want,
+				current.ok,
+			)
+		}
+	}
+}
+
+func TestHTTPError(t *testing.T) {
+	err := NewHTTPError(503, "unavailable")
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatal("NewHTTPError must unwrap to *HTTPError")
+	}
+	if httpErr.Status != 503 || httpErr.Error() != "unavailable" {
+		t.Errorf("HTTPError = %+v", httpErr)
+	}
+	var nilErr *HTTPError
+	if nilErr.Error() != "" {
+		t.Error("nil HTTPError must render empty")
+	}
+}
+
+func TestWritePortErrClassifiesWrappedHTTPError(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	writePortErr(
+		recorder,
+		http.StatusInternalServerError,
+		errors.Join(errors.New("context"), NewHTTPError(http.StatusConflict, "conflict")),
+	)
+	if recorder.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusConflict)
+	}
+	if got, want := recorder.Body.String(), `{"error":"conflict"}`; got != want {
+		t.Fatalf("body = %q, want %q", got, want)
+	}
+}
+
+// TestTailFileLargeFileReadsBackwards: tailFile must return exactly the last n
+// lines of a file far larger than the chunk window, including when the window
+// boundary cuts a line mid-way.
+func TestTailFileLargeFileReadsBackwards(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "big.log")
+	var content strings.Builder
+	for i := 1; i <= 5000; i++ { // ~200KB, several 64KB chunks
+		fmt.Fprintf(&content, "line-%04d padded to a decent length with some filler text\n", i)
+	}
+	if err := os.WriteFile(file, []byte(content.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := tailFile(file, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	start := httptest.NewRecorder()
-	serveWebRequest(s, start, httptest.NewRequest(http.MethodPost, "/api/login/aqp/start", nil))
-	if start.Code != http.StatusOK {
-		t.Fatalf("login start status=%d body=%s", start.Code, start.Body.String())
+	want := []string{
+		"line-4998 padded to a decent length with some filler text",
+		"line-4999 padded to a decent length with some filler text",
+		"line-5000 padded to a decent length with some filler text",
 	}
-}
-
-func (testCommandAPI) AddPreset(string) ([]string, string, error) { return nil, "", nil }
-
-func (testCommandAPI) AddProvider(context.Context, appapi.ProviderAddRequest) (appapi.ProviderAddResult, error) {
-	return appapi.ProviderAddResult{}, nil
-}
-
-func (testCommandAPI) DeleteProvider(context.Context, string) (appapi.ProviderDeleteResult, error) {
-	return appapi.ProviderDeleteResult{}, nil
-}
-
-func (testCommandAPI) PreviewProviderModels(context.Context, appapi.ProviderModelsPreviewRequest) ([]string, error) {
-	return nil, nil
-}
-
-func (testCommandAPI) RefreshModels(context.Context, string) (appapi.ModelsRefreshResult, error) {
-	return appapi.ModelsRefreshResult{}, nil
-}
-
-func (testCommandAPI) SetModelDisabled(string, string, bool) error { return nil }
-
-func (testCommandAPI) ProbeMCP(context.Context, string) (appapi.MCPProbeResult, error) {
-	return appapi.MCPProbeResult{}, nil
-}
-
-func (testReadAPI) Presets() []presets.Preset     { return nil }
-func (testReadAPI) MCPSurface() appapi.MCPSurface { return appapi.MCPSurface{} }
-func (testReadAPI) MCPAnalytics(appapi.MCPAnalyticsQuery) (appapi.MCPAnalyticsResult, error) {
-	return appapi.MCPAnalyticsResult{}, nil
+	if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("tailFile(big, 3) = %v, want %v", got, want)
+	}
+	// Window smaller than the file but larger than n: same result.
+	if got, err := tailFile(file, 5000); err != nil || got[0] != "line-0001 padded to a decent length with some filler text" {
+		t.Fatalf("tailFile(big, 5000) first = %v (err %v), want line-0001", got[0], err)
+	}
 }

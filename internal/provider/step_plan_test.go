@@ -1,12 +1,11 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -44,27 +43,11 @@ func TestStepPlan_AuthHeaders_DualWrite(t *testing.T) {
 }
 
 func TestStepPlan_FetchModels(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/models" {
-			t.Errorf("path = %q, want /models", r.URL.Path)
-		}
-		w.Write([]byte(`{"data":[{"id":"step-5-preview"},{"id":"step-3.7-flash"},{"id":"step-router-v1"}]}`))
-	}))
-	defer srv.Close()
-	p := newStepPlanForTest(t, &Config{OpenAIBaseURL: srv.URL})
-	ids, err := p.FetchModels()
-	if err != nil {
-		t.Fatalf("FetchModels: %v", err)
-	}
-	want := []string{"step-5-preview", "step-3.7-flash", "step-router-v1"}
-	if len(ids) != len(want) {
-		t.Fatalf("FetchModels = %v, want %v", ids, want)
-	}
-	for i := range want {
-		if ids[i] != want[i] {
-			t.Errorf("FetchModels[%d] = %q, want %q", i, ids[i], want[i])
-		}
-	}
+	assertFetchModelsList(t, "",
+		`{"data":[{"id":"step-5-preview"},{"id":"step-3.7-flash"},{"id":"step-router-v1"}]}`,
+		[]string{"step-5-preview", "step-3.7-flash", "step-router-v1"},
+		func(url string) Provider { return newStepPlanForTest(t, &Config{OpenAIBaseURL: url}) },
+	)
 }
 
 func TestStepPlan_FetchModels_ErrorOnNon200(t *testing.T) {
@@ -74,7 +57,7 @@ func TestStepPlan_FetchModels_ErrorOnNon200(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := newStepPlanForTest(t, &Config{OpenAIBaseURL: srv.URL})
-	if _, err := p.FetchModels(); err == nil {
+	if _, err := p.FetchModels(context.Background()); err == nil {
 		t.Error("FetchModels on 401 returned nil error; want error so caller falls back to config models")
 	}
 }
@@ -228,104 +211,6 @@ func TestStepPlanUsage_DeniedShowsEligibilityBesideTrueBudget(t *testing.T) {
 			// The config-model list is printed by the failure fallback only.
 			if strings.Contains(out, "models (from config)") {
 				t.Errorf("a measured denial rendered the failure fallback:\n%s", out)
-			}
-		})
-	}
-}
-
-// The CLI exhaustion prediction compares the live reading with the daemon's
-// persisted baseline, and the daemon stamps its snapshots with the LOCAL poll
-// time — so the live reading must be read on the same clock. Step Plan's
-// parser sets AsOf to the upstream's observed_at_ms, and an observation that
-// lags behind would shrink the hint (or erase it once it predates the
-// baseline). Fixed baseline, clock-bounded assertion: whatever observed_at_ms
-// reports, the hint must be the burn rate over the real time since the
-// baseline — not merely "some hint is printed".
-func TestStepPlanUsage_DecoratesExhaustionEtaFromPersistedBaseline(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	stateDir := filepath.Join(home, ".model-proxy")
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// The daemon's last poll: 600,000,000 Credit used, stamped with the local
-	// poll time. The live reading has used 617,000,000 — 17,000,000 burned
-	// since — leaving 983,000,000.
-	const burnedSinceBaseline, remaining = 17_000_000.0, 983_000_000.0
-	now := time.Now()
-	baselineAt := now.Add(-5 * time.Minute).UTC()
-	state := fmt.Sprintf(`{"providers":{"step-plan":{"billing":1,"remaining_pct":0.625,"allowed":true,`+
-		`"windows":[{"Label":"Step Plan Credit","Kind":"money","Used":600000000,"Total":1600000000,"RemainingPct":0.375,"Ultimate":true}],`+
-		`"as_of":%q}}}`, baselineAt.Format(time.RFC3339Nano))
-	if err := os.WriteFile(filepath.Join(stateDir, "quota_state.json"), []byte(state), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// "~4h49m" reads as 17340s; false when the output carries no hint. Mirrors
-	// display.FormatDuration's "<n>d<n>h" / "<n>h<n>m" / "<n>m" shapes.
-	hintSeconds := func(out string) (int, bool) {
-		start := strings.Index(out, "按当前速率 ~")
-		if start < 0 {
-			return 0, false
-		}
-		text := out[start+len("按当前速率 ~"):]
-		if end := strings.Index(text, " 后耗尽"); end >= 0 {
-			text = text[:end]
-		}
-		secs := 0
-		for text != "" {
-			var n int
-			var unit rune
-			if _, err := fmt.Sscanf(text, "%d%c", &n, &unit); err != nil {
-				return 0, false
-			}
-			switch unit {
-			case 'd':
-				secs += n * 86400
-			case 'h':
-				secs += n * 3600
-			case 'm':
-				secs += n * 60
-			default:
-				return 0, false
-			}
-			text = text[len(fmt.Sprint(n))+1:]
-		}
-		return secs, true
-	}
-	for _, tc := range []struct {
-		name string
-		// observed_at_ms of the live reading, relative to `now`
-		lag time.Duration
-	}{
-		{"observed now", 0},
-		{"observed 1m ago", -time.Minute},
-		{"observed before the baseline (6m ago)", -6 * time.Minute},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte(stepPlanUsageBody(now.Add(tc.lag).UnixMilli(), true, `[{"type":"subscription","total":"1600000000","remaining":"983000000","resets_at_ms":null,"expires_at_ms":1769875200000}]`)))
-			}))
-			defer srv.Close()
-			p := newStepPlanForTest(t, &Config{UsageURL: srv.URL})
-			var usageErr error
-			started := time.Now()
-			out := captureStdoutProvider(func() { usageErr = p.Usage() })
-			finished := time.Now()
-			if usageErr != nil {
-				t.Fatalf("Usage: %v", usageErr)
-			}
-			hint, ok := hintSeconds(out)
-			if !ok {
-				t.Fatalf("Credit window line missing the exhaustion hint:\n%s", out)
-			}
-			// The live snapshot is stamped and the hint rendered somewhere in
-			// [started, finished], so the burn rate over the REAL time since
-			// the baseline bounds the hint from both sides (it is truncated to
-			// whole minutes).
-			lo := remaining*started.Sub(baselineAt).Seconds()/burnedSinceBaseline - finished.Sub(started).Seconds()
-			hi := remaining * finished.Sub(baselineAt).Seconds() / burnedSinceBaseline
-			if float64(hint) > hi || float64(hint) <= lo-60 {
-				t.Fatalf("exhaustion hint = %ds, want the baseline-derived ETA (%.0fs..%.0fs before minute truncation) whatever observed_at_ms says\n%s", hint, lo, hi, out)
 			}
 		})
 	}

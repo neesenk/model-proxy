@@ -95,13 +95,18 @@ func TestParity_EmptyFragmentKeepsIdentity(t *testing.T) {
 	if strings.Contains(out, `"name":""`) || strings.Contains(out, `"call_id":""`) {
 		t.Errorf("empty identity leaked into output:\n%s", out)
 	}
+	sawDone := 0
 	for _, ev := range events {
 		if ev.event == "response.function_call_arguments.done" {
+			sawDone++
 			m := unmarshalMap(t, []byte(ev.data))
 			if m["arguments"] != `{"cmd":"date"}` || m["item_id"] != "call_ds" {
 				t.Errorf("done = %v/%v, want call_ds + full args", m["item_id"], m["arguments"])
 			}
 		}
+	}
+	if sawDone == 0 {
+		t.Fatalf("expected response.function_call_arguments.done event, got %v", sseEventTypes(events))
 	}
 }
 
@@ -348,7 +353,7 @@ func TestParity_ReasoningEffortDialects(t *testing.T) {
 	}
 	// thinking 系: zhipu/volcengine/kimi-code/deepseek → thinking.type
 	for _, pid := range []string{"zhipu", "volcengine", "kimi-code", "deepseek"} {
-		out, err := convertResponsesRequestToOpenAIFor([]byte(mk("high")), convertReqOpts{ReasoningDialect: ReasoningThinking, ImageOK: true})
+		out, err := convertResponsesRequestToOpenAIFor([]byte(mk("high")), RequestOptions{ReasoningDialect: ReasoningThinking, ImageOK: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -359,30 +364,30 @@ func TestParity_ReasoningEffortDialects(t *testing.T) {
 		if _, has := m["reasoning_effort"]; has {
 			t.Errorf("%s: reasoning_effort must not be emitted in thinking mode", pid)
 		}
-		out2, _ := convertResponsesRequestToOpenAIFor([]byte(mk("none")), convertReqOpts{ReasoningDialect: ReasoningThinking, ImageOK: true})
+		out2, _ := convertResponsesRequestToOpenAIFor([]byte(mk("none")), RequestOptions{ReasoningDialect: ReasoningThinking, ImageOK: true})
 		if got := strOf(asMap(unmarshalMap(t, out2)["thinking"])["type"]); got != "disabled" {
 			t.Errorf("%s: effort none → thinking = %v, want disabled", pid, got)
 		}
 	}
 	// qwen-plan → enable_thinking bool. Only "none" disables: minimal is a
 	// real enabled rung (budget 1024) on the realigned ladder.
-	out, err := convertResponsesRequestToOpenAIFor([]byte(mk("high")), convertReqOpts{ReasoningDialect: ReasoningEnableThinking, ImageOK: true})
+	out, err := convertResponsesRequestToOpenAIFor([]byte(mk("high")), RequestOptions{ReasoningDialect: ReasoningEnableThinking, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := unmarshalMap(t, out)["enable_thinking"]; got != true {
 		t.Errorf("qwen-plan enable_thinking = %v, want true", got)
 	}
-	out2, _ := convertResponsesRequestToOpenAIFor([]byte(mk("minimal")), convertReqOpts{ReasoningDialect: ReasoningEnableThinking, ImageOK: true})
+	out2, _ := convertResponsesRequestToOpenAIFor([]byte(mk("minimal")), RequestOptions{ReasoningDialect: ReasoningEnableThinking, ImageOK: true})
 	if got := unmarshalMap(t, out2)["enable_thinking"]; got != true {
 		t.Errorf("qwen-plan minimal → enable_thinking = %v, want true (minimal is an enabled rung)", got)
 	}
-	out2, _ = convertResponsesRequestToOpenAIFor([]byte(mk("none")), convertReqOpts{ReasoningDialect: ReasoningEnableThinking, ImageOK: true})
+	out2, _ = convertResponsesRequestToOpenAIFor([]byte(mk("none")), RequestOptions{ReasoningDialect: ReasoningEnableThinking, ImageOK: true})
 	if got := unmarshalMap(t, out2)["enable_thinking"]; got != false {
 		t.Errorf("qwen-plan none → enable_thinking = %v, want false", got)
 	}
 	// aqp (OpenRouter 系) → native reasoning object.
-	out3, err := convertResponsesRequestToOpenAIFor([]byte(mk("medium")), convertReqOpts{ReasoningDialect: ReasoningOpenRouter, ImageOK: true})
+	out3, err := convertResponsesRequestToOpenAIFor([]byte(mk("medium")), RequestOptions{ReasoningDialect: ReasoningOpenRouter, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +395,7 @@ func TestParity_ReasoningEffortDialects(t *testing.T) {
 		t.Errorf("aqp reasoning = %v", unmarshalMap(t, out3)["reasoning"])
 	}
 	// Default: flat reasoning_effort unchanged.
-	out4, err := convertResponsesRequestToOpenAIFor([]byte(mk("low")), convertReqOpts{ReasoningDialect: ReasoningEffort, ImageOK: true})
+	out4, err := convertResponsesRequestToOpenAIFor([]byte(mk("low")), RequestOptions{ReasoningDialect: ReasoningEffort, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +413,7 @@ func TestParity_ReasoningEffortDialects(t *testing.T) {
 		{"qwen-plan", ReasoningEnableThinking},
 		{"aqp", ReasoningOpenRouter},
 	} {
-		out5, _ := convertResponsesRequestToOpenAIFor([]byte(noR), convertReqOpts{ReasoningDialect: tc.dialect, ImageOK: true})
+		out5, _ := convertResponsesRequestToOpenAIFor([]byte(noR), RequestOptions{ReasoningDialect: tc.dialect, ImageOK: true})
 		m := unmarshalMap(t, out5)
 		if _, has := m["thinking"]; has {
 			t.Errorf("%s: no reasoning → thinking must be absent", tc.pid)

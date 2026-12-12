@@ -137,9 +137,9 @@ func TestQueryAnalyticsDayMonthAndFilters(t *testing.T) {
 
 func TestQueryAnalyticsHourBucketsAndWidenedCounters(t *testing.T) {
 	store := newTestStore(t, 0)
-	now := time.Now().In(time.Local)
-	// Anchor to a whole local hour so the label round-trip is exact.
-	hourStart := now.Truncate(time.Hour)
+	// Anchor to a fixed non-DST local whole hour (not time.Now().Truncate, which
+	// truncates in UTC and breaks in half-hour-offset timezones or DST hours).
+	hourStart := time.Date(2026, time.January, 15, 10, 0, 0, 0, time.Local)
 	first := hourStart.Add(10*time.Minute).Unix() / 60 * 60
 	second := hourStart.Add(20*time.Minute).Unix() / 60 * 60
 	nextHour := hourStart.Add(time.Hour).Add(5*time.Minute).Unix() / 60 * 60
@@ -365,17 +365,6 @@ func TestFlushPersistsGenWindows(t *testing.T) {
 	}
 	if len(agentCumulative) != 0 {
 		t.Errorf("agent cumulative = %+v, want empty", agentCumulative)
-	}
-
-	if _, err := store.RenameProviderKey("p", "q"); err != nil {
-		t.Fatal(err)
-	}
-	renamed, err := store.LoadCumulative()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c := renamed[Key{Provider: "q", Model: "m"}]; c.GenSum != 12000 {
-		t.Errorf("renamed gen sum = %d, want 12000 carried onto the new key", c.GenSum)
 	}
 }
 
@@ -794,11 +783,11 @@ func TestQueryAnalyticsFoldsDSTFallBackHour(t *testing.T) {
 	if len(spring) != 2 || spring[0].Requests != 1 || spring[1].Requests != 4 {
 		t.Fatalf("spring-forward buckets = %+v, want two (1 req then 4 reqs)", spring)
 	}
-	for _, bucket := range spring {
-		bucketUnix := time.Unix(bucket.Bucket, 0).In(ny).Format("2006-01-02 15:04")
-		if bucketUnix == "2026-03-08 02:00" {
-			t.Errorf("nonexistent spring-forward hour bucketed: %+v", bucket)
-		}
+	wantBefore := localCalendarStart("2026-03-08 01:00", "2006-01-02 15:04", "hour")
+	wantAfter := localCalendarStart("2026-03-08 03:00", "2006-01-02 15:04", "hour")
+	if spring[0].Bucket != wantBefore || spring[1].Bucket != wantAfter {
+		t.Errorf("spring-forward bucket starts = [%d, %d], want [%d (01:00), %d (03:00)]",
+			spring[0].Bucket, spring[1].Bucket, wantBefore, wantAfter)
 	}
 }
 
@@ -884,5 +873,49 @@ func TestEarliestMinuteAllCoversMCPTables(t *testing.T) {
 	}
 	if got := store.EarliestMinuteAll(); got != toolMinute {
 		t.Fatalf("EarliestMinuteAll = %d, want %d (the MCP tool bucket is the oldest persisted bucket)", got, toolMinute)
+	}
+}
+
+// Regression test for P2: QueryAgentNames must match pooled provider#accountID rows.
+func TestQueryAgentNamesMatchesPooledProviders(t *testing.T) {
+	store := newTestStore(t, 0)
+	if err := store.FlushAgents(60, map[AgentKey]AgentCounters{
+		{Agent: "claude-code", Provider: "anthropic#acct1", Model: "sonnet"}: {Requests: 2},
+		{Agent: "codex", Provider: "openai", Model: "gpt-5"}:                 {Requests: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	names, err := store.QueryAgentNames(0, 120, "anthropic", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 1 || names[0] != "claude-code" {
+		t.Fatalf("QueryAgentNames(anthropic) = %+v, want [claude-code]", names)
+	}
+}
+
+// Regression test for P2: minuteLabeler must compute label when the first row
+// has minute == 0.
+func TestQueryAnalyticsMinuteZeroBoundary(t *testing.T) {
+	loc := time.FixedZone("UTC+5", 5*3600)
+	labeler := minuteLabeler{granularity: "hour", loc: loc}
+	if got := labeler.bucketLabel(0); got != "1970-01-01 05:00" {
+		t.Fatalf("minuteLabeler.bucketLabel(0) = %q, want 1970-01-01 05:00", got)
+	}
+
+	store := newTestStore(t, 0)
+	if err := store.Flush(0, map[Key]Counters{
+		{Provider: "p", Model: "m"}: {Requests: 3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	buckets, err := store.queryAnalyticsIn(0, 60, "p", "m", "hour", loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBucket := localCalendarStart("1970-01-01 05:00", "2006-01-02 15:04", "hour")
+	if len(buckets) != 1 || buckets[0].Bucket != wantBucket || buckets[0].Requests != 3 {
+		t.Fatalf("queryAnalyticsIn(0) = %+v, want bucket=%d requests=3", buckets, wantBucket)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,8 +34,10 @@ func TestUC_ClientCancelDuringHeadersStopsFailoverAndKeepsCircuitClosed(t *testi
 	// upstream timeout bounds the lingering connection).
 	release := make(chan struct{})
 	var blockedHitsDone int32
+	arrived := make(chan struct{}, 3)
 	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&blockedHits, 1)
+		arrived <- struct{}{}
 		// Never answer: hang until the proxy drops the outbound request.
 		select {
 		case <-r.Context().Done():
@@ -43,6 +46,9 @@ func TestUC_ClientCancelDuringHeadersStopsFailoverAndKeepsCircuitClosed(t *testi
 		atomic.AddInt32(&blockedHitsDone, 1)
 	}))
 	defer blocked.Close()
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseAll()
 	fallback := newFakeUpstream(t, staticResponder(200, `{"ok":true}`))
 
 	cfg := &configdomain.Config{
@@ -77,14 +83,25 @@ func TestUC_ClientCancelDuringHeadersStopsFailoverAndKeepsCircuitClosed(t *testi
 	}
 
 	for round := 1; round <= 3; round++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, px.URL+"/v1/chat/completions", stringReader(`{"model":"m1","messages":[]}`))
-		resp, err := http.DefaultClient.Do(req)
-		if err == nil {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		reqDone := make(chan struct{})
+		go func() {
+			defer close(reqDone)
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, px.URL+"/v1/chat/completions", stringReader(`{"model":"m1","messages":[]}`))
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+		}()
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatalf("round %d: request never reached blocked upstream", round)
 		}
 		cancel()
+		<-reqDone
 		// Deterministic hand-off: the handler publishes the 499 end event right
 		// before returning, so once it appears this round is fully finished.
 		deadline := time.Now().Add(2 * time.Second)
@@ -100,7 +117,7 @@ func TestUC_ClientCancelDuringHeadersStopsFailoverAndKeepsCircuitClosed(t *testi
 		t.Errorf("blocked upstream hits=%d want 3", hits)
 	}
 	// Unblock the hung upstream handlers before server teardown.
-	close(release)
+	releaseAll()
 	deadline := time.Now().Add(2 * time.Second)
 	for atomic.LoadInt32(&blockedHitsDone) < 3 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
@@ -134,6 +151,49 @@ func overflowServer(body string, hits *int) *httptest.Server {
 	}))
 }
 
+type overflowModelSpec struct {
+	Context int64
+	Input   []string
+}
+
+func startOverflowProxy(t *testing.T, urls map[string]string, routes map[string][]configdomain.RouteTarget, catalog map[string]overflowModelSpec) (*Proxy, *httptest.Server) {
+	t.Helper()
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{},
+		Routes:    routes,
+	}
+	for name, u := range urls {
+		cfg.Providers[name] = configdomain.Provider{OpenAIBaseURL: u, Provider: testProviderID}
+	}
+	p := newTestProxy(t, cfg)
+	for name := range urls {
+		p.providers[name] = &testProv{key: name}
+	}
+	if catalog != nil {
+		m := make(map[string]struct {
+			Context int64
+			Input   []string
+		}, len(catalog))
+		for k, v := range catalog {
+			m[k] = struct {
+				Context int64
+				Input   []string
+			}{Context: v.Context, Input: v.Input}
+		}
+		p.catalog = testCatalog(m)
+	}
+	px := httptest.NewServer(http.HandlerFunc(p.Handler))
+	t.Cleanup(px.Close)
+	return p, px
+}
+
+func okServer(body string, hits *int) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		(*hits)++
+		w.Write([]byte(body))
+	}))
+}
+
 // TestForward_ContextOverflowRetry: a small in-route request (estimate fits, so
 // proactive routing keeps it) whose upstream still answers a context-overflow
 // 400 is retried ONCE on the strictly-larger-context cross-route target; the
@@ -143,42 +203,21 @@ func TestForward_ContextOverflowRetry(t *testing.T) {
 	var smallHits, bigHits int
 	smallUp := overflowServer(`{"error":{"code":"context_length_exceeded","message":"maximum context length is 8000 tokens"}}`, &smallHits)
 	defer smallUp.Close()
-	bigUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		bigHits++
-		w.Write([]byte(`{"from":"big"}`))
-	}))
+	bigUp := okServer(`{"from":"big"}`, &bigHits)
 	defer bigUp.Close()
 
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"small-prov": {OpenAIBaseURL: smallUp.URL, Provider: testProviderID},
-			"big-prov":   {OpenAIBaseURL: bigUp.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
+	p, px := startOverflowProxy(t,
+		map[string]string{"small-prov": smallUp.URL, "big-prov": bigUp.URL},
+		map[string][]configdomain.RouteTarget{
 			"glm":      {{Provider: "small-prov", Model: "small"}},
 			"glm-long": {{Provider: "big-prov", Model: "big"}},
 		},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["small-prov"] = &testProv{key: "s"}
-	p.providers["big-prov"] = &testProv{key: "b"}
-	p.catalog = testCatalog(map[string]struct {
-		Context int64
-		Input   []string
-	}{"small": {Context: 8000}, "big": {Context: 128000}})
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
+		map[string]overflowModelSpec{"small": {Context: 8000}, "big": {Context: 128000}},
+	)
 
-	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/responses", strings.NewReader(`{"model":"glm","input":"hi"}`))
-	resp, err := http.DefaultClient.Do(req.WithContext(context.Background()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-
-	if resp.StatusCode != 200 || string(got) != `{"from":"big"}` {
-		t.Errorf("status=%d body=%s, want big-prov's 200 response", resp.StatusCode, got)
+	status, got := post(t, px.URL+"/v1/responses", `{"model":"glm","input":"hi"}`)
+	if status != 200 || got != `{"from":"big"}` {
+		t.Errorf("status=%d body=%s, want big-prov's 200 response", status, got)
 	}
 	if smallHits != 1 || bigHits != 1 {
 		t.Errorf("small=%d big=%d, want one attempt each", smallHits, bigHits)
@@ -201,51 +240,31 @@ func TestForward_ContextOverflowRetry_RespectsCapability(t *testing.T) {
 	var smallHits, bigTextHits int
 	smallUp := overflowServer(`{"error":{"code":"context_length_exceeded","message":"maximum context length is 8000 tokens"}}`, &smallHits)
 	defer smallUp.Close()
-	bigTextUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		bigTextHits++
-		w.Write([]byte(`{"from":"big-text"}`))
-	}))
+	bigTextUp := okServer(`{"from":"big-text"}`, &bigTextHits)
 	defer bigTextUp.Close()
 
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"small-prov": {OpenAIBaseURL: smallUp.URL, Provider: testProviderID},
-			"big-text":   {OpenAIBaseURL: bigTextUp.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
+	_, px := startOverflowProxy(t,
+		map[string]string{"small-prov": smallUp.URL, "big-text": bigTextUp.URL},
+		map[string][]configdomain.RouteTarget{
 			"vision": {{Provider: "small-prov", Model: "small-vision"}},
 			"text":   {{Provider: "big-text", Model: "big-text"}},
 		},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["small-prov"] = &testProv{key: "s"}
-	p.providers["big-text"] = &testProv{key: "bt"}
-	p.catalog = testCatalog(map[string]struct {
-		Context int64
-		Input   []string
-	}{
-		"small-vision": {Context: 8000, Input: []string{"text", "image"}},
-		"big-text":     {Context: 128000, Input: []string{"text"}}, // larger ctx, NO image
-	})
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
+		map[string]overflowModelSpec{
+			"small-vision": {Context: 8000, Input: []string{"text", "image"}},
+			"big-text":     {Context: 128000, Input: []string{"text"}}, // larger ctx, NO image
+		},
+	)
 
 	// An IMAGE request large enough to overflow small-vision's 8000 window. The
 	// only larger-context model is big-text, which lacks image support — the
 	// retry must NOT send an image request to a text-only model.
 	body := `{"model":"vision","input":[{"type":"image","content":"` + strings.Repeat("qwxz!", 8000) + `"}]}`
-	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/responses", strings.NewReader(body))
-	resp, err := http.DefaultClient.Do(req.WithContext(context.Background()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-
+	status, _ := post(t, px.URL+"/v1/responses", body)
 	if bigTextHits != 0 {
 		t.Errorf("big-text (no image support) hit %d time(s) by the overflow retry — capability was not re-checked", bigTextHits)
 	}
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status=%d, want 400 (overflow commits when no larger model supports the request's capability)", resp.StatusCode)
+	if status != http.StatusBadRequest {
+		t.Errorf("status=%d, want 400 (overflow commits when no larger model supports the request's capability)", status)
 	}
 }
 
@@ -260,47 +279,24 @@ func TestForward_ContextOverflowRetry_OnlyOnce(t *testing.T) {
 	bigBody := `{"err":"big-overflow","code":"context_length_exceeded"}`
 	bigUp := overflowServer(bigBody, &bigHits)
 	defer bigUp.Close()
-	hugeUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hugeHits++
-		w.Write([]byte(`{"from":"huge"}`))
-	}))
+	hugeUp := okServer(`{"from":"huge"}`, &hugeHits)
 	defer hugeUp.Close()
 
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"small-prov": {OpenAIBaseURL: smallUp.URL, Provider: testProviderID},
-			"big-prov":   {OpenAIBaseURL: bigUp.URL, Provider: testProviderID},
-			"huge-prov":  {OpenAIBaseURL: hugeUp.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
+	_, px := startOverflowProxy(t,
+		map[string]string{"small-prov": smallUp.URL, "big-prov": bigUp.URL, "huge-prov": hugeUp.URL},
+		map[string][]configdomain.RouteTarget{
 			"glm":       {{Provider: "small-prov", Model: "small"}},
 			"glm-long":  {{Provider: "big-prov", Model: "big", Priority: 1}},
 			"glm-xlong": {{Provider: "huge-prov", Model: "huge", Priority: 2}},
 		},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["small-prov"] = &testProv{key: "s"}
-	p.providers["big-prov"] = &testProv{key: "b"}
-	p.providers["huge-prov"] = &testProv{key: "h"}
-	p.catalog = testCatalog(map[string]struct {
-		Context int64
-		Input   []string
-	}{"small": {Context: 8000}, "big": {Context: 128000}, "huge": {Context: 1000000}})
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
+		map[string]overflowModelSpec{"small": {Context: 8000}, "big": {Context: 128000}, "huge": {Context: 1000000}},
+	)
 
-	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/responses", strings.NewReader(`{"model":"glm","input":"hi"}`))
-	resp, err := http.DefaultClient.Do(req.WithContext(context.Background()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-
+	status, got := post(t, px.URL+"/v1/responses", `{"model":"glm","input":"hi"}`)
 	// small overflows → retry picks big (priority 1 over huge) → big overflows
 	// → retry spent → big's 400 commits byte-complete.
-	if resp.StatusCode != 400 || string(got) != bigBody {
-		t.Errorf("status=%d body=%s, want big-prov's 400 %q byte-complete", resp.StatusCode, got, bigBody)
+	if status != 400 || got != bigBody {
+		t.Errorf("status=%d body=%s, want big-prov's 400 %q byte-complete", status, got, bigBody)
 	}
 	if smallHits != 1 || bigHits != 1 {
 		t.Errorf("small=%d big=%d, want one attempt each", smallHits, bigHits)
@@ -317,42 +313,21 @@ func TestForward_ContextOverflowRetry_Ordinary400(t *testing.T) {
 	badKey := `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}}`
 	smallUp := overflowServer(badKey, &smallHits)
 	defer smallUp.Close()
-	bigUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		bigHits++
-		w.Write([]byte(`{"from":"big"}`))
-	}))
+	bigUp := okServer(`{"from":"big"}`, &bigHits)
 	defer bigUp.Close()
 
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"small-prov": {OpenAIBaseURL: smallUp.URL, Provider: testProviderID},
-			"big-prov":   {OpenAIBaseURL: bigUp.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
+	p, px := startOverflowProxy(t,
+		map[string]string{"small-prov": smallUp.URL, "big-prov": bigUp.URL},
+		map[string][]configdomain.RouteTarget{
 			"glm":      {{Provider: "small-prov", Model: "small"}},
 			"glm-long": {{Provider: "big-prov", Model: "big"}},
 		},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["small-prov"] = &testProv{key: "s"}
-	p.providers["big-prov"] = &testProv{key: "b"}
-	p.catalog = testCatalog(map[string]struct {
-		Context int64
-		Input   []string
-	}{"small": {Context: 8000}, "big": {Context: 128000}})
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
+		map[string]overflowModelSpec{"small": {Context: 8000}, "big": {Context: 128000}},
+	)
 
-	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/responses", strings.NewReader(`{"model":"glm","input":"hi"}`))
-	resp, err := http.DefaultClient.Do(req.WithContext(context.Background()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-
-	if resp.StatusCode != 400 || string(got) != badKey {
-		t.Errorf("status=%d body=%s, want the upstream 400 %q unchanged", resp.StatusCode, got, badKey)
+	status, got := post(t, px.URL+"/v1/responses", `{"model":"glm","input":"hi"}`)
+	if status != 400 || got != badKey {
+		t.Errorf("status=%d body=%s, want the upstream 400 %q unchanged", status, got, badKey)
 	}
 	if smallHits != 1 || bigHits != 0 {
 		t.Errorf("small=%d big=%d, want small only (an ordinary 400 never retries)", smallHits, bigHits)
@@ -374,42 +349,21 @@ func TestForward_ContextOverflowRetry_NoBiggerTarget(t *testing.T) {
 	smallUp := overflowServer(body, &smallHits)
 	defer smallUp.Close()
 
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"small-prov": {OpenAIBaseURL: smallUp.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
-			"glm": {{Provider: "small-prov", Model: "small"}},
-		},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["small-prov"] = &testProv{key: "s"}
-	p.catalog = testCatalog(map[string]struct {
-		Context int64
-		Input   []string
-	}{"small": {Context: 8000}})
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
+	_, px := startOverflowProxy(t,
+		map[string]string{"small-prov": smallUp.URL},
+		map[string][]configdomain.RouteTarget{"glm": {{Provider: "small-prov", Model: "small"}}},
+		map[string]overflowModelSpec{"small": {Context: 8000}},
+	)
 
-	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/responses", strings.NewReader(`{"model":"glm","input":"hi"}`))
-	resp, err := http.DefaultClient.Do(req.WithContext(context.Background()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-
-	if resp.StatusCode != 400 || string(got) != body {
-		t.Errorf("status=%d body=%s, want the upstream 400 %q byte-complete", resp.StatusCode, got, body)
+	status, got := post(t, px.URL+"/v1/responses", `{"model":"glm","input":"hi"}`)
+	if status != 400 || got != body {
+		t.Errorf("status=%d body=%s, want the upstream 400 %q byte-complete", status, got, body)
 	}
 	if smallHits != 1 {
 		t.Errorf("small=%d, want exactly one attempt", smallHits)
 	}
 }
 
-// TestForward_ContextOverflowRetry_NoCatalog: without a catalog the feature is
-// a no-op — an overflow-shaped 400 commits unchanged (mirrors the proactive
-// routing degradation).
 // TestForward_ContextOverflowRetry_F3_UntriedTargets: a route has
 // [A(8k, p1), B(128k, p2)]. A overflows. Before the F3 fix, `tried := ordered`
 // captured BOTH targets (including untried B), so maxContext=128k and the
@@ -420,45 +374,24 @@ func TestForward_ContextOverflowRetry_F3_UntriedTargets(t *testing.T) {
 	var smallHits, bigHits int
 	smallUp := overflowServer(`{"error":{"code":"context_length_exceeded","message":"context length exceeded"}}`, &smallHits)
 	defer smallUp.Close()
-	bigUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		bigHits++
-		w.Write([]byte(`{"from":"big"}`))
-	}))
+	bigUp := okServer(`{"from":"big"}`, &bigHits)
 	defer bigUp.Close()
 
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"small-prov": {OpenAIBaseURL: smallUp.URL, Provider: testProviderID},
-			"big-prov":   {OpenAIBaseURL: bigUp.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
+	_, px := startOverflowProxy(t,
+		map[string]string{"small-prov": smallUp.URL, "big-prov": bigUp.URL},
+		map[string][]configdomain.RouteTarget{
 			// SAME route: small (priority 1, tried first) + big (priority 2).
 			"glm": {
 				{Provider: "small-prov", Model: "small", Priority: 1},
 				{Provider: "big-prov", Model: "big", Priority: 2},
 			},
 		},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["small-prov"] = &testProv{key: "s"}
-	p.providers["big-prov"] = &testProv{key: "b"}
-	p.catalog = testCatalog(map[string]struct {
-		Context int64
-		Input   []string
-	}{"small": {Context: 8000}, "big": {Context: 128000}})
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
+		map[string]overflowModelSpec{"small": {Context: 8000}, "big": {Context: 128000}},
+	)
 
-	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/responses", strings.NewReader(`{"model":"glm","input":"hi"}`))
-	resp, err := http.DefaultClient.Do(req.WithContext(context.Background()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-
-	if resp.StatusCode != 200 || string(got) != `{"from":"big"}` {
-		t.Errorf("status=%d body=%s — big-prov (untried, larger context) should have been the retry target", resp.StatusCode, got)
+	status, got := post(t, px.URL+"/v1/responses", `{"model":"glm","input":"hi"}`)
+	if status != 200 || got != `{"from":"big"}` {
+		t.Errorf("status=%d body=%s — big-prov (untried, larger context) should have been the retry target", status, got)
 	}
 	if smallHits != 1 {
 		t.Errorf("small-prov hits=%d want 1 (tried first, overflowed)", smallHits)
@@ -468,36 +401,24 @@ func TestForward_ContextOverflowRetry_F3_UntriedTargets(t *testing.T) {
 	}
 }
 
+// TestForward_ContextOverflowRetry_NoCatalog: without a catalog the feature is
+// a no-op — an overflow-shaped 400 commits unchanged (mirrors the proactive
+// routing degradation).
 func TestForward_ContextOverflowRetry_NoCatalog(t *testing.T) {
 	var smallHits int
 	body := `{"err":"small-overflow","code":"context_length_exceeded"}`
 	smallUp := overflowServer(body, &smallHits)
 	defer smallUp.Close()
 
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"small-prov": {OpenAIBaseURL: smallUp.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
-			"glm": {{Provider: "small-prov", Model: "small"}},
-		},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["small-prov"] = &testProv{key: "s"}
-	// p.catalog left nil.
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
+	_, px := startOverflowProxy(t,
+		map[string]string{"small-prov": smallUp.URL},
+		map[string][]configdomain.RouteTarget{"glm": {{Provider: "small-prov", Model: "small"}}},
+		nil,
+	)
 
-	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/responses", strings.NewReader(`{"model":"glm","input":"hi"}`))
-	resp, err := http.DefaultClient.Do(req.WithContext(context.Background()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-
-	if resp.StatusCode != 400 || string(got) != body {
-		t.Errorf("status=%d body=%s, want the upstream 400 %q unchanged (no catalog → no retry)", resp.StatusCode, got, body)
+	status, got := post(t, px.URL+"/v1/responses", `{"model":"glm","input":"hi"}`)
+	if status != 400 || got != body {
+		t.Errorf("status=%d body=%s, want the upstream 400 %q unchanged (no catalog → no retry)", status, got, body)
 	}
 }
 
@@ -663,72 +584,11 @@ func TestForward_LearnsDeveloperRoleRename(t *testing.T) {
 	if !strings.Contains(up.lastBody(), `"system"`) || strings.Contains(up.lastBody(), `"developer"`) {
 		t.Errorf("retry body not renamed: %s", up.lastBody())
 	}
-	if !p.runtimeState.ParamBlocked("v", "m1", "developer_role") {
-		t.Error("developer_role lesson not persisted")
-	}
-	firstRound := up.hits()
-
-	// Second request: pre-renamed on the way out (no reject round-trip).
-	code2, rb2 := post(t, px.URL+"/v1/chat/completions", body)
-	if code2 != http.StatusOK {
-		t.Fatalf("second request status = %d: %s", code2, rb2)
-	}
-	if up.hits() != firstRound+1 {
-		t.Errorf("upstream hits after second request = %d, want %d (no reject round-trip)", up.hits(), firstRound+1)
-	}
-	if strings.Contains(up.lastBody(), `"developer"`) {
-		t.Errorf("second request body not pre-renamed: %s", up.lastBody())
-	}
 }
 
-// TestForward_LearnsDeveloperRoleRename422 pins the 422 spelling of the same
-// lesson: api.deepseek.com's serde deserializer rejects the developer role
-// with 422 Unprocessable Entity ("unknown variant `developer`", expected-role
-// list even carrying deepseek-only roles) where the historical observation
-// was 400. The rename-retry must fire on 422 too, or every developer-roled
-// request forced onto that dialect terminates as a raw 422.
-func TestForward_LearnsDeveloperRoleRename422(t *testing.T) {
-	var up *fakeUpstream
-	up = newFakeUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		if up.hits() == 1 {
-			w.WriteHeader(http.StatusUnprocessableEntity)
-			io.WriteString(w, `{"error":{"message":"Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `+"`developer`"+`, expected one of `+"`system`"+`, `+"`user`"+`, `+"`assistant`"+`, `+"`tool`"+`, `+"`latest_reminder`"+` at line 1 column 57 (request_id: 3de22a22-cc5c-4084-8eb0-6f218037816c)","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}`)
-			return
-		}
-		w.Header().Set("content-type", "application/json")
-		io.WriteString(w, `{"id":"c1","choices":[{"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
-	})
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"v": {OpenAIBaseURL: up.srv.URL, Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"m1": {{Provider: "v", Model: "m1"}}},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["v"] = dialectProv("k", provider.DeepSeekErrorTranslator{})
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	body := `{"model":"m1","messages":[{"role":"developer","content":"be brief"},{"role":"user","content":"ping"}]}`
-	code, rb := post(t, px.URL+"/v1/chat/completions", body)
-	if code != http.StatusOK {
-		t.Fatalf("first request status = %d: %s", code, rb)
-	}
-	if up.hits() != 2 {
-		t.Fatalf("upstream hits = %d, want 2 (422 reject + renamed retry)", up.hits())
-	}
-	if !strings.Contains(up.lastBody(), `"system"`) || strings.Contains(up.lastBody(), `"developer"`) {
-		t.Errorf("retry body not renamed: %s", up.lastBody())
-	}
-	if !p.runtimeState.ParamBlocked("v", "m1", "developer_role") {
-		t.Error("developer_role lesson not persisted from the 422 rejection")
-	}
-}
-
-// TestForward_LearnsThinkingAdaptiveE2E pins the thinking_adaptive lesson end
-// to end through the full forward pipeline: an anthropic upstream that
-// rejects budget-based thinking (shopee's wording) gets the request retried
-// once with {"type":"adaptive"}, the lesson persists, and the SECOND request
-// is pre-rewritten before it leaves.
-func TestForward_LearnsThinkingAdaptiveE2E(t *testing.T) {
+// TestForward_RetriesThinkingAdaptiveE2E pins the stateless thinking_adaptive
+// one-shot retry end to end through the full forward pipeline.
+func TestForward_RetriesThinkingAdaptiveE2E(t *testing.T) {
 	var up *fakeUpstream
 	up = newFakeUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		if up.lastBody() == "" || !strings.Contains(up.lastBody(), `"adaptive"`) {
@@ -762,20 +622,6 @@ func TestForward_LearnsThinkingAdaptiveE2E(t *testing.T) {
 	}
 	if !strings.Contains(up.lastBody(), `{"type":"adaptive"}`) {
 		t.Errorf("retry body thinking not adaptive: %s", up.lastBody())
-	}
-	if !p.runtimeState.ParamBlocked("s", "m", "thinking_adaptive") {
-		t.Error("thinking_adaptive lesson not persisted")
-	}
-
-	code2, rb2 := post(t, px.URL+"/v1/messages", body)
-	if code2 != http.StatusOK {
-		t.Fatalf("second request status = %d: %s", code2, rb2)
-	}
-	if up.hits() != 3 {
-		t.Errorf("upstream hits after second request = %d, want 3 (no reject round-trip)", up.hits())
-	}
-	if !strings.Contains(up.lastBody(), `{"type":"adaptive"}`) {
-		t.Errorf("second request not pre-rewritten: %s", up.lastBody())
 	}
 }
 

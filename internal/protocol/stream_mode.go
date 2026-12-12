@@ -17,7 +17,7 @@ type wireSSEEvent struct {
 	data  string
 }
 
-// requestWantsStream reads the single top-level "stream" boolean. It runs on
+// WantsStream reads the single top-level "stream" boolean. It runs on
 // EVERY forwarded request, so a full map unmarshal here used to dominate the
 // forward path's allocations (~49KB/op on the WithMap benchmark — every
 // messages/tools value boxed). SearchByPath locates the one key without
@@ -28,7 +28,7 @@ type wireSSEEvent struct {
 // without copying): a string(body) conversion copied the whole — often
 // multi-MB — request on every forwarded attempt. ValidateJSON is the
 // NewSearcher default, kept explicitly.
-func requestWantsStream(body []byte) bool {
+func WantsStream(body []byte) bool {
 	node, err := sonic.GetWithOptions(body, ast.SearchOptions{ValidateJSON: true}, "stream")
 	if err != nil {
 		return false

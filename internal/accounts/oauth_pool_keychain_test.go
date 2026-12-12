@@ -2,7 +2,6 @@ package accounts
 
 import (
 	"encoding/json"
-	"model-proxy/internal/credstore"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -235,7 +234,7 @@ func TestOAuthPoolKeychainPartialRestoreReportsRelogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Drop one account's blob entry (the "missing keychain entry" case).
-	if err := credstore.KeychainDelete(keychainKey("aqp", OAuthAccountID("two@x.com"), keychainFieldOAuth)); err != nil {
+	if err := keychainDelete(keychainKey("aqp", OAuthAccountID("two@x.com"), keychainFieldOAuth)); err != nil {
 		t.Fatal(err)
 	}
 	file := NewStoreWithBackend(t.TempDir(), BackendFile)

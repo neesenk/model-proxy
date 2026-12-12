@@ -1,9 +1,6 @@
 package accounts
 
-import (
-	"os"
-	"path/filepath"
-)
+import "os"
 
 // HomeDir resolves the user home directory (credential files live under
 // ~/.model-proxy). Centralizing it here keeps every account store on the same
@@ -11,12 +8,6 @@ import (
 func HomeDir() string {
 	h, _ := os.UserHomeDir()
 	return h
-}
-
-// AuthFilePath returns the credential file path for a provider name
-// (<home>/.model-proxy/<name>_<suffix>.json).
-func AuthFilePath(providerName, suffix string) string {
-	return filepath.Join(HomeDir(), ".model-proxy", providerName+"_"+suffix+".json")
 }
 
 // Mask redacts a credential/id for display: short secrets fully masked,

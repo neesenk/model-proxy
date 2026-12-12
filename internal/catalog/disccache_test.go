@@ -42,15 +42,21 @@ func TestDiskCacheMemo(t *testing.T) {
 	if got == nil || got.Count() != 1 || got.ETag() != "e1" {
 		t.Fatalf("first Load = %v, want count 1 etag e1", got)
 	}
-	// Rewrite the content behind the memo's identity: memoized value served.
+	// Rewrite the content behind the memo's identity (same size + restored mtime):
+	// memoized value must be served without re-decoding from disk.
+	writeCache(t, second)
 	if err := os.Chtimes(path, mtime, mtime); err != nil {
 		t.Fatal(err)
 	}
 	if got := cache.Load(path); got == nil || got.ETag() != "e1" {
 		t.Fatalf("same-identity rewrite surfaced = %v, want memoized etag e1", got)
 	}
-	// A real refresh lands a new file image: the next Load sees it.
-	writeCache(t, second)
+	// A real refresh lands a new mtime (explicitly advanced so coarse-mtime
+	// filesystems do not alias): the next Load re-decodes etag e9.
+	nextMtime := mtime.Add(2 * time.Second)
+	if err := os.Chtimes(path, nextMtime, nextMtime); err != nil {
+		t.Fatal(err)
+	}
 	if got := cache.Load(path); got == nil || got.ETag() != "e9" {
 		t.Fatalf("new file image = %v, want re-decoded etag e9", got)
 	}

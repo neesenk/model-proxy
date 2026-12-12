@@ -190,7 +190,10 @@ func TestStickyDwell_HoldsThenReEvaluates(t *testing.T) {
 				{Provider: "fallback", Model: "m1", Priority: 2},
 			},
 		},
-		Scheduling: schedCfg(3, "50ms", "10s", "5s", "150ms"),
+		// Generous sticky dwell (10s) so a loaded/-race host cannot expire the
+		// dwell between circuit half-open and the within-dwell check; after the
+		// within-dwell assertion we backdate the sticky stamp deterministically.
+		Scheduling: schedCfg(3, "50ms", "10s", "5s", "10s"),
 	}
 	p := newTestProxy(t, cfg)
 	p.providers["primary"] = &testProv{key: "p"}
@@ -203,11 +206,10 @@ func TestStickyDwell_HoldsThenReEvaluates(t *testing.T) {
 	}
 	postOK(t, px.URL+"/v1/chat/completions", `{"model":"m1","messages":[]}`) // primary open → fallback, sticky=fallback
 	fbAfterFailover := fallback.hits()
-	stickyFrom := time.Now()
 
 	// Wait for the cooldown to lapse (observable), not a fixed sleep: this
-	// ends at the earliest moment primary is probeable, leaving the whole
-	// dwell window as margin.
+	// ends at the earliest moment primary is probeable, leaving almost the
+	// entire 10s dwell window as margin.
 	waitUntil(t, "primary circuit cooldown → half-open", func() bool {
 		h, ok := p.runtimeState.Dashboard(time.Now()).Providers["primary"]
 		return ok && h.Available
@@ -220,11 +222,12 @@ func TestStickyDwell_HoldsThenReEvaluates(t *testing.T) {
 		t.Errorf("within dwell: primary should not be retried yet, got pHits %d (want 3)", got)
 	}
 
-	// Dwell (150ms, set at the failover post) now expired → re-evaluate. Sleep
-	// to the KNOWN deadline captured at the dwell anchor, not a fixed guess.
-	if rest := time.Until(stickyFrom.Add(200 * time.Millisecond)); rest > 0 {
-		time.Sleep(rest)
-	}
+	// Expire the sticky dwell deterministically by backdating its timestamp
+	// past the 10s dwell window — no wall-clock sleep or deadline race.
+	p.runtimeState.SetSticky("m1", runtimestate.Sticky{
+		Provider: "fallback",
+		Since:    time.Now().Add(-time.Minute),
+	}, p.runtimeState.Generation())
 	postOK(t, px.URL+"/v1/chat/completions", `{"model":"m1","messages":[]}`)
 	if got := primary.hits(); got != 4 {
 		t.Errorf("after dwell: primary should be re-evaluated (half-open probe), got pHits %d (want 4)", got)
@@ -423,7 +426,7 @@ func TestHalfOpen_FailedProbeReopensCircuit(t *testing.T) {
 // ---- health_persist_test.go ----
 
 // TestHealthPersist_RoundTrip: frozen health state (rate-limit + kind, circuit,
-// model locks, param blocklist) persists to quota_state.json and is restored
+// model locks) persists to quota_state.json and is restored
 // by a fresh Proxy; expired cooldowns are dropped.
 func TestHealthPersist_RoundTrip(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -433,11 +436,10 @@ func TestHealthPersist_RoundTrip(t *testing.T) {
 	p1 := newTestProxyAt(t, cfg, statePath)
 	now := time.Now()
 	rateLimitUntil := now.Add(2 * time.Hour)
-	p1.recordRateLimit("a", rateLimitUntil, rlQuota)
+	p1.recordRateLimit("a", rateLimitUntil, rlQuota, 0)
 	modelLockBefore := time.Now().Add(time.Hour)
-	p1.recordModelFailure("a", "m1", configdomain.Scheduling{ModelLockout: "1h"})
+	p1.recordModelFailure("a", "m1", configdomain.Scheduling{ModelLockout: "1h"}, 0)
 	modelLockAfter := time.Now().Add(time.Hour)
-	p1.learnParamBlock("a", "m1", "max_tokens")
 	// Circuit on a second provider + an already-expired rate limit (must drop).
 	circuitUntil := now.Add(10 * time.Minute)
 	p1.runtimeState.RestoreHealth(map[string]runtimestate.PersistedHealth{
@@ -467,9 +469,6 @@ func TestHealthPersist_RoundTrip(t *testing.T) {
 	} else if locks[0].LockedUntil.Before(modelLockBefore) || locks[0].LockedUntil.After(modelLockAfter) {
 		t.Errorf("model lock until %s outside [%s, %s]", locks[0].LockedUntil, modelLockBefore, modelLockAfter)
 	}
-	if !p2.runtimeState.ParamBlocked("a", "m1", "max_tokens") {
-		t.Error("param blocklist for a not restored")
-	}
 
 	hb, ok := runtimeSnapshot.Providers["b"]
 	if !ok {
@@ -496,7 +495,7 @@ func TestHealthPersist_FingerprintMismatch(t *testing.T) {
 	cfgA := &configdomain.Config{Providers: map[string]configdomain.Provider{"a": {OpenAIBaseURL: "http://x", Provider: testProviderID}}}
 	statePath := filepath.Join(t.TempDir(), "quota_state.json")
 	p1 := newTestProxyAt(t, cfgA, statePath)
-	p1.recordRateLimit("a", time.Now().Add(2*time.Hour), rlQuota)
+	p1.recordRateLimit("a", time.Now().Add(2*time.Hour), rlQuota, 0)
 	if err := p1.quota.Persist(); err != nil {
 		t.Fatalf("persist source state: %v", err)
 	}
@@ -511,35 +510,11 @@ func TestHealthPersist_FingerprintMismatch(t *testing.T) {
 	}
 }
 
-// TestHealthPersist_ParamBlockOnlyProvider: a provider with ONLY learned params
-// (never failed → no health entry) must still persist + restore its blocklist.
-func TestHealthPersist_ParamBlockOnlyProvider(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"a": {OpenAIBaseURL: "http://x", Provider: testProviderID}}}
-	statePath := filepath.Join(t.TempDir(), "quota_state.json")
-	p1 := newTestProxyAt(t, cfg, statePath)
-	p1.learnParamBlock("a", "m1", "max_tokens")
-	if err := p1.quota.Persist(); err != nil {
-		t.Fatalf("persist source state: %v", err)
-	}
-	p1.Close()
-
-	p2 := newTestProxyAt(t, cfg, statePath)
-	blocked := p2.runtimeState.ParamBlocked("a", "m1", "max_tokens")
-	_, hasHealth := p2.runtimeState.Dashboard(time.Now()).Providers["a"]
-	if !blocked {
-		t.Error("param blocklist must persist even without a health entry")
-	}
-	if hasHealth {
-		t.Error("no health entry should be synthesized for a param-only provider")
-	}
-}
-
 // ---- unfreeze_test.go ----
 
 // TestResetHealth: the proxy method clears circuit/rate-limit state + model
 // locks for the named provider (pooled parent = all its virtual accounts), or
-// everything when empty — and never touches param blocklists, sticky, or pins.
+// everything when empty — and never touches sticky or pins.
 func TestResetHealth(t *testing.T) {
 	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{
 		"a": {OpenAIBaseURL: "http://x", Provider: testProviderID},
@@ -550,12 +525,11 @@ func TestResetHealth(t *testing.T) {
 	p.parentOf = map[string]string{"a#v1": "a", "a#v2": "a"}
 	p.mu.Unlock()
 	now := time.Now()
-	p.recordRateLimit("a#v1", now.Add(time.Hour), rlQuota)
-	p.recordRateLimit("a#v2", now.Add(time.Hour), rlTransient)
-	p.recordRateLimit("b", now.Add(time.Hour), rlDaily)
-	p.recordModelFailure("a#v1", "m1", configdomain.Scheduling{ModelLockout: "1h"})
-	p.recordModelFailure("b", "m2", configdomain.Scheduling{ModelLockout: "1h"})
-	p.learnParamBlock("a#v1", "m1", "max_tokens")
+	p.recordRateLimit("a#v1", now.Add(time.Hour), rlQuota, 0)
+	p.recordRateLimit("a#v2", now.Add(time.Hour), rlTransient, 0)
+	p.recordRateLimit("b", now.Add(time.Hour), rlDaily, 0)
+	p.recordModelFailure("a#v1", "m1", configdomain.Scheduling{ModelLockout: "1h"}, 0)
+	p.recordModelFailure("b", "m2", configdomain.Scheduling{ModelLockout: "1h"}, 0)
 	seedRuntimeSticky(t, p, "route1", "a#v1", now)
 	p.runtimeState.SetPin("route2", runtimestate.Pin{Provider: "a#v1"})
 
@@ -569,14 +543,10 @@ func TestResetHealth(t *testing.T) {
 	snapshot := p.runtimeState.Dashboard(now)
 	_, bFrozen := snapshot.Providers["b"]
 	bLock := p.runtimeState.ModelLocked("b", "m2", now)
-	blocked := p.runtimeState.ParamBlocked("a#v1", "m1", "max_tokens")
 	_, stickyOK := p.runtimeState.Sticky("route1")
 	_, pinOK := p.runtimeState.Pins(now)["route2"]
 	if !bFrozen || !bLock {
 		t.Error("provider b state must survive resetHealth(\"a\")")
-	}
-	if !blocked {
-		t.Error("param blocklist must NOT be cleared by resetHealth")
 	}
 	if !stickyOK || !pinOK {
 		t.Error("sticky/pins must NOT be cleared by resetHealth")
@@ -588,59 +558,6 @@ func TestResetHealth(t *testing.T) {
 	}
 }
 
-// TestHealthResetAPI: POST /api/health/reset — empty body resets all,
-// {"provider":name} resets one; response carries cleared names + lock count.
-func TestHealthResetAPI(t *testing.T) {
-	w, p := newTestWeb(t)
-	mux := http.NewServeMux()
-	w.Register(mux)
-	p.recordRateLimit("zhipu", time.Now().Add(time.Hour), rlQuota)
-	p.recordModelFailure("zhipu", "glm-x", configdomain.Scheduling{ModelLockout: "1h"})
-
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/health/reset", strings.NewReader(`{"provider":"zhipu"}`)))
-	if rec.Code != 200 {
-		t.Fatalf("status = %d, want 200 (%s)", rec.Code, rec.Body.String())
-	}
-	var out struct {
-		Cleared           []string `json:"cleared"`
-		ModelLocksCleared int      `json:"model_locks_cleared"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Cleared) != 1 || out.Cleared[0] != "zhipu" || out.ModelLocksCleared != 1 {
-		t.Errorf("response = %+v, want cleared [zhipu] + 1 lock", out)
-	}
-	if _, frozen := p.runtimeState.Dashboard(time.Now()).Providers["zhipu"]; frozen {
-		t.Error("zhipu still frozen after API reset")
-	}
-
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/health/reset", nil))
-	if rec.Code != 200 {
-		t.Fatalf("empty-body reset: status = %d, want 200", rec.Code)
-	}
-}
-
-// TestHealthResetAPI_MalformedJSON: a malformed body must NOT be treated as
-// "empty = reset all" — it returns 400 and leaves the state untouched.
-func TestHealthResetAPI_MalformedJSON(t *testing.T) {
-	w, p := newTestWeb(t)
-	mux := http.NewServeMux()
-	w.Register(mux)
-	p.recordRateLimit("zhipu", time.Now().Add(time.Hour), rlQuota)
-
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/health/reset", strings.NewReader(`{"provider":`)))
-	if rec.Code != 400 {
-		t.Fatalf("malformed body: status = %d, want 400", rec.Code)
-	}
-	if _, frozen := p.runtimeState.Dashboard(time.Now()).Providers["zhipu"]; !frozen {
-		t.Error("malformed body must leave frozen state untouched")
-	}
-}
-
 // TestHealthResetAPI_PersistsClearedState (P1-3b): after a successful reset,
 // the on-disk state file no longer carries the frozen entry — a restart right
 // after must NOT resurrect it.
@@ -649,7 +566,7 @@ func TestHealthResetAPI_PersistsClearedState(t *testing.T) {
 	w, p := newTestWeb(t)
 	mux := http.NewServeMux()
 	w.Register(mux)
-	p.recordRateLimit("zhipu", time.Now().Add(time.Hour), rlQuota)
+	p.recordRateLimit("zhipu", time.Now().Add(time.Hour), rlQuota, 0)
 	if err := p.quota.Persist(); err != nil {
 		t.Fatal(err)
 	}
@@ -681,161 +598,6 @@ func TestHealthResetAPI_PersistsClearedState(t *testing.T) {
 }
 
 // ---- freeze_test.go ----
-
-// TestFreezeHealth: the proxy method marks providers operator-frozen (pooled
-// parent = all its virtual accounts, unknown/empty = no match — freeze has no
-// freeze-all, unlike resetHealth) — and never touches rate-limit cooldowns,
-// model locks, param blocklists, sticky, or pins.
-func TestFreezeHealth(t *testing.T) {
-	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{
-		"a": {OpenAIBaseURL: "http://x", Provider: testProviderID},
-		"b": {OpenAIBaseURL: "http://y", Provider: testProviderID},
-	}}
-	p := newTestProxy(t, cfg)
-	p.mu.Lock()
-	p.parentOf = map[string]string{"a#v1": "a", "a#v2": "a"}
-	p.providers["a#v1"] = &testProv{key: "a1"}
-	p.providers["a#v2"] = &testProv{key: "a2"}
-	p.providers["b"] = &testProv{key: "b"}
-	p.mu.Unlock()
-	now := time.Now()
-	p.recordRateLimit("a#v1", now.Add(time.Hour), rlQuota)
-	p.recordModelFailure("a#v1", "m1", configdomain.Scheduling{ModelLockout: "1h"})
-	p.learnParamBlock("a#v1", "m1", "max_tokens")
-	seedRuntimeSticky(t, p, "route1", "a#v1", now)
-	p.runtimeState.SetPin("route2", runtimestate.Pin{Provider: "a#v1"})
-
-	if frozen := p.freezeHealth("missing", nil); len(frozen) != 0 {
-		t.Errorf("unknown freeze = %v, want empty (no entries created)", frozen)
-	}
-	if frozen := p.freezeHealth("", nil); len(frozen) != 0 {
-		t.Errorf("empty-name freeze = %v, want empty (no freeze-all)", frozen)
-	}
-	if got := len(p.runtimeState.Dashboard(now).Providers); got != 1 {
-		t.Errorf("unknown/empty freeze created health entries: %d, want only the rate-limited a#v1", got)
-	}
-
-	frozen := p.freezeHealth("a", nil)
-	if len(frozen) != 3 || frozen[0] != "a" || frozen[1] != "a#v1" || frozen[2] != "a#v2" {
-		t.Errorf("frozen = %v, want [a a#v1 a#v2] (direct name + pooled virtuals)", frozen)
-	}
-	snapshot := p.runtimeState.Dashboard(now)
-	for _, name := range []string{"a", "a#v1", "a#v2"} {
-		status := snapshot.Providers[name]
-		if !status.Frozen || status.Available {
-			t.Errorf("%s status = %+v, want frozen + unavailable", name, status)
-		}
-	}
-	// Freeze never disturbs the other state dimensions — the rate-limit
-	// cooldown on a#v1 survives next to the freeze.
-	if !snapshot.Providers["a#v1"].RateLimitedUntil.After(now) {
-		t.Error("rate-limit cooldown lost to freeze")
-	}
-	if !p.runtimeState.ModelLocked("a#v1", "m1", now) ||
-		!p.runtimeState.ParamBlocked("a#v1", "m1", "max_tokens") {
-		t.Error("model lock / param blocklist disturbed by freeze")
-	}
-	if _, stickyOK := p.runtimeState.Sticky("route1"); !stickyOK || len(p.runtimeState.Pins(now)) != 1 {
-		t.Error("sticky/pins disturbed by freeze")
-	}
-	if _, bHas := snapshot.Providers["b"]; bHas {
-		t.Error("unmatched provider b got a health entry")
-	}
-
-	// Unfreeze (ResetHealth) is the only way back.
-	p.resetHealth("a")
-	if p.runtimeState.Dashboard(now).Providers["a#v1"].Frozen {
-		t.Error("unfreeze did not clear the manual freeze")
-	}
-}
-
-// TestHealthFreezeAPI: POST /api/health/freeze — {"provider":name} freezes one
-// (pooled parent = all accounts); an empty/missing provider is REJECTED with
-// 400 (freeze has no freeze-all, unlike /api/health/reset). The response
-// carries the frozen names and /api/status reports the entry frozen +
-// unavailable.
-func TestHealthFreezeAPI(t *testing.T) {
-	w, p := newTestWeb(t)
-	mux := http.NewServeMux()
-	w.Register(mux)
-	p.mu.Lock()
-	p.providers["zhipu"] = &testProv{key: "z"}
-	p.mu.Unlock()
-
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/health/freeze", strings.NewReader(`{"provider":"zhipu"}`)))
-	if rec.Code != 200 {
-		t.Fatalf("status = %d, want 200 (%s)", rec.Code, rec.Body.String())
-	}
-	var out struct {
-		Frozen []string `json:"frozen"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Frozen) != 1 || out.Frozen[0] != "zhipu" {
-		t.Errorf("response = %+v, want frozen [zhipu]", out)
-	}
-	status := p.runtimeState.Dashboard(time.Now()).Providers["zhipu"]
-	if !status.Frozen || status.Available {
-		t.Errorf("zhipu status after freeze = %+v", status)
-	}
-	// An unknown provider freezes nothing but is not an error.
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/health/freeze", strings.NewReader(`{"provider":"missing"}`)))
-	if rec.Code != 200 {
-		t.Fatalf("unknown freeze: status = %d, want 200", rec.Code)
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Frozen) != 0 {
-		t.Errorf("unknown provider frozen = %v, want empty", out.Frozen)
-	}
-	// Empty body / missing provider is rejected — freeze has no freeze-all.
-	for _, body := range []string{"", `{}`, `{"provider":""}`} {
-		rec = httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/health/freeze", strings.NewReader(body)))
-		if rec.Code != 400 {
-			t.Fatalf("empty-provider freeze (%q): status = %d, want 400", body, rec.Code)
-		}
-		if !strings.Contains(rec.Body.String(), "provider is required") {
-			t.Errorf("empty-provider freeze (%q): body = %s, want the required error", body, rec.Body.String())
-		}
-	}
-	if got := len(p.runtimeState.Dashboard(time.Now()).Providers); got != 1 {
-		t.Errorf("rejected empty freezes touched state: %d entries, want only zhipu", got)
-	}
-	// Unfreeze restores scheduling eligibility.
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/health/reset", strings.NewReader(`{"provider":"zhipu"}`)))
-	if rec.Code != 200 {
-		t.Fatalf("unfreeze after freeze: status = %d", rec.Code)
-	}
-	if _, has := p.runtimeState.Dashboard(time.Now()).Providers["zhipu"]; has {
-		t.Error("zhipu health entry survived unfreeze")
-	}
-}
-
-// TestHealthFreezeAPI_MalformedJSON: a malformed body returns 400 and freezes
-// nothing — it must never be silently coerced into any default scope.
-func TestHealthFreezeAPI_MalformedJSON(t *testing.T) {
-	w, p := newTestWeb(t)
-	mux := http.NewServeMux()
-	w.Register(mux)
-	p.mu.Lock()
-	p.providers["zhipu"] = &testProv{key: "z"}
-	p.mu.Unlock()
-
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/health/freeze", strings.NewReader(`{"provider":`)))
-	if rec.Code != 400 {
-		t.Fatalf("malformed body: status = %d, want 400", rec.Code)
-	}
-	if got := len(p.runtimeState.Dashboard(time.Now()).Providers); got != 0 {
-		t.Errorf("malformed body froze %d providers, want none", got)
-	}
-}
 
 // TestHealthFreezeAPI_PersistsFrozenState: a successful freeze lands in the
 // on-disk health section (frozen: true) and a restart with the same config

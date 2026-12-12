@@ -83,7 +83,7 @@ func FuzzExtractModelDifferential(f *testing.F) {
 }
 
 // FuzzRequestWantsStreamDifferential pins the other sonic fast path:
-// requestWantsStream accepts ONLY a literal boolean true (no coercion), same
+// WantsStream accepts ONLY a literal boolean true (no coercion), same
 // as the retired map-unmarshal semantics. Agreement with a full
 // encoding/json unmarshal on valid, duplicate-free bodies.
 func FuzzRequestWantsStreamDifferential(f *testing.F) {
@@ -105,7 +105,7 @@ func FuzzRequestWantsStreamDifferential(f *testing.F) {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, body []byte) {
-		fast := requestWantsStream(body)
+		fast := WantsStream(body)
 		var ref map[string]any
 		if err := json.Unmarshal(body, &ref); err != nil {
 			return
@@ -115,7 +115,7 @@ func FuzzRequestWantsStreamDifferential(f *testing.F) {
 		}
 		want, _ := ref["stream"].(bool)
 		if fast != want {
-			t.Fatalf("requestWantsStream(%q) = %v, full unmarshal stream==true = %v", body, fast, want)
+			t.Fatalf("WantsStream(%q) = %v, full unmarshal stream==true = %v", body, fast, want)
 		}
 	})
 }

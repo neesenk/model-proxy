@@ -57,25 +57,6 @@ func GenerationWindowMs(totalMs, ttftMs uint64, bodyReads int, outputTokens uint
 	return window
 }
 
-// LegacyGenerationWindowMs reconstructs a window from persisted bucket sums
-// for rows written before gen_ms_sum existed (no read count survived). Same
-// fallback semantics, with the plausibility bound as the only bulk detector.
-// Exact for purely streamed or purely bulk buckets; mixed buckets get the
-// coarse all-or-nothing treatment until new rows carry per-call windows.
-func LegacyGenerationWindowMs(durationMs, ttftMs, outputTokens uint64) uint64 {
-	if durationMs == 0 {
-		return 0
-	}
-	if ttftMs == 0 || ttftMs >= durationMs {
-		return durationMs
-	}
-	window := durationMs - ttftMs
-	if impliedTokensPerSecond(outputTokens, window) > MaxPlausibleTokensPerSecond {
-		return durationMs
-	}
-	return window
-}
-
 // impliedTokensPerSecond returns output/window in tokens per second, 0 when
 // either input is absent (never triggers the bound).
 func impliedTokensPerSecond(outputTokens, windowMs uint64) float64 {

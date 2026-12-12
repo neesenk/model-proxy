@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,12 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("HOME", dir)
+	if os.Getenv("MP_MODELSDEV_URL") == "" {
+		os.Setenv("MP_MODELSDEV_URL", "http://127.0.0.1:1")
+	}
+	if os.Getenv("MP_PRICING_URL") == "" {
+		os.Setenv("MP_PRICING_URL", "http://127.0.0.1:1")
+	}
 	// os.Exit skips defers, so remove the temp HOME explicitly before exiting.
 	code := m.Run()
 	os.RemoveAll(dir)
@@ -130,9 +137,9 @@ func TestReloadRefreshesCatalogThroughLoader(t *testing.T) {
 	if p.catalogSnapshot() != nil {
 		t.Fatal("fresh test proxy must start with no catalog")
 	}
-	calls := 0
+	var calls atomic.Int32
 	p.catalogLoader = func(options catalog.RefreshOptions) (*catalog.Catalog, error) {
-		calls++
+		calls.Add(1)
 		if options.CacheFile == "" {
 			t.Error("loader options must name the cache file")
 		}
@@ -142,18 +149,18 @@ func TestReloadRefreshesCatalogThroughLoader(t *testing.T) {
 	if err := os.WriteFile(yamlPath, []byte(testConfigYAML()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Reload(yamlPath); err != nil {
+	if err := reloadWithFixtures(t, p, yamlPath); err != nil {
 		t.Fatalf("Reload: %v", err)
 	}
 	// The refresh is async (lifecycle goroutine): poll for the install.
 	deadline := time.Now().Add(2 * time.Second)
 	for p.catalogSnapshot() == nil {
 		if time.Now().After(deadline) {
-			t.Fatalf("reload never installed the loader's catalog (calls=%d)", calls)
+			t.Fatalf("reload never installed the loader's catalog (calls=%d)", calls.Load())
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if calls == 0 {
+	if calls.Load() == 0 {
 		t.Error("reload must route the catalog refresh through catalogLoader")
 	}
 	if m, ok := p.catalogSnapshot().Lookup("glm-5"); !ok || m.Context != 128 {

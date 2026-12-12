@@ -20,6 +20,11 @@ import (
 // accountStoreEnv). Production resolves accounts.NewStore(accounts.HomeDir()).
 var accountStoreEnv = func() accounts.Store { return accounts.NewStore(accounts.HomeDir()) }
 
+// PoolPath resolves the plural credential pool file for a provider name.
+func PoolPath(name string) string {
+	return accountStoreEnv().PoolPath(name)
+}
+
 // LoadPool reads the named provider's credential pool (read-only; callers that
 // mutate must go through the Add*/Remove* cores, which take the cross-process
 // lock). The interactive shell uses it to resolve the replace confirmation
@@ -37,10 +42,6 @@ func withPoolLock(name string, fn func() error) error {
 }
 
 func nowTS() string { return accounts.Timestamp(time.Now()) }
-
-// accountCred/poolAccount mirror the root-package aliases used by login flows.
-type accountCred = accounts.Credentials
-type poolAccount = accounts.Account
 
 // ValidateKeyBearerGET rejects a key when the validation endpoint answers
 // 401/403 (or is unreachable). It ALSO rejects a BigModel-style HTTP 200

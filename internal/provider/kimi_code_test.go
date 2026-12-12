@@ -1,11 +1,11 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -17,7 +17,7 @@ import (
 func newTestKimiCode(t *testing.T) *KimiCodeProvider {
 	t.Helper()
 	return &KimiCodeProvider{
-		ApiKeyBase: &ApiKeyBase{authFile: filepath.Join(t.TempDir(), "kimi-code_apikey.json")},
+		ApiKeyBase: &ApiKeyBase{},
 		cfg:        &Config{OpenAIBaseURL: "https://api.kimi.com/coding/v1"},
 	}
 }
@@ -490,7 +490,7 @@ func TestKimiCodeQuota_FetchAndParse(t *testing.T) {
 	if s.RemainingPct != 0.8 {
 		t.Errorf("RemainingPct: got %v, want 0.8", s.RemainingPct)
 	}
-	if !hasUltimate(s.Windows) {
+	if ultimateWindow(s) == nil {
 		t.Errorf("expected an Ultimate window")
 	}
 	var short bool
@@ -620,7 +620,7 @@ func TestKimiCodeFetchModelInfos_DisplayNames(t *testing.T) {
 		t.Fatalf("FetchModelInfos()=%v\nwant %v", infos, want)
 	}
 
-	ids, err := p.FetchModels()
+	ids, err := p.FetchModels(context.Background())
 	if err != nil {
 		t.Fatalf("FetchModels: %v", err)
 	}

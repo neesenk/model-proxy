@@ -17,8 +17,8 @@ import (
 	"strings"
 	"testing"
 
-	"model-proxy/internal/appapi"
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/web"
 	"model-proxy/internal/webauth"
 )
 
@@ -143,7 +143,7 @@ func TestR6APIKeysRejectUnsafeLabels(t *testing.T) {
 func TestR6APIKeysAcceptMultilingualLabel(t *testing.T) {
 	w, path := r6KeysWeb(t)
 	recorder := r6KeysPost(t, w, "/api/keys", "  手机 📱 平板  ")
-	var created appapi.APIKeyCreated
+	var created web.APIKeyCreated
 	if err := json.Unmarshal(recorder.Body.Bytes(), &created); err != nil {
 		t.Fatalf("decode create response (status %d): %v", recorder.Code, err)
 	}
@@ -168,11 +168,11 @@ func TestR6APIKeysAcceptMultilingualLabel(t *testing.T) {
 	// order, and never the full token.
 	list := httptest.NewRecorder()
 	serveWeb(w, list, httptest.NewRequest(http.MethodGet, "/api/keys", nil))
-	var got appapi.KeysResult
+	var got web.KeysResult
 	if err := json.Unmarshal(list.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode listing (status %d): %v", list.Code, err)
 	}
-	want := []appapi.APIKey{
+	want := []web.APIKey{
 		{ID: webauth.KeyID("seed-key-0"), Label: "seed"},
 		{ID: webauth.KeyID("bare-key-1")},
 		{ID: created.ID, Label: "phone"},

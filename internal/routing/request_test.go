@@ -692,24 +692,23 @@ func TestCountRolesMarkerSemantics(t *testing.T) {
 // never inside escaped text.
 func TestProfileRequestMarkerFlags(t *testing.T) {
 	cases := []struct {
-		name                   string
-		body                   string
-		image, tools, followUp bool
+		name         string
+		body         string
+		image, tools bool
 	}{
-		{"none", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, false, false, false},
-		{"anthropic image + tools", `{"tools":[{"name":"t"}],"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","data":"x"}}]}]}`, true, true, false},
-		{"spaced image_url + spaced tools", `{"tools": [],"messages":[{"role":"user","content":[{"type": "image_url"}]}]}`, true, true, false},
-		{"responses input_image", `{"input":[{"type":"input_image","image_url":"u"}]}`, true, false, false},
-		{"base64 source alone", `{"x":{"source":{"type":"base64"}}}`, true, false, false},
-		{"follow-up both spellings", `{"messages":[{"role": "assistant","content":"a"}]}`, false, false, true},
-		{"escaped markers in text", `{"text":"{\"type\":\"image\",\"tools\":[],\"role\":\"assistant\"}"}`, false, false, false},
-		{"near misses", `{"type":"images","tool":[],"role":"assistants"}`, false, false, false},
+		{"none", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, false, false},
+		{"anthropic image + tools", `{"tools":[{"name":"t"}],"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","data":"x"}}]}]}`, true, true},
+		{"spaced image_url + spaced tools", `{"tools": [],"messages":[{"role":"user","content":[{"type": "image_url"}]}]}`, true, true},
+		{"responses input_image", `{"input":[{"type":"input_image","image_url":"u"}]}`, true, false},
+		{"base64 source alone", `{"x":{"source":{"type":"base64"}}}`, true, false},
+		{"escaped markers in text", `{"text":"{\"type\":\"image\",\"tools\":[]}"}`, false, false},
+		{"near misses", `{"type":"images","tool":[]}`, false, false},
 	}
 	for _, tc := range cases {
 		got := ProfileRequest([]byte(tc.body))
-		if got.HasImage != tc.image || got.HasTools != tc.tools || got.FollowUp != tc.followUp {
-			t.Errorf("%s: ProfileRequest = image %v tools %v followUp %v, want %v %v %v",
-				tc.name, got.HasImage, got.HasTools, got.FollowUp, tc.image, tc.tools, tc.followUp)
+		if got.HasImage != tc.image || got.HasTools != tc.tools {
+			t.Errorf("%s: ProfileRequest = image %v tools %v, want %v %v",
+				tc.name, got.HasImage, got.HasTools, tc.image, tc.tools)
 		}
 	}
 }

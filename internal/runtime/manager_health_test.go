@@ -48,7 +48,6 @@ func TestPinsResetAndResolverHelpers(t *testing.T) {
 	m.RecordModelFailure("other", "m", time.Hour, 4)
 	m.SetSticky("route", Sticky{Provider: "direct", Since: now}, 4)
 	m.SetPin("route", Pin{Provider: "direct"})
-	m.LearnParamBlock("direct", "z", "temperature", 4)
 	m.SetQuota("direct", &provider.QuotaSnapshot{Plan: "paid"}, 4)
 	if got := m.ResolverSpreadStart("pool", 0, 4); got != 0 {
 		t.Fatalf("zero-sized resolver spread = %d, want 0", got)
@@ -76,7 +75,6 @@ func TestPinsResetAndResolverHelpers(t *testing.T) {
 		t.Fatalf("global reset = cleared %v locks %d", cleared, locks)
 	}
 	if _, ok := m.Sticky("route"); !ok || len(m.Pins(now)) != 1 ||
-		!m.ParamBlocked("direct", "z", "temperature") ||
 		m.Quota("direct").Plan != "paid" {
 		t.Fatal("ResetHealth cleared state outside health/model locks")
 	}
@@ -194,17 +192,6 @@ func TestModelParamAndRateLimitGenerationResults(t *testing.T) {
 	m.RecordModelFailure("p", "m", 2*time.Hour, 5)
 	if !m.ModelLocked("p", "m", now) || m.ModelLocked("p", "m", now.Add(3*time.Hour)) {
 		t.Fatal("model lock horizon was not honored")
-	}
-	if !m.LearnParamBlock("p", "m", "z", 5) ||
-		!m.LearnParamBlock("p", "m", "a", 5) ||
-		m.LearnParamBlock("p", "m", "a", 5) {
-		t.Fatal("parameter learning new/duplicate result is incorrect")
-	}
-	if got := m.ParamBlock("p", "m"); !reflect.DeepEqual(got, []string{"a", "z"}) {
-		t.Fatalf("parameter block = %v, want [a z]", got)
-	}
-	if !m.ParamBlocked("p", "m", "a") || m.ParamBlocked("p", "m", "other") {
-		t.Fatal("ParamBlocked returned incorrect result")
 	}
 
 	staleUntil := now.Add(time.Hour)
@@ -470,12 +457,7 @@ func TestFreezeHealthSchedulingAndLifecycle(t *testing.T) {
 	m.SetSticky("route", Sticky{Provider: "a", Since: now}, 7)
 	m.SetPin("route2", Pin{Provider: "a"})
 
-	// Freeze itself never prunes the quality EWMA (unlike ResetHealth).
-	qualityBefore := m.Dashboard(now).Quality["a"]
 	m.FreezeHealth("a", nil, known)
-	if got := m.Dashboard(now).Quality["a"]; got != qualityBefore {
-		t.Errorf("freeze touched quality EWMA: %+v → %+v", qualityBefore, got)
-	}
 
 	// Success/failure/rate-limit recording must NOT clear the freeze. (Success
 	// is recorded on m0 so the m1 model lock — cleared by RecordSuccess on the

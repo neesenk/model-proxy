@@ -13,7 +13,7 @@ import (
 )
 
 // LogCtx carries stable request identity into target execution logging.
-// Reload generation remains owned by targetexec.Attempt.Runtime and is not
+// Reload generation remains owned by forward.Attempt.Runtime and is not
 // duplicated in this observation scope.
 type LogCtx struct {
 	RequestID   string
@@ -23,7 +23,6 @@ type LogCtx struct {
 	Agent       string
 	OrigBody    []byte
 	Diagnostics []ConversionDiagnostic
-	Routing     *configdomain.RoutingDecision
 	// Schedule names the engine that produced this pass's try order
 	// (ScheduleDecision). Nil omits the field.
 	Schedule *ScheduleDecision
@@ -59,15 +58,10 @@ func BuildInput(
 	if len(requestBody) == 0 {
 		requestBody = upstreamRequestBody
 	}
-	sessionID := context.SessionID
-	if sessionID == "" {
-		// Legacy fallback for callers that predate the allowlist.
-		sessionID = request.Header.Get("x-claude-code-session-id")
-	}
 	return Input{
 		StartedAt:      startedAt,
 		RequestID:      context.RequestID,
-		SessionID:      sessionID,
+		SessionID:      context.SessionID,
 		Protocol:       protocol,
 		Method:         request.Method,
 		Path:           request.URL.Path,
@@ -82,7 +76,6 @@ func BuildInput(
 		RequestBody:    requestBody,
 		ResponseHeader: response.Header.Clone(),
 		Diagnostics:    context.Diagnostics,
-		Routing:        context.Routing,
 		Schedule:       context.Schedule,
 		Profile:        context.Profile,
 	}

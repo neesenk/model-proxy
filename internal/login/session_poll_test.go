@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -27,9 +26,12 @@ func TestPollAt_TimesOut(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c := NewAqpClient(filepath.Join(t.TempDir(), "store.json"))
+	c := NewAqpClient()
 	c.Base = srv.URL
-	_, err := c.PollSessionContext(context.Background(), 100*time.Millisecond)
+	// Generous deadline (500ms) so the first loopback HTTP 401 always lands
+	// before timeout even under -race/CI load (poll interval is 2s, so it exits
+	// right after the first 401 wait expires).
+	_, err := c.PollSessionContext(context.Background(), 500*time.Millisecond)
 	if err == nil {
 		t.Fatal("PollSessionContext against an always-401 gateway: want terminal error, got nil")
 	}

@@ -67,13 +67,6 @@ const CLASS_EXEMPT = {
   'cv-hist-host': '聊天历史展开块宿主钩子（[data-chunk] 注册表）',
   'cv-system': 'system 消息折叠钩子，样式走 .cv-fold',
   'flat': 'KPI 增量行无变化修饰（.kpi .d 上下文）',
-  'gp-lit': 'glob path 编辑行输入钩子，控件样式走 .req-input',
-  'gp-del': 'glob path 编辑行删除按钮钩子，样式走 .btn',
-  'gr-literal': 'guard 规则编辑行字面量输入钩子，控件样式走 .req-input',
-  'gr-name': 'guard 规则编辑行名称输入钩子，控件样式走 .req-input',
-  'gr-regex': 'guard 规则编辑行正则输入钩子，控件样式走 .req-input',
-  'gr-del': 'guard 规则编辑行删除按钮钩子，样式走 .btn',
-  'guard-rules-table': '复合 .table 的语义标记，样式走 .table',
   'hm-l': '热图等级动态前缀（hm-l${lvl}；hm-l1..l4 有样式）',
   'live-pop-body': 'Live 弹层主体钩子，样式走 dialog.live-detail-pop 后代',
   'live-pop-close': 'Live 弹层关闭按钮钩子，样式走 .btn',
@@ -89,7 +82,6 @@ const CLASS_EXEMPT = {
   'raw-body-host': '懒渲染 raw body 宿主钩子（同 [data-raw] 注册表）',
   'rt-model': 'route-target 行模型单元格钩子，样式走 .route-target-row',
   'rt-provider': 'route-target 行 provider 单元格钩子，样式走 .route-target-row',
-  'sec-unblock': 'Blocked sessions 行内 unblock 按钮绑定钩子，样式走 .btn',
   'sess-meta-item': '会话身份行条目钩子，样式走 .sess-meta 容器',
   'status-warnings': '状态页警告容器钩子（内容自渲染 badge）',
   'tr-month': '时间线日历月份标签钩子（SVG 内联属性承载样式）',
@@ -199,7 +191,7 @@ test('#id selectors are page-host structural anchors only', () => {
   // Component styling must ride classes — an #id rule cannot be reused and
   // is exactly where one-off implementations breed.
   const ANCHORS = new Set([
-    'tab-config', 'sec-rules-body',
+    'tab-config',
     'req-table', 'live-table', 'live-session-panel', 'confirm-challenge',
     'acc-msg',
   ]);

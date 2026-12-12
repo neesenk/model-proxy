@@ -177,8 +177,10 @@ func TestParity_EmptyJsonSchemaWrapperDropped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(out), `"type":"json_schema"`) || strings.Contains(string(out), `"format":{"type":"text"`) {
-		t.Errorf("nested type overrode the json_schema discriminator: %s", out)
+	gotDoc := unmarshalMap(t, out)
+	gotFormat := asMap(asMap(gotDoc["text"])["format"])
+	if gotFormat["type"] != "json_schema" {
+		t.Errorf("nested type overrode the json_schema discriminator: format=%v (full=%s)", gotFormat, out)
 	}
 }
 

@@ -159,6 +159,7 @@ providers:
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	seedProvidersFromYAML(t, configPath)
 	cfg := &configdomain.Config{
 		Listen:    "127.0.0.1:17833",
 		Providers: map[string]configdomain.Provider{},
@@ -289,24 +290,6 @@ func seedRuntimeRateLimit(
 	}
 }
 
-func seedRuntimeCircuit(
-	t testing.TB,
-	p *Proxy,
-	providerName string,
-	until time.Time,
-) {
-	t.Helper()
-	// RecordFailure opens the circuit with the Manager's own cooldown window;
-	// the helper's `until` only documents intent, matching the adapter path.
-	p.runtimeState.RecordFailure(
-		providerName,
-		1,
-		time.Hour,
-		0,
-		0,
-	)
-}
-
 func seedRuntimeSticky(
 	t testing.TB,
 	p *Proxy,
@@ -415,46 +398,6 @@ func TestBuildProvidersUnrollsPool(t *testing.T) {
 	// The runtime manager lazily owns the pool spread counter.
 	if got := p.runtimeState.ResolverSpreadStart("zhipu", len(vids), 0); got != 0 {
 		t.Fatalf("initial pool spread index = %d, want 0", got)
-	}
-}
-
-// TestBuildProvidersSingleAccountKeepsPlainName verifies backward compat: when
-// only the legacy singular <name>_apikey.json exists (no plural pool), the
-// provider keeps its plain name, poolIndex/parentOf stay empty, and the key is
-// still read from the FILE (not bound in-memory) — so Login/Logout file
-// semantics are byte-for-byte unchanged.
-func TestBuildProvidersSingleAccountKeepsPlainName(t *testing.T) {
-	dir := t.TempDir()
-	setPoolHome(t, dir)
-	// Legacy singular file (loadPool wraps it as a 1-entry pool → single-acct).
-	os.WriteFile(filepath.Join(dir, ".model-proxy", "zhipu_apikey.json"),
-		[]byte(`{"api_key":"SOLO"}`), 0o600)
-
-	cfg := &configdomain.Config{
-		Listen: "127.0.0.1:1",
-		Providers: map[string]configdomain.Provider{
-			"zhipu": {OpenAIBaseURL: "https://z", Provider: "zhipu"},
-		},
-	}
-	p := newTestProxy(t, cfg)
-	if _, ok := p.providers["zhipu"]; !ok {
-		t.Fatal("single account must keep plain name zhipu")
-	}
-	if len(p.poolIndex) != 0 {
-		t.Fatalf("poolIndex should be empty for single accounts, got %v", p.poolIndex)
-	}
-	if len(p.parentOf) != 0 {
-		t.Fatalf("parentOf should be empty for single accounts, got %v", p.parentOf)
-	}
-	// The single account reads the key from the FILE (file-backed, not bound) —
-	// this is the legacy path, so Logout will still delete the on-disk file.
-	impl := p.providers["zhipu"]
-	req := httptest.NewRequest(http.MethodGet, "https://z/m", nil)
-	if err := impl.AuthHeaders(req); err != nil {
-		t.Fatalf("AuthHeaders: %v", err)
-	}
-	if got := req.Header.Get("Authorization"); got != "Bearer SOLO" {
-		t.Fatalf("single-account Authorization = %q, want Bearer SOLO (file-backed)", got)
 	}
 }
 
@@ -647,12 +590,9 @@ func assertCredentialBoundaryUnavailable(t *testing.T, p *Proxy, upstream *crede
 	}
 }
 
-func TestBuildProviders_CorruptPluralFailsClosedWithoutLegacyFallback(t *testing.T) {
+func TestBuildProviders_CorruptPluralFailsClosed(t *testing.T) {
 	setPoolHome(t, t.TempDir())
 	const name = "zhipu"
-	if err := os.WriteFile(legacyPoolPath(name), []byte(`{"api_key":"LEGACY"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(accounts.NewStore(accounts.HomeDir()).PoolPath(name), []byte(`{`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -663,12 +603,9 @@ func TestBuildProviders_CorruptPluralFailsClosedWithoutLegacyFallback(t *testing
 	assertCredentialBoundaryUnavailable(t, p, upstream, name)
 }
 
-func TestBuildProviders_EmptyAPIKeyPluralFailsClosedWithoutLegacyFallback(t *testing.T) {
+func TestBuildProviders_EmptyAPIKeyPluralFailsClosed(t *testing.T) {
 	setPoolHome(t, t.TempDir())
 	const name = "zhipu"
-	if err := os.WriteFile(legacyPoolPath(name), []byte(`{"api_key":"LEGACY"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(accounts.NewStore(accounts.HomeDir()).PoolPath(name),
 		[]byte(`{"version":1,"accounts":[{"id":"invalid","api_key":""}]}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -683,9 +620,6 @@ func TestBuildProviders_EmptyAPIKeyPluralFailsClosedWithoutLegacyFallback(t *tes
 func TestBuildProviders_EmptyPluralIsCredentialTombstone(t *testing.T) {
 	setPoolHome(t, t.TempDir())
 	const name = "zhipu"
-	if err := os.WriteFile(legacyPoolPath(name), []byte(`{"api_key":"LEGACY"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	if err := accounts.NewStore(accounts.HomeDir()).Save(name, "zhipu", accounts.Pool{Version: 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -696,45 +630,10 @@ func TestBuildProviders_EmptyPluralIsCredentialTombstone(t *testing.T) {
 	assertCredentialBoundaryUnavailable(t, p, upstream, name)
 }
 
-func TestBuildProviders_LegacyOnlyRemainsFileBacked(t *testing.T) {
-	setPoolHome(t, t.TempDir())
-	const name = "zhipu"
-	if err := os.WriteFile(legacyPoolPath(name), []byte(`{"api_key":"LEGACY"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(accounts.NewStore(accounts.HomeDir()).PoolPath(name)); !os.IsNotExist(err) {
-		t.Fatalf("plural precondition failed: %v", err)
-	}
-
-	upstream := newCredentialBoundaryUpstream(t)
-	cfg := credentialBoundaryConfig(name, "zhipu", upstream.server.URL)
-	p := newTestProxy(t, cfg)
-	if _, ok := p.providers[name]; !ok {
-		t.Fatal("legacy-only zhipu must retain its file-backed runtime provider")
-	}
-	proxyServer := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer proxyServer.Close()
-	status, body := post(t, proxyServer.URL+"/v1/chat/completions",
-		`{"model":"alias","messages":[]}`)
-	if status != http.StatusOK {
-		t.Fatalf("forward = status %d body %q, want 200", status, body)
-	}
-	if got := upstream.hits.Load(); got != 1 {
-		t.Fatalf("upstream hits = %d, want 1", got)
-	}
-	hit := <-upstream.requests
-	if hit.path != "/chat/completions" || hit.model != "target-model" || hit.auth != "Bearer LEGACY" {
-		t.Fatalf("upstream hit = %+v, want rewritten model with exact legacy auth", hit)
-	}
-}
-
-func TestBuildProviders_StaticProviderUsesPluralCredentialWithoutLegacyFile(t *testing.T) {
+func TestBuildProviders_StaticProviderUsesPluralCredential(t *testing.T) {
 	setPoolHome(t, t.TempDir())
 	const name = "static-up"
 	writePoolFile(t, name, "static", "STATIC-POOL")
-	if _, err := os.Stat(legacyPoolPath(name)); !os.IsNotExist(err) {
-		t.Fatalf("singular precondition failed: %v", err)
-	}
 
 	upstream := newCredentialBoundaryUpstream(t)
 	cfg := credentialBoundaryConfig(name, "static", upstream.server.URL)
@@ -769,14 +668,6 @@ func TestBuildProviders_StaticInvalidCredentialSourcesFailClosed(t *testing.T) {
 		prepare func(t *testing.T, providerName string)
 	}{
 		{name: "missing"},
-		{
-			name: "legacy",
-			prepare: func(t *testing.T, providerName string) {
-				if err := os.WriteFile(legacyPoolPath(providerName), []byte(`{"api_key":"LEGACY"}`), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			},
-		},
 		{
 			name: "corrupt plural",
 			prepare: func(t *testing.T, providerName string) {

@@ -21,9 +21,9 @@ type cancelOnCooldownRead struct {
 	once   sync.Once
 }
 
-func (s *cancelOnCooldownRead) CooldownState(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) (bool, bool, time.Time) {
+func (s *cancelOnCooldownRead) EvaluateWaitState(targets []RouteTarget, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) WaitState {
 	s.once.Do(s.onRead)
-	return s.fakeRouteState.CooldownState(targets, now, quotaMaxAge)
+	return s.fakeRouteState.EvaluateWaitState(targets, tried, now, quotaMaxAge)
 }
 
 // TestServeClientGoneDuringCooldownWaitAfterFailedPassLogsAbandonedChain: the

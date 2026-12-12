@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 	"testing"
@@ -246,7 +247,8 @@ func TestParity_BufferedAndStreamedEquivalence(t *testing.T) {
 		case "tool_use":
 			blk.id = strOf(bm["id"])
 			blk.name = strOf(bm["name"])
-			input, _ := sonic.Marshal(bm["input"])
+			// encoding/json sorts map keys deterministically, unlike sonic.Marshal.
+			input, _ := json.Marshal(bm["input"])
 			blk.input = string(input)
 		}
 		bblocks = append(bblocks, blk)

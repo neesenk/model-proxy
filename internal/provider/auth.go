@@ -16,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"model-proxy/internal/credstore"
 	"model-proxy/internal/upstreamproxy"
 )
 
@@ -43,7 +42,7 @@ const refreshFailureTTL = 15 * time.Second
 // observed (aqp key mint, codex OAuth refresh). Auth-layer failures carry no
 // upstream-model response, so without it the failover leg's status collapses
 // to the synthetic 502 and hides the real 401/403 from the request log;
-// targetexec extracts it via the HTTPStatus method (behavioral errors.As —
+// forward extracts it via the HTTPStatus method (behavioral errors.As —
 // its architecture contract keeps executor leaves free of provider imports)
 // so the leg row records the observed status next to the error text.
 // Rendering ("HTTP 401") keeps the wrapped error strings byte-identical to
@@ -53,7 +52,7 @@ type HTTPStatusError struct{ Code int }
 func (e HTTPStatusError) Error() string { return fmt.Sprintf("HTTP %d", e.Code) }
 
 // HTTPStatus satisfies `interface{ HTTPStatus() int }`, the behavioral
-// contract consumers (targetexec, tests) extract errors.As against.
+// contract consumers (forward, tests) extract errors.As against.
 func (e HTTPStatusError) HTTPStatus() int { return e.Code }
 
 // authInjector is the internal contract a provider's auth field satisfies. The
@@ -62,26 +61,6 @@ func (e HTTPStatusError) HTTPStatus() int { return e.Code }
 type authInjector interface {
 	Inject(req *http.Request) error
 	Refresh() error
-}
-
-// SecretReporter is the opt-in interface for providers (or their auth
-// injectors) that cache credential values in memory which the on-disk guard
-// secret collection cannot see: aqp's managed API key is minted at runtime and
-// lives only in AqpKeyProvider's cache, and codex's in-memory access_token can
-// be fresher than the auth file between refreshes. The returned values feed
-// ONLY the in-process guard known-secret scanner (internal/app merges them on
-// the refresh beat): they must never be serialized, logged, persisted, or
-// exposed through any DTO/Web API. This is the first interface-level exposure
-// of provider credential values — the exception rationale is documented in
-// docs/decisions/intentional-behaviors.md item 15.
-type SecretReporter interface {
-	ReportSecrets() []string
-}
-
-// removeAuthFile deletes a credential/auth store via credstore (treating
-// "absent" as success — idempotent logout). Used by aqp/codex Logout.
-func removeAuthFile(path string) error {
-	return credstore.NewRef(path).Delete()
 }
 
 // ---- AQP key provider ----
@@ -116,11 +95,8 @@ var ErrAqpKeyMintInProgress = errors.New("aqp key mint did not finish in time")
 // is additionally surfaced through SecretReporter for the in-process guard
 // known-secret scanner (memory only; see the interface's contract).
 type AqpKeyProvider struct {
-	mintURL  string
-	authFile string
-	// store is the per-account OAuth blob seam: non-nil for pooled virtuals
-	// (SSO cookie reads go to the account's own pool slot); nil = the legacy
-	// file at authFile.
+	mintURL string
+	// store is the per-account OAuth blob seam (pooled virtual's slot).
 	store OAuthBlobStore
 	// proxyURL routes the mint POST through this provider's own upstream
 	// proxy override (set by the Register constructor from Config.ProxyURL);
@@ -153,6 +129,9 @@ type AqpKeyProvider struct {
 	// a fake clock, nil = time.Now). Struct-literal construction stays valid
 	// via nowTime.
 	now func() time.Time
+	// onWaitMint is an optional test seam fired right before a non-owner
+	// blocks on <-done so concurrency tests observe entry without sleeping.
+	onWaitMint func()
 }
 
 // nowTime returns the injected clock, or the wall clock when unset.
@@ -180,15 +159,10 @@ func (p *AqpKeyProvider) keyMintWait() time.Duration {
 	return aqpKeyMintWait
 }
 
-// NewAqpKeyProvider builds an AqpKeyProvider from the mint URL + SSO store path.
-func NewAqpKeyProvider(mintURL, authFile string) *AqpKeyProvider {
-	return &AqpKeyProvider{mintURL: mintURL, authFile: authFile}
-}
-
 // NewAqpKeyProviderWithStore builds an AqpKeyProvider whose SSO cookie reads
 // go through the per-account OAuth blob seam (pooled virtuals).
-func NewAqpKeyProviderWithStore(mintURL, authFile string, store OAuthBlobStore) *AqpKeyProvider {
-	return &AqpKeyProvider{mintURL: mintURL, authFile: authFile, store: store}
+func NewAqpKeyProviderWithStore(mintURL string, store OAuthBlobStore) *AqpKeyProvider {
+	return &AqpKeyProvider{mintURL: mintURL, store: store}
 }
 
 func (p *AqpKeyProvider) Inject(req *http.Request) error {
@@ -240,6 +214,9 @@ func (p *AqpKeyProvider) RefreshKeyIfDue(ctx context.Context) (bool, error) {
 	done, owner := p.startMintLocked()
 	p.mu.Unlock()
 	if !owner {
+		if p.onWaitMint != nil {
+			p.onWaitMint()
+		}
 		select {
 		case <-done:
 		case <-ctx.Done():
@@ -251,20 +228,6 @@ func (p *AqpKeyProvider) RefreshKeyIfDue(ctx context.Context) (bool, error) {
 	key, projectID, err := p.mint(ctx)
 	p.finishMint(done, key, projectID, err)
 	return err == nil, err
-}
-
-// ReportSecrets implements SecretReporter: the currently cached minted key, or
-// nothing when no key has been minted yet. The minted managed key exists only
-// in this in-memory cache (no file ever stores it), so without this hook the
-// guard known-secret set could not cover it. Memory only, guard scanning only
-// — never serialize or log the returned value.
-func (p *AqpKeyProvider) ReportSecrets() []string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.cached == "" {
-		return nil
-	}
-	return []string{p.cached}
 }
 
 // waitKey serves the request path: the cached key at once; with none, the
@@ -294,6 +257,9 @@ func (p *AqpKeyProvider) waitKey(wait time.Duration) (string, error) {
 			return "", err
 		}
 		return key, nil
+	}
+	if p.onWaitMint != nil {
+		p.onWaitMint()
 	}
 	select {
 	case <-done:
@@ -399,32 +365,10 @@ func (p *AqpKeyProvider) mint(ctx context.Context) (string, string, error) {
 	return parsed.Data.APIKey, parsed.Data.ProjectID, nil
 }
 
-// ReadSSOCookie reads sso_session_cookie from the configured store file.
-func ReadSSOCookie(path string) (string, error) {
-	if path == "" {
-		return "", fmt.Errorf("sso_cookie_file not set")
-	}
-	data, err := credstore.NewRef(path).Load()
-	if err != nil {
-		return "", err
-	}
-	var v struct {
-		SSOSessionCookie string `json:"sso_session_cookie"`
-	}
-	if err := json.Unmarshal(data, &v); err != nil {
-		return "", fmt.Errorf("parse %s: %w", path, err)
-	}
-	if v.SSOSessionCookie == "" {
-		return "", fmt.Errorf("sso_session_cookie empty in %s", path)
-	}
-	return v.SSOSessionCookie, nil
-}
-
-// readCookie resolves the SSO cookie through the seam (pooled virtual) or the
-// legacy file path, sharing ReadSSOCookie's parsing and error semantics.
+// readCookie resolves the SSO cookie through the per-account OAuth blob seam.
 func (p *AqpKeyProvider) readCookie() (string, error) {
 	if p.store == nil {
-		return ReadSSOCookie(p.authFile)
+		return "", fmt.Errorf("aqp oauth store not configured")
 	}
 	blob, err := p.store.Load()
 	if err != nil {
@@ -460,10 +404,8 @@ const (
 // Bearer for the chatgpt.com/backend-api/codex backend. On 401 it refreshes via
 // refresh_token and writes new tokens back.
 type CodexOAuthProvider struct {
-	authFile string
-	// store is the per-account OAuth blob seam: non-nil for pooled virtuals
-	// (reads/refresh-writebacks go to the account's own pool slot under the
-	// pool's cross-process lock); nil = the legacy file at authFile.
+	// store is the per-account OAuth blob seam (reads/refresh write-backs go to
+	// the account's own pool slot under the pool's cross-process lock).
 	store    OAuthBlobStore
 	tokenURL string // override for tests; defaults to CodexOAuthTokenURL
 	// proxyURL routes the oauth refresh POST through this provider's own
@@ -496,16 +438,10 @@ func (p *CodexOAuthProvider) nowTime() time.Time {
 	return time.Now()
 }
 
-// NewCodexOAuthProvider builds a CodexOAuthProvider reading the given auth file.
-func NewCodexOAuthProvider(authFile string) *CodexOAuthProvider {
-	return &CodexOAuthProvider{authFile: authFile, tokenURL: CodexOAuthTokenURL}
-}
-
 // NewCodexOAuthProviderWithStore builds a CodexOAuthProvider on the per-account
-// OAuth blob seam (pooled virtuals). authFile stays as the diagnostic name for
-// error messages.
-func NewCodexOAuthProviderWithStore(authFile string, store OAuthBlobStore) *CodexOAuthProvider {
-	return &CodexOAuthProvider{authFile: authFile, store: store, tokenURL: CodexOAuthTokenURL}
+// OAuth blob seam (pooled virtuals).
+func NewCodexOAuthProviderWithStore(store OAuthBlobStore) *CodexOAuthProvider {
+	return &CodexOAuthProvider{store: store, tokenURL: CodexOAuthTokenURL}
 }
 
 // CodexAuthFile is the on-disk format of codex_oauth_auth.json.
@@ -540,21 +476,6 @@ func (p *CodexOAuthProvider) Inject(req *http.Request) error {
 // cached is missing/expired.
 func (p *CodexOAuthProvider) Token() (string, string, error) {
 	return p.token()
-}
-
-// ReportSecrets implements SecretReporter: the in-memory cached access_token,
-// or nothing when no token has been loaded/refreshed yet. The on-disk OAuth
-// collection already covers the file's tokens, but this cache is fresher than
-// the file in the window between an in-process refresh landing and the next
-// file re-collection. Memory only, guard scanning only — never serialize or
-// log the returned value.
-func (p *CodexOAuthProvider) ReportSecrets() []string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.cached == "" {
-		return nil
-	}
-	return []string{p.cached}
 }
 
 func (p *CodexOAuthProvider) token() (string, string, error) {
@@ -654,36 +575,19 @@ func EmailFromIDToken(idToken string) string {
 }
 
 func (p *CodexOAuthProvider) load() (*CodexAuthFile, error) {
-	data, err := oauthStoreOrDefault(p.store, p.authFile).Load()
+	if p.store == nil {
+		return nil, &fsNotFoundError{path: "codex oauth store"}
+	}
+	data, err := p.store.Load()
 	if err != nil {
 		return nil, err
 	}
 	if len(data) == 0 {
-		// Preserve the historical os.ReadFile-style sentinel so callers
-		// can still distinguish "never logged in" from parse errors.
-		return nil, &fsNotFoundError{path: p.authFile}
+		return nil, &fsNotFoundError{path: "codex oauth store"}
 	}
 	var af CodexAuthFile
 	if err := json.Unmarshal(data, &af); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", p.authFile, err)
-	}
-	return &af, nil
-}
-
-// LoadCodexAuthFile reads and parses one codex OAuth store through
-// credstore, without instantiating a provider. Callers that collect
-// credential material for the guard known-secret set use this so
-// keychain-mode credentials reach them too (the plaintext file is archived
-// as .migrated.bak there — a direct os.ReadFile would see nothing).
-// credstore.ErrNotFound means "not logged in".
-func LoadCodexAuthFile(path string) (*CodexAuthFile, error) {
-	data, err := credstore.NewRef(path).Load()
-	if err != nil {
-		return nil, err
-	}
-	var af CodexAuthFile
-	if err := json.Unmarshal(data, &af); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return nil, fmt.Errorf("parse codex oauth store: %w", err)
 	}
 	return &af, nil
 }
@@ -750,73 +654,15 @@ func (e *fsNotFoundError) Error() string {
 
 func (e *fsNotFoundError) Is(target error) bool { return target == os.ErrNotExist }
 
-// WriteCodexAuthFile atomically persists the codex OAuth store through
-// credstore: the CLI's initial device-flow login and the provider's
-// token-rotation refresh both funnel through here so a crash mid-write can
-// never truncate the only copy of a rotated refresh token.
-func WriteCodexAuthFile(path string, af *CodexAuthFile) error {
+func (p *CodexOAuthProvider) save(af *CodexAuthFile) error {
+	if p.store == nil {
+		return fmt.Errorf("codex oauth store not configured")
+	}
 	b, err := json.MarshalIndent(af, "", "  ")
 	if err != nil {
 		return err
 	}
-	return credstore.NewRef(path).Save(b)
-}
-
-// ClearCodexAccount removes the codex OAuth store through credstore. This is
-// the shared logout/delete boundary for file and keychain modes; absence is
-// success so CLI and Web account deletion remain idempotent.
-func ClearCodexAccount(path string) error {
-	return removeAuthFile(path)
-}
-
-func (p *CodexOAuthProvider) save(af *CodexAuthFile) error {
-	if p.store != nil {
-		b, err := json.MarshalIndent(af, "", "  ")
-		if err != nil {
-			return err
-		}
-		return p.store.Save(b)
-	}
-	return WriteCodexAuthFile(p.authFile, af)
-}
-
-// CodexAccountInfo is the Web-UI display projection of a codex OAuth auth
-// file: the chatgpt account_id (the identifier the UI sends back on remove)
-// and the email parsed from the id_token JWT (codex's account label). Unlike
-// aqp, codex does not persist email or a created_at timestamp at the top
-// level - the email lives in the id_token's `email` claim, and there is no
-// added-at timestamp (only last_refresh, a different semantic, which is not
-// surfaced here). Only these two fields are projected; the access/refresh/id
-// tokens never leave the provider package in serializable or loggable form.
-// The two explicit exceptions, both memory-only and never logged, persisted,
-// or serialized: internal/app reads the raw token values once per generation
-// (build) into the guard known-secret scanner, and SecretReporter exposes the
-// in-memory cached access_token to the same scanner on the refresh beat.
-type CodexAccountInfo struct {
-	AccountID string
-	Email     string
-}
-
-// LoadCodexAccount reads the codex OAuth auth file (<name>_oauth_auth.json) and
-// projects it to CodexAccountInfo for the Web UI account list. Returns nil, nil
-// if the file is absent. The account_id is tokens.account_id (stored) else
-// parsed from the id_token JWT; the email is parsed from the id_token JWT.
-func LoadCodexAccount(path string) (*CodexAccountInfo, error) {
-	b, err := credstore.NewRef(path).Load()
-	if err != nil {
-		if errors.Is(err, credstore.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var af CodexAuthFile
-	if err := json.Unmarshal(b, &af); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
-	}
-	return &CodexAccountInfo{
-		AccountID: AccountIDFromTokens(af.Tokens.IDToken, af.Tokens.AccountID),
-		Email:     EmailFromIDToken(af.Tokens.IDToken),
-	}, nil
+	return p.store.Save(b)
 }
 
 // decodeJWTPayload base64-decodes the middle segment of a JWT (no validation).

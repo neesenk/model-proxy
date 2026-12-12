@@ -1,9 +1,9 @@
 package provider
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +24,7 @@ func newTestOpenCodeGo(t *testing.T, cfg *Config) *OpenCodeGoProvider {
 		t.Fatalf("New: %v", err)
 	}
 	op := p.(*OpenCodeGoProvider)
-	op.ApiKeyBase = &ApiKeyBase{authFile: filepath.Join(t.TempDir(), "opencode-go_apikey.json")}
+	op.ApiKeyBase = &ApiKeyBase{}
 	return op
 }
 
@@ -106,33 +106,17 @@ func TestOpenCodeGoRewriteRequest_NoOp(t *testing.T) {
 // FetchModels lists the Go catalog via the OpenAI-compatible /models endpoint
 // (bare ids, owned_by "opencode").
 func TestOpenCodeGoFetchModels(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/models" {
-			t.Errorf("path = %q, want /models", r.URL.Path)
-		}
-		if got := r.Header.Get("Authorization"); got != "Bearer sk-opencode-go-list" {
-			t.Errorf("Authorization = %q, want Bearer <key>", got)
-		}
-		w.Write([]byte(`{"data":[{"id":"kimi-k3"},{"id":"glm-5.3"},{"id":"gpt-6-luna"}]}`))
-	}))
-	defer srv.Close()
-	p := newTestOpenCodeGo(t, &Config{OpenAIBaseURL: srv.URL})
-	if err := p.SaveKey("sk-opencode-go-list"); err != nil {
-		t.Fatalf("SaveKey: %v", err)
-	}
-	ids, err := p.FetchModels()
-	if err != nil {
-		t.Fatalf("FetchModels: %v", err)
-	}
-	want := []string{"kimi-k3", "glm-5.3", "gpt-6-luna"}
-	if len(ids) != len(want) {
-		t.Fatalf("FetchModels = %v, want %v", ids, want)
-	}
-	for i := range want {
-		if ids[i] != want[i] {
-			t.Errorf("FetchModels[%d] = %q, want %q", i, ids[i], want[i])
-		}
-	}
+	assertFetchModelsList(t, "sk-opencode-go-list",
+		`{"data":[{"id":"kimi-k3"},{"id":"glm-5.3"},{"id":"gpt-6-luna"}]}`,
+		[]string{"kimi-k3", "glm-5.3", "gpt-6-luna"},
+		func(url string) Provider {
+			p := newTestOpenCodeGo(t, &Config{OpenAIBaseURL: url})
+			if err := p.SaveKey("sk-opencode-go-list"); err != nil {
+				t.Fatalf("SaveKey: %v", err)
+			}
+			return p
+		},
+	)
 }
 
 // A 401 must surface as an error so the caller (models refresh / usage
@@ -147,7 +131,7 @@ func TestOpenCodeGoFetchModels_ErrorOnNon200(t *testing.T) {
 	if err := p.SaveKey("sk-opencode-go-bad"); err != nil {
 		t.Fatalf("SaveKey: %v", err)
 	}
-	if _, err := p.FetchModels(); err == nil {
+	if _, err := p.FetchModels(context.Background()); err == nil {
 		t.Error("FetchModels on 401 returned nil error; want error so caller falls back to config models")
 	}
 }
@@ -635,7 +619,7 @@ func TestOpenCodeGoQuota_FetchAndParse(t *testing.T) {
 	if s.Billing != BillingPlan || s.Plan != "OpenCode Go" || s.RemainingPct != 0.99 {
 		t.Errorf("snapshot: got %+v, want Plan/0.99", s)
 	}
-	if s.Err != "" || !hasUltimate(s.Windows) || len(s.Windows) != 3 {
+	if s.Err != "" || ultimateWindow(s) == nil || len(s.Windows) != 3 {
 		t.Errorf("snapshot windows/err: got %+v", s)
 	}
 }
@@ -789,21 +773,6 @@ func TestOpenCodeGoRegistered(t *testing.T) {
 	}
 	if _, ok := p.(*OpenCodeGoProvider); !ok {
 		t.Fatalf("New(opencode-go) returned %T", p)
-	}
-}
-
-// Logout deletes the stored key (apikey pool contract).
-func TestOpenCodeGoLogout_DeletesKey(t *testing.T) {
-	p := newTestOpenCodeGo(t, &Config{OpenAIBaseURL: "https://opencode.ai/zen/go/v1"})
-	if err := p.SaveKey("sk-opencode-go-bye"); err != nil {
-		t.Fatalf("SaveKey: %v", err)
-	}
-	if err := p.Logout(); err != nil {
-		t.Fatalf("Logout: %v", err)
-	}
-	req, _ := http.NewRequest("GET", "https://opencode.ai/zen/go/v1/models", nil)
-	if err := p.AuthHeaders(req); err == nil {
-		t.Error("AuthHeaders after Logout: want error (key deleted), got nil")
 	}
 }
 

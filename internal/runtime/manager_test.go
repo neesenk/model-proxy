@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"encoding/json"
-	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -78,9 +77,6 @@ func TestZeroValueAndGenerationReplacement(t *testing.T) {
 	}
 	m.RecordFailure("old", 1, time.Hour, 0, 1)
 	m.RecordModelFailure("old", "m", time.Hour, 1)
-	if !m.LearnParamBlock("old", "m", "temperature", 1) {
-		t.Fatal("parameter was not learned")
-	}
 	if !m.SetQuota("old", &provider.QuotaSnapshot{Plan: "old"}, 1) {
 		t.Fatal("quota was not set")
 	}
@@ -104,9 +100,6 @@ func TestZeroValueAndGenerationReplacement(t *testing.T) {
 	m.ReplaceGeneration(3, nil)
 	if got := m.Quota("old"); got != nil {
 		t.Fatalf("quota for a provider outside the live set survived: %+v", got)
-	}
-	if got := m.ParamBlock("old", "m"); len(got) != 0 {
-		t.Fatalf("param block survived replacement: %v", got)
 	}
 	dashboard := m.Dashboard(time.Now())
 	if len(dashboard.Providers) != 0 || len(dashboard.ModelLocks) != 0 {
@@ -135,9 +128,6 @@ func TestGenerationGatesStaleMutations(t *testing.T) {
 	}
 	if m.ClearQuotas(7) {
 		t.Fatal("stale quota clear committed")
-	}
-	if m.LearnParamBlock("stale", "m", "temperature", 7) {
-		t.Fatal("stale param mutation committed")
 	}
 	m.RecordFailure("stale", 1, time.Hour, 0, 7)
 	m.RecordModelFailure("stale", "m", time.Hour, 7)
@@ -177,8 +167,7 @@ func TestGenerationGatesStaleMutations(t *testing.T) {
 
 	// Generation zero is the explicit standalone/test bypass.
 	if !m.SetQuota("bypass", &provider.QuotaSnapshot{Plan: "ok"}, 0) ||
-		!m.SetSticky("bypass", Sticky{Provider: "ok"}, 0) ||
-		!m.LearnParamBlock("bypass", "m", "temperature", 0) {
+		!m.SetSticky("bypass", Sticky{Provider: "ok"}, 0) {
 		t.Fatal("generation-zero bypass was rejected")
 	}
 }
@@ -379,9 +368,6 @@ func TestRestoreAndPersistSnapshotSemantics(t *testing.T) {
 				"live":    now.Add(time.Hour),
 				"expired": now.Add(-time.Hour),
 			},
-			ParamBlock: map[string][]string{
-				"live": {"z", "a", "z"},
-			},
 		},
 		"expired": {
 			RateLimitedUntil: now.Add(-time.Hour),
@@ -389,11 +375,6 @@ func TestRestoreAndPersistSnapshotSemantics(t *testing.T) {
 			CircuitOpenUntil: now.Add(-time.Hour),
 			ModelLocks: map[string]time.Time{
 				"old": now.Add(-time.Second),
-			},
-		},
-		"param-only": {
-			ParamBlock: map[string][]string{
-				"m": {"temperature", "max_tokens"},
 			},
 		},
 	}, now, 4)
@@ -421,12 +402,6 @@ func TestRestoreAndPersistSnapshotSemantics(t *testing.T) {
 		// Restore drops expired model locks, so they cannot reappear in snapshot.
 		t.Fatalf("expired restored model lock persisted: %+v", active.ModelLocks)
 	}
-	if got := active.ParamBlock["live"]; !reflect.DeepEqual(got, []string{"a", "z"}) {
-		t.Fatalf("params = %v, want sorted unique", got)
-	}
-	if got := snapshot.Health["param-only"].ParamBlock["m"]; !reflect.DeepEqual(got, []string{"max_tokens", "temperature"}) {
-		t.Fatalf("param-only provider missing/unsorted: %v", got)
-	}
 	if _, ok := snapshot.Health["expired"]; ok {
 		t.Fatalf("expired-only restore should be dropped: %+v", snapshot.Health["expired"])
 	}
@@ -440,18 +415,15 @@ func TestRestoreAndPersistSnapshotSemantics(t *testing.T) {
 	}
 
 	snapshot.Quotas["active"].Plan = "mutated"
-	snapshot.Health["active"].ParamBlock["live"][0] = "mutated"
 	snapshot.Sticky["route"] = Sticky{Provider: "mutated"}
 	again := m.SnapshotForPersist(map[string]bool{"route": true}, now)
 	if again.Quotas["active"].Plan != "detached" ||
-		again.Health["active"].ParamBlock["live"][0] != "a" ||
 		again.Sticky["route"].Provider != "a" {
 		t.Fatalf("persist snapshot aliases manager state: %+v", again)
 	}
 
 	data, err := json.Marshal(PersistedHealth{
 		RateLimitKind: "quota",
-		ParamBlock:    map[string][]string{"m": {"temperature"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -461,9 +433,6 @@ func TestRestoreAndPersistSnapshotSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, ok := raw["rate_limit_kind"]; !ok {
-		t.Fatalf("missing legacy JSON field: %s", data)
-	}
-	if _, ok := raw["param_block"]; !ok {
 		t.Fatalf("missing legacy JSON field: %s", data)
 	}
 }
@@ -490,7 +459,7 @@ func TestAtomicSnapshotsNeverMixGenerations(t *testing.T) {
 			m.ReplaceGeneration(generation, map[string]bool{name: true})
 			m.SetQuota(name, &provider.QuotaSnapshot{Plan: name}, generation)
 			m.SetSticky("route", Sticky{Provider: name}, generation)
-			m.LearnParamBlock(name, "m", name, generation)
+			m.RecordModelFailure(name, "m", time.Hour, generation)
 		}
 		close(done)
 	}()
@@ -530,7 +499,7 @@ func TestAtomicSnapshotsNeverMixGenerations(t *testing.T) {
 			want := generationName(generations)
 			if final.Quotas[want] == nil ||
 				final.Sticky["route"].Provider != want ||
-				final.Health[want].ParamBlock["m"][0] != want {
+				final.Health[want].ModelLocks["m"].IsZero() {
 				t.Fatalf("final snapshot does not belong to generation %d: %+v", generations, final)
 			}
 			return

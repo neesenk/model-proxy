@@ -1,16 +1,18 @@
 package app
 
 import (
+	"context"
+	"encoding/json"
 	"io"
-	configdomain "model-proxy/internal/config"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/observe/counters"
 )
 
 // ---- forward_edge_scenario_test.go ----
@@ -368,14 +370,8 @@ func TestForwardConvertsSSEAfterCommentHeartbeat(t *testing.T) {
 func newDeepSeekTestProxy(t *testing.T, openaiURL, anthropicURL string) *httptest.Server {
 	t.Helper()
 	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
-	keyFile := filepath.Join(tmpHome, ".model-proxy", "deepseek_apikey.json")
-	if err := os.MkdirAll(filepath.Dir(keyFile), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyFile, []byte(`{"api_key":"sk-test-ds"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	setPoolHome(t, tmpHome)
+	writePoolFile(t, "deepseek", "deepseek", "sk-test-ds")
 	cfg := &configdomain.Config{
 		Providers: map[string]configdomain.Provider{
 			"deepseek": {OpenAIBaseURL: openaiURL, AnthropicBaseURL: anthropicURL, Provider: "deepseek"},
@@ -451,5 +447,298 @@ func TestForward_DeepSeekRoutesByProtocol(t *testing.T) {
 	}
 	if openaiHit.xkey != "sk-test-ds" {
 		t.Errorf("openai x-api-key: got %q, want sk-test-ds", openaiHit.xkey)
+	}
+}
+
+// TestForward_PassthroughEffortEnumE2E pins the step-plan effort enum on the
+// wire through the full forward pipeline. A chat-native client's
+// reasoning_effort "none" must leave the proxy as the vendor's "low" — the
+// endpoint ignores every out-of-enum value, so the 2026-11-28 batch that asked
+// for no reasoning got default-effort reasoning instead — while every other
+// byte of the same-protocol body (key order, the model rename aside, escaped
+// prose that merely mentions the key) stays exactly as the client sent it.
+func TestForward_PassthroughEffortEnumE2E(t *testing.T) {
+	// step-plan is a real apikey provider id: its targets only enter the
+	// routing table once a credential is stored, so give it an isolated HOME.
+	setPoolHome(t, t.TempDir())
+	writePoolFile(t, "step-plan", "step-plan", "sk-test-step")
+	up := newFakeUpstream(t, staticResponder(200, `{"id":"chatcmpl-1","object":"chat.completion","model":"step-5-preview","choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{"step-plan": {Provider: "step-plan", OpenAIBaseURL: up.srv.URL}},
+		Routes:    map[string][]configdomain.RouteTarget{"m": {{Provider: "step-plan", Model: "step-5-preview"}}},
+	}
+	p := newTestProxy(t, cfg)
+	px := httptest.NewServer(http.HandlerFunc(p.Handler))
+	defer px.Close()
+
+	const clientBody = `{"model":"m","reasoning_effort":"none","stream":false,"messages":[{"role":"user","content":"\"reasoning_effort\":\"none\" in prose"}]}`
+	code, rb := post(t, px.URL+"/v1/chat/completions", clientBody)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d: %s", code, rb)
+	}
+	if up.hits() != 1 {
+		t.Fatalf("upstream hits = %d, want 1", up.hits())
+	}
+	want := `{"model":"step-5-preview","reasoning_effort":"low","stream":false,"messages":[{"role":"user","content":"\"reasoning_effort\":\"none\" in prose"}]}`
+	if got := up.lastBody(); got != want {
+		t.Errorf("upstream body = %s\nwant              %s", got, want)
+	}
+	if strings.Contains(up.lastBody(), `"reasoning_effort":"none"`) {
+		t.Error("out-of-enum reasoning_effort reached the vendor verbatim")
+	}
+}
+
+// TestForward_DecisionsPassthroughAndFailClosedE2E pins the standalone
+// POST /v1/decisions surface backed by a typesafe provider:
+//   - a decisions-protocol request reaches <decisions_base_url>/systemone
+//     with Bearer auth and returns the typed System One JSON response intact;
+//   - a chat-protocol request targeting the same decisions-only model fails
+//     closed with HTTP 400 (unsupported_protocol_conversion) and sends zero
+//     requests upstream.
+func TestForward_DecisionsPassthroughAndFailClosedE2E(t *testing.T) {
+	setPoolHome(t, t.TempDir())
+	writePoolFile(t, "typesafe", "typesafe", "sk-test-typesafe")
+
+	var gotPath, gotAuth string
+	const upstreamReply = `{"id":"sys1-1","model":"jev-1.13.0","answers":{"route":{"choice":"fast","probabilities":{"fast":0.91,"deep":0.09}}},"usage":{"input_tokens":12,"output_tokens":0}}`
+	up := newFakeUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(upstreamReply))
+	})
+
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{
+			"typesafe": {
+				Provider:         "typesafe",
+				DecisionsBaseURL: up.srv.URL + "/v1",
+				Models:           []string{"jev-1.13.0"},
+			},
+		},
+	}
+	p := newTestProxy(t, cfg)
+	px := httptest.NewServer(http.HandlerFunc(p.Handler))
+	defer px.Close()
+
+	// 1. Standalone POST /v1/decisions succeeds and maps to /v1/systemone.
+	const decReq = `{"model":"jev-1.13.0","state":"user asks a simple question","questions":{"route":{"type":"choice","choices":["fast","deep"]}}}`
+	code, rb := post(t, px.URL+"/v1/decisions", decReq)
+	if code != http.StatusOK {
+		t.Fatalf("POST /v1/decisions status = %d: %s", code, rb)
+	}
+	if up.hits() != 1 {
+		t.Fatalf("upstream hits = %d, want 1", up.hits())
+	}
+	if gotPath != "/v1/systemone" {
+		t.Errorf("upstream path = %q, want /v1/systemone", gotPath)
+	}
+	if gotAuth != "Bearer sk-test-typesafe" {
+		t.Errorf("upstream Authorization = %q, want Bearer sk-test-typesafe", gotAuth)
+	}
+	if up.lastBody() != decReq {
+		t.Errorf("upstream body = %s, want verbatim passthrough %s", up.lastBody(), decReq)
+	}
+	if rb != upstreamReply {
+		t.Errorf("response body = %s, want %s", rb, upstreamReply)
+	}
+
+	// 2. Chat client hitting the decisions-only model fails closed (400, 0 upstream hits).
+	const chatReq = `{"model":"jev-1.13.0","messages":[{"role":"user","content":"hi"}]}`
+	code, rb = post(t, px.URL+"/v1/chat/completions", chatReq)
+	if code != http.StatusBadRequest {
+		t.Fatalf("POST /v1/chat/completions status = %d, want 400: %s", code, rb)
+	}
+	if !strings.Contains(rb, "unsupported_protocol_conversion") {
+		t.Errorf("400 body = %q, want unsupported_protocol_conversion", rb)
+	}
+	if up.hits() != 1 {
+		t.Errorf("upstream hits after chat refusal = %d, want still 1 (fail-closed)", up.hits())
+	}
+}
+
+// TestForward_AliasResponseModelNormalizationE2E pins the end-to-end contract
+// of a provider-alias route (exposed kimi-k3 → upstream k3): the REQUEST is
+// rewritten to the upstream model, but the RESPONSE's model field is
+// normalized back to the called name on buffered and streamed client paths.
+func TestForward_AliasResponseModelNormalizationE2E(t *testing.T) {
+	hits := 0
+	var upstreamModel string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		var req struct {
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &req)
+		upstreamModel = req.Model
+		if req.Stream {
+			w.Header().Set("content-type", "text/event-stream")
+			io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"k3\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n")
+			io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"k3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+			io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"k3","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	}))
+	defer up.Close()
+
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{"z": {OpenAIBaseURL: up.URL, Provider: testProviderID}},
+		Routes:    map[string][]configdomain.RouteTarget{"kimi-k3": {{Provider: "z", Model: "k3"}}},
+	}
+	p := newTestProxy(t, cfg)
+	p.providers["z"] = &testProv{key: "k"}
+	px := httptest.NewServer(http.HandlerFunc(p.Handler))
+	defer px.Close()
+
+	do := func(body string) (string, http.Header) {
+		req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/chat/completions", strings.NewReader(body))
+		resp, err := http.DefaultClient.Do(req.WithContext(context.Background()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d: %s", resp.StatusCode, b)
+		}
+		return string(b), resp.Header
+	}
+
+	body := `{"model":"kimi-k3","messages":[{"role":"user","content":"same"}]}`
+	first, _ := do(body)
+	var parsed struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal([]byte(first), &parsed); err != nil {
+		t.Fatalf("client body does not parse: %v (%s)", err, first)
+	}
+	if parsed.Model != "kimi-k3" {
+		t.Errorf("buffered response model = %q, want called model kimi-k3 (%s)", parsed.Model, first)
+	}
+	if upstreamModel != "k3" {
+		t.Errorf("upstream request model = %q, want rewritten k3", upstreamModel)
+	}
+
+	// Streaming passthrough: every chunk's model is the called name.
+	streamed, _ := do(`{"model":"kimi-k3","stream":true,"messages":[{"role":"user","content":"same"}]}`)
+	if strings.Contains(streamed, `"model":"k3"`) {
+		t.Errorf("upstream model leaked into client stream: %s", streamed)
+	}
+	if got := strings.Count(streamed, `"model":"kimi-k3"`); got != 2 {
+		t.Errorf("normalized chunks = %d, want 2: %s", got, streamed)
+	}
+	if !strings.HasSuffix(streamed, "data: [DONE]\n\n") {
+		t.Errorf("stream terminator damaged: %q", streamed)
+	}
+}
+
+// TestForward_RequestAwareRerouteLogsScheduleNote: request-aware routing must
+// leave a trace — the per-target fit verdicts ride both the x-mp-reroute
+// response header and the request log's schedule.note
+// (docs/architecture/routing-and-failure.md). The note reached the header and
+// the all-targets-failed terminal row, but the committed row — the row an
+// answered request actually gets — dropped it: forward projected only the
+// scheduling source into the executor's log context. A request that fits
+// every target is the control: no header, no note.
+func TestForward_RequestAwareRerouteLogsScheduleNote(t *testing.T) {
+	var textHit bool
+	textUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		textHit = true
+		w.Write([]byte(`{}`))
+	}))
+	defer textUp.Close()
+	visionUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{}`))
+	}))
+	defer visionUp.Close()
+
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{
+			"text-p":   {OpenAIBaseURL: textUp.URL, Provider: testProviderID},
+			"vision-p": {OpenAIBaseURL: visionUp.URL, Provider: testProviderID},
+		},
+		Routes: map[string][]configdomain.RouteTarget{
+			"glm": {
+				{Provider: "text-p", Model: "text", Priority: 1},
+				{Provider: "vision-p", Model: "vision", Priority: 2},
+			},
+		},
+	}
+	proxy, dir, shutdown := newReqLogProxy(t, cfg)
+	proxy.providers["text-p"] = &testProv{key: "t"}
+	proxy.providers["vision-p"] = &testProv{key: "v"}
+	proxy.catalog = testCatalog(map[string]struct {
+		Context int64
+		Input   []string
+	}{
+		"text":   {Context: 8000, Input: []string{"text"}},
+		"vision": {Context: 8000, Input: []string{"text", "image"}},
+	})
+	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
+	defer server.Close()
+
+	post := func(body string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/responses", strings.NewReader(body))
+		resp, err := http.DefaultClient.Do(req.WithContext(context.Background()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		if _, err := io.ReadAll(resp.Body); err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		return resp
+	}
+
+	// An image request: the text-only priority-1 target does not fit and is
+	// dropped — the reroute the note must describe.
+	const imageBody = `{"model":"glm","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64"}}]}]}`
+	imageResp := post(imageBody)
+	if imageResp.StatusCode != 200 || textHit {
+		t.Fatalf("image request: status=%d textHit=%v, want 200 answered by the vision target only", imageResp.StatusCode, textHit)
+	}
+	headerNote := imageResp.Header.Get("x-mp-reroute")
+	if !strings.HasPrefix(headerNote, "request-aware: dropped text-p/text: ") {
+		t.Fatalf("x-mp-reroute = %q, want the fit verdict of the dropped target", headerNote)
+	}
+
+	// Control: a text request fits both targets, so nothing is rerouted.
+	const textBody = `{"model":"glm","messages":[{"role":"user","content":"hi"}]}`
+	textResp := post(textBody)
+	if textResp.StatusCode != 200 {
+		t.Fatalf("text request: status=%d, want 200", textResp.StatusCode)
+	}
+	if note := textResp.Header.Get("x-mp-reroute"); note != "" {
+		t.Fatalf("text request carries x-mp-reroute = %q, want none", note)
+	}
+
+	// Each answered row is completed at response-body Close inside the
+	// post-copy commit path — a Content-Length client can finish reading
+	// first, and draining before that drops the row. Wait for the commit
+	// metrics (recorded right after) so the drain below flushes both rows.
+	awaitCommitMetrics(t, proxy, counters.PMKey{Provider: "vision-p", Model: "vision"})
+	awaitCommitMetrics(t, proxy, counters.PMKey{Provider: "text-p", Model: "text"})
+	shutdown()
+	records := allRecords(t, dir)
+	if len(records) != 2 {
+		t.Fatalf("records = %d, want the two committed rows", len(records))
+	}
+	for _, record := range records {
+		if record.Schedule == nil {
+			t.Fatalf("record %q has no schedule decision", record.RequestBody)
+		}
+		want := ""
+		if record.RequestBody == imageBody {
+			want = headerNote
+		}
+		if record.Schedule.Note != want {
+			t.Errorf("record %q schedule.note = %q, want %q (the same trace as the response header)", record.RequestBody, record.Schedule.Note, want)
+		}
 	}
 }

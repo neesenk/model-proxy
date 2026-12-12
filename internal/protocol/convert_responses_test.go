@@ -898,10 +898,17 @@ func TestConvertAnthropicToResponses_ToolUseNullInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	reqCalls := 0
 	for _, it := range unmarshalMap(t, out)["input"].([]any) {
-		if m := asMap(it); m["type"] == "function_call" && m["arguments"] != "{}" {
-			t.Errorf("request: arguments = %v, want {}", m["arguments"])
+		if m := asMap(it); m["type"] == "function_call" {
+			reqCalls++
+			if m["arguments"] != "{}" {
+				t.Errorf("request: arguments = %v, want {}", m["arguments"])
+			}
 		}
+	}
+	if reqCalls == 0 {
+		t.Fatalf("request: expected function_call item in %s", out)
 	}
 	// response side
 	out2, err := convertAnthropicResponseToResponses([]byte(
@@ -909,10 +916,17 @@ func TestConvertAnthropicToResponses_ToolUseNullInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	respCalls := 0
 	for _, it := range unmarshalMap(t, out2)["output"].([]any) {
-		if m := asMap(it); m["type"] == "function_call" && m["arguments"] != "{}" {
-			t.Errorf("response: arguments = %v, want {}", m["arguments"])
+		if m := asMap(it); m["type"] == "function_call" {
+			respCalls++
+			if m["arguments"] != "{}" {
+				t.Errorf("response: arguments = %v, want {}", m["arguments"])
+			}
 		}
+	}
+	if respCalls == 0 {
+		t.Fatalf("response: expected function_call item in %s", out2)
 	}
 }
 

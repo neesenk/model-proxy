@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"net/http"
 	"time"
 )
@@ -52,31 +53,14 @@ func init() {
 // NOTE: login-time validation (validateKeyBearerGET) sends Bearer only — it
 // probes the OpenAI /models endpoint, which is Bearer. Only the forward path
 // (this method) dual-writes, because it must serve both protocols.
-func (p *QwenPlanProvider) AuthHeaders(req *http.Request) error {
-	key, err := p.LoadKey()
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("x-api-key", key)
-	return nil
-}
-
-// RewriteRequest is a no-op: pure passthrough. The proxy selects the upstream
-// base URL by protocol in proxy.forward (openai_base_url for OpenAI paths,
-// anthropic_base_url for /v1/messages).
-func (p *QwenPlanProvider) RewriteRequest(targetURL string, body []byte, path string) (string, []byte) {
-	return targetURL, body
-}
-
-func (p *QwenPlanProvider) Logout() error { return p.DeleteKey() }
+func (p *QwenPlanProvider) AuthHeaders(req *http.Request) error { return p.dualAuthHeaders(req) }
 
 // FetchModels lists models via the OpenAI-compatible /models endpoint. If the
 // token-plan gateway hides the list for subscription plans (the Coding-Plan FAQ
 // warns model lists may not be queryable), this errors and the caller (models
 // refresh / usage display) falls back to the config models: list.
-func (p *QwenPlanProvider) FetchModels() ([]string, error) {
-	return fetchModelsBearer(p.cfg, p.AuthHeaders)
+func (p *QwenPlanProvider) FetchModels(ctx context.Context) ([]string, error) {
+	return fetchModelsBearerContext(ctx, p.cfg, p.AuthHeaders)
 }
 
 // Quota returns an unmeasured snapshot (no public Credits-usage API). The
@@ -94,4 +78,20 @@ func (p *QwenPlanProvider) Quota() (*QuotaSnapshot, error) {
 		},
 		AsOf: time.Now(),
 	}, nil
+}
+
+// QwenPlanErrorTranslator renders Qwen Plan's error dialect into the common
+// faults. QwenPlanProvider embeds it; the forward path reaches it through
+// ErrorTranslator and never names the vendor.
+type QwenPlanErrorTranslator struct{}
+
+// TranslateError maps one Qwen Plan answer to the common fault it means:
+//
+//   - a spent 5h/7d credit window: 429 with the message "Allocated quota
+//     exceeded". The personal edition has no usage API, so the window's
+//     exhaustion surfaces only through this answer → a spent quota. The
+//     plan's other 429 ("Requests rate limit exceeded") names no budget and
+//     keeps the status's own reading.
+func (QwenPlanErrorTranslator) TranslateError(reply UpstreamReply) (Translation, bool) {
+	return budgetWording(reply, "quota exceeded")
 }

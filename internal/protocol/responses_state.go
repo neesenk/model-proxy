@@ -46,11 +46,11 @@ type responsesStateSnapshot struct {
 	Entries []responsesStateEntry `json:"entries"`
 }
 
-// responsesStateStore expands Responses previous_response_id chains when the
+// ResponsesStateStore expands Responses previous_response_id chains when the
 // selected backend is stateless Chat/Anthropic. It is deliberately independent
 // from quota/runtime health state: entries contain conversation content, have a
 // short TTL, strict byte caps, and live in a 0600 file.
-type responsesStateStore struct {
+type ResponsesStateStore struct {
 	mu      sync.Mutex
 	path    string
 	entries map[string]responsesStateEntry
@@ -62,8 +62,8 @@ type responsesStateStore struct {
 	now     func() time.Time
 }
 
-func newResponsesStateStore(path string) *responsesStateStore {
-	s := &responsesStateStore{
+func NewResponsesStateStore(path string) *ResponsesStateStore {
+	s := &ResponsesStateStore{
 		path: path, entries: map[string]responsesStateEntry{},
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}),
 		now: time.Now,
@@ -77,7 +77,7 @@ func newResponsesStateStore(path string) *responsesStateStore {
 	return s
 }
 
-func responsesStatePath(quotaPath string) string {
+func ResponsesStatePath(quotaPath string) string {
 	if quotaPath == "" {
 		return ""
 	}
@@ -86,7 +86,7 @@ func responsesStatePath(quotaPath string) string {
 
 func responsesStateKey(session, id string) string { return session + "\x00" + id }
 
-func responsesPreviousID(body []byte) string {
+func PreviousResponseID(body []byte) string {
 	var src map[string]any
 	if sonic.Unmarshal(body, &src) != nil {
 		return ""
@@ -94,7 +94,7 @@ func responsesPreviousID(body []byte) string {
 	return strOpt(src["previous_response_id"])
 }
 
-func (s *responsesStateStore) load() {
+func (s *ResponsesStateStore) load() {
 	if s.path == "" {
 		return
 	}
@@ -116,7 +116,7 @@ func (s *responsesStateStore) load() {
 	s.pruneLocked(now)
 }
 
-func (s *responsesStateStore) close() {
+func (s *ResponsesStateStore) Close() {
 	if s == nil {
 		return
 	}
@@ -129,7 +129,7 @@ func (s *responsesStateStore) close() {
 	})
 }
 
-func (s *responsesStateStore) persistLoop() {
+func (s *ResponsesStateStore) persistLoop() {
 	defer close(s.done)
 	var timer *time.Timer
 	for {
@@ -161,7 +161,7 @@ func (s *responsesStateStore) persistLoop() {
 	}
 }
 
-func (s *responsesStateStore) schedulePersist() {
+func (s *ResponsesStateStore) schedulePersist() {
 	if s.path == "" {
 		return
 	}
@@ -171,7 +171,7 @@ func (s *responsesStateStore) schedulePersist() {
 	}
 }
 
-func (s *responsesStateStore) persist() {
+func (s *ResponsesStateStore) persist() {
 	s.mu.Lock()
 	s.pruneLocked(s.now())
 	snap := responsesStateSnapshot{Version: responsesStatePersistV1}
@@ -221,7 +221,7 @@ func (s *responsesStateStore) persist() {
 	_ = os.Chmod(s.path, 0o600)
 }
 
-func (s *responsesStateStore) putLocked(e responsesStateEntry) {
+func (s *ResponsesStateStore) putLocked(e responsesStateEntry) {
 	key := responsesStateKey(e.Session, e.ID)
 	if _, exists := s.entries[key]; !exists {
 		s.order = append(s.order, key)
@@ -234,7 +234,7 @@ func (s *responsesStateStore) putLocked(e responsesStateEntry) {
 	s.entries[key] = e
 }
 
-func (s *responsesStateStore) pruneLocked(now time.Time) {
+func (s *ResponsesStateStore) pruneLocked(now time.Time) {
 	kept := s.order[:0]
 	total := 0
 	for _, key := range s.order {
@@ -261,7 +261,7 @@ func (s *responsesStateStore) pruneLocked(now time.Time) {
 	}
 }
 
-func (s *responsesStateStore) lookup(session, id string) (responsesStateEntry, bool) {
+func (s *ResponsesStateStore) lookup(session, id string) (responsesStateEntry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(s.now())
@@ -289,7 +289,7 @@ func (s *responsesStateStore) lookup(session, id string) (responsesStateEntry, b
 // expand rewrites previous_response_id + delta input into a full stateless
 // history. A cache miss is repaired rather than rejected: orphan tool outputs
 // become user messages so their result text survives without an invalid pair.
-func (s *responsesStateStore) expand(body []byte, session string) ([]byte, []any, bool, error) {
+func (s *ResponsesStateStore) Expand(body []byte, session string) ([]byte, []any, bool, error) {
 	var src map[string]any
 	if err := sonic.Unmarshal(body, &src); err != nil {
 		return nil, nil, false, fmt.Errorf("parse responses request for state expansion: %w", err)
@@ -428,7 +428,7 @@ func responsesToolOutputText(v any) string {
 	return b
 }
 
-func (s *responsesStateStore) recordJSON(session string, requestHistory []any, body []byte) bool {
+func (s *ResponsesStateStore) RecordJSON(session string, requestHistory []any, body []byte) bool {
 	var resp map[string]any
 	if sonic.Unmarshal(body, &resp) != nil {
 		return false
@@ -438,7 +438,7 @@ func (s *responsesStateStore) recordJSON(session string, requestHistory []any, b
 
 // handleParsedFrame processes one parsed SSE frame for recordSSE; it returns
 // true once a terminal response frame has been recorded.
-func (s *responsesStateStore) handleParsedFrame(session string, requestHistory []any, event string, data map[string]any, doneItems *[]any) bool {
+func (s *ResponsesStateStore) handleParsedFrame(session string, requestHistory []any, event string, data map[string]any, doneItems *[]any) bool {
 	if event == "" {
 		event = strOpt(data["type"])
 	}
@@ -461,7 +461,7 @@ func (s *responsesStateStore) handleParsedFrame(session string, requestHistory [
 	return false
 }
 
-func (s *responsesStateStore) recordSSE(session string, requestHistory []any, body []byte) bool {
+func (s *ResponsesStateStore) RecordSSE(session string, requestHistory []any, body []byte) bool {
 	sc := bufio.NewScanner(bytes.NewReader(body))
 	sc.Buffer(make([]byte, 0, 64*1024), sseScanBuf)
 	pending := ""
@@ -518,7 +518,7 @@ func (s *responsesStateStore) recordSSE(session string, requestHistory []any, bo
 	return false
 }
 
-func (s *responsesStateStore) recordResponse(session string, requestHistory []any, resp map[string]any) bool {
+func (s *ResponsesStateStore) recordResponse(session string, requestHistory []any, resp map[string]any) bool {
 	id := strOpt(resp["id"])
 	status := strOpt(resp["status"])
 	if id == "" || (status != "completed" && status != "incomplete") {

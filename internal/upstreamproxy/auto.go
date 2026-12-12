@@ -60,6 +60,10 @@ func AutoTransport() *http.Transport {
 	return autoTransport
 }
 
+// envProxyFunc is the env-var proxy lookup; tests replace it so they do not
+// latch stdlib http.ProxyFromEnvironment's process-global sync.Once.
+var envProxyFunc = http.ProxyFromEnvironment
+
 func autoProxyFunc(req *http.Request) (*url.URL, error) {
 	setting := configuredDefault()
 	if setting != "" {
@@ -75,7 +79,7 @@ func autoProxyFunc(req *http.Request) (*url.URL, error) {
 		return staticProxy(u)(req)
 	}
 	if envHasProxy() {
-		return http.ProxyFromEnvironment(req)
+		return envProxyFunc(req)
 	}
 	if u := sharedResolver.SystemProxy(); u != nil {
 		return loopbackBypassProxy(u)(req)

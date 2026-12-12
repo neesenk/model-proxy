@@ -51,7 +51,6 @@ const visible = (sel) => `(() => {
 const TAB_MARKERS = {
   status: { sel: '.status-nav-item', text: 'dummy' },
   requests: { sel: '#req-table tbody tr:not(.req-spacer)', text: 'm1', refresh: true },
-  security: { sel: '#sec-kpis .kpi' },
   analytics: { sel: '#an-kpis .kpi' },
   // config：providers: 已被吸收进 provider.json（boot 迁移剥离 yaml 段），
   // 真实数据文本锚定 yaml 仍持有的 listen 行。
@@ -104,7 +103,7 @@ test('每个 tab 核心内容真实可见、无错误横幅、截图非空白', 
 
   // 不同 tab 的渲染结果必须真的不同（防止全在拍同一个坏页面）。
   assert.ok(!shots.status.equals(shots.requests), 'status 与 requests 截图完全一致');
-  assert.ok(!shots.status.equals(shots.security), 'status 与 security 截图完全一致');
+  assert.ok(!shots.status.equals(shots.config), 'status 与 config 截图完全一致');
   assert.deepEqual(await ctx.pageErrors(), [], '视觉检查全程不得有 JS 错误');
 });
 

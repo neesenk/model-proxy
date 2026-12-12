@@ -13,22 +13,22 @@ import (
 	"net/http"
 	"time"
 
-	"model-proxy/internal/appapi"
 	configdomain "model-proxy/internal/config"
 	mcpkg "model-proxy/internal/mcp"
 	"model-proxy/internal/provider"
+	"model-proxy/internal/web"
 )
 
-// probeMCP implements admin.Ports.ProbeMCP. Server names probe the upstream
+// probeMCP implements web.Ports.ProbeMCP. Server names probe the upstream
 // directly; route names aggregate the route's enabled members (see
 // probeMCPRoute). Disabled surfaces (server or route) fail closed with the
 // same disabled report — mirroring the live gateway, which 404s disabled
 // routes instead of serving their aggregated surface.
-func (p *Proxy) probeMCP(ctx context.Context, name string) (appapi.MCPProbeResult, error) {
+func (p *Proxy) probeMCP(ctx context.Context, name string) (web.MCPProbeResult, error) {
 	snap := p.SnapshotRuntime()
 	if route, isRoute := snap.Cfg.MCPRoutes[name]; isRoute {
 		if !route.MCPRouteEffectiveEnabled() {
-			return appapi.MCPProbeResult{
+			return web.MCPProbeResult{
 				OK:    false,
 				Route: true,
 				Error: fmt.Sprintf("mcp route %q is disabled (enabled: false)", name),
@@ -38,10 +38,10 @@ func (p *Proxy) probeMCP(ctx context.Context, name string) (appapi.MCPProbeResul
 	}
 	srv, ok := snap.Cfg.MCP[name]
 	if !ok {
-		return appapi.MCPProbeResult{}, fmt.Errorf("no mcp server %q in config", name)
+		return web.MCPProbeResult{}, fmt.Errorf("no mcp server %q in config", name)
 	}
 	if !srv.MCPEffectiveEnabled() {
-		return appapi.MCPProbeResult{OK: false, Error: fmt.Sprintf("mcp server %q is disabled (enabled: false)", name)}, nil
+		return web.MCPProbeResult{OK: false, Error: fmt.Sprintf("mcp server %q is disabled (enabled: false)", name)}, nil
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, srv.MCPTimeoutDuration())
 	defer cancel()
@@ -59,7 +59,7 @@ func (p *Proxy) probeMCP(ctx context.Context, name string) (appapi.MCPProbeResul
 // result. A member that fails is skipped — the route degrades to the
 // remaining targets, exactly like the live surface (canonical names whose
 // backend tool is missing are dropped by the merge).
-func (p *Proxy) probeMCPRoute(ctx context.Context, snap RuntimeSnapshot, name string, route configdomain.MCPRoute) appapi.MCPProbeResult {
+func (p *Proxy) probeMCPRoute(ctx context.Context, snap RuntimeSnapshot, name string, route configdomain.MCPRoute) web.MCPProbeResult {
 	start := time.Now()
 	toolsByServer := map[string][]mcpkg.ToolSpec{}
 	mappings := make([]mcpkg.TargetMapping, 0, len(route.Targets))
@@ -72,7 +72,7 @@ func (p *Proxy) probeMCPRoute(ctx context.Context, snap RuntimeSnapshot, name st
 		}
 		mappings = append(mappings, mcpkg.TargetMapping{Server: t.Server, Tools: t.Tools})
 		probeCtx, cancel := context.WithTimeout(ctx, srv.MCPTimeoutDuration())
-		var res appapi.MCPProbeResult
+		var res web.MCPProbeResult
 		var specs []mcpkg.ToolSpec
 		if srv.MCPStdio() {
 			res, specs = p.probeMCPStdio(probeCtx, snap, srv)
@@ -95,10 +95,10 @@ func (p *Proxy) probeMCPRoute(ctx context.Context, snap RuntimeSnapshot, name st
 		if firstErr != nil {
 			msg = firstErr.Error()
 		}
-		return appapi.MCPProbeResult{OK: false, Route: true, TargetsProbed: 0, TargetsTotal: total, Error: msg}
+		return web.MCPProbeResult{OK: false, Route: true, TargetsProbed: 0, TargetsTotal: total, Error: msg}
 	}
 	toolNames, toolDetails := probeTools(mcpkg.MergeCanonicalTools(toolsByServer, mappings))
-	return appapi.MCPProbeResult{
+	return web.MCPProbeResult{
 		OK:            true,
 		Route:         true,
 		ServerName:    name,
@@ -112,12 +112,12 @@ func (p *Proxy) probeMCPRoute(ctx context.Context, snap RuntimeSnapshot, name st
 
 // probeTools projects a probe's tool specs into the web-facing name list +
 // detail pairs (name/description — schemas stay out of the API surface).
-func probeTools(tools []mcpkg.ToolSpec) ([]string, []appapi.MCPToolDetail) {
+func probeTools(tools []mcpkg.ToolSpec) ([]string, []web.MCPToolDetail) {
 	names := make([]string, 0, len(tools))
-	details := make([]appapi.MCPToolDetail, 0, len(tools))
+	details := make([]web.MCPToolDetail, 0, len(tools))
 	for _, t := range tools {
 		names = append(names, t.Name)
-		details = append(details, appapi.MCPToolDetail{Name: t.Name, Description: t.Description})
+		details = append(details, web.MCPToolDetail{Name: t.Name, Description: t.Description})
 	}
 	return names, details
 }
@@ -126,19 +126,19 @@ func probeTools(tools []mcpkg.ToolSpec) ([]string, []appapi.MCPToolDetail) {
 // credentials (first live pool account, static env headers on top). The raw
 // tool specs are returned alongside the projection so route aggregation can
 // merge them without a second handshake.
-func (p *Proxy) probeMCPHTTP(ctx context.Context, snap RuntimeSnapshot, srv configdomain.MCPServer) (appapi.MCPProbeResult, []mcpkg.ToolSpec) {
+func (p *Proxy) probeMCPHTTP(ctx context.Context, snap RuntimeSnapshot, srv configdomain.MCPServer) (web.MCPProbeResult, []mcpkg.ToolSpec) {
 	auth, err := p.mcpProbeAuth(snap, srv)
 	if err != nil {
-		return appapi.MCPProbeResult{OK: false, Error: err.Error()}, nil
+		return web.MCPProbeResult{OK: false, Error: err.Error()}, nil
 	}
 	client := p.mcpClientFor(snap, srv, p.mcpProbeAccount(snap, srv))
 	start := time.Now()
 	res, err := mcpkg.Probe(ctx, client, srv.URL, auth)
 	if err != nil {
-		return appapi.MCPProbeResult{OK: false, Error: err.Error(), LatencyMs: time.Since(start).Milliseconds()}, nil
+		return web.MCPProbeResult{OK: false, Error: err.Error(), LatencyMs: time.Since(start).Milliseconds()}, nil
 	}
 	toolNames, toolDetails := probeTools(res.Tools)
-	return appapi.MCPProbeResult{
+	return web.MCPProbeResult{
 		OK:            true,
 		ServerName:    res.ServerName,
 		ServerVersion: res.ServerVersion,
@@ -153,38 +153,38 @@ func (p *Proxy) probeMCPHTTP(ctx context.Context, snap RuntimeSnapshot, srv conf
 // probeMCPStdio spawns the child (same env resolution as the gateway) and
 // handshakes over the child conn. The raw tool specs are returned alongside
 // the projection for route aggregation.
-func (p *Proxy) probeMCPStdio(ctx context.Context, snap RuntimeSnapshot, srv configdomain.MCPServer) (appapi.MCPProbeResult, []mcpkg.ToolSpec) {
+func (p *Proxy) probeMCPStdio(ctx context.Context, snap RuntimeSnapshot, srv configdomain.MCPServer) (web.MCPProbeResult, []mcpkg.ToolSpec) {
 	accountKey := ""
 	if srv.MCPAuthMode() == "provider" {
 		picks, raw := p.mcpSchedulableAccounts(snap, srv)
 		if raw == 0 {
-			return appapi.MCPProbeResult{OK: false, Error: fmt.Sprintf("provider %q has no logged-in account — run `model-proxy login %s`", srv.Provider, srv.Provider)}, nil
+			return web.MCPProbeResult{OK: false, Error: fmt.Sprintf("provider %q has no logged-in account — run `model-proxy login %s`", srv.Provider, srv.Provider)}, nil
 		}
 		if len(picks) == 0 {
-			return appapi.MCPProbeResult{OK: false, Error: mcpNoSchedulableErr(srv)}, nil
+			return web.MCPProbeResult{OK: false, Error: mcpNoSchedulableErr(srv)}, nil
 		}
 		prov := snap.Providers[picks[0]]
 		kr, ok := prov.(provider.KeyReporter)
 		if !ok {
-			return appapi.MCPProbeResult{OK: false, Error: fmt.Sprintf("provider %q cannot supply a raw API key (apikey providers only)", srv.Provider)}, nil
+			return web.MCPProbeResult{OK: false, Error: fmt.Sprintf("provider %q cannot supply a raw API key (apikey providers only)", srv.Provider)}, nil
 		}
 		key, err := kr.ReportKey()
 		if err != nil {
-			return appapi.MCPProbeResult{OK: false, Error: err.Error()}, nil
+			return web.MCPProbeResult{OK: false, Error: err.Error()}, nil
 		}
 		accountKey = key
 	}
 	env, err := configdomain.ResolveMCPStdioEnv(srv, accountKey)
 	if err != nil {
-		return appapi.MCPProbeResult{OK: false, Error: err.Error()}, nil
+		return web.MCPProbeResult{OK: false, Error: err.Error()}, nil
 	}
 	start := time.Now()
 	conn, err := mcpkg.StartStdio(srv.Command, env)
 	if err != nil {
-		return appapi.MCPProbeResult{OK: false, Error: fmt.Sprintf("stdio start: %v", err), LatencyMs: time.Since(start).Milliseconds()}, nil
+		return web.MCPProbeResult{OK: false, Error: fmt.Sprintf("stdio start: %v", err), LatencyMs: time.Since(start).Milliseconds()}, nil
 	}
 	defer conn.Close()
-	result := appapi.MCPProbeResult{Stdio: true}
+	result := web.MCPProbeResult{Stdio: true}
 	initResp, err := conn.Call(ctx, mcpRouteInitBody)
 	if err != nil {
 		result.Error = fmt.Sprintf("initialize: %v", err)

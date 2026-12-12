@@ -93,15 +93,6 @@ func TestBuildProviders_UnrollsMultiAccountPool(t *testing.T) {
 	if len(want) != 0 {
 		t.Errorf("virtual keys not distinct, missing: %v", want)
 	}
-	if len(built.PoolSecrets) != 3 || len(built.Secrets) != 3 {
-		t.Errorf("PoolSecrets/Secrets = %d/%d values, want 3/3", len(built.PoolSecrets), len(built.Secrets))
-	}
-	if len(built.OAuthSecrets) != 0 {
-		t.Errorf("OAuthSecrets = %d values, want 0 (no OAuth providers)", len(built.OAuthSecrets))
-	}
-	if accts := built.PoolAccounts["zhipu"]; len(accts) != 3 {
-		t.Errorf("poolAccounts[zhipu] = %d entries, want 3", len(accts))
-	}
 }
 
 // TestBuildProviders_SingleEntryPluralPoolBindsVirtualKey: a 1-entry PLURAL
@@ -129,9 +120,6 @@ func TestBuildProviders_SingleEntryPluralPoolBindsVirtualKey(t *testing.T) {
 	if built.ParentOf[vid] != "zhipu" {
 		t.Fatalf("parentOf[%s] = %q, want zhipu", vid, built.ParentOf[vid])
 	}
-	if accts := built.PoolAccounts["zhipu"]; len(accts) != 1 || accts[0].ID != id {
-		t.Fatalf("poolAccounts[zhipu] = %+v, want one entry with id %s", accts, id)
-	}
 	if !built.Eligible["zhipu"] {
 		t.Error("1-entry plural pool must be eligible")
 	}
@@ -144,42 +132,8 @@ func TestBuildProviders_SingleEntryPluralPoolBindsVirtualKey(t *testing.T) {
 	}
 }
 
-// TestBuildProviders_LegacySingularStaysFileBacked: with only the legacy
-// singular <name>_apikey.json the provider keeps its plain name, stays
-// file-backed, and is eligible (SourceLegacy).
-func TestBuildProviders_LegacySingularStaysFileBacked(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	credDir := filepath.Join(home, ".model-proxy")
-	os.MkdirAll(credDir, 0o700)
-	os.WriteFile(filepath.Join(credDir, "zhipu_apikey.json"), []byte(`{"api_key":"SOLO"}`), 0o600)
-
-	built := BuildProviders(poolConfig("zhipu"), poolStore(t), testBuildOpts())
-	p := built.Providers["zhipu"]
-	if p == nil {
-		t.Fatal("legacy singular account must keep the plain name runnable")
-	}
-	if len(built.PoolIndex) != 0 || len(built.ParentOf) != 0 {
-		t.Fatalf("legacy singular must not populate poolIndex/parentOf: %v / %v", built.PoolIndex, built.ParentOf)
-	}
-	if !built.Eligible["zhipu"] {
-		t.Error("legacy singular source must be eligible")
-	}
-	req := httptest.NewRequest(http.MethodGet, "http://x/m", nil)
-	if err := p.AuthHeaders(req); err != nil {
-		t.Fatalf("AuthHeaders: %v", err)
-	}
-	if got := req.Header.Get("Authorization"); got != "Bearer SOLO" {
-		t.Errorf("Authorization = %q, want Bearer SOLO (file-backed)", got)
-	}
-	// The legacy key still joins the guard known-secret set via the snapshot.
-	if len(built.PoolSecrets) != 1 {
-		t.Errorf("PoolSecrets = %d values, want 1 (legacy key wrapped as 1-entry pool)", len(built.PoolSecrets))
-	}
-}
-
 // TestBuildProviders_EmptyPluralPoolDisablesProvider: an empty plural file is
-// an authoritative credential tombstone — no unbound fallback to legacy.
+// an authoritative credential tombstone.
 func TestBuildProviders_EmptyPluralPoolDisablesProvider(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	writePool(t, "zhipu", "zhipu")
@@ -217,72 +171,6 @@ func TestBuildProviders_StaticRequiresPluralPool(t *testing.T) {
 	}
 }
 
-// TestBuildProviders_OAuthSecretsBestEffort: codex/aqp OAuth auth files join
-// the OAuth secret subset; missing/corrupt files are skipped silently.
-func TestBuildProviders_OAuthSecretsBestEffort(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	credDir := filepath.Join(home, ".model-proxy")
-	os.MkdirAll(credDir, 0o700)
-	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{
-		"codex": {Provider: "codex", OpenAIBaseURL: "http://x"},
-		"aqp":   {Provider: "aqp", OpenAIBaseURL: "http://x", AqpMintURL: "http://x/mint"},
-	}}
-	collect := func() []Secret {
-		t.Helper()
-		return BuildProviders(cfg, poolStore(t), testBuildOpts()).OAuthSecrets
-	}
-
-	// Missing files: nothing to protect, no error.
-	if got := collect(); len(got) != 0 {
-		t.Errorf("missing OAuth files: OAuthSecrets = %d values, want 0", len(got))
-	}
-	// Corrupt files: skipped silently, build still succeeds.
-	os.WriteFile(filepath.Join(credDir, "codex_oauth_auth.json"), []byte(`{not json`), 0o600)
-	os.WriteFile(filepath.Join(credDir, "aqp_oauth_auth.json"), []byte(`{"sso_session_cookie": 42}`), 0o600)
-	if got := collect(); len(got) != 0 {
-		t.Errorf("corrupt OAuth files: OAuthSecrets = %d values, want 0", len(got))
-	}
-	// Valid files: every token/cookie value is collected.
-	os.WriteFile(filepath.Join(credDir, "codex_oauth_auth.json"),
-		[]byte(`{"tokens":{"access_token":"syn-at","refresh_token":"syn-rt","id_token":"syn-it","account_id":"acct"}}`), 0o600)
-	os.WriteFile(filepath.Join(credDir, "aqp_oauth_auth.json"),
-		[]byte(`{"account_id":"a","sso_session_cookie":"SSO_C=syn-cookie"}`), 0o600)
-	got := collect()
-	want := map[string]bool{"syn-at": true, "syn-rt": true, "syn-it": true, "SSO_C=syn-cookie": true}
-	if len(got) != len(want) {
-		t.Fatalf("valid OAuth files: OAuthSecrets = %d values, want %d (%v)", len(got), len(want), got)
-	}
-	for _, s := range got {
-		if !want[s.Value] {
-			t.Errorf("unexpected OAuth secret collected")
-		}
-		delete(want, s.Value)
-	}
-	if len(want) != 0 {
-		t.Errorf("OAuth secret values missing from the collected set")
-	}
-}
-
-// TestCollectOAuthSecrets mirrors the BuildProviders OAuth pass: the refresh
-// loop re-collects the same values without a provider rebuild.
-func TestCollectOAuthSecrets(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	credDir := filepath.Join(home, ".model-proxy")
-	os.MkdirAll(credDir, 0o700)
-	os.WriteFile(filepath.Join(credDir, "codex_oauth_auth.json"),
-		[]byte(`{"tokens":{"access_token":"syn-at","account_id":"acct"}}`), 0o600)
-	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{
-		"codex": {Provider: "codex", OpenAIBaseURL: "http://x"},
-		"zhipu": {Provider: "zhipu", OpenAIBaseURL: "http://x"},
-	}}
-	got := CollectOAuthSecrets(cfg, testBuildOpts())
-	if len(got) != 1 || got[0].Value != "syn-at" {
-		t.Errorf("CollectOAuthSecrets = %d values, want [syn-at]", len(got))
-	}
-}
-
 // TestHealthConfigFingerprint: stable per config content, order-independent,
 // and changes when the provider set changes.
 func TestHealthConfigFingerprint(t *testing.T) {
@@ -313,10 +201,7 @@ func TestHealthConfigFingerprint(t *testing.T) {
 func TestBuildOpts(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	opts := BuildOpts()
-	if opts.HomeDir != accounts.HomeDir() {
-		t.Errorf("BuildOpts HomeDir = %q, want %q", opts.HomeDir, accounts.HomeDir())
-	}
-	if opts.CodexCLIVersion == nil || opts.CodexCacheVersion == nil || opts.ListArkAgentPlanModelIDs == nil {
+	if opts.codexCLIVersion == nil || opts.codexCacheVersion == nil || opts.ListArkAgentPlanModelIDs == nil {
 		t.Error("BuildOpts must wire all three seams")
 	}
 }
@@ -325,39 +210,36 @@ func TestBuildOpts(t *testing.T) {
 func TestCodexCacheVersion(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)
-	if got := CodexCacheVersion(); got != "" {
+	if got := codexCacheVersion(); got != "" {
 		t.Errorf("missing cache: got %q, want empty", got)
 	}
-	os.WriteFile(filepath.Join(home, "models_cache.json"), []byte(`not-json`), 0o600)
-	if got := CodexCacheVersion(); got != "" {
+	if err := os.WriteFile(filepath.Join(home, "models_cache.json"), []byte(`not-json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := codexCacheVersion(); got != "" {
 		t.Errorf("corrupt cache: got %q, want empty", got)
 	}
-	os.WriteFile(filepath.Join(home, "models_cache.json"), []byte(`{"client_version":"1.2.3"}`), 0o600)
-	if got := CodexCacheVersion(); got != "1.2.3" {
+	if err := os.WriteFile(filepath.Join(home, "models_cache.json"), []byte(`{"client_version":"1.2.3"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := codexCacheVersion(); got != "1.2.3" {
 		t.Errorf("valid cache: got %q, want 1.2.3", got)
 	}
 }
 
-// TestListArkAgentPlanModelIDs_Unreachable: with AK/SK on disk but an
+// TestListArkAgentPlanModelIDs_Unreachable: with explicit AK/SK and an
 // unreachable upstream the signed call errors out (no panic, no fake success).
 func TestListArkAgentPlanModelIDs_Unreachable(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	credDir := filepath.Join(home, ".model-proxy")
-	os.MkdirAll(credDir, 0o700)
-	os.WriteFile(filepath.Join(credDir, "volcengine_apikey.json"),
-		[]byte(`{"api_key":"ark","access_key":"ak","secret_key":"sk"}`), 0o600)
 	dead, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := dead.Addr().String()
-	dead.Close()
-	t.Setenv("HTTPS_PROXY", "http://"+addr)
-	t.Setenv("HTTP_PROXY", "http://"+addr)
-	// Empty AK/SK: the on-disk legacy creds feed the signed call, which dies on
-	// the unreachable upstream.
-	if _, err := ListArkAgentPlanModelIDs(context.Background(), "volcengine", "", "", ""); err == nil {
+	_ = dead.Close()
+	// Route through an explicit per-provider dead loopback proxy instead of
+	// mutating HTTPS_PROXY (whose http.ProxyFromEnvironment sync.Once would
+	// either ignore the env var and dial the internet or poison later tests).
+	if _, err := ListArkAgentPlanModelIDs(context.Background(), "volcengine", "ak", "sk", "http://"+addr); err == nil {
 		t.Error("unreachable upstream: want error, got nil")
 	}
 }
@@ -371,9 +253,8 @@ type fakeListSeam struct {
 	proxyURL string
 }
 
-func (f *fakeListSeam) opts(home string) BuildOptions {
+func (f *fakeListSeam) opts() BuildOptions {
 	return BuildOptions{
-		HomeDir: home,
 		ListArkAgentPlanModelIDs: func(ctx context.Context, provName, ak, sk, proxyURL string) ([]string, error) {
 			f.calls++
 			f.last = provName + "|" + ak + "|" + sk
@@ -397,12 +278,12 @@ func TestBuildOne_Volcengine_FetchModels_PassesProviderProxyURL(t *testing.T) {
 	prov := cfg.Providers["volcengine"]
 	prov.ProxyURL = "http://127.0.0.1:1"
 	cfg.Providers["volcengine"] = prov
-	p := BuildOne(seam.opts(accounts.HomeDir()), "volcengine", prov,
+	p := BuildOne(seam.opts(), "volcengine", prov,
 		accounts.Credentials{APIKey: "ark-1", AccessKey: "AKV", SecretKey: "SKV"})
 	if p == nil {
 		t.Fatal("BuildOne volcengine returned nil")
 	}
-	if _, err := p.FetchModels(); err != nil {
+	if _, err := p.FetchModels(context.Background()); err != nil {
 		t.Fatalf("FetchModels: %v", err)
 	}
 	if seam.calls != 1 || seam.proxyURL != prov.ProxyURL {
@@ -419,12 +300,12 @@ func TestBuildOne_Volcengine_FetchModels_UsesVirtualOwnCreds(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	seam := &fakeListSeam{}
 	cfg := poolConfig("volcengine")
-	p := BuildOne(seam.opts(accounts.HomeDir()), "volcengine", cfg.Providers["volcengine"],
+	p := BuildOne(seam.opts(), "volcengine", cfg.Providers["volcengine"],
 		accounts.Credentials{APIKey: "ark-1", AccessKey: "AKV", SecretKey: "SKV"})
 	if p == nil {
 		t.Fatal("BuildOne volcengine returned nil")
 	}
-	ids, err := p.FetchModels()
+	ids, err := p.FetchModels(context.Background())
 	if err != nil {
 		t.Fatalf("FetchModels: %v", err)
 	}
@@ -450,12 +331,12 @@ func TestBuildOne_Volcengine_FetchModels_ChatOnlyNeedsAKSK(t *testing.T) {
 
 	seam := &fakeListSeam{}
 	cfg := poolConfig("volcengine")
-	p := BuildOne(seam.opts(home), "volcengine", cfg.Providers["volcengine"],
+	p := BuildOne(seam.opts(), "volcengine", cfg.Providers["volcengine"],
 		accounts.Credentials{APIKey: "ark-chat-only"})
 	if p == nil {
 		t.Fatal("BuildOne volcengine returned nil")
 	}
-	_, err := p.FetchModels()
+	_, err := p.FetchModels(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "AK/SK") {
 		t.Fatalf("chat-only FetchModels: err=%v, want needs-AK/SK error", err)
 	}
@@ -467,38 +348,20 @@ func TestBuildOne_Volcengine_FetchModels_ChatOnlyNeedsAKSK(t *testing.T) {
 	}
 }
 
-// TestBuildOne_Volcengine_FetchModels_UnboundLegacyFallback: the unbound
-// single-account instance passes empty AK/SK through the seam so the real
-// implementation falls back to the legacy store via credstore.
-func TestBuildOne_Volcengine_FetchModels_UnboundLegacyFallback(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	seam := &fakeListSeam{}
-	cfg := poolConfig("volcengine")
-	p := BuildOne(seam.opts(accounts.HomeDir()), "volcengine", cfg.Providers["volcengine"], accounts.Credentials{})
-	if p == nil {
-		t.Fatal("BuildOne volcengine returned nil")
-	}
-	if _, err := p.FetchModels(); err != nil {
-		t.Fatalf("FetchModels: %v", err)
-	}
-	if seam.calls != 1 || seam.last != "volcengine||" {
-		t.Errorf("seam calls=%d last=%q, want 1 call with empty AK/SK", seam.calls, seam.last)
-	}
-}
-
 // TestBuildOne_Volcengine_FetchModels_NilSeamIsNotConfigured is the regression
 // for the unwired-seam nil call: AuthenticatedProvidersForHome builds with
-// BuildOptions{HomeDir} only (no ListArkAgentPlanModelIDs), and the
+// BuildOptions{} only (no ListArkAgentPlanModelIDs), and the
 // FetchModelsFn closure called it unconditionally. A model fetch on such an
 // instance must report not-configured, never panic.
 func TestBuildOne_Volcengine_FetchModels_NilSeamIsNotConfigured(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	cfg := poolConfig("volcengine")
-	p := BuildOne(BuildOptions{HomeDir: accounts.HomeDir()}, "volcengine", cfg.Providers["volcengine"], accounts.Credentials{})
+	p := BuildOne(BuildOptions{}, "volcengine", cfg.Providers["volcengine"],
+		accounts.Credentials{APIKey: "ark-1", AccessKey: "AKV", SecretKey: "SKV"})
 	if p == nil {
 		t.Fatal("BuildOne volcengine returned nil")
 	}
-	_, err := p.FetchModels()
+	_, err := p.FetchModels(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "not configured") {
 		t.Fatalf("FetchModels with unwired seam: err=%v, want a not-configured error", err)
 	}
@@ -511,17 +374,30 @@ func TestBuildOne_Volcengine_FetchModels_NilSeamIsNotConfigured(t *testing.T) {
 func TestAuthenticatedProvidersForHome_VolcengineInstanceSafe(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	if err := poolStore(t).Save("volcengine", "volcengine", accounts.Pool{
+		Version: 1,
+		Accounts: []accounts.Account{{
+			ID:        accounts.AccountID("volcengine", accounts.Credentials{APIKey: "ark-1"}),
+			Label:     "v1",
+			APIKey:    "ark-1",
+			AccessKey: "AKV",
+			SecretKey: "SKV",
+			AddedAt:   "2026-07-08",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{
 		"volcengine": {OpenAIBaseURL: "http://x", Provider: "volcengine"},
 	}}
 	// The projection itself runs (build + AuthReady) without the seam.
 	_ = AuthenticatedProvidersForHome(cfg, home)
-	built := BuildProviders(cfg, accounts.NewStore(home), BuildOptions{HomeDir: home})
-	impl := built.Providers["volcengine"]
+	built := BuildProviders(cfg, accounts.NewStore(home), BuildOptions{})
+	impl := built.Providers[built.PoolIndex["volcengine"][0]]
 	if impl == nil {
 		t.Fatal("volcengine was not built")
 	}
-	if _, err := impl.FetchModels(); err == nil || !strings.Contains(err.Error(), "not configured") {
+	if _, err := impl.FetchModels(context.Background()); err == nil || !strings.Contains(err.Error(), "not configured") {
 		t.Fatalf("FetchModels: err=%v, want a not-configured error (no panic)", err)
 	}
 }

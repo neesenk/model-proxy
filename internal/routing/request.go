@@ -9,41 +9,29 @@ import (
 	configdomain "model-proxy/internal/config"
 )
 
-// Profile contains the request-derived facts used by capability, context and
-// route-policy (bands) routing. A caller should compute it once and reuse it
-// across candidate checks.
+// Profile contains the request-derived facts used by capability and context
+// routing. A caller should compute it once and reuse it across candidate checks.
 type Profile struct {
 	HasImage        bool
 	HasTools        bool
 	EstimatedTokens int64
-	// FollowUp reports that the body already carries an assistant turn — the
-	// request is a later turn of an ongoing conversation rather than a
-	// first-turn prompt. Marker-based like the other facts (no JSON parse on
-	// the hot path); see RoutePolicy bands in docs/architecture/request-routing.md.
-	FollowUp bool
 }
 
 // ProfileRequest derives the routing profile from a raw client request body.
-// The three marker flags come from one pass (scanProfileMarkers) instead of a
-// full-body search per marker spelling.
 func ProfileRequest(body []byte) Profile {
 	markers := scanProfileMarkers(body)
 	return Profile{
 		HasImage:        markers.image,
 		HasTools:        markers.tools,
 		EstimatedTokens: EstimateInputTokens(body),
-		FollowUp:        markers.followUp,
 	}
 }
 
 // profileMarkers are the literal-existence facts of a body.
-type profileMarkers struct{ image, tools, followUp bool }
+type profileMarkers struct{ image, tools bool }
 
-// scanProfileMarkers reports whether any image marker, any tools marker and
-// any assistant-role marker (a follow-up turn) occurs in body — literal
-// existence checks in ONE pass: every marker opens with a quote, so the scan
-// visits each quote once, tests the marker sets by the byte after it, and
-// stops once all three are found.
+// scanProfileMarkers reports whether any image marker or tools marker occurs
+// in body in ONE pass.
 func scanProfileMarkers(body []byte) profileMarkers {
 	var found profileMarkers
 	hasAny := func(at int, markers [][]byte) bool {
@@ -54,7 +42,7 @@ func scanProfileMarkers(body []byte) profileMarkers {
 		}
 		return false
 	}
-	for i := 0; !(found.image && found.tools && found.followUp); {
+	for i := 0; !(found.image && found.tools); {
 		q := bytes.IndexByte(body[i:], '"')
 		if q < 0 {
 			break
@@ -70,8 +58,6 @@ func scanProfileMarkers(body []byte) profileMarkers {
 			found.tools = found.tools || hasAny(at, toolsMarkers)
 		case 's':
 			found.image = found.image || hasAny(at, imageMarkers)
-		case 'r':
-			found.followUp = found.followUp || hasAny(at, assistantMarkers)
 		}
 	}
 	return found
@@ -166,14 +152,6 @@ func CountRoles(body []byte) RoleCounts {
 			nextFree[m] = at + len(entry.marker)
 		}
 	}
-}
-
-// assistantMarkers are the byte forms of an assistant-role message across the
-// three client protocols (anthropic/openai messages, responses input). Spacing
-// variants are listed explicitly — same style as imageMarkers.
-var assistantMarkers = [][]byte{
-	[]byte(`"role":"assistant"`),
-	[]byte(`"role": "assistant"`),
 }
 
 // Fits reports whether model can serve profile according to an authoritative

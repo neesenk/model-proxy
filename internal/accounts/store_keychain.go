@@ -6,15 +6,13 @@ import (
 	"fmt"
 	"os"
 	"sort"
-
-	"model-proxy/internal/credstore"
 )
 
 // Keychain backend (config `credentials: keychain`): api_key/access_key/
-// secret_key values live in the OS keychain (via credstore, service
-// "model-proxy"); the pool JSON file keeps metadata only. All keychain I/O
-// funnels through credstore's entry-level API — the archtest credential-store
-// contract forbids importing go-keyring outside internal/credstore.
+// secret_key values live in the OS keychain (service "model-proxy"); the pool
+// JSON file keeps metadata only. All keychain I/O funnels through
+// keychain_backend.go — the archtest credential-store contract forbids
+// importing go-keyring outside internal/accounts.
 //
 // Fail-closed rule: the user explicitly selected the keychain, so ANY
 // keychain failure (unavailable backend, missing entry for a metadata-only
@@ -62,11 +60,15 @@ func metadataOnly(p Pool, inlineOAuth map[string]bool) Pool {
 // 0600 write as file mode. Callers that migrated every secret pass a nil
 // inlineOAuth set.
 func (s Store) writeMetadataFile(name string, p Pool) error {
-	data, err := json.MarshalIndent(metadataOnly(p, nil), "", "  ")
+	return s.writeMetadataFileWithInline(name, p, nil)
+}
+
+func (s Store) writeMetadataFileWithInline(name string, p Pool, inlineOAuth map[string]bool) error {
+	data, err := json.MarshalIndent(metadataOnly(p, inlineOAuth), "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal pool %s: %w", name, err)
 	}
-	return credstore.AtomicWriteFile(s.PoolPath(name), data, 0o600)
+	return atomicWriteFile(s.PoolPath(name), data, 0o600)
 }
 
 // loadSnapshotKeychain is the keychain-mode LoadSnapshot: hydrate secret
@@ -75,7 +77,7 @@ func (s Store) loadSnapshotKeychain(name, providerID string) (Snapshot, error) {
 	data, err := os.ReadFile(s.PoolPath(name))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return s.loadLegacyKeychain(name, providerID)
+			return Snapshot{Source: SourceMissing}, nil
 		}
 		return Snapshot{Source: SourcePlural}, err
 	}
@@ -135,7 +137,7 @@ func (s Store) loadSnapshotKeychain(name, providerID string) (Snapshot, error) {
 		}
 		// Metadata-only entry: hydrate from the keychain. A missing api_key
 		// entry is fail-closed — there is no plaintext copy to fall back to.
-		apiKey, kerr := credstore.KeychainGet(keychainKey(name, a.ID, keychainFieldAPIKey))
+		apiKey, kerr := keychainGet(keychainKey(name, a.ID, keychainFieldAPIKey))
 		if kerr != nil {
 			return Snapshot{Source: SourcePlural}, fmt.Errorf("keychain read for pool %s: %w", s.PoolPath(name), kerr)
 		}
@@ -186,7 +188,7 @@ func (s Store) loadSnapshotKeychain(name, providerID string) (Snapshot, error) {
 		if err != nil {
 			return Snapshot{Source: SourcePlural}, fmt.Errorf("marshal pool %s: %w", s.PoolPath(name), err)
 		}
-		if err := credstore.AtomicWriteFile(s.PoolPath(name), data, 0o600); err != nil {
+		if err := atomicWriteFile(s.PoolPath(name), data, 0o600); err != nil {
 			return Snapshot{Source: SourcePlural}, fmt.Errorf("rewrite pool %s metadata-only: %w", s.PoolPath(name), err)
 		}
 	}
@@ -198,8 +200,12 @@ func (s Store) loadSnapshotKeychain(name, providerID string) (Snapshot, error) {
 // touched) returns inline=true — the documented codex fallback: the blob
 // stays in the 0600 pool file instead of failing the whole pool.
 func (s Store) migrateOAuthBlob(name, id string, blob []byte) (inline bool, err error) {
-	if err := credstore.KeychainSet(keychainKey(name, id, keychainFieldOAuth), string(blob)); err != nil {
-		if errors.Is(err, credstore.ErrEntryTooLarge) {
+	key := keychainKey(name, id, keychainFieldOAuth)
+	if err := keychainSet(key, string(blob)); err != nil {
+		if errors.Is(err, errKeychainEntryTooLarge) {
+			if delErr := keychainDelete(key); delErr != nil && !errors.Is(delErr, errKeychainNotFound) {
+				return false, fmt.Errorf("keychain delete for pool %s: %w", s.PoolPath(name), delErr)
+			}
 			// Silent fallback, matching the credstore Ref precedent for
 			// oversized codex OAuth archives: the blob stays inline in the
 			// 0600 pool file. accounts keeps no logging dependency by DAG
@@ -215,9 +221,9 @@ func (s Store) migrateOAuthBlob(name, id string, blob []byte) (inline bool, err 
 // to a nil blob (the caller decides whether that is fatal); other errors
 // propagate — optional VALUE, not optional backend.
 func (s *Store) keychainGetOAuthBlob(name, id string) ([]byte, error) {
-	value, err := credstore.KeychainGet(keychainKey(name, id, keychainFieldOAuth))
+	value, err := keychainGet(keychainKey(name, id, keychainFieldOAuth))
 	if err != nil {
-		if errors.Is(err, credstore.ErrNotFound) {
+		if errors.Is(err, errKeychainNotFound) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("keychain read for pool %s: %w", s.PoolPath(name), err)
@@ -228,16 +234,16 @@ func (s *Store) keychainGetOAuthBlob(name, id string) ([]byte, error) {
 // migrateSecrets copies one account's plaintext credential tuple into the
 // keychain. Only non-empty fields are written (access/secret are optional).
 func (s Store) migrateSecrets(name, id string, c Credentials) error {
-	if err := credstore.KeychainSet(keychainKey(name, id, keychainFieldAPIKey), c.APIKey); err != nil {
+	if err := keychainSet(keychainKey(name, id, keychainFieldAPIKey), c.APIKey); err != nil {
 		return fmt.Errorf("keychain migration for pool %s: %w", s.PoolPath(name), err)
 	}
 	if c.AccessKey != "" {
-		if err := credstore.KeychainSet(keychainKey(name, id, keychainFieldAccessKey), c.AccessKey); err != nil {
+		if err := keychainSet(keychainKey(name, id, keychainFieldAccessKey), c.AccessKey); err != nil {
 			return fmt.Errorf("keychain migration for pool %s: %w", s.PoolPath(name), err)
 		}
 	}
 	if c.SecretKey != "" {
-		if err := credstore.KeychainSet(keychainKey(name, id, keychainFieldSecretKey), c.SecretKey); err != nil {
+		if err := keychainSet(keychainKey(name, id, keychainFieldSecretKey), c.SecretKey); err != nil {
 			return fmt.Errorf("keychain migration for pool %s: %w", s.PoolPath(name), err)
 		}
 	}
@@ -248,64 +254,14 @@ func (s Store) migrateSecrets(name, id string, c Credentials) error {
 // to "" (the account has no such field); every other error propagates —
 // optional FIELD, not optional backend (see the fail-closed rule above).
 func (s *Store) keychainGetOptional(name, id, field string) (string, error) {
-	value, err := credstore.KeychainGet(keychainKey(name, id, field))
+	value, err := keychainGet(keychainKey(name, id, field))
 	if err == nil {
 		return value, nil
 	}
-	if errors.Is(err, credstore.ErrNotFound) {
+	if errors.Is(err, errKeychainNotFound) {
 		return "", nil
 	}
 	return "", fmt.Errorf("keychain read for pool %s: %w", s.PoolPath(name), err)
-}
-
-// loadLegacyKeychain migrates the legacy singular <name>_apikey.json: secrets
-// move into the keychain, a metadata-only plural pool is created, and the
-// legacy file is renamed to <path>.migrated.bak (one rollback generation,
-// same convention as credstore.Ref). Any failure before the rename aborts the
-// read fail-closed with the legacy file untouched.
-func (s Store) loadLegacyKeychain(name, providerID string) (Snapshot, error) {
-	sdata, serr := os.ReadFile(s.LegacyPath(name))
-	if serr != nil {
-		if os.IsNotExist(serr) {
-			return Snapshot{Source: SourceMissing}, nil
-		}
-		return Snapshot{Source: SourceLegacy}, serr
-	}
-	var v struct {
-		APIKey    string `json:"api_key"`
-		AccessKey string `json:"access_key"`
-		SecretKey string `json:"secret_key"`
-	}
-	if err := json.Unmarshal(sdata, &v); err != nil {
-		return Snapshot{Source: SourceLegacy}, fmt.Errorf("parse %s: %w", s.LegacyPath(name), err)
-	}
-	cred := Credentials{APIKey: v.APIKey, AccessKey: v.AccessKey, SecretKey: v.SecretKey}
-	id := AccountID(providerID, cred)
-	if err := s.migrateSecrets(name, id, cred); err != nil {
-		return Snapshot{Source: SourceLegacy}, err
-	}
-	pool := Pool{
-		Version: 1,
-		Accounts: []Account{{
-			ID: id, Label: providerID,
-			APIKey: v.APIKey, AccessKey: v.AccessKey, SecretKey: v.SecretKey,
-		}},
-	}
-	if err := validatePool(providerID, pool); err != nil {
-		return Snapshot{Source: SourceLegacy}, fmt.Errorf("validate %s: %w", s.LegacyPath(name), err)
-	}
-	if err := s.ensureDirectory(); err != nil {
-		return Snapshot{Source: SourceLegacy}, err
-	}
-	if err := s.writeMetadataFile(name, pool); err != nil {
-		return Snapshot{Source: SourceLegacy}, fmt.Errorf("rewrite pool %s metadata-only: %w", s.PoolPath(name), err)
-	}
-	// Best-effort: a stranded legacy file only means the migration reruns (and
-	// finds the authoritative plural pool first) on the next read.
-	bak := s.LegacyPath(name) + ".migrated.bak"
-	_ = os.Remove(bak)
-	_ = os.Rename(s.LegacyPath(name), bak)
-	return Snapshot{Pool: pool, Source: SourceLegacy}, nil
 }
 
 // saveKeychain persists a pool in keychain mode: secret values go to the
@@ -335,10 +291,16 @@ func (s Store) saveKeychain(name, providerID string, p Pool) error {
 	inlineOAuth := map[string]bool{}
 	for _, a := range p.Accounts {
 		if IsOAuthAccount(a) {
-			if err := credstore.KeychainSet(keychainKey(name, a.ID, keychainFieldOAuth), string(a.OAuth)); err != nil {
-				if errors.Is(err, credstore.ErrEntryTooLarge) {
+			key := keychainKey(name, a.ID, keychainFieldOAuth)
+			if err := keychainSet(key, string(a.OAuth)); err != nil {
+				if errors.Is(err, errKeychainEntryTooLarge) {
 					// Same explicit-fallback contract as migrateOAuthBlob: the
-					// 0600 pool file keeps this blob as its only copy.
+					// 0600 pool file keeps this blob as its only copy. Delete any
+					// pre-existing keychain entry so a rotated/grown blob leaves
+					// no stale entry behind.
+					if delErr := keychainDelete(key); delErr != nil && !errors.Is(delErr, errKeychainNotFound) {
+						return fmt.Errorf("keychain delete for pool %s: %w", s.PoolPath(name), delErr)
+					}
 					inlineOAuth[a.ID] = true
 					continue
 				}
@@ -346,7 +308,7 @@ func (s Store) saveKeychain(name, providerID string, p Pool) error {
 			}
 			continue
 		}
-		if err := credstore.KeychainSet(keychainKey(name, a.ID, keychainFieldAPIKey), a.APIKey); err != nil {
+		if err := keychainSet(keychainKey(name, a.ID, keychainFieldAPIKey), a.APIKey); err != nil {
 			return fmt.Errorf("keychain write for pool %s: %w", s.PoolPath(name), err)
 		}
 		// access_key/secret_key are optional: an empty new value must CLEAR any
@@ -361,12 +323,12 @@ func (s Store) saveKeychain(name, providerID string, p Pool) error {
 		} {
 			key := keychainKey(name, a.ID, field.name)
 			if field.value != "" {
-				if err := credstore.KeychainSet(key, field.value); err != nil {
+				if err := keychainSet(key, field.value); err != nil {
 					return fmt.Errorf("keychain write for pool %s: %w", s.PoolPath(name), err)
 				}
 				continue
 			}
-			if err := credstore.KeychainDelete(key); err != nil && !errors.Is(err, credstore.ErrNotFound) {
+			if err := keychainDelete(key); err != nil && !errors.Is(err, errKeychainNotFound) {
 				return fmt.Errorf("keychain delete for pool %s: %w", s.PoolPath(name), err)
 			}
 		}
@@ -378,15 +340,8 @@ func (s Store) saveKeychain(name, providerID string, p Pool) error {
 	if err != nil {
 		return fmt.Errorf("marshal pool %s: %w", name, err)
 	}
-	if err := credstore.AtomicWriteFile(s.PoolPath(name), data, 0o600); err != nil {
+	if err := atomicWriteFile(s.PoolPath(name), data, 0o600); err != nil {
 		return fmt.Errorf("write pool %s: %w", s.PoolPath(name), err)
-	}
-	// Move any stale legacy plaintext aside: its secret is either in the
-	// keychain (migrated on load) or intentionally removed with the account.
-	if _, err := os.Stat(s.LegacyPath(name)); err == nil {
-		bak := s.LegacyPath(name) + ".migrated.bak"
-		_ = os.Remove(bak)
-		_ = os.Rename(s.LegacyPath(name), bak)
 	}
 	return nil
 }
@@ -443,7 +398,7 @@ func (s Store) deleteKeychainAccounts(name string, ids map[string]struct{}) erro
 
 func (s Store) deleteKeychainAccount(name, id string) error {
 	for _, field := range []string{keychainFieldAPIKey, keychainFieldAccessKey, keychainFieldSecretKey, keychainFieldOAuth} {
-		if err := credstore.KeychainDelete(keychainKey(name, id, field)); err != nil && !errors.Is(err, credstore.ErrNotFound) {
+		if err := keychainDelete(keychainKey(name, id, field)); err != nil && !errors.Is(err, errKeychainNotFound) {
 			return fmt.Errorf("keychain delete for pool %s: %w", s.PoolPath(name), err)
 		}
 	}

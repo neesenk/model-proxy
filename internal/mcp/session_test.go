@@ -61,7 +61,10 @@ func TestSessionTable_RefreshUpstream_Unknown(t *testing.T) {
 // so a lost-put child would otherwise never be killed).
 func TestRouteSubPutAfterSessionRemoval(t *testing.T) {
 	tbl := NewSessionTable(8, time.Hour)
-	id := tbl.Put("srv", "acct", "")
+	id := tbl.PutRoute("route-a")
+	if !tbl.RouteSubPut(id, SubSession{Server: "srv-live", Initialized: true}) {
+		t.Fatal("precondition failed: RouteSubPut on a live route session must succeed")
+	}
 	tbl.Delete(id)
 	if tbl.RouteSubPut(id, SubSession{Server: "srv", Initialized: true}) {
 		t.Fatal("RouteSubPut succeeded for a removed session — late stdio initialize would leak its child")

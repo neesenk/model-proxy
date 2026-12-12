@@ -3,14 +3,11 @@ package accounts
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/zalando/go-keyring"
-
-	"model-proxy/internal/credstore"
 )
 
 // Keychain-mode tests run entirely against go-keyring's in-memory mock
@@ -61,7 +58,7 @@ func seedLegacyKeychainPool(t *testing.T, dir, name string, pool Pool) Store {
 			if field.value == "" {
 				continue
 			}
-			if err := credstore.KeychainSet(keychainKey(name, a.ID, field.name), field.value); err != nil {
+			if err := keychainSet(keychainKey(name, a.ID, field.name), field.value); err != nil {
 				t.Fatalf("seed legacy keychain field %s: %v", field.name, err)
 			}
 		}
@@ -167,52 +164,6 @@ func TestKeychainMigratesPlaintextPool(t *testing.T) {
 	}
 }
 
-func TestKeychainMigratesLegacySingular(t *testing.T) {
-	keyring.MockInit()
-	dir := t.TempDir()
-	s := keychainStore(dir)
-	if err := os.MkdirAll(filepath.Join(dir, ".model-proxy"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(s.LegacyPath("prov"), []byte(`{"api_key":"sk-ancient"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	snapshot, err := s.LoadSnapshot("prov", "zhipu")
-	if err != nil {
-		t.Fatalf("LoadSnapshot: %v", err)
-	}
-	if snapshot.Source != SourceLegacy {
-		t.Fatalf("source = %v, want SourceLegacy", snapshot.Source)
-	}
-	if len(snapshot.Pool.Accounts) != 1 || snapshot.Pool.Accounts[0].APIKey != "sk-ancient" {
-		t.Fatalf("snapshot pool = %+v", snapshot.Pool.Accounts)
-	}
-	id := snapshot.Pool.Accounts[0].ID
-	if got := keychainEntry(t, "prov", id, keychainFieldAPIKey); got != "sk-ancient" {
-		t.Fatalf("keychain api_key = %q", got)
-	}
-	// Plural metadata pool created; legacy file moved aside with one rollback
-	// generation kept.
-	if content := poolFileBytes(t, s, "prov"); strings.Contains(content, "sk-ancient") {
-		t.Fatalf("plural pool file contains plaintext")
-	}
-	if _, err := os.Stat(s.LegacyPath("prov")); !os.IsNotExist(err) {
-		t.Fatalf("legacy file still present: %v", err)
-	}
-	if _, err := os.Stat(s.LegacyPath("prov") + ".migrated.bak"); err != nil {
-		t.Fatalf("legacy rollback backup missing: %v", err)
-	}
-	// Next read is served by the plural pool.
-	second, err := s.LoadSnapshot("prov", "zhipu")
-	if err != nil {
-		t.Fatalf("second LoadSnapshot: %v", err)
-	}
-	if second.Source != SourcePlural || len(second.Pool.Accounts) != 1 {
-		t.Fatalf("second snapshot = %+v", second)
-	}
-}
-
 func TestKeychainDeleteOnAccountRemoval(t *testing.T) {
 	keyring.MockInit()
 	dir := t.TempDir()
@@ -265,19 +216,20 @@ func TestKeychainUnavailableFailsClosed(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 	keyring.MockInitWithError(errors.New("secret service boom"))
+	t.Cleanup(keyring.MockInit)
 
 	s := keychainStore(dir)
 	// Save fails closed: no metadata file replaces the plaintext pool.
 	if err := s.Save("prov", "zhipu", pool); err == nil {
 		t.Fatal("Save succeeded with unavailable keychain")
-	} else if !errors.Is(err, credstore.ErrUnavailable) {
+	} else if !errors.Is(err, errKeychainUnavailable) {
 		t.Fatalf("Save err = %v, want ErrUnavailable", err)
 	}
 	// Load fails closed instead of silently serving the plaintext file, and
 	// the file is left untouched for the next attempt.
 	if _, err := s.Load("prov", "zhipu"); err == nil {
 		t.Fatal("Load succeeded with unavailable keychain")
-	} else if !errors.Is(err, credstore.ErrUnavailable) {
+	} else if !errors.Is(err, errKeychainUnavailable) {
 		t.Fatalf("Load err = %v, want ErrUnavailable", err)
 	}
 	if content := poolFileBytes(t, s, "prov"); !strings.Contains(content, cred.APIKey) {
@@ -302,7 +254,7 @@ func TestKeychainMissingEntryFailsClosed(t *testing.T) {
 	}
 	if _, err := s.Load("prov", "zhipu"); err == nil {
 		t.Fatal("Load succeeded with missing keychain entry")
-	} else if !errors.Is(err, credstore.ErrNotFound) {
+	} else if !errors.Is(err, errKeychainNotFound) {
 		t.Fatalf("Load err = %v, want ErrNotFound", err)
 	}
 }
@@ -342,7 +294,7 @@ func TestKeychainMetadataIdentityMismatchFailsClosed(t *testing.T) {
 			t.Fatalf("seed Volcengine metadata: %v", err)
 		}
 		for _, field := range []string{keychainFieldAccessKey, keychainFieldSecretKey} {
-			if err := credstore.KeychainDelete(keychainKey("vol", id, field)); err != nil {
+			if err := keychainDelete(keychainKey("vol", id, field)); err != nil {
 				t.Fatalf("delete %s fixture: %v", field, err)
 			}
 		}
@@ -360,6 +312,7 @@ func TestFileBackendIgnoresKeychainMode(t *testing.T) {
 	// Zero-regression: the file backend never consults the keychain, even with
 	// a broken backend injected.
 	keyring.MockInitWithError(errors.New("boom"))
+	t.Cleanup(keyring.MockInit)
 	dir := t.TempDir()
 	s := NewStoreWithBackend(dir, BackendFile)
 	cred := Credentials{APIKey: "sk-file-mode"}
@@ -410,9 +363,14 @@ func TestKeychainMigrationSkipsRewriteWhilePoolLocked(t *testing.T) {
 	holderEntered := make(chan struct{})
 	releaseHolder := make(chan struct{})
 	holderDone := make(chan error, 1)
+	holderExited := make(chan struct{})
 	var once sync.Once
-	t.Cleanup(func() { once.Do(func() { close(releaseHolder) }) })
+	t.Cleanup(func() {
+		once.Do(func() { close(releaseHolder) })
+		<-holderExited
+	})
 	go func() {
+		defer close(holderExited)
 		holderDone <- s.WithLock("prov", func() error {
 			close(holderEntered)
 			<-releaseHolder
@@ -442,4 +400,89 @@ func TestKeychainMigrationSkipsRewriteWhilePoolLocked(t *testing.T) {
 	if content := poolFileBytes(t, s, "prov"); strings.Contains(content, cred.APIKey) {
 		t.Fatal("uncontended retry did not finish the metadata-only migration")
 	}
+}
+
+// oversizeMockKeychain enforces a platform-independent byte ceiling on Set so
+// oversize OAuth fallback tests run identically on darwin, linux, and windows.
+type oversizeMockKeychain struct {
+	base  keychainServiceProvider
+	limit int
+}
+
+func (o oversizeMockKeychain) Set(service, user string, password []byte) error {
+	if len(password) > o.limit {
+		return errKeychainEntryTooLarge
+	}
+	return o.base.Set(service, user, password)
+}
+
+func (o oversizeMockKeychain) Get(service, user string) ([]byte, error) {
+	return o.base.Get(service, user)
+}
+
+func (o oversizeMockKeychain) Delete(service, user string) error {
+	return o.base.Delete(service, user)
+}
+
+func TestOAuthOversizeFallbackDeletesStaleKeychainEntry(t *testing.T) {
+	t.Run("saveKeychain clears stale oauth entry on oversize fallback", func(t *testing.T) {
+		keyring.MockInit()
+		t.Cleanup(keyring.MockInit)
+		origOps := keychainOps
+		t.Cleanup(func() { keychainOps = origOps })
+		keychainOps = oversizeMockKeychain{base: origOps, limit: 100}
+
+		s := keychainStore(t.TempDir())
+		id := OAuthAccountID("grow@x.com")
+		smallBlob := []byte(`{"token":"small-stale"}`)
+		bigBlob := []byte(`{"token":"` + strings.Repeat("X", 128) + `"}`)
+
+		// First save fits in keychain.
+		if err := s.Save("codex", "codex", Pool{Version: 1, Accounts: []Account{
+			{ID: id, Kind: AccountKindOAuth, Label: "grow", OAuth: smallBlob, AddedAt: "2026-08-26"},
+		}}); err != nil {
+			t.Fatalf("Save small: %v", err)
+		}
+		if got := keychainEntry(t, "codex", id, keychainFieldOAuth); got != string(smallBlob) {
+			t.Fatalf("initial keychain entry = %q, want %q", got, smallBlob)
+		}
+
+		// Second save grows past ceiling -> falls back inline and must delete
+		// the pre-existing stale keychain entry.
+		if err := s.Save("codex", "codex", Pool{Version: 1, Accounts: []Account{
+			{ID: id, Kind: AccountKindOAuth, Label: "grow", OAuth: bigBlob, AddedAt: "2026-08-26"},
+		}}); err != nil {
+			t.Fatalf("Save oversize: %v", err)
+		}
+		if _, err := keyring.Get(keychainServiceName, keychainKey("codex", id, keychainFieldOAuth)); !errors.Is(err, keyring.ErrNotFound) {
+			t.Fatalf("stale oauth keychain entry survived oversize Save fallback: err = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("migrateOAuthBlob clears stale oauth entry on oversize fallback", func(t *testing.T) {
+		keyring.MockInit()
+		t.Cleanup(keyring.MockInit)
+		origOps := keychainOps
+		t.Cleanup(func() { keychainOps = origOps })
+		keychainOps = oversizeMockKeychain{base: origOps, limit: 100}
+
+		s := keychainStore(t.TempDir())
+		id := OAuthAccountID("migrate@x.com")
+		smallBlob := []byte(`{"token":"stale-before-migrate"}`)
+		bigBlob := []byte(`{"token":"` + strings.Repeat("M", 128) + `"}`)
+
+		if err := keychainSet(keychainKey("codex", id, keychainFieldOAuth), string(smallBlob)); err != nil {
+			t.Fatal(err)
+		}
+		inline, err := s.migrateOAuthBlob("codex", id, bigBlob)
+		if err != nil {
+			t.Fatalf("migrateOAuthBlob: %v", err)
+		}
+		if !inline {
+			t.Fatal("migrateOAuthBlob inline = false, want true on oversize")
+		}
+		if _, err := keyring.Get(keychainServiceName, keychainKey("codex", id, keychainFieldOAuth)); !errors.Is(err, keyring.ErrNotFound) {
+			t.Fatalf("stale oauth keychain entry survived migrateOAuthBlob oversize fallback: err = %v, want ErrNotFound", err)
+		}
+	})
 }

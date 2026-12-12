@@ -3,8 +3,8 @@
 ## 适用范围
 
 修改 `internal/forward/forward.go`、`internal/forward/plan.go`、
-`internal/targetexec/executor.go`、`internal/targetexec/classify.go`、
-`internal/targetexec/rate_limit.go`、`internal/targetexec/failure.go`、
+`internal/forward/executor.go`、`internal/forward/classify.go`、
+`internal/forward/rate_limit.go`、`internal/forward/failure.go`、
 `internal/provider/error_translator.go` 与各厂商的 `*_errors.go`、
 `internal/routing/retry.go`、`internal/app/proxy_read_endpoints.go`、
 `internal/app/target_pipeline.go`、`internal/app/wirecap.go`、
@@ -13,25 +13,25 @@
 
 ## 实现入口
 
-- `Proxy.forward`（app 薄 shim）→ `internal/forward.Serve` / `serveOnce` / `targetexec.Executor.Execute`
+- `Proxy.forward`（app 薄 shim）→ `internal/forward.Serve` / `serveOnce` / `forward.Executor.Execute`
 - `internal/app/proxy_read_endpoints.go`：应用执行层到 runtime health/cooldown/param/rate-limit
   状态端口的适配
 - `internal/forward/snapshot.go` / `internal/app/dispatch_context.go`：`Snapshot`
   （app 别名 `RuntimeSnapshot`，单次捕获红线在 `Proxy.SnapshotRuntime`）；
   `internal/forward/forward.go` 的 `serveRequest` 与 `internal/forward/attempt.go` 的
-  `targetexec.Attempt` 唯一 assembly adapter
-- `internal/targetexec.Plan`：已解析目标的不可变 model/body/base URL/path wire
+  `forward.Attempt` 唯一 assembly adapter
+- `internal/forward.Plan`：已解析目标的不可变 model/body/base URL/path wire
   preparation；`internal/forward/plan.go` 的 `PlanTarget` 只做 snapshot-owned facts 的投影
-- `internal/targetexec/executor.go`：完整单目标 I/O、401/参数/图片 retry、
+- `internal/forward/executor.go`：完整单目标 I/O、401/参数/图片 retry、
   failure classification、response conversion/capture/cache pipeline
-- `internal/app/target_pipeline.go`：captured generation/scheduling 的 `targetexec.State`
-  与 metrics/tokens/request-log/events 的 `targetexec.Effects` 应用适配
+- `internal/app/target_pipeline.go`：captured generation/scheduling 的 `forward.State`
+  与 metrics/tokens/request-log/events 的 `forward.Effects` 应用适配
 - `internal/routing.DecideFailure`：跨 pass 失败类别、短 cooldown wait、
   recovered-untried 与 429/502 终局的纯策略
 - `internal/runtime.Manager`：health、model lock、paramBlock、sticky、pin、
   spread、quota 与 schedule
-- `targetexec.ClassifyFailure` / `targetexec.DecideRateLimit`（上游失败应答的唯一分类入口与限频
-  策略，见「错误翻译协议」）、`targetexec.IsModelDenied`、`targetexec.ParseUnsupportedParam`
+- `provider.ClassifyFailure` / `provider.DecideRateLimit`（上游失败应答的唯一分类入口与限频
+  策略，见「错误翻译协议」）、`provider.IsModelDenied`、`provider.IsContentRefusal`
 - `cooldownState`、`hasRecoveredUntried`
 
 ## 基本路由语义
@@ -40,31 +40,30 @@
 同一 config generation 的 config、provider implementations、pool identity、
 expanded routes 与 models.dev catalog；reload 只交换新对象，
 不得原地修改快照持有的 map。`serveRequest` 是一次完整 schedule/failover pass
-的输入，`internal/targetexec.Attempt` 是单次 resolved target 的强类型执行契约。
-普通 route 通过该契约进入 `targetexec.Executor.Execute`，
+的输入，`internal/forward.Attempt` 是单次 resolved target 的强类型执行契约。
+普通 route 通过该契约进入 `forward.Executor.Execute`，
 新增横切能力不得继续扩张 positional 参数列表或以 `any` 夹带 root owner。
 
-`targetexec.Attempt` 固定为五组：`targetexec.Runtime`
-（captured scheduling/generation/cache）、`targetexec.Plan`、
-`targetexec.Exchange`（request/writer/body）、`targetexec.Scope`（调用模型、
-agent、log/Responses 上下文）和 `targetexec.Policy`（force、last
-target、context retry）。两条调用链只能经
-`newTargetAttempt → targetexec.NewAttempt` 构造；factory 仅投影/装配，不做
-model rewrite、state expansion 或协议转换。普通 route/Shadow 不得复制
+`forward.Attempt` 固定为五组：`forward.Runtime`
+（captured scheduling/generation/cache）、`forward.Plan`、
+`forward.Exchange`（request/writer/body）、`forward.Scope`（调用模型、
+agent、log/Responses 上下文）和 `forward.Policy`（force、last
+target、context retry）。调用链只能经
+`newTargetAttempt → forward.NewAttempt` 构造；factory 仅投影/装配，不做
+model rewrite、state expansion 或协议转换。不得复制
 endpoint、model rewrite 或 conversion-option 逻辑。执行器必须从 typed
 Runtime 与 Plan 读取事实，禁止在 scope/log 中复制第二份 generation、嵌入完整
 `RuntimeSnapshot`、使用 `any` 或重新查 Proxy。
 
-`targetexec.Executor` 只允许依赖 generation-frozen `targetexec.State` 暴露的
+`forward.Executor` 只允许依赖 generation-frozen `forward.State` 暴露的
 健康、参数学习和 wire 能力，以及 typed `Effects/Responses` 端口；不得 import
-或持有完整 `*Proxy`，也不得访问调度、reload、Web、lifecycle 或 Shadow。
+或持有完整 `*Proxy`，也不得访问调度、reload、Web 或 lifecycle。
 `internal/app/target_pipeline.go` 从 `Attempt.Runtime()` 绑定 generation/scheduling，再把
 根 metrics/token/request-log/events 映射为语义 effect，不得包含 `client.Do`、
 转换、retry 或 failover pipeline；`internal/forward/plan.go` 只组装这些端口。
 `internal/forward/forward.go` 只负责编排和调用。
-executor commit 后只返回含实际上游请求体的最小 `targetexec.Commit`；Shadow
-sampling、semaphore、lifecycle admission 与 dispatch 由 `serveOnce` 在
-executor 外完成。
+executor commit 后只返回含实际上游请求体的最小 `forward.Commit`；
+dispatch 由 `serveOnce` 在 executor 外完成。
 
 默认“客户端协议 = 上游协议”，同协议请求和响应字节级透传。目标声明 `protocol:` 时才进行协议转换。
 
@@ -91,11 +90,9 @@ provider 级 wire verdict 由 `probeAllWireCaps` 在 boot/reload 时异步探测
 分类判得宽（404 与「模型/工具拒绝」400 之外一律 yes）是因为 401/403/429 是端点存在的直接
 证据，而 provider 级 no 有 24h negativeTTL 自愈、误伤面有兜底。anthropic 改为声明制的后果：
 anthropic 客户端打无专用 base 的 provider 一律按 verdict **转换**（responses 优先，其次
-chat），不再把一个未验证的 anthropic body 字节透传给 openai base；`wire record` 的
-anthropic 端点在缺省 `anthropic_base_url` 时仍回落 openai base——那是录制工具的显式探测
-请求，不是转发决策。
+chat），不再把一个未验证的 anthropic body 字节透传给 openai base。
 
-**模型级协议矩阵**：boot/reload 的探测 pass（`(*Proxy).probeAllModelCaps`，`internal/app/modelcaps.go`，与 `probeAllWireCaps` 同由 `startWireCapProbe` 派发，并发上限 4）对每个 provider 的 model 集合（config models ∪ 显式 route target ∪ derived target）经 `probe.ProbeModelProtocols` 并发探三条腿：chat → POST {openai_base}/chat/completions，responses → POST {openai_base}/responses，anthropic → POST {anthropic_base}/v1/messages；腿的 base 未配置则不探（`LegResult.Probed=false`）。**每条腿的 body 都注入一个最小 function tool 声明（`attachProbeTool`，按腿成形：chat 的 `{type:function,function:{...}}` / anthropic 的 `input_schema` / responses 的扁平 `{type:function,...}`），verdict 因此是"agent 级可用性"而非裸 ping**——真实案例：aqp 的 gpt-5.6 系列裸 ping 三协议皆通，但带工具时 chat/anthropic 被上游拒绝（"Function tools ... are not supported for gpt-5.6-luna in /v1/chat/completions"），只有 responses 可用。impl 的 `ProbeRequest` 路径与腿的 canonical 路径一致时（如 codex 的 /responses 方言），impl 的 body 优先于通用最小 body（工具声明仍会并入）；max_tokens→max_completion_tokens 改名重试按腿适用。ProtocolHint 覆盖的 provider（codex、typesafe）不探，直接按 hint 合成（codex → `{responses:yes, chat:no, anthropic:no}`；typesafe（decisions，无对应探测腿）→ 三腿全 no，decisions 解析永远先走 hint）。分类（`runtimewire.ModelLegFold.Add`，依次：① 429 带套餐权限措辞 → no——任何 429 都带着通用的限频证据，不得越过这条例外；② 读探测腿经 `targetexec.ClassifyFailure` 得到的翻译证据——模型拒绝 → `no/model-denied`，限频/账号拒绝 → 带 cause 的 unknown；③ `ClassifyModelStatus` 的状态规则）与 provider 级不同：未探腿→no（定义上不支持）；2xx→yes；404→no；400 带模型拒绝措辞（"model not found"/"does not exist"/"unsupported model"/"invalid model"/"model is not supported"/"model not supported"/"not supported by this endpoint"（shopee 40403 形态）/"unknown model"/"no such model"/"not supported with this model"/正则 `not supported for <model> in <path>`（某特性对该模型在该路径不支持，如上面的 gpt-5.6 工具拒绝；v4 起不再匹配裸 "not supported for" 子串——它会误伤套餐层措辞），大小写不敏感）→no，其余 400→yes（形状争议反证该路由服务此模型，刻意粗粒度）；401/403 默认 → `unknown/auth`（鉴权/网关拒绝，不自动重试），429 默认 → `unknown/transient`（有界重试），配额证据（经 `targetexec.ClassifyFailure` 的公共/厂商翻译）→ `unknown/quota`（不自动重试）；400/401/403 的明确模型或协议拒绝 → `no/model-denied`。普通 5xx/超时 → `unknown/transient`，不得仅凭状态码判模型不可调用；provider 可用 `ModelProbeClassifier` 提供**仅探测侧**的额外事实（不改变转发失败策略），如 compass 的 502003。429 的**例外**：429 携带**套餐权限类专属措辞**（`planPermissionPhrases`，如 BigModel 的 `[1311][当前订阅套餐暂未开放<model>权限]` 套餐权限拒录）→ no——否则永久 `? unknown` 无限重探。429 分支只扫这个专属列表，不复用 400 的通用拒绝措辞表：网关/CDN 的 429 错误页样板可能含 "does not exist" 类字样，而模型级 no 是 fingerprint 门控（无 TTL）的永久结论，一次误判即锁死该腿）；普通 5xx/3xx/网络 → `unknown/transient`（与 provider 级 3xx→yes 不同）。transient unknown 由后台重试链按 15s/30s/60s 有界重探（boot/reload pass 与异步 models refresh 共用该语义），quota/auth unknown 不自动重试；**新矩阵的 unknown 腿不覆盖同 fingerprint 下已存储的结论**（`MergeOnUnknown`，daemon `Put`/refresh `ReplaceProviderModels`/CLI `persistModelCaps` 三处同一规则）——瞬态 429/超时是「无信息」，不得把已结论的 yes 降级成 `? unknown`；已结论的 model 在 fingerprint 匹配时也不再作为同伴 unknown 腿的殉葬品重探（避免整 provider 重爆触发限流）。pass 是 single-flight（`wireProbeMu` + 至多一个合并后续 pass，`wireProbePending`），跑在 stop-aware 且带 4s wall-clock 预算的 context 上（取消/超预算的腿不落 verdict、下轮重探），单腿超时 30s；`models refresh` 的 CLI 与 daemon 探测客户端取 `min(upstream_timeout,30s)`，避免管理操作被流式上游预算挂住。外层 transient 重试链与单 pass 一样 single-flight，reload 风暴不会叠出多条退避 goroutine。**operator disabled 的 model 不探测**（Manager 的 override 投影）：不发包、不参与 eligibility（全 disabled 的 provider 整体跳过）、已存 verdict 冻结不删（disable 是轮换选择不是能力事实；重新启用后按既定规则复用/重探）；`models refresh`（CLI 与 daemon 孪生）同样不探测 disabled model，且它们无条件留在 kept（探全失败的 safety net 只按被探测子集判定，disabled rider 不得掩盖探测中断）。**保留判定按「确定性否定」收敛**（决策 46）：已配置模型任一被探测腿 Yes ⇒ keep；无被探测腿结论 No（全部被探测腿 Unknown——瞬态 429/5xx/auth）⇒ 也 keep，不写回 config 删除；只有出现被探测的确定性否定（404/模型拒绝措辞）才 drop。**新模型只有至少一腿 Yes 才进入 config**，全 unknown 的新候选进入 pending，不由 unknown-keep 或 allProbeFailed 兜底写入；已探到 Yes 但配置提交失败的候选下一轮仍重验。「failed for ALL」告警只在每个被探测模型都吃到确定性 No 时触发。verdict 侧的 MergeOnUnknown 与 config 侧的 unknown-keep 是同一原则的两条腿：瞬态故障永远不改 operator 的模型清单。规则的单一实现是 `wirecap.ModelLegFold`（腿 → 协议矩阵与保留判定；daemon 刷新的 `foldRefreshModel`、CLI 的 `CheckProviderModels` 与启动/reload 探测 pass 共用，丢弃理由统一经 `probe.LegsSummary`）。锁定测试 `internal/cli/models/models_check_test.go`（`TestCheckProviderModels_RateLimitedModelNotDropped`）、`internal/admin/models_refresh_test.go`（`TestRefreshModels_InconclusiveModelNotDropped`）、`internal/runtime/wirecap/model_legs_test.go`（`TestModelLegFold`：规则全部分支）、`internal/probe/protocols_test.go`（`TestLegsSummary`）。模型级矩阵的生效规则（`runtimewire.ResolveModel`，先于 provider 级）：
+**模型级协议矩阵**：boot/reload 的探测 pass（`(*Proxy).probeAllModelCaps`，`internal/app/modelcaps.go`，与 `probeAllWireCaps` 同由 `startWireCapProbe` 派发，并发上限 4）对每个 provider 的 model 集合（config models ∪ 显式 route target ∪ derived target）经 `probe.ProbeModelProtocols` 并发探三条腿：chat → POST {openai_base}/chat/completions，responses → POST {openai_base}/responses，anthropic → POST {anthropic_base}/v1/messages；腿的 base 未配置则不探（`LegResult.Probed=false`）。**每条腿的 body 都注入一个最小 function tool 声明（`attachProbeTool`，按腿成形：chat 的 `{type:function,function:{...}}` / anthropic 的 `input_schema` / responses 的扁平 `{type:function,...}`），verdict 因此是"agent 级可用性"而非裸 ping**——真实案例：aqp 的 gpt-5.6 系列裸 ping 三协议皆通，但带工具时 chat/anthropic 被上游拒绝（"Function tools ... are not supported for gpt-5.6-luna in /v1/chat/completions"），只有 responses 可用。impl 的 `ProbeRequest` 路径与腿的 canonical 路径一致时（如 codex 的 /responses 方言），impl 的 body 优先于通用最小 body（工具声明仍会并入）；max_tokens→max_completion_tokens 改名重试按腿适用。ProtocolHint 覆盖的 provider（codex、typesafe）不探，直接按 hint 合成（codex → `{responses:yes, chat:no, anthropic:no}`；typesafe（decisions，无对应探测腿）→ 三腿全 no，decisions 解析永远先走 hint）。分类（`runtimewire.ModelLegFold.Add`，依次：① 429 带套餐权限措辞 → no——任何 429 都带着通用的限频证据，不得越过这条例外；② 读探测腿经 `provider.ClassifyFailure` 得到的翻译证据——模型拒绝 → `no/model-denied`，限频/账号拒绝 → 带 cause 的 unknown；③ `ClassifyModelStatus` 的状态规则）与 provider 级不同：未探腿→no（定义上不支持）；2xx→yes；404→no；400 带模型拒绝措辞（"model not found"/"does not exist"/"unsupported model"/"invalid model"/"model is not supported"/"model not supported"/"not supported by this endpoint"（shopee 40403 形态）/"unknown model"/"no such model"/"not supported with this model"/正则 `not supported for <model> in <path>`（某特性对该模型在该路径不支持，如上面的 gpt-5.6 工具拒绝；v4 起不再匹配裸 "not supported for" 子串——它会误伤套餐层措辞），大小写不敏感）→no，其余 400→yes（形状争议反证该路由服务此模型，刻意粗粒度）；401/403 默认 → `unknown/auth`（鉴权/网关拒绝，不自动重试），429 默认 → `unknown/transient`（有界重试），配额证据（经 `provider.ClassifyFailure` 的公共/厂商翻译）→ `unknown/quota`（不自动重试）；400/401/403 的明确模型或协议拒绝 → `no/model-denied`。普通 5xx/超时 → `unknown/transient`，不得仅凭状态码判模型不可调用；provider 可用 `ModelProbeClassifier` 提供**仅探测侧**的额外事实（不改变转发失败策略），如 compass 的 502003。429 的**例外**：429 携带**套餐权限类专属措辞**（`planPermissionPhrases`，如 BigModel 的 `[1311][当前订阅套餐暂未开放<model>权限]` 套餐权限拒录）→ no——否则永久 `? unknown` 无限重探。429 分支只扫这个专属列表，不复用 400 的通用拒绝措辞表：网关/CDN 的 429 错误页样板可能含 "does not exist" 类字样，而模型级 no 是 fingerprint 门控（无 TTL）的永久结论，一次误判即锁死该腿）；普通 5xx/3xx/网络 → `unknown/transient`（与 provider 级 3xx→yes 不同）。transient unknown 由后台重试链按 15s/30s/60s 有界重探（boot/reload pass 与异步 models refresh 共用该语义），quota/auth unknown 不自动重试；**新矩阵的 unknown 腿不覆盖同 fingerprint 下已存储的结论**（`MergeOnUnknown`，daemon `Put`/refresh `ReplaceProviderModels`/CLI `persistModelCaps` 三处同一规则）——瞬态 429/超时是「无信息」，不得把已结论的 yes 降级成 `? unknown`；已结论的 model 在 fingerprint 匹配时也不再作为同伴 unknown 腿的殉葬品重探（避免整 provider 重爆触发限流）。pass 是 single-flight（`wireProbeMu` + 至多一个合并后续 pass，`wireProbePending`），跑在 stop-aware 且带 4s wall-clock 预算的 context 上（取消/超预算的腿不落 verdict、下轮重探），单腿超时 30s；`models refresh` 的 CLI 与 daemon 探测客户端取 `min(upstream_timeout,30s)`，避免管理操作被流式上游预算挂住。外层 transient 重试链与单 pass 一样 single-flight，reload 风暴不会叠出多条退避 goroutine。**operator disabled 的 model 不探测**（Manager 的 override 投影）：不发包、不参与 eligibility（全 disabled 的 provider 整体跳过）、已存 verdict 冻结不删（disable 是轮换选择不是能力事实；重新启用后按既定规则复用/重探）；`models refresh`（CLI 与 daemon 孪生）同样不探测 disabled model，且它们无条件留在 kept（探全失败的 safety net 只按被探测子集判定，disabled rider 不得掩盖探测中断）。**保留判定按「确定性否定」收敛**（决策 46）：已配置模型任一被探测腿 Yes ⇒ keep；无被探测腿结论 No（全部被探测腿 Unknown——瞬态 429/5xx/auth）⇒ 也 keep，不写回 config 删除；只有出现被探测的确定性否定（404/模型拒绝措辞）才 drop。**新模型只有至少一腿 Yes 才进入 config**，全 unknown 的新候选进入 pending，不由 unknown-keep 或 allProbeFailed 兜底写入；已探到 Yes 但配置提交失败的候选下一轮仍重验。「failed for ALL」告警只在每个被探测模型都吃到确定性 No 时触发。verdict 侧的 MergeOnUnknown 与 config 侧的 unknown-keep 是同一原则的两条腿：瞬态故障永远不改 operator 的模型清单。规则的单一实现是 `wirecap.ModelLegFold`（腿 → 协议矩阵与保留判定；daemon 刷新的 `foldRefreshModel`、CLI 的 `CheckProviderModels` 与启动/reload 探测 pass 共用，丢弃理由统一经 `probe.LegsSummary`）。锁定测试 `internal/cli/models_check_test.go`（`TestCheckProviderModels_RateLimitedModelNotDropped`）、`internal/web/models_refresh_test.go`（`TestRefreshModels_InconclusiveModelNotDropped`）、`internal/runtime/wirecap/model_legs_test.go`（`TestModelLegFold`：规则全部分支）、`internal/probe/protocols_test.go`（`TestLegsSummary`）。模型级矩阵的生效规则（`runtimewire.ResolveModel`，先于 provider 级）：
 
 | 客户端协议 | 条件 | 后端协议 |
 |---|---|---|
@@ -117,7 +114,7 @@ anthropic 端点在缺省 `anthropic_base_url` 时仍回落 openai base——那
 而模型级 no 无 TTL、误伤即锁腿；其余 400 判 yes 的粗粒度由运行时模型粒度的 404 纠正兜底
 （翻转模型级 responses verdict、不锁模型）。
 
-**运行时 404 纠正（模型粒度）**：因 verdict 转到 `/responses` 的请求若上游 404，说明 verdict 有误而非模型缺失——`proxyHealthGate.NoteWireResponsesMiss` 经 `targetexec` State/HealthGate 传导（executor 与 decisions selector leg 共用）：请求快照中该 model 在模型级矩阵有条目时**只翻转模型级** responses verdict 并持久化 model_caps.json（provider 级不动）；无模型条目（透传 target）才翻转 provider 级 verdict（legacy 路径）。两种情况都**跳过 recordModelFailure**（这是我们的协议选择失误，不是模型的失败），按正常失败走 failover；后续请求自动转 chat。非 verdict 驱动的 404 行为不变（模型锁）。decisions selector leg 共享同一纠正（`PlanTarget` 已算出 `viaResponsesVerdict`，见 observe.md）。
+**运行时 404 纠正（模型粒度）**：因 verdict 转到 `/responses` 的请求若上游 404，说明 verdict 有误而非模型缺失——`proxyHealthGate.NoteWireResponsesMiss` 经 `forward` State/HealthGate 传导：请求快照中该 model 在模型级矩阵有条目时**只翻转模型级** responses verdict 并持久化 model_caps.json（provider 级不动）；无模型条目（透传 target）才翻转 provider 级 verdict（legacy 路径）。两种情况都**跳过 recordModelFailure**（这是我们的协议选择失误，不是模型的失败），按正常失败走 failover；后续请求自动转 chat。非 verdict 驱动的 404 行为不变（模型锁）。
 
 provider 级 yes 结论永久信任（错误 yes 由上述运行时路径纠正）；**provider 级 no 结论有 24h TTL**（`wireCapNegativeTTL`），到期后下一次 boot/reload 探测 pass 重探——一次性错误 no（上游发布中临时 404 等）不会永久降级该 provider。模型级矩阵**无 TTL**：失效只由 config fingerprint（`providerbuild.ProtocolConfigFingerprint`）触发，fingerprint 匹配即复用结论（持久化格式与恢复门控见 `runtime-state.md`）。fingerprint 不覆盖 models 列表，因此每次探测 pass 还会把当前 config（models: ∪ 路由 target）不再服务的 model 条目从 store 剔除（`ModelStore.PruneModels`）——从 config 删掉的 model 不会留在矩阵和 /api/models 里。
 
@@ -156,9 +153,9 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   一条 WAF 规则可以只拒单个请求）次**且跨至少 persist 窗口**后开路，之后与硬失败共用同一套
   `circuit_cooldown` 与半开探针；一次成功清掉两条计数。两条计数互不叠加：5 次拒绝不会让 1 次
   失败变成「差一点开路」。
-- **连接类快失败先重派再计数**（`targetexec.IsFastFailConnError`，决策 49）：`unexpected EOF`/`EOF`/`ECONNRESET`/`EPIPE`/`ECONNREFUSED`/`EADDRNOTAVAIL` 这类错误先在同一 target 上重派一次（新连接）；判据只看错误种类、不看耗时——等首字节数十秒后连接才被对端关闭同样重派（12-03 全日 169 次，重派前的等待样本 6–65s），那段等待留在本跳的计时里（见「跳的计时起点是首次派发」）。`EADDRNOTAVAIL` 是**本端**杀死已建立连接的形态：macOS 在连接的本地地址离开接口时（默认网卡切换、DHCP 换址、TUN 适配器重建）让它的 read 返回 `can't assign requested address`——12-04 18:08–18:22 的本机网络链事故里 92 条腿属此类，其中 18:18:43/18:20:04 两波落在网络恢复之后、新连接立即可用；它与对端 RST/EOF 同属"外部路径抖动杀死旧连接、新连接能通"，不该按上游硬失败计熔断。重派成功记 success、首跳**不**记失败。对外网络（代理链回收、LB 滚动）一次事件杀 N 条在途连接是常态噪音，重派把它从熔断视野里滤掉；超时不重派（时间预算已烧掉，重试等于翻倍等待），客户端断开照旧 `OutcomeClientGone`。重派不占 401 refresh 的 retry slot。**服务端主动 GOAWAY 同属快失败**：HTTP/2 网关按 stream 预算优雅回收连接（实测 compass 周期性 `LastStreamID≈2000, ErrCode=NO_ERROR`），`http.Client.Do` 层面浮出的 GOAWAY 意味着本 stream id 已过 LastStreamID——服务端从未处理该请求，同 target 重派不是重复请求（net/http 的 goAwayError 未导出，按稳定错误文案识别）。**本端传输强制关闭 HTTP/2 连接同属快失败**：同一连接上另一个流的请求体写失败（死连接上的 `broken pipe`）会让 net/http 关掉整条 ClientConn，其余在途流在收到响应头之前以 `http2: client connection force closed via ClientConn.Close` 失败——它们是同一条死连接的连带，不是各自独立的 provider 失败（12-07 12:35:09：一条 broken pipe 旁的 7 条腿曾被各记一次熔断并各付一跳 failover）；错误值同样未导出，按稳定文案识别。已 commit 的响应 body 中途断流不在此列（commit 后无法重派）。decisions selector 调用经 `targetexec.BufferedLeg` 同样重派一次（边界同上；`BufferedLeg.OnRedispatch` 通知调用方记与执行器同文案的日志）。
-- **跳的计时起点是首次派发**（`targetexec.AttemptDTO.Started`，2026-12-04）：同一 target 内的 in-place retry——连接快失败重派、401 刷新、剥参/缩图/developer-role 改写/thinking 自适应——不另起一跳，调用方等过了每一次尝试。已提交行的 `latency_ms`/`ttft_ms`、serve.log 请求行的耗时、stats 的 LAT（上游响应头到达）/TTFT/duration 样本与调度质量分的 TTFT 样本都从本跳**首次**派发起算，与失败腿「该跳的墙钟耗时」同一口径（此前 `Started` 在 executor 每次循环重置：12-03 一笔首跳停顿 60s 后 `unexpected EOF`、重派成功的 aqp 请求落档 51s / TTFT 30s，首跳停顿不进任何时延与质量分；全日 169 次重派）。唯一按**最后**一次派发计的是客户端写入的尾宽限预算（`clientWriteDeadline`：配置的超时减去重试已花的时间）。**取舍**（决策 71）：质量分因此看到的是调用方真实等到的首 token 时间，而快失败本身仍不记失败、不进熔断（决策 49 不变）；LAT（上游响应头到达）与 TTFT 同源起算，两条均值在重试请求上仍可比；不回填历史——旧行的 `latency_ms`/`ttft_ms` 与旧桶保持原样。此前失败腿早已按整跳墙钟落档（forward 在 Execute 之前记 `hopStarted`），成功的一跳却不是，同一事件两处口径不同。锁定测试：`internal/targetexec/executor_hop_clock_test.go`、`internal/app/forward_hop_clock_test.go`。
-- **熔断需要 streak 持续**（`circuit_persist`，默认 6s，`"0"` 关闭）：连续失败除了达到 `circuit_threshold`，还必须**跨至少 persist 窗口**才开熔断——"N 连败"从"N 次尝试碰噪音"升级为"N 次新鲜连接确认不可达持续了一段时间"。persist 只延迟**新请求**不再考虑该 provider 的时刻；单个请求的 failover 照旧立即发生，重派后的失败也照常计数。成功重置 streak 起点与计数。动机（决策 49）：IDC 语义的「N 连败即熔断」隐含两个对外网络不成立的假设——连接失败≈独立观察（代理链回收、LB 滚动一次杀 N 条在途连接是常态噪音），一次失败=一次事件（同毫秒的 N 个 EOF 会被读成 N 个独立死亡证据，几连败就秒开熔断、级联把流量打到别的目标）。重派与persist 门槛两层都**不改**单请求 failover 语义。锁定测试 `internal/targetexec/executor_test.go`（`TestExecutorRedispatchesFastFailConnThen200` 等四条、`TestExecutorRedispatchesHTTP2ForceCloseThen200`）、`internal/targetexec/r6_buffered_leg_fastfail_test.go`（BufferedLeg 的重派边界与 hook）、`internal/forward/r6_decisions_leg_test.go`、`internal/runtime/manager_health_test.go`（`TestRecordFailurePersistGate*`，fake clock）。
+- **连接类快失败先重派再计数**（`provider.IsFastFailConnError`，决策 49）：`unexpected EOF`/`EOF`/`ECONNRESET`/`EPIPE`/`ECONNREFUSED`/`EADDRNOTAVAIL` 这类错误先在同一 target 上重派一次（新连接）；判据只看错误种类、不看耗时——等首字节数十秒后连接才被对端关闭同样重派（12-03 全日 169 次，重派前的等待样本 6–65s），那段等待留在本跳的计时里（见「跳的计时起点是首次派发」）。`EADDRNOTAVAIL` 是**本端**杀死已建立连接的形态：macOS 在连接的本地地址离开接口时（默认网卡切换、DHCP 换址、TUN 适配器重建）让它的 read 返回 `can't assign requested address`——12-04 18:08–18:22 的本机网络链事故里 92 条腿属此类，其中 18:18:43/18:20:04 两波落在网络恢复之后、新连接立即可用；它与对端 RST/EOF 同属"外部路径抖动杀死旧连接、新连接能通"，不该按上游硬失败计熔断。重派成功记 success、首跳**不**记失败。对外网络（代理链回收、LB 滚动）一次事件杀 N 条在途连接是常态噪音，重派把它从熔断视野里滤掉；超时不重派（时间预算已烧掉，重试等于翻倍等待），客户端断开照旧 `OutcomeClientGone`。重派不占 401 refresh 的 retry slot。**服务端主动 GOAWAY 同属快失败**：HTTP/2 网关按 stream 预算优雅回收连接（实测 compass 周期性 `LastStreamID≈2000, ErrCode=NO_ERROR`），`http.Client.Do` 层面浮出的 GOAWAY 意味着本 stream id 已过 LastStreamID——服务端从未处理该请求，同 target 重派不是重复请求（net/http 的 goAwayError 未导出，按稳定错误文案识别）。**本端传输强制关闭 HTTP/2 连接同属快失败**：同一连接上另一个流的请求体写失败（死连接上的 `broken pipe`）会让 net/http 关掉整条 ClientConn，其余在途流在收到响应头之前以 `http2: client connection force closed via ClientConn.Close` 失败——它们是同一条死连接的连带，不是各自独立的 provider 失败（12-07 12:35:09：一条 broken pipe 旁的 7 条腿曾被各记一次熔断并各付一跳 failover）；错误值同样未导出，按稳定文案识别。已 commit 的响应 body 中途断流不在此列（commit 后无法重派）。
+- **跳的计时起点是首次派发**（`forward.AttemptDTO.Started`，2026-12-04）：同一 target 内的 in-place retry——连接快失败重派、401 刷新、剥参/缩图/developer-role 改写/thinking 自适应——不另起一跳，调用方等过了每一次尝试。已提交行的 `latency_ms`/`ttft_ms`、serve.log 请求行的耗时与 stats 的 LAT（上游响应头到达）/TTFT/duration 样本都从本跳**首次**派发起算，与失败腿「该跳的墙钟耗时」同一口径（此前 `Started` 在 executor 每次循环重置：12-03 一笔首跳停顿 60s 后 `unexpected EOF`、重派成功的 aqp 请求落档 51s / TTFT 30s，首跳停顿不进任何时延样本；全日 169 次重派）。唯一按**最后**一次派发计的是客户端写入的尾宽限预算（`clientWriteDeadline`：配置的超时减去重试已花的时间）。**取舍**（决策 71）：TTFT 延迟样本看到的是调用方真实等到的首 token 时间，而快失败本身仍不记失败、不进熔断（决策 49 不变）；LAT（上游响应头到达）与 TTFT 同源起算，两条均值在重试请求上仍可比；不回填历史——旧行的 `latency_ms`/`ttft_ms` 与旧桶保持原样。此前失败腿早已按整跳墙钟落档（forward 在 Execute 之前记 `hopStarted`），成功的一跳却不是，同一事件两处口径不同。锁定测试：`internal/forward/executor_hop_clock_test.go`、`internal/app/forward_first_byte_test.go`。
+- **熔断需要 streak 持续**（`circuit_persist`，默认 6s，`"0"` 关闭）：连续失败除了达到 `circuit_threshold`，还必须**跨至少 persist 窗口**才开熔断——"N 连败"从"N 次尝试碰噪音"升级为"N 次新鲜连接确认不可达持续了一段时间"。persist 只延迟**新请求**不再考虑该 provider 的时刻；单个请求的 failover 照旧立即发生，重派后的失败也照常计数。成功重置 streak 起点与计数。动机（决策 49）：IDC 语义的「N 连败即熔断」隐含两个对外网络不成立的假设——连接失败≈独立观察（代理链回收、LB 滚动一次杀 N 条在途连接是常态噪音），一次失败=一次事件（同毫秒的 N 个 EOF 会被读成 N 个独立死亡证据，几连败就秒开熔断、级联把流量打到别的目标）。重派与persist 门槛两层都**不改**单请求 failover 语义。锁定测试 `internal/forward/executor_test.go`（`TestExecutorRedispatchesFastFailConnThen200` 等四条、`TestExecutorRedispatchesHTTP2ForceCloseThen200`）、`internal/runtime/manager_health_test.go`（`TestRecordFailurePersistGate*`，fake clock）。
 - **客户端取消不计熔断**：调用方断开（`exchange.Request.Context()` 取消，
   含调用方自身 deadline）不是上游判决——不记 `RecordFailure`、不计
   `evFailures`，executor 返回 `OutcomeClientGone`，`serveOnce` 立即终止
@@ -173,7 +170,7 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   `trying next`、读起来像丢了（2026-11-30 三例：
   compass 路径停顿，旧连接被 PROTOCOL_ERROR 打死、重派等新连接时客户端离开；
   2026-12-09 07:28:00 的 65 例是腿写在早先 pass、调用方在后续 pass 离开）。
-  归因沿用决策 63 的 cause 约定（`targetexec.ServerCloseCause`）：对端离开是
+  归因沿用决策 63 的 cause 约定（`forward.ServerCloseCause`）：对端离开是
   Info `… the client disconnected before the next attempt answered — the last leg
   stays as an unanswered request's row`；没有 executor 行的站点（循环顶部守卫、
   冷却等待与并发等位等待的两种中止）
@@ -184,17 +181,16 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   不重复；没有任何 hop 失败就离开的调用方照旧静默。
 - exhausted 401 的观测只记 failover，不记 `evFailures`；账号停用 403 与订阅失效同此（仅普通执行器）。
 - **凭据拒绝记录**：上述三处账号归因（刷新后仍 401、账号停用 403、订阅失效）在记账之外各留一条
-  凭据拒绝（`targetexec.CredentialDenialKind`：`auth` / `account-disabled` / `plan-inactive`，
+  凭据拒绝（`provider.CredentialDenialKind`：`auth` / `account-disabled` / `plan-inactive`，
   经 `State.RecordCredentialDenied` 上报）——这是凭据横幅、Accounts 标记与 Schedule 徽标在
-  配额轮询之外的**独立**数据源：控制台型 provider（qwen-plan / mimo / static）的
+  配额轮询之外的**独立**数据源：控制台型 provider（qwen-plan / static）的
   `Quota()` 永远成功，轮询看不到它们的订阅失效或 key 被吊销；实测型 provider（step-plan
   查官方 `/usage`，2026-12-09 起）的同步成败同样不记录凭据拒绝——用量端点答了测量
   （包括如实报告 `allowed=false`）不等于凭据在推理端点可用。首次命中即记录，该账号下一次
   2xx 清除，reload 按存活账号剪枝；状态归 `internal/runtime`（`runtime-state.md`），字段契约见
   `docs/web-api.md`。其它失败类别不记：模型拒绝、配额冷却、网关拒绝、5xx、派发前跳过，以及
-  Auth 层失败（如 aqp mint 失败——由轮询路径报告）。取舍（决策 51）：① 首次命中即记录、不等熔断开路——与轮询路径「首次失败即记录」同口径，账号归因的证据本身是确定性的；② 该账号下一次 2xx 才清除，reload 只按存活账号剪枝、unfreeze 不清——凭据不会因为 reload 了或操作员点了重试而恢复（health 是 config 耦合的调度态所以整表清空，这条是凭据的观测事实，刻意不同）；③ 不持久化（同 syncErrs）：重启后由下一次命中或半开探针重新点亮；④ 同一账号两个来源都有时轮询记录优先（它带 provider 自己的错误文本），非凭据类的同步失败不遮蔽拒绝；⑤ `not-logged-in` 不记（沿用横幅的既有裁定）。曾否决的做法：把拒绝伪装成一次配额同步失败——轮询每次成功都会把记录清掉，横幅只能亮到下一次轮询并在熔断后闪烁。锁定测试 `internal/runtime` 的 `TestRecordCredentialDenial*`、`internal/targetexec` 的 `TestExecutorRecordsCredentialDenialOnlyForAccountAttributions`、`internal/admin` 的 `TestDashboardForwardCredentialDenials`、`internal/app` 的 `TestForward_CredentialDenialSurfacesInStatusE2E`、`internal/web/jstests`（pure 文案与优先级、uie2e 横幅族）。
-  熔断状态与请求 metric 是不同语义，普通执行器和 decisions selector leg 必须保持一致。
-- 429 进入 provider 限频冷却，不计熔断；**非 429 的状态被翻译成限频**也同路：厂商翻译器认领的（step-plan 的 402 `insufficient_credit` / `quota_exceeded`）或不点名厂商的 body-proven 规则（402/403 且 body 命中公共词表 `quotaExhaustedMarkers`，各上游形态见 `docs/backend-contracts.md`）——记限频冷却 + failover，终局按限频类分类；腿带观测到的状态码与上游错误体（与 429 同形——该分支此前不带证据，腿行读作「502, 0 bytes」）；非 429 的那一支另打一行 Info `[proto=<proto> provider=<provider>] <status> body proves <kind> exhaustion - skipped until <RFC3339>`；末候选回代理自己的 429 限频终局而不透传上游的 402。**取舍**（决策 66）：一例瞬时 402 也会让该账号冷却一个 `quota_cooldown`——这是该规则对所有 provider 既有的取舍（deepseek「余额不足」的瞬时 402 同此），换来的是预算真耗尽时不再有请求直透终态 402；冷却到期后第一个请求重新探它。decisions selector leg 与 guard 判定 seam 同一条件（429，或翻译结果为限频的非 429 应答）：按各自的在途视角取决策、记同一种冷却，不记熔断与失败指标（2026-12-09 之前这两条路径只认 429，把翻译成限频的 402 记成普通失败、不冷却）。契约见 `docs/backend-contracts.md` compass 节；锁定测试 `internal/targetexec` 的 `TestExecutor402AqpBudgetBodyRateLimits`、`TestClassify429`、`internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`、`internal/forward` 的 `TestCallDecisions_RateLimitAccounting` 与 `internal/app` 的 `TestScheduledExchange_TranslatedRateLimitCoolsProvider`。
+  Auth 层失败（如 aqp mint 失败——由轮询路径报告）。取舍（决策 51）：① 首次命中即记录、不等熔断开路——与轮询路径「首次失败即记录」同口径，账号归因的证据本身是确定性的；② 该账号下一次 2xx 才清除，reload 只按存活账号剪枝、unfreeze 不清——凭据不会因为 reload 了或操作员点了重试而恢复（health 是 config 耦合的调度态所以整表清空，这条是凭据的观测事实，刻意不同）；③ 不持久化（同 syncErrs）：重启后由下一次命中或半开探针重新点亮；④ 同一账号两个来源都有时轮询记录优先（它带 provider 自己的错误文本），非凭据类的同步失败不遮蔽拒绝；⑤ `not-logged-in` 不记（沿用横幅的既有裁定）。曾否决的做法：把拒绝伪装成一次配额同步失败——轮询每次成功都会把记录清掉，横幅只能亮到下一次轮询并在熔断后闪烁。锁定测试 `internal/runtime` 的 `TestRecordCredentialDenial*`、`internal/forward` 的 `TestExecutorRecordsCredentialDenialOnlyForAccountAttributions`、`internal/web` 的 `TestDashboardForwardCredentialDenials`、`internal/app` 的 `TestForward_CredentialDenialSurfacesInStatusE2E`、`internal/web/jstests`（pure 文案与优先级、uie2e 横幅族）。
+- 429 进入 provider 限频冷却，不计熔断；**非 429 的状态被翻译成限频**也同路：厂商翻译器认领的（step-plan 的 402 `insufficient_credit` / `quota_exceeded`）或不点名厂商的 body-proven 规则（402/403 且 body 命中公共词表 `quotaExhaustedMarkers`，各上游形态见 `docs/backend-contracts.md`）——记限频冷却 + failover，终局按限频类分类；腿带观测到的状态码与上游错误体（与 429 同形——该分支此前不带证据，腿行读作「502, 0 bytes」）；非 429 的那一支另打一行 Info `[proto=<proto> provider=<provider>] <status> body proves <kind> exhaustion - skipped until <RFC3339>`；末候选回代理自己的 429 限频终局而不透传上游的 402。**取舍**（决策 66）：一例瞬时 402 也会让该账号冷却一个 `quota_cooldown`——这是该规则对所有 provider 既有的取舍（deepseek「余额不足」的瞬时 402 同此），换来的是预算真耗尽时不再有请求直透终态 402；冷却到期后第一个请求重新探它。契约见 `docs/backend-contracts.md` compass 节；锁定测试 `internal/forward` 的 `TestExecutor402AqpBudgetBodyRateLimits`、`TestClassify429`、`internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`。
 - 404、model-denied、空 200 只锁 `(provider, model)`。
 - 半开状态使用 `halfOpenInFlight` 单飞：单飞期间并发请求把该 provider 视为不可用，若其余 target 也全灭
   则立即终局 502，不享有 retry_wait 等待——这是单飞探针语义的固有代价（让一个请求独占探测权），与
@@ -213,7 +209,7 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
 3. `request_log.session_headers` 允许列表里的其他会话头（`x-session-affinity`、`x-session-id`、`x-opencode-session`）；
 4. 请求体的 `metadata.user_id`（Anthropic Messages）。
 
-每个候选都过 `protocol.HeaderSessionID` / `bodySessionToken` 的 opaque-token 卫生（trim、≤256、可打印 ASCII），无效值跳过而不是截断；全部落空 = 无会话键（quota 落到路由键，等价于匿名请求的路由粘滞；load_balance 逐请求轮转）。会话级 body 字段排在原生会话头之前、`metadata.user_id` 排在最后：后两者可能是**整个客户端共用的标签**（有客户端的会话头等于它每笔请求都相同的 `user` 字段），按它粘滞会把整批流量压到单个槽位。**边界**：该键只供调度粘滞使用——guard 的安全决策（拉黑表、repeat 拦截、会话分片检测）与 route_policy 的 latch / repeat_turn 仍只认 `x-claude-code-session-id`（`serveRequest.sessionKey`）；亲和是客户端给自己的请求指路，不是对它做的判决。粗粒度键的取舍：一个按用户固定的 `metadata.user_id` 同样会把该用户的全部请求当成一个会话停在一个槽位——接受客户端可控键的固有代价，与 quota 下路由键把全部匿名流量停在同一个 provider 同形（决策 68）；quota 路由下，无会话客户端也因此从「共享路由键」变成「各会话各粘各的」。锁定测试 `internal/forward/affinity_key_test.go`（优先级表、跨路由 pool 同键、latch 不受影响）、`internal/protocol/session_body_test.go`（`TestBodySessionIdentity`）、`internal/app/affinity_key_test.go`（`TestLoadBalanceStickyKeyFromBodySession`、`/debug/route` 预览同键）。
+每个候选都过 `protocol.HeaderSessionID` / `bodySessionToken` 的 opaque-token 卫生（trim、≤256、可打印 ASCII），无效值跳过而不是截断；全部落空 = 无会话键（quota 落到路由键，等价于匿名请求的路由粘滞；load_balance 逐请求轮转）。会话级 body 字段排在原生会话头之前、`metadata.user_id` 排在最后：后两者可能是**整个客户端共用的标签**（有客户端的会话头等于它每笔请求都相同的 `user` 字段），按它粘滞会把整批流量压到单个槽位。**边界**：该键只供调度粘滞使用，亲和是客户端给自己的请求指路，不影响安全策略或其它路由状态。粗粒度键的取舍：一个按用户固定的 `metadata.user_id` 同样会把该用户的全部请求当成一个会话停在一个槽位——接受客户端可控键的固有代价，与 quota 下路由键把全部匿名流量停在同一个 provider 同形（决策 68）；quota 路由下，无会话客户端也因此从「共享路由键」变成「各会话各粘各的」。锁定测试 `internal/forward/affinity_key_test.go`（优先级表、跨路由 pool 同键、latch 不受影响）、`internal/protocol/session_body_test.go`（`TestBodySessionIdentity`）、`internal/app/affinity_key_test.go`（`TestLoadBalanceStickyKeyFromBodySession`、`/debug/route` 预览同键）。
 
 **同 provider 内 retry 不换账号**：executor 的参数级重试（剥参/缩图/role 改写/thinking 自适应、连接快失败重派等 in-place retry）留在原 provider；粘滞在 dwell 内保持指向该 provider。跨 provider 的移动只发生在 fallback（沿 ordered 链）与 wait-retry 重排（整轮重调度）。
 
@@ -313,7 +309,7 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   attempt 序号，跨全部 pass 累计），pass 数是 `serveOnce` 的轮数（一跳未派的那几轮也算：调度器
   丢掉全部饱和候选的请求读作 `0 hop(s) tried across 3 pass(es)`），状态即客户端拿到的 502/429；
   不依赖 request log 是否开启（12-07：按状态扫 serve.log 读到 0×502，而当天 277 笔 `all targets
-  failed` 只留在 `(failover)` 行与 stats 计数里）。（决策 76）**取舍**：跳数取 `serveState.attempt`（终态请求行的 attempt 序号）——每个到达执行器的 hop 恰好让它 +1、又恰好打开一行，派发前被闸门跳过的 hop 同样计入，所以收口行的跳数恒等于它上方的 hop 行数；级别取 Warn，与它收口的 hop 行同级，按 warn 过滤的日志扫描看得到链的结局；不挂在 request log 上，request log 关闭时这行照落；客户端可见面零变化（应答体、状态、终态请求行、live 事件都照旧）。非代理作答的两个终局不落这行：调用方中途离开是决策 64 的 `failover abandoned`，无目标可试的转换错误 400 在到达终局之前就返回。锁定测试 `internal/forward/failover_closing_line_test.go`（owner 行为：单轮即终局 / 冷却等待后跨轮累计 / 每跳被闸门跳过）与 `internal/app/forward_terminal_line_test.go`（真实调度器：饱和候选被丢 → 0 跳 3 轮）。
+  failed` 只留在 `(failover)` 行与 stats 计数里）。（决策 76）**取舍**：跳数取 `serveState.attempt`（终态请求行的 attempt 序号）——每个到达执行器的 hop 恰好让它 +1、又恰好打开一行，派发前被闸门跳过的 hop 同样计入，所以收口行的跳数恒等于它上方的 hop 行数；级别取 Warn，与它收口的 hop 行同级，按 warn 过滤的日志扫描看得到链的结局；不挂在 request log 上，request log 关闭时这行照落；客户端可见面零变化（应答体、状态、终态请求行、live 事件都照旧）。非代理作答的两个终局不落这行：调用方中途离开是决策 64 的 `failover abandoned`，无目标可试的转换错误 400 在到达终局之前就返回。锁定测试 `internal/forward/failover_closing_line_test.go`（owner 行为：单轮即终局 / 冷却等待后跨轮累计 / 每跳被闸门跳过）与 `internal/app/forward_concurrency_test.go`（真实调度器：饱和候选被丢 → 0 跳 3 轮）。
   serve.log 单文件即可回答"这一跳为何失败/为何没派发/这条链为何没有下文"，无需 join 索引。存储语义之外的**查询折叠**：`/api/requests` 列表把已配对腿折入其已提交行的 `failed_hops`（未应答请求的最新一腿独立成行），status/errors 过滤看存活行终态、facets 排除腿——索引与扫描两路逐字段一致（见 `docs/web-api.md`）。
 - **绑定粒度 (会话, 路由)**：sticky 键是 `runtime.StickyKey(sessionKey, exposed)`
   ——一个会话在每个路由上持有**独立绑定**（同会话换模型 = 新绑定，不把旧路由选中的
@@ -360,7 +356,7 @@ Claude Code server-side thread、Responses 加密 reasoning 项（`rs_*`）这�
 绑定产生它的上游账号。当前行为：session sticky 把会话粘在同一账号（正常路径
 连续性已保证）；粘滞目标中途熔断/限频时照常 failover，跨账号的加密 reasoning 项
 在新账号上无法解密，由上游错误（通常 400）浮现并进入正常失败分类。目标契约
-（随 prompt-cache 亲和落地，见 `docs/research/similar-projects.md` S8/S14）：
+（随 prompt-cache 亲和落地）：
 
 1. 请求携带 `rs_*` 项时，把产生它的账号记为该会话的粘滞目标并强制粘回——
    跨账号解密失败是确定性失败，不应消耗 failover 链；
@@ -386,12 +382,10 @@ Claude Code server-side thread、Responses 加密 reasoning 项（`rs_*`）这�
   `ok=false` 即「不是我的证据」。它是零大小的可嵌入 struct（`provider.StepPlanErrorTranslator`），
   由该厂商的 provider 嵌入——与 `anthropicMessagesProbe` 同一手法；措辞的出处、边界与优先级由该
   厂商自己的测试钉住（`internal/provider/AGENTS.md`）。
-- **唯一入口** `targetexec.ClassifyFailure(impl, reply)`：先问厂商翻译器，不被认领的应答再交给
-  不点名任何厂商的公共规则 `commonFailure`（状态语义 + 公共词表）。调用上游的五条路径——普通
-  `Executor`、`BufferedLeg`、decisions selector leg、guard 判定 seam、模型协议探测
-  （`internal/probe/leg_semantics.go`）——都只经此入口分类（decisions 腿的 400 会被 `BufferedLeg` 为剥参策略
-  再分类一次，见「429 分类」）；翻译器只在入口内被问到（`TestRateLimitPolicyArchitecture` 钉住）。限频的 horizon 由
-  `targetexec.DecideRateLimit` 按 translation 计算（见「429 分类」）。
+- **唯一入口** `provider.ClassifyFailure(impl, reply)`：先问厂商翻译器，不被认领的应答再交给
+  不点名任何厂商的公共规则 `commonFailure`（状态语义 + 公共词表）。转发执行器（`internal/forward`）
+  与模型协议探测（`internal/probe/leg_semantics.go`）都只经此入口分类。限频的 horizon 由
+  `provider.DecideRateLimit` 按 translation 计算（见「429 分类」）。
 - **先读完错误体再判定**：执行器对每个 ≥400 的应答都有界地读错误体（429/5xx 8 KiB，其余 64 KiB）
   后才分类——一句话的含义不取决于它搭的是哪个状态码；原样提交的状态体经回放保持完整。
 - **一个应答一个语义**：翻译器先于公共规则；公共规则内部多条命中时依次取先（限频 → 上下文
@@ -403,22 +397,14 @@ Claude Code server-side thread、Responses 加密 reasoning 项（`rs_*`）这�
 
 ### 公共词表
 
-公共规则读措辞的地方只有规则文件里的表和正则：`internal/targetexec` 的 `rate_limit.go`、`failure.go`
+公共规则读措辞的地方只有规则文件里的表和正则：`internal/provider` 的 `rate_limit.go`、`failure.go`
 与网关拒绝文件 `internal/provider/gateway_refusal.go`。它们是**白名单**：一条措辞只有在仓内没有厂商
 对它有记录在案的出处时才留在公共层；出处查到即迁走。**白名单只能减少，不能增加**（2026-12-07
 复核时定）：新的上游措辞写进该厂商的翻译器，不写进公共层。守卫
-（`internal/archtest/architecture_error_vocabulary_contract_test.go` 与
-`architecture_error_wording_inline_contract_test.go`）：
+（`internal/archtest/architecture_error_vocabulary_contract_test.go`）：
 
 - `TestCommonVocabularyIsAFrozenAllowlist`：逐条冻结下面的表——规则文件里每张表、每个正则与守卫里的
   清单逐条相等；新增条目、改写条目、新增一张表均红。删条目必须同一次改动里同步删守卫的清单。
-- `TestTargetexecDeclaresNoVocabularyOutsideTheRuleFiles`：`internal/targetexec` 其余生产代码里不得
-  出现清单之外的措辞表或正则（不是措辞的字符串表要在守卫里显式列名，目前只有
-  `upstreamHeaderWhitelist`）。
-- `TestCommonRulesCarryNoInlineWording`：规则文件里的措辞只能以表或正则存在。`switch` 的字符串
-  分支、与字符串字面量的相等比较、`Contains`/`EqualFold`/`HasPrefix`/`HasSuffix` 的字面量参数，
-  只允许守卫里显式列出的协议记号（头名、内容类型、Cloudflare 挑战值、developer-role 与
-  adaptive-thinking 两个改写值）和 reset hint 的单位词。
 - `TestCommonFailureVocabularyNamesNoVendor`：规则文件（`classify.go`、`rate_limit.go`、
   `failure.go`、协议文件 `error_translator.go`、网关拒绝 `gateway_refusal.go`，注释在内）不出现
   任何厂商名。
@@ -426,7 +412,7 @@ Claude Code server-side thread、Responses 加密 reasoning 项（`rs_*`）这�
   `<Vendor>ErrorTranslator` 恰好被一个 provider 嵌入，文件名 `<vendor>_errors.go` 的厂商名在守卫
   的厂商清单里。
 
-守卫的边界：它管的是规则文件，以及 `internal/targetexec` 任何位置的表和正则。把措辞直接写进别的
+守卫的边界：它管的是规则文件里的表和正则。把措辞直接写进别的
 文件的函数体（例如 `executor.go` 里一句 `bytes.Contains(body, …)`）不在守卫范围内，靠评审和
 `docs/engineering/pitfalls.md` 条目 50。
 
@@ -450,15 +436,13 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | 400/422 `role 'developer' is not a valid role` | kimi-code（3588991b） | `KimiCodeErrorTranslator` → 学习课程 `developer_role` |
 | 400/422 `invalid value: \`developer\`` | volcengine（3588991b；该 body 同时符合公共 JSON-path 语法） | `VolcengineErrorTranslator` → 学习课程 `developer_role` |
 | 400/422 `unknown variant \`developer\`` | deepseek（3588991b、d71830f3） | `DeepSeekErrorTranslator` → 学习课程 `developer_role` |
-| 402 message `Insufficient Balance`、402 `余额不足` | deepseek（`internal/cli/mcpserver` 的 402 夹具；决策 66 记的瞬时 402，只记了措辞和状态码） | `DeepSeekErrorTranslator` → 限频（quota） |
+| 402 message `Insufficient Balance`、402 `余额不足` | deepseek（`internal/cli` 的 402 夹具；决策 66 记的瞬时 402，只记了措辞和状态码） | `DeepSeekErrorTranslator` → 限频（quota） |
 | 400 `角色信息不正确` | zhipu（3588991b） | `ZhipuErrorTranslator` → 学习课程 `developer_role` |
 | 429 code 1113 `余额不足或无可用资源包` | zhipu（线录夹具 `testdata/wire/chat_zhipu.err`） | `ZhipuErrorTranslator` → 限频（quota） |
-| 402 message `Insufficient Balance`、`Insufficient account balance` | mimo（官方 Error Codes，`docs/backend-contracts.md` MiMo；字节未线录） | `MiMoErrorTranslator` → 限频（quota） |
 | 429 message `Allocated quota exceeded` | qwen-plan（`docs/backend-contracts.md` 千问） | `QwenPlanErrorTranslator` → 限频（quota） |
 | 400/403 `api_usage_error: Unknown model` | typesafe（`docs/backend-contracts.md` TypeSafe；状态码未记录，按模型拒绝的 400/403 认） | `TypeSafeErrorTranslator` → 模型拒绝 |
 
-一句话可以同时是两家的在案措辞（`Insufficient Balance` = deepseek 与 mimo）：各家翻译器各认各的，
-不因此回到公共层。走 `budgetWording` 的四家（deepseek / zhipu / mimo / qwen-plan）只读错误信封自己的 message
+各家翻译器各认各的，不因此回到公共层。走 `budgetWording` 的三家（deepseek / zhipu / qwen-plan）只读错误信封自己的 message
 （budget 状态 429/402/403 上的 `error.message` / 顶层 `message`），嵌套字段、别的字段名、非 JSON 的
 body 都不算证据；专属字段的方言以各家翻译器为准（step-plan 的 `type`/`code`、openrouter 的
 `error.metadata.limit_source`、typesafe 的松散文本）。
@@ -527,24 +511,19 @@ body hint 支持 `retry after N s/m/h/d`、`reset after 2h5m`、`Resets in 164h`
 `N 秒/分钟/小时/天 后重试/重置/再试`（`cnResetHintRe`，`个` 可选插入、动词词族收尾——GLM/Qwen/Kimi
 的 429/配额 body 实测形态；无数字的「请稍后重试」仍非 hint）。上限 7 天；duration 在乘法前必须 clamp，防止溢出。
 
-限频的判定分两半，都在 `internal/targetexec`：
+限频的判定分两半，都在 `internal/provider`：
 
 - `ClassifyFailure`（唯一分类入口，「错误翻译协议」）：厂商翻译器先把应答翻成公共语义；不被认领的
   429 由公共词表读出 kind（daily → quota → transient 默认）。
-- `DecideRateLimit(translation, reply, now, scheduling, inflight)`：kind 取自 translation，未带时才读
+- `DecideRateLimit(translation, reply, now, quotaCooldown, rateBackoff, inflight)`：kind 取自 translation，未带时才读
   body；horizon 依次取 translation 声明的 `ResetAt`、body reset hint、`Retry-After`、kind 的调度默认值。
 
 被翻译成 `rate_limited` 的非 429 应答（厂商翻译器，或 402/403 + 公共词表佐证）走同一策略并记
 `RecordRateLimit` + failover——否则路由继续把流量派进已耗尽的账号，把拒绝原样提交给客户端
 （kimi-code 的 403 五小时套餐窗口、aqp 的 402、step-plan 的 402 都曾如此）。
 
-三个调用上游的路径——普通 `targetexec.Executor`、decisions selector leg
-（`internal/forward/decisions.go`）与 guard 判定的调度 seam（`internal/app/model_call.go`）——各自
-恰好分类一次并把自己的在途数交给决策（模型协议探测也经同一入口分类，但不做限频记账）：丢掉在途视角就丢掉了推断未明说上限的唯一证据
-（`internal/archtest` 的 `TestRateLimitPolicyArchitecture` 钉住；`BufferedLeg.Do` 为剥参策略再分类
-自己那一笔应答，不记任何效果）。三处都把预计算的 `RateLimitDecision` 交给 runtime adapter
-（并发型交给 `RecordConcurrencyLimit`，其余交给 `RecordRateLimit`）；进入这条路的条件三处相同——429，
-或翻译结果为限频的非 429 应答。组合根不得有 `classify429`、
+`forward.Executor` 恰好分类一次并把自己的在途数交给决策（模型协议探测也经同一入口分类，但不做限频记账）：丢掉在途视角就丢掉了推断未明说上限的唯一证据。预计算的 `RateLimitDecision` 交给 runtime adapter
+（并发型交给 `RecordConcurrencyLimit`，其余交给 `RecordRateLimit`）；组合根不得有 `classify429`、
 `parseResetHint`、`hintDuration`、`hasTimeHint`、`parseTimedRateLimit`、`commonFailure`、
 `ClassifyFailure` 或 `DecideRateLimit` 的副本；`TranslateError` 只在入口内被问到。旧的状态键入口
 （`ParseRateLimit`、`ParseRateLimitFor`、`ParseQuotaDenied`）已退役。
@@ -559,10 +538,7 @@ body hint 支持 `retry after N s/m/h/d`、`reset after 2h5m`、`Resets in 164h`
 
 账号的同时在途请求数由 `runtime.Manager` 记账（`manager_concurrency.go`）：执行器在派发前
 `TakeInflightSlot` 占位，`Execute` 返回时由 defer `ReleaseInflightSlot` 释放——流结束、失败、
-客户端离开，panic 也算。一次 `Execute` 算一个在途，其内部的 401 刷新、参数改写重试不重复占位。不经执行器的两处
-上游调用同样记账：decisions selector leg 从取位到返回占一个位（占不到即腿不可用、请求按
-调度顺序落地），guard 判定 exchange 每次尝试在请求停留于上游期间占一个位（账号饱和则跳过
-该尝试）。占位不按 generation 门控：在途是进程事实，不管请求捕获的是哪一代。
+客户端离开，panic 也算。一次 `Execute` 算一个在途，其内部的 401 刷新、参数改写重试不重复占位。占位不按 generation 门控：在途是进程事实，不管请求捕获的是哪一代。
 
 **饱和 = 上限已知且在途数已达上限**，按可用性状态处理：
 
@@ -638,8 +614,7 @@ step-plan 两个账号的 429 率在在途数达到文案上限时从 0–2% 跳
 （全down），或一行 `the tried target(s) failed and every remaining target is at its
 concurrency limit — waiting up to <等待上限> for a slot`（链首已试失败、其余候选饱和）——等待上限
 是 `min(retry_wait, 剩余时间预算)`；没抢到空位后的再次停驻只打 Debug
-`still no slot for the request — waiting up to <等待上限> more`，抢输的那一轮没有别的行。decisions
-selector 腿只打上调那一行；guard 判定 seam（`internal/app/model_call.go`）学上限与上调都不打行。
+`still no slot for the request — waiting up to <等待上限> more`，抢输的那一轮没有别的行。
 每个账号的在途数与上限经 `/api/status` 的 health 条目暴露（`inflight`、`concurrency_cap`、
 `concurrency_cap_stated`，见 `docs/web-api.md`）。
 
@@ -650,7 +625,7 @@ selector 腿只打上调那一行；guard 判定 seam（`internal/app/model_call
 会记录模型锁的情况：
 
 - 任意 404——proxy 只转发已知 LLM 路径，404 表示模型或上游路径不可用（决策 2）；
-- 400/403 且 `targetexec.IsModelDenied` 保守命中（措辞表 `modelDeniedMarkers` 与
+- 400/403 且 `provider.IsModelDenied` 保守命中（措辞表 `modelDeniedMarkers` 与
   `missingModel`：`does not exist` 只在 `model <名字> does not exist` 形态下算，其余同名措辞是普通 4xx），
   或厂商翻译器译出的 `FaultModelDenied`（如 aqp 的 `Model not supported by this endpoint`，
   见「错误翻译协议」）；
@@ -662,7 +637,7 @@ selector 腿只打上调那一行；guard 判定 seam（`internal/app/model_call
 ## 上游伪成功（2xx HTML）
 
 中转网关在凭据过期或被 WAF 拦截时答「200 + HTML 登录页/挑战页」——把它当成功流出，
-客户端拿到的是一段 markup 而不是 JSON/SSE。`targetexec.IsFakeAPIReply` 判定后按 502 语义
+客户端拿到的是一段 markup 而不是 JSON/SSE。`provider.IsFakeAPIReply` 判定后按 502 语义
 处理：走 failover、计入 provider 级熔断（`RecordFailure` + failure metric），永不 commit、
 永不下沉到模型锁。两条判定臂都不得破坏 pre-commit 语义，并且都在返回前关闭上游 body
 （这个 return 跳过了 commit 路径上唯一的关闭点，不关即钉住连接与读循环）：
@@ -677,7 +652,7 @@ selector 腿只打上调那一行；guard 判定 seam（`internal/app/model_call
 attempt 腿的诊断只带状态与页面标题（`upstream answered <status> with an HTML page: <title>`），
 不落页面原文；流式调用方不读 body、没有标题，降级为 `html document`。
 
-**普通转发的 403 归因**（只接在普通执行器上；decisions selector 腿不接入）：先沿用配额耗尽和模型拒绝的分类。结构化错误的
+**普通转发的 403 归因**：先沿用配额耗尽和模型拒绝的分类。结构化错误的
 `error.code` 为 `account_disabled`、`account_deactivated` 或 `account_suspended` 时，按当前
 解析到的账号记录一次认证失败并 failover，熔断门槛同 401、同样不记 failure metric；**末候选
 也不例外**——不透传账号错误，按全链失败回 502（单目标路由与 pin/force-provider 同此）。
@@ -696,7 +671,7 @@ attempt 腿的诊断只带状态与页面标题（`upstream answered <status> wi
 只有 HTML 类型、标题或笼统权限提示时沿用普通 4xx 语义。锁定测试：
 `TestForward_Upstream403AttributionE2E`、`TestForward_GatewayRefusalStormOpensCircuit`
 （`internal/app`）、`TestExecutor403FailureScope`、
-`TestExecutorAuthLayerFailureKeepsObservedStatus`（`internal/targetexec`）、
+`TestExecutorAuthLayerFailureKeepsObservedStatus`（`internal/forward`）、
 `TestGatewayRefusedNginxFamilyDenialPage`、`TestGatewayRefusalText`（`internal/provider`）、
 `TestRecordGatewayRefusal*`、`TestGatewayRefusalStreakIsItsOwnCounter`、
 `TestCredentialAlertClassIgnoresGatewayRefusal`（`internal/runtime`）。
@@ -724,17 +699,16 @@ text/plain`——通用类型、无 `error.code`，配额冷却与账号停用�
   （见「错误翻译协议」）。
 
 订阅失效没有可预期的恢复时刻，`quota_cooldown` 只是凭空造一个 horizon，所以走熔断 + 半开探针（订阅恢复后至多一个 `circuit_cooldown` 自动回归）而不是 `quota_cooldown`。代价是开路前先有 `circuit_threshold` 笔（且跨 `circuit_persist`）请求各多一跳 failover（请求本身成功）。其它 provider 的「无有效订阅」措辞待实测后再按证据扩展。触发时另打一行 Info（`body proves the account has no
-active plan subscription — failing over (auth circuit)`），serve.log 单文件可答。decisions selector
-腿与 guard 判定 seam 不接入（同 403 归因）。锁定测试：
+active plan subscription — failing over (auth circuit)`），serve.log 单文件可答。锁定测试：
 `TestExecutorLapsedPlanSubscriptionFailsOver`、`TestExecutorQuotaProofOutranksSubscriptionAttribution`、
-`TestClassifyFailureVendorWordingIsTheVendorsOwn`（`internal/targetexec`）、
+`TestClassifyFailureVendorWordingIsTheVendorsOwn`（`internal/forward`）、
 `TestStepPlanTranslateError`（`internal/provider`）与 `TestForward_LapsedPlanSubscriptionFailsOverE2E`
 （`internal/app`）。
 
 ## 内容性拒绝不熔断
 
 （决策 3）5xx body 证明是**内容性拒绝**（厂商安全过滤器/response protection/内容审核措辞，
-`targetexec.IsContentRefusal`，保守多词匹配，中英双语）时，失败归属于**请求内容**而非
+`provider.IsContentRefusal`，保守多词匹配，中英双语）时，失败归属于**请求内容**而非
 provider：照常 failover（换一家策略不同的 provider 可能可服务同一请求），但**不计熔断、
 不计失败指标**、不触发任何冷却——账号本身是健康的。反面教训：把「unapproved channel」
 误判为账号故障曾让 magpie 静默封禁全部账号 5 天。普通 500 错误页绝不许误分类（裸通用词
@@ -742,31 +716,16 @@ provider：照常 failover（换一家策略不同的 provider 可能可服务�
 上下文限定，网关/WAF 的 5xx 拦截页命中时也按内容拒绝处理——放弃的是该场景的熔断开路
 保护（每次请求付全链 failover 延迟），换取的是绝不因请求级拒绝 bench 掉健康账号。
 4xx 不在此例：内容无关的普通 4xx 走原样 commit 路径（无冷却无
-failover），带证据的 403/400 另按配额、模型拒绝或账号归因（见上文各节）。decisions
-selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 failover 计数，命中时各
-计数全零。锁定测试：`TestR6CallDecisionsContentRefusal5xx`（`internal/forward`）。
+failover），带证据的 403/400 另按配额、模型拒绝或账号归因（见上文各节）。
 
-## Unsupported parameter 学习
+## 方言改写重试
 
-`paramBlock` 按 `(provider, model)` 隔离：
-
-1. **400/422** body 命中已知 unsupported/unknown parameter 形式（deepseek 的 serde 反序列化错误以 422 应答同一类拒绝——"unknown field"/"unknown variant"，两拼写都触发）；
-2. 提取违规顶层字段；
-3. 当次剥离并重试一次；
-4. 后续请求在 `RewriteRequest` 后预防性剥离。
-
-同一学习-重试家族还有两条**改写型**课程（改写在 `internal/targetexec/failure.go`，措辞由各厂商的翻译器认领；只在本上游真的拒绝后才改写——接受该形状的上游永不被碰）：
+两条无状态一次性方言改写重试（改写在 `internal/provider/failure.go`，措辞由各厂商的翻译器认领；只在本上游真的拒绝后才改写一次，不记忆/不持久化）：
 
 - `developer_role`：chat 方言拒绝 OpenAI `developer` role——厂商措辞由各厂商的翻译器认领（volcengine `invalid value: \`developer\``、deepseek `unknown variant`——**400 与 422 两种拼写**、kimi-code `role 'developer' is not a valid role`、zhipu `角色信息不正确`），JSON-path 语法（`messages.role … developer`）留在公共规则 → 把 `messages[].role` 的 `developer` 改写为 `system` 后重试一次。
 - `thinking_adaptive`：anthropic 方言拒绝 budget 式 thinking（aqp 的翻译器认领 compass 网关的 400 `"thinking.type.enabled" is not supported for this model. Use "thinking.type.adaptive"`）→ 把 `thinking` 改写为 `{"type":"adaptive"}` 后重试一次。
 
-两条课程与剥参一样持久化在 `(provider, model)` 的 paramBlock 里，经 `applyParamBlock` 在后续请求上预先应用。
-
-以下字段永不自动剥离（never-strip 白名单；剥离只处理顶层字段、只重试一次——决策 4）：
-
-`model`、`messages`、`input`、`prompt`、`system`、`stream`、`tools`、`tool_choice`、`response_format`。
-
-剥参重试不占用 401 refresh 的 retry slot。匹配规则必须保守，不能根据裸的通用错误词锁模型或删除语义字段。
+改写重试不占用 401 refresh 的 retry slot。匹配规则必须保守，不能根据裸的通用错误词锁模型或删除语义字段。
 
 ## 全冷却等待
 
@@ -776,9 +735,7 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
   时等的是空位而非 horizon（事件驱动，见「并发上限（在途门禁）」）；链首已试失败、其余
   候选仅因并发占满而不可用时同样等空位，不要求全链都不可用；
 - 最多整体重试两次；等空位不按这次数，按时间预算（`2 × retry_wait`，见「并发上限（在途门禁）」）；
-- 重试轮共享首轮的 per-request 缓存：请求画像（rawProfile）与 route_policy selector 的
-  decisions 结果都按「每请求至多计算一次」缓存在 `serveState`，后续轮复用而非重新付费
-  （见 `docs/architecture/request-routing.md` 的 selector 一节）；
+- 重试轮共享首轮的 per-request 缓存：请求画像（rawProfile）按「每请求至多计算一次」缓存在 `serveState`；
 - 已恢复但本轮未尝试的目标应零等待重新调度（配额已知不可用——ultimate=0 或显式拒绝——与被 skip 的目标**不算**已恢复）；
 - `x-mp-force-provider` 和已断开的客户端不等待；
 - 终局分类应基于跨轮实际失败类别：纯限频返回 429 和 `Retry-After`，出现硬失败返回 502。配额已知不可用（新鲜 plan 快照 ultimate 窗口余量==0 **或** 显式 `Allowed=false`，决策 77）按限频类参与分类——全不可用 route 终局 429，`Retry-After` 取窗口 reset 与快照失鲜边界的较早者（没有 ultimate 窗口的拒绝只等失鲜边界；零 ultimate 窗口与拒绝并存时仍由**第一个**零窗口的 reset 界定；详见 `runtime-state.md` 的 Sticky/availability 一节）。
@@ -792,15 +749,14 @@ selector 腿同此判定（同一 8 KiB 窗口）：decisions 腿本就不记 fa
 它们不可用正是「排链那一刻」的状态，而等待层读到的是「失败那一刻」的状态——一个跑了数分钟的
 pass 不能停在链对兄弟的旧视图上（12-07：兄弟早已腾出空位，仍被读成「无目标可试」）。带回的
 只限本请求本来可用的目标：pin 之外的不算（pin 的收窄不是可用性）；须像链上目标一样通过请求
-适配（`routing.Planner.FittingTargets`，与 `ApplyWithProfile` 是同一个谓词）；带 grades 的
-route_policy 不带回（档位准入只在排链后的集合上判定）；context overflow 替换链后清空。被
+适配（`routing.Planner.FittingTargets`，与 `ApplyWithProfile` 是同一个谓词）；context overflow 替换链后清空。被
 request-aware 过滤的目标照旧不参与——它们在排链结果里，不在 `schedulerDropped` 里。
 
 `hasRecoveredUntried` 只依赖「是否存在 available 但本 pass 未尝试的目标」：冷却中途恢复（TOCTOU）或全部目标同时恢复时给予零等待重排，由 forward 的 round budget（≤2）防止无限循环。不再要求「至少仍有一个目标在冷却」。
 
 ## 流式保活（SSE keepalive）
 
-`stream_keepalive` 默认 15s，`"0"` 关闭。客户端面向的 SSE 流（`clientStream` 且 status < 300）在上游静默超过该间隔时，`targetexec` 经 `flushCopyHeartbeat` 向客户端写一帧 SSE 注释心跳（`: ping\n\n`，协议级 no-op）。契约边界：
+`stream_keepalive` 默认 15s，`"0"` 关闭。客户端面向的 SSE 流（`clientStream` 且 status < 300）在上游静默超过该间隔时，`forward` 经 `flushCopyHeartbeat` 向客户端写一帧 SSE 注释心跳（`: ping\n\n`，协议级 no-op）。契约边界：
 
 - **只在 commit（上游响应头已收到、`WriteHeader` 已发）之后才开始**——header 之前的连接失败仍完整保留透明 failover；代价是 header 之后上游在 prefill 中途断流无法再 failover，客户端看到断流（有意取舍，慢 TTFT 收益大于该窗口风险）。
 - 心跳写在响应链的**客户端写出侧**，不经过 body 读取侧的 CaptureResponse/CaptureUsage——request log 与 usage 永远见不到心跳帧。
@@ -811,7 +767,7 @@ request-aware 过滤的目标照旧不参与——它们在排链结果里，不
 
 `scheduling.upstream_timeout` 的 ctx 约束的是上游 Read。对端保持连接却不再读取（卡死的 worker、被遗弃未关闭的流式应答）时，内核缓冲填满后拷贝循环停在面向客户端的 `Write`/`Flush` 上，该 ctx 到期对它无效——2026-11-26 两个 handler 因此各被占住 8 小时以上，直到重启强关；期间的 goroutine、已捕获的应答体和账号的在途并发位一直被占着。现状（决策 55）：
 
-- `commit` 把本请求的截止时刻加尾宽限（`targetexec.clientWriteDeadline`：`min(5s, 预算)`）作为本应答**全部**客户端写的连接写 deadline——数据写、其后的 flush、keepalive 心跳，流式与非流式应答同此。deadline 经 `http.ResponseController` 抵达连接，前提是 `forward.countingResponseWriter` 与 `targetexec.timingResponseWriter` 都实现 `Unwrap`（两者还实现 `FlushError`：`http.Flusher.Flush` 报不出的小写入的失败其实发生在 flush 上）；任一 wrapper 丢掉 `Unwrap`，上限就静默失效，单元测试看不到——由 `internal/app` 的 `TestForward_ClientStopsReadingIsBoundedByUpstreamTimeout` 钉住。
+- `commit` 把本请求的截止时刻加尾宽限（`forward.clientWriteDeadline`：`min(5s, 预算)`）作为本应答**全部**客户端写的连接写 deadline——数据写、其后的 flush、keepalive 心跳，流式与非流式应答同此。deadline 经 `http.ResponseController` 抵达连接，前提是 `forward.timingResponseWriter` 实现 `Unwrap` 与 `FlushError`（`http.Flusher.Flush` 报不出的小写入的失败其实发生在 flush 上）；wrapper 丢掉 `Unwrap`，上限就静默失效，单元测试看不到——由 `internal/app` 的 `TestForward_ClientStopsReadingIsBoundedByUpstreamTimeout` 钉住。
 - 跨过该时刻的写以 deadline 错误失败（`errors.Is(err, os.ErrDeadlineExceeded)`），拷贝循环以 `streamWriteStalled` 返回：handler 退栈、在途并发位释放、上游 body 关闭，不计熔断，账号保持可调度；serve.log 落 Warn `client stopped reading — a client write blocked past the upstream timeout; stream abandoned; not an upstream fault`（归因契约见 `protocol-conversion.md`「提交后流中止的归因日志」⑤）。连接由 net/http 在请求结束时关闭，不做 keep-alive 复用。
 - **尾宽限**：调度超时后上游在途的最后一块与 watcher 合成的错误终态要交付给**正常读取**的客户端，严格的同一截止会把这段尾巴连同错误终态一起切掉；对端确实停止读取时，宽限耗尽即放弃。短 `upstream_timeout` 下宽限不超过预算本身，上限等比例收紧。
 - **为什么不做成独立的失速检测**：对端是否「读得慢」代理无从判断（内核缓冲、自动调优、零窗口探测退避都是平台状态），而「请求不得超出自己的时间预算」是 `upstream_timeout` 已有的语义——这里补的只是它在客户端写一侧的执行缺口，不是新策略。
@@ -823,7 +779,7 @@ request-aware 过滤的目标照旧不参与——它们在排链结果里，不
 - 并发上限（在途门禁）：账本、门禁与两个 seam 见 `docs/engineering/testing.md` 的对应行；锁定测试
   `internal/runtime` 的 `TestTakeInflightSlotGatesOnLearnedCap`、`TestConcurrencyCapProbesUpAfterFullOccupancySuccesses`、
   `TestReleaseInflightSlotNoVerdictLeavesProbeStreak`、`TestWaitInflightSlotWakesWhenASlotFrees`、
-  `TestInflightOutcomeMapsOntoTheLedger`，`internal/targetexec` 的 `TestExecutorSkipsSaturatedAccountBeforeDispatch`、
+  `TestInflightOutcomeMapsOntoTheLedger`，`internal/forward` 的 `TestExecutorSkipsSaturatedAccountBeforeDispatch`、
   `TestExecutorConcurrency429TeachesLimitInsteadOfCooldown`，`internal/routing` 的 `TestDecideFailureSaturation`，
   `internal/forward` 的 `TestServeAllSaturatedWaitsForASlotThenCommits`，`internal/app` 的
   `TestForward_SaturatedAccountIsSkippedWithoutUpstreamCall`、`TestForward_AllTargetsSaturatedWaitsForASlot`、
@@ -833,56 +789,48 @@ request-aware 过滤的目标照旧不参与——它们在排链结果里，不
   `TestServeAllSaturatedSlotBudgetEndsIn429`、`TestServeFailedSlotRoundStillSpendsARetryRound`、
   `TestServeSlotRetryTakesATargetThatBecameAvailable`、`TestServeSlotWaitNonSaturatedSkipSpendsARetryRound`，决策 53/75 的 2026-12-10 修订）；链首已试失败、兄弟饱和时等空位，以及
   调度留下的兄弟进入等待层（`internal/forward` 的 `forward_wait_targets_test.go`、
-  `internal/app` 的 `forward_saturated_sibling_test.go`，决策 75）；全链失败的收口行（`internal/forward` 的
-  `failover_closing_line_test.go`、`internal/app` 的 `forward_terminal_line_test.go`，决策 76）：一行即终局，
+  `internal/app` 的 `forward_concurrency_test.go`，决策 75）；全链失败的收口行（`internal/forward` 的
+  `failover_closing_line_test.go`、`internal/app` 的 `forward_concurrency_test.go`，决策 76）：一行即终局，
   跳数 = 该链的 hop 行数 = 终态行 attempt 序号、pass 数跨轮累计、状态 = 客户端拿到的 502/429，
-  request log 关闭时照落、warn 级过滤下仍可见；分类入口的唯一性由 `internal/archtest` 的
-  `TestRateLimitPolicyArchitecture` 钉住（分类入口唯一：五个调用上游的路径各恰好一次
-  `ClassifyFailure`、组合根不得有解析副本、翻译器只在入口内被问到）。
+  request log 关闭时照落、warn 级过滤下仍可见。
 - 2xx-HTML 伪成功：两臂判定、502 语义 failover+熔断、标题进诊断、真实 JSON 提交不受
   peek 影响、流式请求不做 body peek（keepalive 契约）。
 - 内容性拒绝 5xx：failover 但零冷却记账（熔断/失败指标/releases 各就各位）、普通 5xx 仍记账。
 - transient/quota/daily 及 body/header reset 优先级。
-- 普通 target 与 decisions selector leg 的 429（含被翻译成限频的非 429 应答）kind/horizon、冷却 metric、quota refresh 一致；decisions 腿本就不记 failover 计数。
+- 429（含被翻译成限频的非 429 应答）kind/horizon、冷却 metric、quota refresh 与 `noteRateLimit`（`StatusCode == 429 || decision.Kind == RateLimitConcurrency`）一致。
 - 同 provider 不同 model 的锁和 paramBlock 隔离。
 - empty stream 的 EOF、client cancel、upstream read error。
-- 上游 403 归因（`internal/app/forward_403_attribution_test.go`、`internal/targetexec`
+- 上游 403 归因（`internal/app/forward_error_attribution_test.go`、`internal/forward`
   的 `TestExecutor403FailureScope`）：账号停用码换候选并记熔断、末候选终态 502；网关拒绝
   换候选、末候选保留原始 403，两种都计一次网关拒绝、零 failure 记账、零凭据记录；通用
-  HTML 403 原样 commit。Auth 层失败（`internal/targetexec` 的
+  HTML 403 原样 commit。Auth 层失败（`internal/forward` 的
   `TestExecutorAuthLayerFailureKeepsObservedStatus`）：立即 failover、腿带观测到的 403 与错误
   文本、不派发上游请求、不计 failure——带网关页面的 403 另计一次网关拒绝并按网关拒绝记日志。
 - 网关拒绝熔断（`internal/runtime` 的 `TestRecordGatewayRefusalOpensCircuitAtSix`、
   `TestGatewayRefusalStreakIsItsOwnCounter`、`TestRecordGatewayRefusalPersistGateAndGeneration`、
   `TestRestoreHealthGatewayRefusedCircuitReopensOnNextRefusal`；`internal/app` 的
-  `TestForward_GatewayRefusalStormOpensCircuit`；`internal/admin` 的 `TestDashboardCredentialAlerts`）：
+  `TestForward_GatewayRefusalStormOpensCircuit`；`internal/web` 的 `TestDashboardCredentialAlerts`）：
   第 5 次不开、第 6 次开、cooldown 后单探针、被拒的探针重新开路、成功清计数；拒绝与硬失败
   两条计数互不叠加、拒绝不进 failure 计数；窗口内的突发不算、陈旧 generation 不教；恢复的
   熔断在下一次被拒的探针上重新开路；端到端开路后请求不再触达被拒账号；带网关页面的同步
   错误不进凭据横幅。
-- 订阅失效归因（`internal/targetexec` 的 `TestExecutorLapsedPlanSubscriptionFailsOver` 与
+- 订阅失效归因（`internal/forward` 的 `TestExecutorLapsedPlanSubscriptionFailsOver` 与
   `TestExecutorQuotaProofOutranksSubscriptionAttribution`、`internal/app` 的
   `TestForward_LapsedPlanSubscriptionFailsOverE2E`；措辞边界在 `internal/provider` 的
   `TestStepPlanTranslateError`）：message 证明无有效订阅 → 认证失败记账 + failover、末候选终态
   502、腿带上游错误体；轮转池里无请求吸收该 400；套餐档位不含该模型、请求内容回显措辞、普通
   400 均不归因；配额佐证优先于订阅失效；同一份字节在不翻译的 provider 上按普通 4xx 提交。
-- 错误翻译协议（`internal/targetexec` 的 `TestExecutorPolicyIsKeyedByTheTranslatedFault`、`TestClassifyFailureVendorWordingIsTheVendorsOwn`，
+- 错误翻译协议（`internal/forward` 的 `TestExecutorPolicyIsKeyedByTheTranslatedFault`、`TestClassifyFailureVendorWordingIsTheVendorsOwn`，
   `internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`）：策略只按翻译出的公共语义选；
   厂商措辞只在带该厂商翻译器的 provider 上生效。
-- 公共词表白名单（`internal/archtest/architecture_error_vocabulary_contract_test.go` 与
-  `architecture_error_wording_inline_contract_test.go`）：
+- 公共词表白名单（`internal/archtest/architecture_error_vocabulary_contract_test.go`）：
   `TestCommonVocabularyIsAFrozenAllowlist` 逐条冻结公共词表（增条目、改条目、新增表均红），
   `TestCommonFailureVocabularyNamesNoVendor` 公共规则文件（注释在内）不出现厂商名，
-  `TestCommonRulesCarryNoInlineWording` 规则文件里不内联比较上游措辞，
-  `TestTargetexecDeclaresNoVocabularyOutsideTheRuleFiles` 规则文件之外不声明措辞表，
-  `TestVendorErrorTranslatorsAreWired` 每个翻译器恰好被一个 provider 嵌入。变异检查：往公共表补
-  一条厂商措辞、注释里点名厂商、写一个没人嵌入的翻译器，三者均红；同日复核再验五项：往公共表
-  加回一条已迁走的措辞、在账号停用判定里内联一个新码、在 `executor.go` 新声明一张措辞表、给网关
-  拒绝词表加一条、给 reset hint 的单位 `switch` 加一个分支、摘掉 typesafe 的翻译器嵌入，均红。
-- 凭据拒绝记录（`internal/targetexec` 的 `TestExecutorRecordsCredentialDenialOnlyForAccountAttributions`、
-  `internal/admin` 的 `TestDashboardForwardCredentialDenials`、`internal/app` 的
+  `TestVendorErrorTranslatorsAreWired` 每个翻译器恰好被一个 provider 嵌入。
+- 凭据拒绝记录（`internal/forward` 的 `TestExecutorRecordsCredentialDenialOnlyForAccountAttributions`、
+  `internal/web` 的 `TestDashboardForwardCredentialDenials`、`internal/app` 的
   `TestForward_CredentialDenialSurfacesInStatusE2E`）：三处账号归因各上报恰好一条、其它失败
-  类别静默；三类经真实 admin 端口出现在 `credential_alerts` / `quota[name].denial` / Schedule
+  类别静默；三类经真实 web 端口出现在 `credential_alerts` / `quota[name].denial` / Schedule
   徽标并在账号恢复后一起消失；轮询的横幅级记录优先、非凭据类同步失败不遮蔽拒绝。
 - 全链失败终态行与每跳落腿（`internal/forward/terminal_row_test.go`、`internal/app` 的
   `TestForward_AllTargetsFailedFoldsLegsIntoTerminalRow`）：终态行字段逐一断言（哨兵
@@ -890,15 +838,15 @@ request-aware 过滤的目标照旧不参与——它们在排链结果里，不
   client 断开不落行、列表折叠为一行终态且不贡献 token。腿行带该跳的墙钟延迟与上游模型
   （`TestServeLegCarriesHopLatencyAndUpstreamModel`：上游跳的延迟 ≥ 夹具保证的下限、门禁
   跳过的低于它；`failed_hops[].latency_ms` 的端到端断言在折叠用例里）。
-- 提交后流中止归因（`internal/targetexec/executor_stream_abort_test.go`）：对端写失败先于上游终态在普通与 keepalive 两条拷贝路径都打 client 断开行、不得误判上游截断；上游自带错误终态打 Warn 带摘录；上游已送达终态后的写失败与完整流不打行（契约在 `docs/architecture/protocol-conversion.md`「提交后流中止的归因日志」）。
+- 提交后流中止归因（`internal/forward/executor_stream_abort_test.go`）：对端写失败先于上游终态在普通与 keepalive 两条拷贝路径都打 client 断开行、不得误判上游截断；上游自带错误终态打 Warn 带摘录；上游已送达终态后的写失败与完整流不打行（契约在 `docs/architecture/protocol-conversion.md`「提交后流中止的归因日志」）。
 - SSE keepalive：静默期心跳帧、ttft 不被心跳标记、录制链/缓存无心跳、client gone 后 reader goroutine 释放。
-- 客户端写入上限（`internal/targetexec/executor_client_stall_test.go`、`internal/forward/writer_unwrap_test.go`、
-  `internal/app/forward_client_stall_test.go`）：不读取的对端下 handler 在预算 + 尾宽限处返回（下界断言证明
+- 客户端写入上限（`internal/forward/executor_client_stall_test.go`、
+  `internal/app/forward_first_byte_test.go`）：不读取的对端下 handler 在预算 + 尾宽限处返回（下界断言证明
   不是被别的出口提前放掉的）、在途位释放、上游关闭、零熔断记账、恰好一条 `client stopped reading` 行；
   六种阻塞位置各一例（普通/keepalive 拷贝的连接写、二者的小写入 flush、非流式体的 flush、上游静默期的心跳
   flush）——flush 各例里上游在 flush 阻塞期间到点结束，超时必须从 flush 本身读出，否则流被归到
   `scheduling timeout`；真实 TCP keep-alive 连接上的健康对照（deadline 已过后的下一请求照常复用连接）；
-  `countingResponseWriter` 的 `Unwrap`/`FlushError` 让 ResponseController 抵达真实连接。
+  `timingResponseWriter` 的 `Unwrap`/`FlushError` 让 ResponseController 抵达真实连接。
 - cooldown 全部恢复、部分恢复、跨轮纯 429、混合硬失败。
 - request-aware/context retry 后的实际目标冷却判定。
 - usage 账本归一化：inclusive wire（openai `prompt_tokens` / responses

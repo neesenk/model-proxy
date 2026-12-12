@@ -16,7 +16,7 @@ import (
 
 	"model-proxy/internal/accounts"
 	configdomain "model-proxy/internal/config"
-	observeevents "model-proxy/internal/observe/events"
+	observeevents "model-proxy/internal/observe/counters"
 )
 
 // ---- MCP gateway test harness ----
@@ -486,87 +486,6 @@ func TestMCPGateway_SSEStreamsUnbuffered(t *testing.T) {
 	close(proceed)
 }
 
-// TestMCPGateway_SessionAccountRemovedFailsClosed: after a reload that drops
-// the session's account from the pool, requests on the old session fail
-// closed (410) instead of drifting to another credential.
-func TestMCPGateway_SessionAccountRemovedFailsClosed(t *testing.T) {
-	up := &fakeMCPUpstream{sessionID: "up-1"}
-	upSrv := httptest.NewServer(http.HandlerFunc(up.serve))
-	t.Cleanup(upSrv.Close)
-
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	writeMCPKeys(t, "zhipu", "k-A", "k-B") // pool: #aaa (k-A), #bbb (k-B)
-
-	// Programmatic config for construction; YAML twin for Reload (which loads
-	// from disk).
-	cfg := &configdomain.Config{
-		Listen: "127.0.0.1:0",
-		Providers: map[string]configdomain.Provider{
-			"zhipu": {Provider: "zhipu", OpenAIBaseURL: "http://127.0.0.1:1", Models: []string{"m"}},
-		},
-		MCP: map[string]configdomain.MCPServer{"zs": {Provider: "zhipu", URL: upSrv.URL}},
-	}
-	yamlPath := filepath.Join(home, "config.yaml")
-	yaml := fmt.Sprintf(`listen: 127.0.0.1:0
-providers:
-  zhipu:
-    provider_id: zhipu
-    openai_base_url: http://127.0.0.1:1
-    models: [m]
-mcp:
-  zs:
-    provider: zhipu
-    url: %s
-`, upSrv.URL)
-	if err := os.WriteFile(yamlPath, []byte(yaml), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	p := newTestProxy(t, cfg)
-	srv := httptest.NewServer(http.HandlerFunc(p.Handler))
-	t.Cleanup(srv.Close)
-
-	// RR first pick lands wherever the stable account-id hashes sort; read the
-	// bound credential from the upstream instead of assuming an order.
-	resp := mcpPost(t, srv.URL+"/mcp/zs", "", mcpInitBody)
-	localSID := resp.Header.Get("Mcp-Session-Id")
-	resp.Body.Close()
-	if localSID == "" {
-		t.Fatal("no local session minted")
-	}
-	up.mu.Lock()
-	boundAuth := up.hits[0].auth
-	up.mu.Unlock()
-	var remaining string
-	switch boundAuth {
-	case "Bearer k-A":
-		remaining = "k-B"
-	case "Bearer k-B":
-		remaining = "k-A"
-	default:
-		t.Fatalf("unexpected bound credential %q", boundAuth)
-	}
-
-	// Drop the session's account from the pool and reload.
-	writeMCPKeys(t, "zhipu", remaining)
-	if err := p.Reload(yamlPath); err != nil {
-		t.Fatalf("reload: %v", err)
-	}
-	resp = mcpPost(t, srv.URL+"/mcp/zs", localSID, mcpCallBody)
-	if resp.StatusCode != http.StatusGone {
-		t.Fatalf("stale session = %d, want 410", resp.StatusCode)
-	}
-	resp.Body.Close()
-	// The failed request must not have reached upstream with the other account.
-	up.mu.Lock()
-	defer up.mu.Unlock()
-	for i := range up.hits {
-		if i > 0 {
-			t.Fatalf("stale session reached upstream after account removal: %+v", up.hits)
-		}
-	}
-}
-
 // TestMCPGateway_RequestLogKind: MCP exchanges land in the request log with
 // kind="mcp", the JSON-RPC method, the /mcp/ path and the account, using the
 // same JSONL sink as LLM traffic.
@@ -840,33 +759,12 @@ func TestMCPGateway_RequestLogAttribution(t *testing.T) {
 
 func mustRead(resp *http.Response) string {
 	defer resp.Body.Close()
-	buf := &strings.Builder{}
-	chunk := make([]byte, 4096)
-	for {
-		n, err := resp.Body.Read(chunk)
-		buf.Write(chunk[:n])
-		if err != nil {
-			break
-		}
-	}
-	return buf.String()
+	b, _ := io.ReadAll(resp.Body)
+	return string(b)
 }
 
 func readBodyString(resp *http.Response) (string, error) {
-	defer resp.Body.Close()
-	return mustRead2(resp)
-}
-
-func mustRead2(resp *http.Response) (string, error) {
-	buf := &strings.Builder{}
-	chunk := make([]byte, 4096)
-	for {
-		n, err := resp.Body.Read(chunk)
-		buf.Write(chunk[:n])
-		if err != nil {
-			return buf.String(), nil
-		}
-	}
+	return mustRead(resp), nil
 }
 
 // TestMCPGateway_EnvStaticHeaders: env-referenced static headers reach the
@@ -888,89 +786,6 @@ func TestMCPGateway_EnvStaticHeaders(t *testing.T) {
 	if got := up.auths()[0]; got != "tvly-test-1" {
 		t.Fatalf("static header = %q (note: raw value, not Bearer)", got)
 	}
-}
-
-// TestMCPGateway_GuardSecrets: guard.mcp_secrets scans outbound MCP bodies —
-// block rejects with 400 (upstream never sees it), redact rewrites before
-// forwarding, log passes through; all audited by pattern NAME only.
-func TestMCPGateway_GuardSecrets(t *testing.T) {
-	const secretBody = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{"q":"` + guardFixtureKey + `"}}}`
-	newGuardedProxy := func(t *testing.T, action string) (*httptest.Server, *fakeMCPUpstream) {
-		t.Helper()
-		up := &fakeMCPUpstream{}
-		upSrv := httptest.NewServer(http.HandlerFunc(up.serve))
-		t.Cleanup(upSrv.Close)
-		t.Setenv("HOME", t.TempDir())
-		writeMCPKeys(t, "zhipu", "k-A")
-		cfg := &configdomain.Config{
-			Listen: "127.0.0.1:0",
-			Providers: map[string]configdomain.Provider{
-				"zhipu": {Provider: "zhipu", OpenAIBaseURL: "http://127.0.0.1:1", Models: []string{"m"}},
-			},
-			Guard: configdomain.GuardConfig{MCPSecrets: action},
-			MCP:   map[string]configdomain.MCPServer{"zs": {Provider: "zhipu", URL: upSrv.URL}},
-		}
-		p := newTestProxy(t, cfg)
-		srv := httptest.NewServer(http.HandlerFunc(p.Handler))
-		t.Cleanup(srv.Close)
-		return srv, up
-	}
-
-	// block: 400, upstream untouched.
-	srv, up := newGuardedProxy(t, "block")
-	resp := mcpPost(t, srv.URL+"/mcp/zs", "", secretBody)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("block = %d, want 400", resp.StatusCode)
-	}
-	resp.Body.Close()
-	if len(up.auths()) != 0 {
-		t.Fatal("blocked body reached upstream")
-	}
-
-	// redact: upstream receives [REDACTED], never the fixture bytes.
-	srv, up = newGuardedProxy(t, "redact")
-	resp = mcpPost(t, srv.URL+"/mcp/zs", "", secretBody)
-	if resp.StatusCode != 200 {
-		t.Fatalf("redact = %d", resp.StatusCode)
-	}
-	resp.Body.Close()
-	if got := readAllString(up); !strings.Contains(got, "[REDACTED]") || strings.Contains(got, "IOSFODNN7") {
-		t.Fatalf("redact upstream body = %q", got)
-	}
-
-	// log: passes through verbatim.
-	srv, up = newGuardedProxy(t, "log")
-	resp = mcpPost(t, srv.URL+"/mcp/zs", "", secretBody)
-	if resp.StatusCode != 200 {
-		t.Fatalf("log = %d", resp.StatusCode)
-	}
-	resp.Body.Close()
-	if got := readAllString(up); !strings.Contains(got, "IOSFODNN7") {
-		t.Fatalf("log should pass body verbatim, upstream = %q", got)
-	}
-
-	// off (default): no scan at all.
-	srv, up = newGuardedProxy(t, "")
-	resp = mcpPost(t, srv.URL+"/mcp/zs", "", secretBody)
-	if resp.StatusCode != 200 {
-		t.Fatalf("off = %d", resp.StatusCode)
-	}
-	resp.Body.Close()
-	if got := readAllString(up); !strings.Contains(got, "IOSFODNN7") {
-		t.Fatalf("off should pass body verbatim, upstream = %q", got)
-	}
-}
-
-// readAllString concatenates all request bodies the fake upstream saw.
-func readAllString(up *fakeMCPUpstream) string {
-	up.mu.Lock()
-	defer up.mu.Unlock()
-	var b strings.Builder
-	for _, body := range up.bodies {
-		b.WriteString(body)
-		b.WriteByte('\n')
-	}
-	return b.String()
 }
 
 // TestMCPGateway_LegacySSE: the legacy HTTP+SSE transport — GET rewrites the

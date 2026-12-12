@@ -8,12 +8,12 @@
 package app
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -139,37 +139,6 @@ func TestLoadBalanceStickyKeyFromBodySession(t *testing.T) {
 	}
 }
 
-// TestDebugRoutePreviewBindsOnBodySession: the /debug/route preview derives
-// the same affinity key as the forward path — a body-session request previews
-// as parked on the provider its real request took, instead of previewing an
-// unrelated rotation slot.
-func TestDebugRoutePreviewBindsOnBodySession(t *testing.T) {
-	p, base := bodySessionFixture(t, nil)
-	postBodySession(t, base, "body-session-park", "pck-1")
-	awaitRecordCount(t, p.reqLog.Directory(), 1)
-
-	body := `{"model":"m","prompt_cache_key":"pck-1","messages":[{"role":"user","content":"preview"}]}`
-	resp, err := http.Post(base+"/debug/route?proto=openai", "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var out struct {
-		SessionKey     string           `json:"session_key"`
-		ScheduleSource string           `json:"schedule_source"`
-		Ordered        []map[string]any `json:"ordered"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		t.Fatalf("preview json: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK || len(out.Ordered) == 0 {
-		t.Fatalf("preview status = %d ordered = %v, want 200 with a chain", resp.StatusCode, out.Ordered)
-	}
-	if out.SessionKey != "pck-1" || out.ScheduleSource != "sticky" || out.Ordered[0]["provider"] != "a" {
-		t.Fatalf("preview = session_key %q source %q first %v, want the pck-1 binding on a (sticky)", out.SessionKey, out.ScheduleSource, out.Ordered[0]["provider"])
-	}
-}
-
 // TestStickyDwellStartsAtResponseEnd: a response that outlasts the dwell
 // must not expire its own conversation. The binding is re-stamped when the
 // response ends, so the next turn of the same session still finds it parked
@@ -220,9 +189,14 @@ func TestStickyDwellStartsAtResponseEnd(t *testing.T) {
 // merely keep the binding never move it.
 func TestStickyDwellRouteKeyedBindingStampedAtResponseEnd(t *testing.T) {
 	hold := &holdGate{hit: make(chan struct{}, 1), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseHold := func() { releaseOnce.Do(func() { close(hold.release) }) }
 	// Quota ranking: sessionless traffic parks on the route key (load_balance
 	// rotates sessionless requests instead and writes no binding).
 	p, base := stickyFixture(t, hold, nil)
+	// Registered AFTER stickyFixture's t.Cleanup(upstream.Close) so LIFO
+	// unblocks the handler before Close waits.
+	t.Cleanup(releaseHold)
 
 	// The binding request is mid-response on the provider it just bound.
 	done := make(chan error, 1)
@@ -235,7 +209,7 @@ func TestStickyDwellRouteKeyedBindingStampedAtResponseEnd(t *testing.T) {
 	// The binding's stamp is two days old while the response is still running.
 	stale := time.Now().Add(-48 * time.Hour)
 	p.runtimeState.SetSticky("m", runtimestate.Sticky{Provider: parked.Provider, Since: stale}, 1)
-	close(hold.release)
+	releaseHold()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}

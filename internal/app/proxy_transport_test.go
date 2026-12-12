@@ -187,7 +187,7 @@ func TestModelRefreshRuntimeClientHonorsProviderProxy(t *testing.T) {
 		ProxyURL: proxy.server.URL,
 	}
 	p := newTestProxy(t, cfg)
-	ports := p.adminPorts(func() string { return "" }, nil, nil, nil)
+	ports := p.adminPorts(func() string { return "" }, nil, nil)
 
 	get := func(provider string) {
 		t.Helper()

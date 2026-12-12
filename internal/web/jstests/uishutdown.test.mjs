@@ -77,7 +77,12 @@ test('Live 页收到 daemon 的重启通知后进入「服务重启中」而非�
   };
   const outcome = await exited;
   const elapsed = Date.now() - stoppedAt;
-  await sample();
+  // Wait for the browser event loop to process the final SSE shutdown frame
+  // and flip the header indicator rather than taking one racy snapshot.
+  await ctx.waitFor('header reflects shutdown state', async () => {
+    await sample();
+    return shown.has('warn') || shown.has('err');
+  }, 5000);
   // The daemon is gone; the shared teardown must not wait on it again until
   // the restart below hands it a new process.
   ctx.proxy = null;

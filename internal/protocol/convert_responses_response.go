@@ -164,36 +164,95 @@ func convertResponsesToAnthropic(body []byte) ([]byte, error) {
 	return sonic.Marshal(out)
 }
 
-// responsesUsageToAnthropic maps a Responses usage object to anthropic usage.
-// responses input_tokens INCLUDES cached AND cache-write tokens
-// (input_tokens_details); anthropic counts both separately from input_tokens —
-// split them out, clamped ≥0 (same convention as chat→anthropic). The direct
-// cache_creation_input_tokens spelling wins over details.cache_write_tokens.
-func responsesUsageToAnthropic(u any) map[string]any {
-	um := asMap(u)
+// extractResponsesUsage reads a Responses usage object into its token counts.
+// The direct cache_creation_input_tokens spelling wins over
+// input_tokens_details.cache_write_tokens.
+func extractResponsesUsage(um map[string]any) (in, out, cached, cacheCreate, reasoning int) {
 	if um == nil {
-		return map[string]any{"input_tokens": 0, "output_tokens": 0}
+		return 0, 0, 0, 0, 0
 	}
-	cached := intOf(asMap(um["input_tokens_details"])["cached_tokens"])
-	cacheCreate := intOf(um["cache_creation_input_tokens"])
+	in = intOf(um["input_tokens"])
+	out = intOf(um["output_tokens"])
+	inDetails := asMap(um["input_tokens_details"])
+	cached = intOf(inDetails["cached_tokens"])
+	cacheCreate = intOf(um["cache_creation_input_tokens"])
 	if cacheCreate == 0 {
-		cacheCreate = intOf(asMap(um["input_tokens_details"])["cache_write_tokens"])
+		cacheCreate = intOf(inDetails["cache_write_tokens"])
 	}
-	inTok := intOf(um["input_tokens"]) - cached - cacheCreate
+	reasoning = intOf(asMap(um["output_tokens_details"])["reasoning_tokens"])
+	return in, out, cached, cacheCreate, reasoning
+}
+
+// anthropicUsageMap builds an Anthropic usage map from an inclusive input count
+// (OpenAI prompt_tokens or Responses input_tokens), splitting out cached and
+// cache-creation tokens (clamped ≥0).
+func anthropicUsageMap(inclusiveInput, output, cached, cacheCreate int) map[string]any {
+	inTok := inclusiveInput - cached - cacheCreate
 	if inTok < 0 {
 		inTok = 0
 	}
-	out := map[string]any{
-		"input_tokens":  inTok,
-		"output_tokens": intOf(um["output_tokens"]),
-	}
+	m := map[string]any{"input_tokens": inTok, "output_tokens": output}
 	if cached > 0 {
-		out["cache_read_input_tokens"] = cached
+		m["cache_read_input_tokens"] = cached
 	}
 	if cacheCreate > 0 {
-		out["cache_creation_input_tokens"] = cacheCreate
+		m["cache_creation_input_tokens"] = cacheCreate
 	}
-	return out
+	return m
+}
+
+// chatUsageMap builds an OpenAI Chat Completions usage map from inclusive
+// prompt/completion counts and optional cache/reasoning details.
+func chatUsageMap(prompt, completion, cached, cacheCreate, reasoning int) map[string]any {
+	m := map[string]any{
+		"prompt_tokens":     prompt,
+		"completion_tokens": completion,
+		"total_tokens":      prompt + completion,
+	}
+	details := map[string]any{}
+	if cached > 0 {
+		details["cached_tokens"] = cached
+	}
+	if cacheCreate > 0 {
+		details["cache_write_tokens"] = cacheCreate
+	}
+	if len(details) > 0 {
+		m["prompt_tokens_details"] = details
+	}
+	if reasoning > 0 {
+		m["completion_tokens_details"] = map[string]any{"reasoning_tokens": reasoning}
+	}
+	return m
+}
+
+// responsesUsageMap builds a Responses API usage map from inclusive
+// input/output counts and optional cache/reasoning details.
+func responsesUsageMap(input, output, cached, cacheCreate, reasoning int) map[string]any {
+	m := map[string]any{
+		"input_tokens":  input,
+		"output_tokens": output,
+		"total_tokens":  input + output,
+	}
+	details := map[string]any{}
+	if cached > 0 {
+		details["cached_tokens"] = cached
+	}
+	if cacheCreate > 0 {
+		details["cache_write_tokens"] = cacheCreate
+	}
+	if len(details) > 0 {
+		m["input_tokens_details"] = details
+	}
+	if reasoning > 0 {
+		m["output_tokens_details"] = map[string]any{"reasoning_tokens": reasoning}
+	}
+	return m
+}
+
+// responsesUsageToAnthropic maps a Responses usage object to anthropic usage.
+func responsesUsageToAnthropic(u any) map[string]any {
+	in, out, cached, cacheCreate, _ := extractResponsesUsage(asMap(u))
+	return anthropicUsageMap(in, out, cached, cacheCreate)
 }
 
 // intOf coerces a JSON number to int (sonic decodes to float64).
@@ -314,46 +373,11 @@ func convertResponsesToOpenAI(body []byte) ([]byte, error) {
 }
 
 func responsesUsageToOpenAI(u any) map[string]any {
-	um := asMap(u)
-	in, out := 0, 0
-	cached, reasoning := 0, 0
-	created := 0
-	if um != nil {
-		in = intOf(um["input_tokens"])
-		out = intOf(um["output_tokens"])
-		cached = intOf(asMap(um["input_tokens_details"])["cached_tokens"])
-		created = intOf(um["cache_creation_input_tokens"])
-		if created == 0 {
-			created = intOf(asMap(um["input_tokens_details"])["cache_write_tokens"])
-		}
-		reasoning = intOf(asMap(um["output_tokens_details"])["reasoning_tokens"])
-	}
-	m := map[string]any{
-		"prompt_tokens":     in,
-		"completion_tokens": out,
-		"total_tokens":      in + out,
-	}
-	details := map[string]any{}
-	if cached > 0 {
-		details["cached_tokens"] = cached
-	}
-	if created > 0 {
-		details["cache_write_tokens"] = created
-	}
-	if len(details) > 0 {
-		m["prompt_tokens_details"] = details
-	}
-	if reasoning > 0 {
-		m["completion_tokens_details"] = map[string]any{"reasoning_tokens": reasoning}
-	}
-	return m
+	in, out, cached, created, reasoning := extractResponsesUsage(asMap(u))
+	return chatUsageMap(in, out, cached, created, reasoning)
 }
 
 // --- response: anthropic → responses ---
-
-func convertAnthropicResponseToResponses(body []byte) ([]byte, error) {
-	return convertAnthropicResponseToResponsesNS(body, r2cCtx{})
-}
 
 func convertAnthropicResponseToResponsesNS(body []byte, r2c r2cCtx) ([]byte, error) {
 	var src map[string]any
@@ -472,10 +496,6 @@ func convertAnthropicResponseToResponsesNS(body []byte, r2c r2cCtx) ([]byte, err
 }
 
 // --- response: openai-chat → responses ---
-
-func convertOpenAIResponseToResponses(body []byte) ([]byte, error) {
-	return convertOpenAIResponseToResponsesNS(body, r2cCtx{})
-}
 
 // convertOpenAIResponseToResponsesNS converts with the responses→chat
 // context: MCP namespace restore + custom/freeform tool unwrapping (zero
@@ -655,59 +675,29 @@ func convertOpenAIResponseToResponsesNS(body []byte, r2c r2cCtx) ([]byte, error)
 // cache reads surfaced via input_tokens_details.
 func anthropicUsageToResponses(u any) map[string]any {
 	um := asMap(u)
-	in, out := 0, 0
-	cached, created := 0, 0
+	in, out, cached, created := 0, 0, 0, 0
 	if um != nil {
 		in = intOf(um["input_tokens"])
 		out = intOf(um["output_tokens"])
 		cached = intOf(um["cache_read_input_tokens"])
 		created = intOf(um["cache_creation_input_tokens"])
 	}
-	total := in + cached + created
-	m := map[string]any{"input_tokens": total, "output_tokens": out, "total_tokens": total + out}
-	// Both cache shares ride inside the inclusive input_tokens; the details
-	// spelling surfaces them for the usage scanners (converter convention).
-	details := map[string]any{}
-	if cached > 0 {
-		details["cached_tokens"] = cached
-	}
-	if created > 0 {
-		details["cache_write_tokens"] = created
-	}
-	if len(details) > 0 {
-		m["input_tokens_details"] = details
-	}
-	return m
+	return responsesUsageMap(in+cached+created, out, cached, created, 0)
 }
 
 func openAIUsageToResponses(u any) map[string]any {
 	um := asMap(u)
-	in, out := 0, 0
-	cached, reasoning := 0, 0
-	created := 0
+	in, out, cached, created, reasoning := 0, 0, 0, 0, 0
 	if um != nil {
 		in = intOf(um["prompt_tokens"])
 		out = intOf(um["completion_tokens"])
-		cached = intOf(asMap(um["prompt_tokens_details"])["cached_tokens"])
-		created = intOf(asMap(um["prompt_tokens_details"])["cache_write_tokens"])
+		pDetails := asMap(um["prompt_tokens_details"])
+		cached = intOf(pDetails["cached_tokens"])
+		created = intOf(pDetails["cache_write_tokens"])
 		if created == 0 {
 			created = intOf(um["cache_creation_input_tokens"])
 		}
 		reasoning = intOf(asMap(um["completion_tokens_details"])["reasoning_tokens"])
 	}
-	m := map[string]any{"input_tokens": in, "output_tokens": out, "total_tokens": in + out}
-	details := map[string]any{}
-	if cached > 0 {
-		details["cached_tokens"] = cached
-	}
-	if created > 0 {
-		details["cache_write_tokens"] = created
-	}
-	if len(details) > 0 {
-		m["input_tokens_details"] = details
-	}
-	if reasoning > 0 {
-		m["output_tokens_details"] = map[string]any{"reasoning_tokens": reasoning}
-	}
-	return m
+	return responsesUsageMap(in, out, cached, created, reasoning)
 }

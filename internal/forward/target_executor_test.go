@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"model-proxy/internal/protocol"
-	"model-proxy/internal/targetexec"
 )
 
 // TestTargetExecutorKeepsANilResponsesStateANilInterface: the executor guards
@@ -17,12 +16,12 @@ import (
 // executor must see a nil interface; with one, the store itself.
 func TestTargetExecutorKeepsANilResponsesStateANilInterface(t *testing.T) {
 	services := Services{
-		Client:        &http.Client{},
-		NewHealthGate: func(Snapshot) targetexec.HealthGate { return newFakeHealthGate() },
-		NewEffects:    func(uint64) targetexec.Effects { return &fakeEffects{} },
+		Client:     &http.Client{},
+		NewState:   func(Snapshot, Runtime) State { return newFakeHealthGate() },
+		NewEffects: func(uint64) Effects { return &fakeEffects{} },
 	}
-	build := func() targetexec.Executor {
-		return pipeline{svc: services}.targetExecutor(targetexec.Runtime{}, Snapshot{}, "up")
+	build := func() Executor {
+		return pipeline{svc: services}.targetExecutor(Runtime{}, Snapshot{}, "up")
 	}
 	if got := build().Responses; got != nil {
 		t.Fatalf("executor.Responses = %#v with no state store, want a nil interface", got)

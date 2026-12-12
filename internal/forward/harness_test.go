@@ -1,12 +1,14 @@
 // harness_test.go — test fakes for the forward pipeline's consumer-owned
-// ports (RouteState, targetexec.HealthGate/Effects, resolver state) and the
+// ports (RouteState, State/Effects, resolver state) and the
 // Services/Snapshot builders. These are minimal in-memory fakes; no
 // production wiring is copied here.
 package forward
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,12 +16,10 @@ import (
 	"testing"
 	"time"
 
-	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/observe/counters"
-	observeevents "model-proxy/internal/observe/events"
+	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/provider"
 	runtimedomain "model-proxy/internal/runtime"
-	"model-proxy/internal/targetexec"
 )
 
 // fakeProv implements provider.Provider as a static-key passthrough.
@@ -39,10 +39,8 @@ func (f *fakeProv) Refresh() error { return nil }
 func (f *fakeProv) RewriteRequest(url string, body []byte, path string) (string, []byte) {
 	return url, body
 }
-func (f *fakeProv) Logout() error                           { return nil }
-func (f *fakeProv) Usage() error                            { return nil }
-func (f *fakeProv) FetchModels() ([]string, error)          { return nil, nil }
-func (f *fakeProv) Quota() (*provider.QuotaSnapshot, error) { return nil, nil }
+func (f *fakeProv) FetchModels(context.Context) ([]string, error) { return nil, nil }
+func (f *fakeProv) Quota() (*provider.QuotaSnapshot, error)       { return nil, nil }
 func (f *fakeProv) ProbeRequest(modelID string) provider.ProbeRequest {
 	return provider.ProbeRequest{Method: http.MethodPost, Path: "/chat/completions"}
 }
@@ -58,7 +56,7 @@ func (f *fakeProv) FilterModelIDs(ids []string) (kept, dropped []string) { retur
 
 var _ provider.Provider = (*fakeProv)(nil)
 
-// fakeHealthGate implements targetexec.HealthGate with in-memory records.
+// fakeHealthGate implements State with in-memory records.
 type fakeHealthGate struct {
 	mu           sync.Mutex
 	halfOpenOpen map[string]bool // providers whose circuit is open (slot refused)
@@ -69,8 +67,6 @@ type fakeHealthGate struct {
 	modelFailures   map[string]int
 	successes       map[string]int
 	rateLimits      map[string]time.Time
-	learned         []string
-	blockedParams   map[string][]string
 	wireMisses      []string
 	modelLockedSet  map[string]bool
 	// concurrencyNotes records every RecordConcurrencyLimit report as
@@ -84,7 +80,7 @@ type fakeHealthGate struct {
 	peakInflight   map[string]int
 	// inflightOutcomes records, per provider, the outcome of every release in
 	// order — what the ledger is told about how each request ended.
-	inflightOutcomes map[string][]targetexec.InflightOutcome
+	inflightOutcomes map[string][]InflightOutcome
 }
 
 type gateConcurrencyNote struct {
@@ -101,68 +97,60 @@ func newFakeHealthGate() *fakeHealthGate {
 		modelFailures:    map[string]int{},
 		successes:        map[string]int{},
 		rateLimits:       map[string]time.Time{},
-		blockedParams:    map[string][]string{},
 		modelLockedSet:   map[string]bool{},
 		concurrencyCap:   map[string]int{},
 		inflight:         map[string]int{},
 		peakInflight:     map[string]int{},
-		inflightOutcomes: map[string][]targetexec.InflightOutcome{}}
+		inflightOutcomes: map[string][]InflightOutcome{}}
 }
 
-func (g *fakeHealthGate) ModelLocked(provider, model string, now time.Time) bool {
+func (g *fakeHealthGate) ModelLocked(target RouteTarget, now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.modelLockedSet[provider+"/"+model]
+	return g.modelLockedSet[target.Provider+"/"+target.Model]
 }
-func (g *fakeHealthGate) TakeHalfOpenSlot(provider string, generation uint64) bool {
+func (g *fakeHealthGate) TakeHalfOpenSlot(provider string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return !g.halfOpenOpen[provider]
 }
-func (g *fakeHealthGate) ReleaseHalfOpenSlot(provider string, generation uint64) {}
-func (g *fakeHealthGate) RecordSuccess(provider, model string, generation uint64) {
+func (g *fakeHealthGate) ReleaseHalfOpenSlot(provider string) {}
+func (g *fakeHealthGate) RecordSuccess(target RouteTarget) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.successes[provider]++
+	g.successes[target.Provider]++
 }
-func (g *fakeHealthGate) RecordFailure(provider string, scheduling Scheduling, generation uint64) {
+func (g *fakeHealthGate) RecordFailure(provider string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.failures[provider]++
 }
-func (g *fakeHealthGate) RecordGatewayRefusal(provider string, scheduling Scheduling, generation uint64) {
+func (g *fakeHealthGate) RecordGatewayRefusal(provider string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.gatewayRefusals[provider]++
 }
-func (g *fakeHealthGate) RecordModelFailure(provider, model string, scheduling Scheduling, generation uint64) {
+func (g *fakeHealthGate) RecordModelFailure(target RouteTarget) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.modelFailures[provider+"/"+model]++
+	g.modelFailures[target.Provider+"/"+target.Model]++
 }
-func (g *fakeHealthGate) RecordRateLimit(provider string, until time.Time, kind string, generation uint64) {
+func (g *fakeHealthGate) RecordRateLimit(provider string, decision RateLimitDecision) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.rateLimits[provider] = until
+	g.rateLimits[provider] = decision.Until
 }
-func (g *fakeHealthGate) RecordCredentialDenied(string, targetexec.CredentialDenialKind, []byte, uint64) {
+func (g *fakeHealthGate) RecordCredentialDenied(string, CredentialDenialKind, []byte) {
 }
-func (g *fakeHealthGate) LearnParamBlock(provider, model, parameter string, generation uint64) bool {
+func (g *fakeHealthGate) NoteWireResponsesMiss(target RouteTarget) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.learned = append(g.learned, provider+"/"+model+"/"+parameter)
-	return true
+	g.wireMisses = append(g.wireMisses, target.Provider+"/"+target.Model)
 }
-func (g *fakeHealthGate) ApplyParamBlock(provider, model string, body []byte) []byte { return body }
-func (g *fakeHealthGate) NoteWireResponsesMiss(provider, model string) {
+func (g *fakeHealthGate) TakeInflight(provider string) (InflightSlot, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.wireMisses = append(g.wireMisses, provider+"/"+model)
-}
-func (g *fakeHealthGate) TakeInflight(provider string) (targetexec.InflightSlot, bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	slot := targetexec.InflightSlot{Provider: provider, Level: g.inflight[provider]}
+	slot := InflightSlot{Provider: provider, Level: g.inflight[provider]}
 	g.inflight[provider]++
 	if g.inflight[provider] > g.peakInflight[provider] {
 		g.peakInflight[provider] = g.inflight[provider]
@@ -170,7 +158,7 @@ func (g *fakeHealthGate) TakeInflight(provider string) (targetexec.InflightSlot,
 	cap := g.concurrencyCap[provider]
 	return slot, cap == 0 || slot.Level < cap
 }
-func (g *fakeHealthGate) ReleaseInflight(slot targetexec.InflightSlot, outcome targetexec.InflightOutcome) (int, bool) {
+func (g *fakeHealthGate) ReleaseInflight(slot InflightSlot, outcome InflightOutcome) (int, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.inflight[slot.Provider] > 0 {
@@ -182,15 +170,16 @@ func (g *fakeHealthGate) ReleaseInflight(slot targetexec.InflightSlot, outcome t
 
 // releasedOutcomes returns the outcomes of every release on the provider, in
 // order.
-func (g *fakeHealthGate) releasedOutcomes(provider string) []targetexec.InflightOutcome {
+func (g *fakeHealthGate) releasedOutcomes(provider string) []InflightOutcome {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return append([]targetexec.InflightOutcome(nil), g.inflightOutcomes[provider]...)
+	return append([]InflightOutcome(nil), g.inflightOutcomes[provider]...)
 }
 
-func (g *fakeHealthGate) RecordConcurrencyLimit(provider string, limit, inflight int, _ uint64) (int, bool) {
+func (g *fakeHealthGate) RecordConcurrencyLimit(provider string, decision RateLimitDecision) (int, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	limit, inflight := decision.ConcurrencyLimit, decision.ConcurrencyInflight
 	g.concurrencyNotes = append(g.concurrencyNotes, gateConcurrencyNote{provider: provider, limit: limit, inflight: inflight})
 	cap, changed := g.concurrencyCap[provider], false
 	switch {
@@ -203,9 +192,9 @@ func (g *fakeHealthGate) RecordConcurrencyLimit(provider string, limit, inflight
 	return cap, changed
 }
 
-var _ targetexec.HealthGate = (*fakeHealthGate)(nil)
+var _ State = (*fakeHealthGate)(nil)
 
-// fakeEffects implements targetexec.Effects with counters only.
+// fakeEffects implements Effects with counters only.
 type fakeEffects struct {
 	mu          sync.Mutex
 	failovers   int
@@ -213,9 +202,6 @@ type fakeEffects struct {
 	rateLimited int
 	committed   int
 	logged      int
-	// routing captures the request-log routing decision from each committed
-	// attempt, enabling tests to verify the policy outcome reached the log.
-	routing []*configdomain.RoutingDecision
 }
 
 func (e *fakeEffects) Failover(target RouteTarget) {
@@ -233,35 +219,24 @@ func (e *fakeEffects) RateLimited(target RouteTarget) {
 	defer e.mu.Unlock()
 	e.rateLimited++
 }
-func (e *fakeEffects) LogAttempt(attempt targetexec.AttemptDTO) {
+func (e *fakeEffects) LogAttempt(attempt AttemptDTO) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.logged++
 }
-func (e *fakeEffects) CaptureResponse(body io.ReadCloser, attempt targetexec.AttemptDTO) io.ReadCloser {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.routing = append(e.routing, attempt.Scope.Log.Routing)
+func (e *fakeEffects) CaptureResponse(body io.ReadCloser, attempt AttemptDTO) io.ReadCloser {
 	return body
 }
-func (e *fakeEffects) CaptureUsage(body io.ReadCloser, attempt targetexec.AttemptDTO, observe func(targetexec.Usage)) io.ReadCloser {
+func (e *fakeEffects) CaptureUsage(body io.ReadCloser, attempt AttemptDTO, observe func(Usage)) io.ReadCloser {
 	return body
 }
-func (e *fakeEffects) Committed(attempt targetexec.AttemptDTO) {
+func (e *fakeEffects) Committed(attempt AttemptDTO) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.committed++
 }
 
-func (e *fakeEffects) capturedRouting() []*configdomain.RoutingDecision {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	out := make([]*configdomain.RoutingDecision, len(e.routing))
-	copy(out, e.routing)
-	return out
-}
-
-var _ targetexec.Effects = (*fakeEffects)(nil)
+var _ Effects = (*fakeEffects)(nil)
 
 // fakeRouteState implements RouteState with programmable answers. The
 // pin/cooldown/disabled answers stay fake (the pipeline tests drive those
@@ -345,31 +320,31 @@ func newFakeRouteState(generation uint64) *fakeRouteState {
 func (s *fakeRouteState) PinForces(exposed string, ordered []RouteTarget, parentOf map[string]string) bool {
 	return s.pins[exposed]
 }
-func (s *fakeRouteState) CooldownState(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) (bool, bool, time.Time) {
-	return s.allDown, s.allRateLimited, now.Add(s.earliestIn)
-}
-func (s *fakeRouteState) HasRecoveredUntried(targets []RouteTarget, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) bool {
+func (s *fakeRouteState) EvaluateWaitState(targets []RouteTarget, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) WaitState {
 	s.noteWaitQuery(targets)
 	s.refreshMu.Lock()
 	s.triedQueries = append(s.triedQueries, tried)
 	s.refreshMu.Unlock()
-	return s.recoveredUntried
-}
-func (s *fakeRouteState) SlotWaitTargets(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) []RouteTarget {
-	s.noteWaitQuery(targets)
+	var waitable []RouteTarget
 	if s.saturatedProviders == nil {
 		if s.saturated {
-			return targets
+			waitable = targets
 		}
-		return nil
-	}
-	waitable := make([]RouteTarget, 0, len(targets))
-	for _, t := range targets {
-		if s.saturatedProviders[t.Provider] {
-			waitable = append(waitable, t)
+	} else {
+		waitable = make([]RouteTarget, 0, len(targets))
+		for _, t := range targets {
+			if s.saturatedProviders[t.Provider] {
+				waitable = append(waitable, t)
+			}
 		}
 	}
-	return waitable
+	return WaitState{
+		AllDown:          s.allDown,
+		AllRateLimited:   s.allRateLimited,
+		Earliest:         now.Add(s.earliestIn),
+		Waitable:         waitable,
+		RecoveredUntried: s.recoveredUntried,
+	}
 }
 
 // noteWaitQuery records one wait-layer query; waitSaw reports whether the
@@ -422,43 +397,6 @@ func (s *fakeRouteState) parkedOnProviders() [][]string {
 	return append([][]string(nil), s.parkedOn...)
 }
 func (s *fakeRouteState) QuotaFreshnessMaxAge(cfg *Config) time.Duration { return s.quotaMaxAge }
-func (s *fakeRouteState) LatchValue(sessionKey, route string) (Latch, bool) {
-	v, ok := s.latch.LatchValue(sessionKey, route)
-	return Latch{Target: v.Target, Since: v.Since, BadRuns: v.BadRuns}, ok
-}
-
-// SetLatch is a test helper seeding a latch directly (not part of the
-// RouteState port — production writes go through RecordLatchOutcome). It
-// seeds THROUGH the production write path: one bad signal with Consecutive=1
-// escalates immediately, landing exactly {Target, Since=Now, BadRuns:0}.
-func (s *fakeRouteState) SetLatch(sessionKey, route string, value Latch, generation uint64) bool {
-	return s.latch.RecordLatchOutcome(runtimedomain.LatchOutcome{
-		SessionKey:  sessionKey,
-		Route:       route,
-		Now:         value.Since,
-		Dwell:       24 * time.Hour,
-		Consecutive: 1,
-		Target:      value.Target,
-		BadSignals:  1,
-	}, generation)
-}
-
-// RecordLatchOutcome delegates to the real Manager: the expiry check, streak
-// increment/reset and escalation happen in the production critical section,
-// so concurrent-request tests (TestServeLatchConcurrentBadRunsCountedAtomically)
-// exercise the production atomicity guarantee, not a copy of it.
-func (s *fakeRouteState) RecordLatchOutcome(o LatchOutcome, generation uint64) bool {
-	return s.latch.RecordLatchOutcome(runtimedomain.LatchOutcome{
-		SessionKey:  o.SessionKey,
-		Route:       o.Route,
-		Now:         o.Now,
-		Dwell:       o.Dwell,
-		Consecutive: o.Consecutive,
-		Target:      o.Target,
-		BadSignals:  o.BadSignals,
-		Good:        o.Good,
-	}, generation)
-}
 
 func (s *fakeRouteState) FilterDisabledTargets(targets []RouteTarget, parentOf map[string]string) []RouteTarget {
 	if len(s.disabled) == 0 {
@@ -474,19 +412,7 @@ func (s *fakeRouteState) FilterDisabledTargets(targets []RouteTarget, parentOf m
 	return kept
 }
 
-func (s *fakeRouteState) CheckRepeatTurn(sessionKey, route, turnKey string, now time.Time, window time.Duration, generation uint64) bool {
-	return s.latch.CheckRepeatTurn(sessionKey, route, turnKey, now, window, generation)
-}
-
 var _ RouteState = (*fakeRouteState)(nil)
-
-// fakeResolverState implements routing.ResolverState: everything healthy,
-// spread starts at zero.
-type fakeResolverState struct{}
-
-func (fakeResolverState) ResolverSpreadStart(parent string, n int, generation uint64) int { return 0 }
-func (fakeResolverState) TargetHealthy(virtual, model string, now time.Time) bool         { return true }
-func (fakeResolverState) ModelDisabled(provider, model string) bool                       { return false }
 
 // fakeUpstream records requests and answers with a programmable responder.
 type fakeUpstream struct {
@@ -533,25 +459,24 @@ type harness struct {
 	state  *fakeRouteState
 	gate   *fakeHealthGate
 	fx     *fakeEffects
-	events *observeevents.Hub
+	events *counters.Hub
 }
 
 func newHarness() *harness {
 	gate := newFakeHealthGate()
 	fx := &fakeEffects{}
-	events := observeevents.NewHub()
+	events := counters.NewHub()
 	h := &harness{state: newFakeRouteState(1), gate: gate, fx: fx, events: events}
 	h.state.quotaMaxAge = time.Minute
 	h.svc = Services{
-		Client:        &http.Client{Timeout: 30 * time.Second},
-		Metrics:       counters.NewMetricsStore(),
-		Tokens:        counters.NewTokenCounter(),
-		Agents:        counters.NewAgentCounter(),
-		Events:        events,
-		NewHealthGate: func(Snapshot) targetexec.HealthGate { return gate },
-		NewEffects:    func(generation uint64) targetexec.Effects { return fx },
-		Schedule:      passthroughSchedule,
-		ResolverState: fakeResolverState{},
+		Client:     &http.Client{Timeout: 30 * time.Second},
+		Metrics:    counters.NewMetricsStore(),
+		Tokens:     counters.NewTokenCounter(),
+		Agents:     counters.NewAgentCounter(),
+		Events:     events,
+		NewState:   func(Snapshot, Runtime) State { return gate },
+		NewEffects: func(generation uint64) Effects { return fx },
+		Schedule:   passthroughSchedule,
 	}
 	return h
 }
@@ -600,12 +525,35 @@ func (h *harness) serve(snap Snapshot, proto, target, body string, headers map[s
 }
 
 // endEvents collects the hub's "end" events for one request id.
-func (h *harness) endEvents(requestID string) []observeevents.Event {
-	var out []observeevents.Event
+func (h *harness) endEvents(requestID string) []counters.Event {
+	var out []counters.Event
 	for _, e := range h.events.Snapshot() {
 		if e.Type == "end" && e.RequestID == requestID {
 			out = append(out, e)
 		}
 	}
 	return out
+}
+
+func r6DecisionsStatusResponder(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}
+}
+
+func r6CaptureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logs bytes.Buffer
+	original, flags, level := log.Writer(), log.Flags(), logx.CurrentLevel()
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	logx.SetLevel("info")
+	t.Cleanup(func() {
+		log.SetOutput(original)
+		log.SetFlags(flags)
+		logx.SetLevel(level.String())
+	})
+	return &logs
 }

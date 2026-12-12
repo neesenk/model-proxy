@@ -1,11 +1,11 @@
 package providerbuild
 
 import (
-	"os"
-	"path/filepath"
+	"encoding/json"
 	"strings"
 	"testing"
 
+	"model-proxy/internal/accounts"
 	configdomain "model-proxy/internal/config"
 )
 
@@ -18,17 +18,6 @@ import (
 // set NEVER carries false members (an all-logged-out config yields an EMPTY
 // set — takeover's fresh-setup abstain keys off that).
 
-func writeAuthFile(t *testing.T, home, base, content string) {
-	t.Helper()
-	dir := filepath.Join(home, ".model-proxy")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, base), []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func authConfig() *configdomain.Config {
 	return &configdomain.Config{Providers: map[string]configdomain.Provider{
 		"zhipu":       {OpenAIBaseURL: "http://x", Provider: "zhipu"},
@@ -39,8 +28,8 @@ func authConfig() *configdomain.Config {
 }
 
 // TestAuthenticatedProviders_MirrorsAuthReady pins the per-provider verdicts:
-// legacy singular file ⇒ authenticated; missing credentials ⇒ ABSENT from the
-// set (never a false member); codex authenticated iff its OAuth store holds a
+// pooled account ⇒ authenticated; missing credentials ⇒ ABSENT from the
+// set (never a false member); codex authenticated iff its OAuth pool holds a
 // token; static authenticated whenever built (pool present), absent otherwise.
 func TestAuthenticatedProviders_MirrorsAuthReady(t *testing.T) {
 	home := t.TempDir()
@@ -54,15 +43,30 @@ func TestAuthenticatedProviders_MirrorsAuthReady(t *testing.T) {
 		t.Fatalf("no logins: authed = %v, want empty set", empty)
 	}
 
-	// zhipu logs in (legacy singular file); codex gets an OAuth token store.
-	writeAuthFile(t, home, "zhipu_apikey.json", `{"api_key":"SOLO"}`)
-	writeAuthFile(t, home, "codex_oauth_auth.json", `{"tokens":{"access_token":"T","refresh_token":"R"}}`)
+	// zhipu logs in; codex gets a pooled OAuth account.
+	writePool(t, "zhipu", "zhipu", "SOLO")
+	blob, _ := json.Marshal(map[string]any{
+		"auth_mode": "chatgpt",
+		"tokens":    map[string]string{"access_token": "T", "refresh_token": "R", "account_id": "acct-1"},
+	})
+	if err := poolStore(t).Save("codex", "codex", accounts.Pool{
+		Version: 1,
+		Accounts: []accounts.Account{{
+			ID:      accounts.OAuthAccountID("acct-1"),
+			Kind:    accounts.AccountKindOAuth,
+			Label:   "acct-1",
+			OAuth:   blob,
+			AddedAt: "2026-07-15T00:00:00Z",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	got := AuthenticatedProvidersForHome(cfg, home)
 	if !got["zhipu"] {
-		t.Errorf("zhipu with legacy key must be authenticated: %v", got)
+		t.Errorf("zhipu with pooled key must be authenticated: %v", got)
 	}
 	if !got["codex"] {
-		t.Errorf("codex with OAuth tokens must be authenticated: %v", got)
+		t.Errorf("codex with pooled OAuth tokens must be authenticated: %v", got)
 	}
 	if _, present := got["opencode-go"]; present {
 		t.Errorf("opencode-go without login must be absent, set must carry only TRUE members: %v", got)

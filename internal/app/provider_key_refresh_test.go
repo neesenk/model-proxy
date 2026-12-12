@@ -115,18 +115,12 @@ func (s *keyMintStub) awaitMint(n int) {
 	}
 }
 
-// writeAqpCookieStore writes the SSO cookie store a real aqp provider mints
-// with (the cookie is a test literal).
+// writeAqpCookieStore writes a pooled aqp OAuth account with an SSO cookie
+// (the cookie is a test literal).
 func writeAqpCookieStore(t *testing.T, home string) {
 	t.Helper()
-	dir := filepath.Join(home, ".model-proxy")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	cookie := `{"sso_session_cookie":"SSO_C=test"}`
-	if err := os.WriteFile(filepath.Join(dir, "aqp_oauth_auth.json"), []byte(cookie), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	setPoolHome(t, home)
+	writeOAuthPoolFile(t, "aqp", "aqp", "aqp-user", "aqp-user", `{"account_id":"aqp-user","sso_session_cookie":"SSO_C=test"}`)
 }
 
 // keyRefreshConfig is a config with one REAL aqp provider minting against
@@ -159,13 +153,23 @@ func newKeyRefreshHome(t *testing.T) string {
 	return home
 }
 
+// aqpVirtualKey returns the pooled virtual key for the test's "aqp" account.
+func aqpVirtualKey(t *testing.T, p *Proxy) string {
+	t.Helper()
+	for k := range p.providerSnapshot() {
+		if strings.HasPrefix(k, "aqp#") {
+			return k
+		}
+	}
+	t.Fatal("the aqp provider was not built")
+	return ""
+}
+
 // aqpRefresher is the proxy's aqp provider as the refresh loop sees it.
 func aqpRefresher(t *testing.T, p *Proxy) provider.KeyRefresher {
 	t.Helper()
-	impl, ok := p.providerSnapshot()["aqp"]
-	if !ok {
-		t.Fatal("the aqp provider was not built")
-	}
+	key := aqpVirtualKey(t, p)
+	impl := p.providerSnapshot()[key]
 	refresher, ok := impl.(provider.KeyRefresher)
 	if !ok {
 		t.Fatalf("aqp provider %T does not refresh its key", impl)
@@ -200,8 +204,9 @@ func TestRuntimeMintsProviderKeysBeforeAnyRequest(t *testing.T) {
 	stub.awaitMint(1) // no request was made
 	// The loop's own pass did it, and said so with the key's TTL once the
 	// mint came back.
+	aqpKey := aqpVirtualKey(t, runtime.Proxy)
 	testsyn.WaitUntil(t, "the boot pass to report the key", func() bool { return len(logs.lines()) == 1 })
-	if lines := logs.lines(); !strings.HasPrefix(lines[0], "[provider=aqp] key refreshed in ") ||
+	if lines := logs.lines(); !strings.HasPrefix(lines[0], "[provider="+aqpKey+"] key refreshed in ") ||
 		!strings.HasSuffix(lines[0], "(TTL 6h0m0s)") {
 		t.Fatalf("boot logged %q, want the refresh loop's line for the key it minted", lines)
 	}
@@ -213,7 +218,7 @@ func TestRuntimeMintsProviderKeysBeforeAnyRequest(t *testing.T) {
 		t.Fatalf("mints = %d, want 1: a key inside its TTL was minted again", got)
 	}
 	req, _ := http.NewRequest(http.MethodPost, "http://upstream.invalid/v1/messages", nil)
-	if err := runtime.Proxy.providerSnapshot()["aqp"].AuthHeaders(req); err != nil {
+	if err := runtime.Proxy.providerSnapshot()[aqpKey].AuthHeaders(req); err != nil {
 		t.Fatalf("the key the first pass minted does not serve a request: %v", err)
 	}
 	if got := req.Header.Get("Authorization"); got != "Bearer stub-key-1" {
@@ -233,9 +238,10 @@ func TestProviderKeysAreRemintedOnceTheirTTLIsReached(t *testing.T) {
 	p.keyRefreshBeat = 10 * time.Millisecond
 	p.StartRuntimeServices(cfg)
 
+	aqpKey := aqpVirtualKey(t, p)
 	servedKey := func() string {
 		req, _ := http.NewRequest(http.MethodPost, "http://upstream.invalid/v1/messages", nil)
-		if err := p.providerSnapshot()["aqp"].AuthHeaders(req); err != nil {
+		if err := p.providerSnapshot()[aqpKey].AuthHeaders(req); err != nil {
 			return "ERR: " + err.Error()
 		}
 		return req.Header.Get("Authorization")
@@ -323,7 +329,7 @@ func TestProviderKeyRefreshServesTheCurrentGeneration(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	if err := p.Reload(cfgPath); err != nil {
+	if err := reloadWithFixtures(t, p, cfgPath); err != nil {
 		t.Fatalf("reload: %v", err)
 	}
 	if got := aqpRefresher(t, p).KeyTTL(); got != 2*time.Hour {

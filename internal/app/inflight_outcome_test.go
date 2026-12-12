@@ -4,8 +4,8 @@ import (
 	"testing"
 
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/forward"
 	runtimestate "model-proxy/internal/runtime"
-	"model-proxy/internal/targetexec"
 )
 
 // TestInflightOutcomeMapsOntoTheLedger: the executor port's outcome reaches
@@ -15,10 +15,10 @@ import (
 // as "no verdict" it costs the streak nothing, so twenty full-occupancy
 // successes still raise the cap while requests keep losing races.
 func TestInflightOutcomeMapsOntoTheLedger(t *testing.T) {
-	for in, want := range map[targetexec.InflightOutcome]runtimestate.InflightOutcome{
-		targetexec.InflightNoVerdict: runtimestate.InflightNoVerdict,
-		targetexec.InflightFailed:    runtimestate.InflightFailed,
-		targetexec.InflightSucceeded: runtimestate.InflightSucceeded,
+	for in, want := range map[forward.InflightOutcome]runtimestate.InflightOutcome{
+		forward.InflightNoVerdict: runtimestate.InflightNoVerdict,
+		forward.InflightFailed:    runtimestate.InflightFailed,
+		forward.InflightSucceeded: runtimestate.InflightSucceeded,
 	} {
 		if got := inflightOutcome(in); got != want {
 			t.Errorf("inflightOutcome(%v) = %v, want %v", in, got, want)
@@ -28,7 +28,7 @@ func TestInflightOutcomeMapsOntoTheLedger(t *testing.T) {
 	proxy, _, _ := newReqLogProxy(t, &configdomain.Config{
 		Providers: map[string]configdomain.Provider{"a": {Provider: testProviderID}},
 	})
-	gate := proxyHealthGate{proxy: proxy}
+	gate := proxyState{proxy: proxy}
 	proxy.runtimeState.NoteConcurrencyLimit("a", 0, 1, proxy.runtimeState.Generation()) // an inferred cap of one
 	// race is one freed slot contested by two requests through the gate: the
 	// winner takes it at level 0 (full occupancy), the loser is refused at
@@ -43,10 +43,10 @@ func TestInflightOutcomeMapsOntoTheLedger(t *testing.T) {
 		if ok {
 			t.Fatal("the second take on a one-slot account was dispatchable")
 		}
-		if _, raised := gate.ReleaseInflight(loser, targetexec.InflightNoVerdict); raised {
+		if _, raised := gate.ReleaseInflight(loser, forward.InflightNoVerdict); raised {
 			t.Fatal("a refused take raised the cap")
 		}
-		if _, raised := gate.ReleaseInflight(winner, targetexec.InflightSucceeded); raised != wantRaised {
+		if _, raised := gate.ReleaseInflight(winner, forward.InflightSucceeded); raised != wantRaised {
 			t.Fatalf("cap raised = %v on a full-occupancy success, want %v", raised, wantRaised)
 		}
 	}
@@ -68,7 +68,7 @@ func TestInflightOutcomeMapsOntoTheLedger(t *testing.T) {
 		race(false)
 	}
 	failed, _ := gate.TakeInflight("a")
-	if _, raised := gate.ReleaseInflight(failed, targetexec.InflightFailed); raised {
+	if _, raised := gate.ReleaseInflight(failed, forward.InflightFailed); raised {
 		t.Fatal("a failed request raised the cap")
 	}
 	race(false)

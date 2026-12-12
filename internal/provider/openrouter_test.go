@@ -1,10 +1,10 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +25,7 @@ func newTestOpenRouter(t *testing.T, cfg *Config) *OpenRouterProvider {
 		t.Fatalf("New: %v", err)
 	}
 	op := p.(*OpenRouterProvider)
-	op.ApiKeyBase = &ApiKeyBase{authFile: filepath.Join(t.TempDir(), "openrouter_apikey.json")}
+	op.ApiKeyBase = &ApiKeyBase{}
 	return op
 }
 
@@ -84,33 +84,17 @@ func TestOpenRouterRewriteRequest_NoOp(t *testing.T) {
 // FetchModels lists the catalog via the OpenAI-compatible /models endpoint
 // with Bearer auth (slashed vendor-prefixed ids pass through verbatim).
 func TestOpenRouterFetchModels(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/models" {
-			t.Errorf("path = %q, want /models", r.URL.Path)
-		}
-		if got := r.Header.Get("Authorization"); got != "Bearer sk-or-v1-list" {
-			t.Errorf("Authorization = %q, want Bearer <key>", got)
-		}
-		w.Write([]byte(`{"data":[{"id":"anthropic/claude-sonnet-5"},{"id":"openai/gpt-5.5"},{"id":"z-ai/glm-5.3:free"}]}`))
-	}))
-	defer srv.Close()
-	p := newTestOpenRouter(t, &Config{OpenAIBaseURL: srv.URL})
-	if err := p.SaveKey("sk-or-v1-list"); err != nil {
-		t.Fatalf("SaveKey: %v", err)
-	}
-	ids, err := p.FetchModels()
-	if err != nil {
-		t.Fatalf("FetchModels: %v", err)
-	}
-	want := []string{"anthropic/claude-sonnet-5", "openai/gpt-5.5", "z-ai/glm-5.3:free"}
-	if len(ids) != len(want) {
-		t.Fatalf("FetchModels = %v, want %v", ids, want)
-	}
-	for i := range want {
-		if ids[i] != want[i] {
-			t.Errorf("FetchModels[%d] = %q, want %q", i, ids[i], want[i])
-		}
-	}
+	assertFetchModelsList(t, "sk-or-v1-list",
+		`{"data":[{"id":"anthropic/claude-sonnet-5"},{"id":"openai/gpt-5.5"},{"id":"z-ai/glm-5.3:free"}]}`,
+		[]string{"anthropic/claude-sonnet-5", "openai/gpt-5.5", "z-ai/glm-5.3:free"},
+		func(url string) Provider {
+			p := newTestOpenRouter(t, &Config{OpenAIBaseURL: url})
+			if err := p.SaveKey("sk-or-v1-list"); err != nil {
+				t.Fatalf("SaveKey: %v", err)
+			}
+			return p
+		},
+	)
 }
 
 // A 401 must surface as an error so the caller (models refresh / usage
@@ -125,7 +109,7 @@ func TestOpenRouterFetchModels_ErrorOnNon200(t *testing.T) {
 	if err := p.SaveKey("sk-or-v1-bad"); err != nil {
 		t.Fatalf("SaveKey: %v", err)
 	}
-	if _, err := p.FetchModels(); err == nil {
+	if _, err := p.FetchModels(context.Background()); err == nil {
 		t.Error("FetchModels on 401 returned nil error; want error so caller falls back to config models")
 	}
 }
@@ -303,20 +287,5 @@ func TestOpenRouterRegistered(t *testing.T) {
 	}
 	if _, ok := p.(*OpenRouterProvider); !ok {
 		t.Fatalf("New(openrouter) returned %T", p)
-	}
-}
-
-// Logout deletes the stored key (apikey pool contract).
-func TestOpenRouterLogout_DeletesKey(t *testing.T) {
-	p := newTestOpenRouter(t, &Config{OpenAIBaseURL: "https://openrouter.ai/api/v1"})
-	if err := p.SaveKey("sk-or-v1-bye"); err != nil {
-		t.Fatalf("SaveKey: %v", err)
-	}
-	if err := p.Logout(); err != nil {
-		t.Fatalf("Logout: %v", err)
-	}
-	req, _ := http.NewRequest("GET", "https://openrouter.ai/api/v1/models", nil)
-	if err := p.AuthHeaders(req); err == nil {
-		t.Error("AuthHeaders after Logout: want error (key deleted), got nil")
 	}
 }

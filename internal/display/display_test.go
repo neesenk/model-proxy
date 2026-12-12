@@ -41,8 +41,8 @@ func TestFormatWithCommas(t *testing.T) {
 		{-1234567, "-1,234,567"},
 		{-999, "-999"},
 	} {
-		if got := FormatWithCommas(tc.n); got != tc.want {
-			t.Errorf("FormatWithCommas(%d)=%q want %q", tc.n, got, tc.want)
+		if got := formatWithCommas(tc.n); got != tc.want {
+			t.Errorf("formatWithCommas(%d)=%q want %q", tc.n, got, tc.want)
 		}
 	}
 }

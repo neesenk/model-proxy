@@ -13,11 +13,7 @@ import (
 	"time"
 
 	configdomain "model-proxy/internal/config"
-	"model-proxy/internal/guard"
-	guardsession "model-proxy/internal/guard/session"
-	"model-proxy/internal/observe/counters"
 	"model-proxy/internal/observe/requestlog"
-	"model-proxy/internal/observe/seclog"
 )
 
 func openaiOKResponder(text string) http.HandlerFunc {
@@ -328,6 +324,8 @@ func TestServeCooldownWaitRetryThenCommit(t *testing.T) {
 // aborts the retry loop with a 499 live event and no written status.
 func TestServeClientGoneDuringCooldownWait(t *testing.T) {
 	up := newFakeUpstream(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTooManyRequests) })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	h := newHarness()
 	h.state.allDown = true
 	h.state.allRateLimited = true
@@ -338,14 +336,15 @@ func TestServeClientGoneDuringCooldownWait(t *testing.T) {
 		Scheduling: Scheduling{RetryWait: "1h"},
 	}
 	snap := h.snapshot(cfg)
-	ctx, cancel := context.WithCancel(context.Background())
 	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(openaiChatBody())).WithContext(ctx)
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		cancel()
-	}()
 	w := httptest.NewRecorder()
-	Serve(h.svc, h.state, snap, "openai", w, r, "req-gone")
+	// Cancel deterministically once Serve enters the cooldown wait (after
+	// trying the upstream once and reading EarliestCooldown) instead of a 20ms sleep.
+	state := &cancelOnCooldownRead{fakeRouteState: h.state, onRead: cancel}
+	Serve(h.svc, state, snap, "openai", w, r, "req-gone")
+	if got := up.hits(); got != 1 {
+		t.Errorf("upstream hits = %d, want 1 (cancel must happen during cooldown wait, not before the hop)", got)
+	}
 	ends := h.endEvents("req-gone")
 	if len(ends) != 1 || ends[0].Status != statusClientGone {
 		t.Errorf("end events = %+v, want one 499 (client closed)", ends)
@@ -502,274 +501,6 @@ func TestPublishTerminalEvent(t *testing.T) {
 	}
 }
 
-// --- guard pass ---
-
-const guardTestSecret = "sk-fragmented-secret-value-1234567890"
-
-func guardScanner(t *testing.T, extraPaths []string) *guard.Scanner {
-	t.Helper()
-	return guardLabeledScanner(t, extraPaths, "")
-}
-
-// guardLabeledScanner builds the test scanner with one labeled known secret
-// (the label exercises the exact-match attribution path).
-func guardLabeledScanner(t *testing.T, extraPaths []string, label string) *guard.Scanner {
-	t.Helper()
-	sc, err := guard.NewScannerWithOptions(nil,
-		[]guard.KnownSecret{{Value: guardTestSecret, Label: label}}, extraPaths, guard.Options{Decode: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sc
-}
-
-func guardBaseConfig(up *fakeUpstream, g GuardConfig) *Config {
-	return &Config{
-		Providers: map[string]Provider{"up": {OpenAIBaseURL: up.srv.URL, Provider: "test-static"}},
-		Routes:    map[string][]RouteTarget{"m": {{Provider: "up", Model: "real-model"}}},
-		Guard:     g,
-	}
-}
-
-func secretBody(s string) string {
-	return `{"model":"m","messages":[{"role":"user","content":"` + s + `"}]}`
-}
-
-// TestServeGuardSecretsLogAndRedact: for PATTERN hits, log counts/emits and
-// forwards; redact rewrites the body before any branch sees it (the upstream
-// never receives the secret). Exact known-secret hits are intercepted
-// unconditionally instead (TestServeGuardExactMatchIntercepts).
-func TestServeGuardSecretsLogAndRedact(t *testing.T) {
-	up := newFakeUpstream(t, openaiOKResponder("ok"))
-	h := newHarness()
-	snap := h.snapshot(guardBaseConfig(up, GuardConfig{Secrets: "log", Paths: "off"}))
-	snap.Guard = guardScanner(t, nil)
-
-	dummy := "sk-capture-dummy-not-a-real-key"
-	w := h.serve(snap, "openai", "/v1/chat/completions", secretBody("token "+dummy), nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("log action status = %d, want 200", w.Code)
-	}
-	guardEvent := false
-	for _, e := range h.events.Snapshot() {
-		if e.Type == "guard" && strings.Contains(e.Detail, "openai_api_key") {
-			guardEvent = true
-		}
-	}
-	if !guardEvent {
-		t.Error("secrets=log must publish a guard live event")
-	}
-	if got := h.svc.Metrics.Snapshot()[counters.PMKey{Provider: "guard", Model: "openai_api_key"}].Requests; got == 0 {
-		t.Error("secrets=log must increment the (guard, openai_api_key) counter")
-	}
-
-	up2 := newFakeUpstream(t, openaiOKResponder("ok"))
-	h2 := newHarness()
-	snap2 := h2.snapshot(guardBaseConfig(up2, GuardConfig{Secrets: "redact", Paths: "off"}))
-	snap2.Guard = guardScanner(t, nil)
-	w = h2.serve(snap2, "openai", "/v1/chat/completions", secretBody("token "+dummy), nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("redact action status = %d, want 200", w.Code)
-	}
-	if strings.Contains(up2.lastBody(), dummy) {
-		t.Errorf("upstream received the unredacted secret: %s", up2.lastBody())
-	}
-	if !strings.Contains(up2.lastBody(), "[REDACTED]") {
-		t.Errorf("upstream body missing redaction marker: %s", up2.lastBody())
-	}
-}
-
-// TestServeGuardExactMatchIntercepts: a configured credential appearing
-// verbatim is intercepted regardless of the configured action (log here —
-// the softest one), the session is blocked when it declared one, and a
-// session-less request is rejected without a block.
-func TestServeGuardExactMatchIntercepts(t *testing.T) {
-	up := newFakeUpstream(t, openaiOKResponder("never"))
-	h := newHarness()
-	adj := newFakeAdjudicator()
-	h.svc.Adjudicator = adj
-	snap := h.snapshot(guardBaseConfig(up, GuardConfig{Secrets: "log", Paths: "off"}))
-	snap.Guard = guardScanner(t, nil)
-
-	// Labeled scanner: the audit record and the block reason must name the
-	// credential source and a masked key display, and the rejected request
-	// must land in the request log (the Security page drills into it).
-	dir := t.TempDir()
-	reqLog := requestlog.New(requestlog.Options{Directory: dir, MaxBodyBytes: 1 << 20})
-	go reqLog.Run()
-	t.Cleanup(reqLog.Shutdown)
-	h.svc.ReqLog = reqLog
-	auditDir := t.TempDir()
-	secLog, err := seclog.New(auditDir, seclog.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go secLog.Run()
-	t.Cleanup(secLog.Shutdown)
-	snap.SecLog = secLog
-	snap.Guard = guardLabeledScanner(t, nil, "pool:zhipu#acc1/api_key")
-
-	w := h.serve(snap, "openai", "/v1/chat/completions", secretBody("token "+guardTestSecret), map[string]string{"x-claude-code-session-id": "s-1"})
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want the exact-match interception 400 even under secrets=log", w.Code)
-	}
-	secLog.Shutdown()
-	audit, err := seclog.Query(auditDir, seclog.Filter{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(audit.Records) != 1 {
-		t.Fatalf("audit records = %d, want the interception record", len(audit.Records))
-	}
-	rec := audit.Records[0]
-	if !strings.Contains(rec.Detail, "pool:zhipu#acc1/api_key") || !strings.Contains(rec.Detail, "sk-f…90") {
-		t.Errorf("interception record detail = %q, want source label + masked key", rec.Detail)
-	}
-	reqLog.Shutdown()
-	logged, err := requestlog.QueryRecords(dir, requestlog.Filter{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(logged) != 1 || logged[0].Status != http.StatusBadRequest {
-		t.Fatalf("request-log records = %d, want the rejected 400 request", len(logged))
-	}
-	if !strings.Contains(logged[0].RequestBody, guardTestSecret) {
-		t.Error("the rejected request's body must be preserved as the drill-down evidence")
-	}
-	if !strings.Contains(w.Body.String(), "guard unblock s-1") {
-		t.Errorf("interception message = %q, want the unblock hint", w.Body.String())
-	}
-	if up.hits() != 0 {
-		t.Errorf("upstream hits = %d, want 0", up.hits())
-	}
-	if _, _, blocked := adj.SessionBlocked("s-1"); !blocked {
-		t.Error("the session must be blocked by the exact-match hit")
-	}
-	if n := len(adj.captured()); n != 0 {
-		t.Errorf("exact hits must not defer to adjudication, jobs = %d", n)
-	}
-
-	// Without a session header the request is still rejected, but no block
-	// is added ("无头不拉黑").
-	w = h.serve(snap, "openai", "/v1/chat/completions", secretBody("token "+guardTestSecret), nil)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("session-less status = %d, want 400", w.Code)
-	}
-	if _, _, blocked := adj.SessionBlocked(""); blocked {
-		t.Error("a session-less request must not create a block")
-	}
-}
-
-// TestServeGuardSecretsBlock: with the adjudication channel off, a blocked
-// PATTERN secret 400s before any upstream call.
-func TestServeGuardSecretsBlock(t *testing.T) {
-	up := newFakeUpstream(t, openaiOKResponder("never"))
-	h := newHarness()
-	snap := h.snapshot(guardBaseConfig(up, GuardConfig{Secrets: "block", Paths: "off"}))
-	snap.Guard = guardScanner(t, nil)
-	w := h.serve(snap, "openai", "/v1/chat/completions", secretBody("token sk-capture-dummy-not-a-real-key"), nil)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "guard.secrets=block") {
-		t.Fatalf("status = %d body = %s, want the secrets block 400", w.Code, w.Body.String())
-	}
-	if up.hits() != 0 {
-		t.Errorf("upstream hits = %d, want 0", up.hits())
-	}
-}
-
-// TestServeGuardPathsStrongBlockWeakLog: a sensitive path in a tool-call
-// position is STRONG (block can 400 it); the same path in prose is WEAK
-// (ignored entirely — no counter, never blocked).
-func TestServeGuardPathsStrongBlockWeakLog(t *testing.T) {
-	up := newFakeUpstream(t, openaiOKResponder("ok"))
-	h := newHarness()
-	snap := h.snapshot(guardBaseConfig(up, GuardConfig{Secrets: "off", Paths: "block", ExtraPaths: []string{"/secret/custom"}}))
-	snap.Guard = guardScanner(t, []string{"/secret/custom"})
-
-	strong := `{"model":"m","messages":[{"role":"user","content":"x"}],"tool_calls":[{"function":{"arguments":"{\"path\":\"/secret/custom\"}"}}]}`
-	w := h.serve(snap, "openai", "/v1/chat/completions", strong, nil)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "guard.paths=block") {
-		t.Errorf("strong path status = %d body = %s, want the paths block 400", w.Code, w.Body.String())
-	}
-
-	weak := secretBody("please read /secret/custom for me")
-	w = h.serve(snap, "openai", "/v1/chat/completions", weak, nil)
-	if w.Code != http.StatusOK {
-		t.Errorf("weak path status = %d, want 200 (weak never blocks)", w.Code)
-	}
-	if got := h.svc.Metrics.Snapshot()[counters.PMKey{Provider: "guard", Model: "custom_path_text"}].Requests; got != 0 {
-		t.Errorf("weak path (guard, custom_path_text) = %d, want 0 (weak hits are ignored entirely)", got)
-	}
-}
-
-// TestServeGuardFragmentedSecretBlock: a known secret smuggled in two
-// fragments across one session completes on the second request — the
-// completion is intercepted (exact-match family) and the session is blocked.
-func TestServeGuardFragmentedSecretBlock(t *testing.T) {
-	up := newFakeUpstream(t, openaiOKResponder("ok"))
-	h := newHarness()
-	h.svc.SessionScan = guardsession.NewStore()
-	adj := newFakeAdjudicator()
-	h.svc.Adjudicator = adj
-	g := GuardConfig{Secrets: "block", Paths: "off", SessionScan: true, KnownSecrets: true}
-	snap := h.snapshot(guardBaseConfig(up, g))
-	snap.Guard = guardScanner(t, nil)
-
-	headers := map[string]string{"x-claude-code-session-id": "sess-1"}
-	first := secretBody("part one: " + guardTestSecret[:16])
-	if w := h.serve(snap, "openai", "/v1/chat/completions", first, headers); w.Code != http.StatusOK {
-		t.Fatalf("first fragment status = %d, want 200 (incomplete)", w.Code)
-	}
-	second := secretBody("part two: " + guardTestSecret[16:])
-	w := h.serve(snap, "openai", "/v1/chat/completions", second, headers)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "fragmented") {
-		t.Fatalf("second fragment status = %d body = %s, want the fragmented block 400", w.Code, w.Body.String())
-	}
-	if got := h.svc.Metrics.Snapshot()[counters.PMKey{Provider: "guard", Model: "known_secret_fragmented"}].Requests; got == 0 {
-		t.Error("fragmented completion must increment (guard, known_secret_fragmented)")
-	}
-	if rule, _, blocked := adj.SessionBlocked("sess-1"); !blocked || rule != "known_secret_fragmented" {
-		t.Errorf("fragmented completion must block the session, got blocked=%v rule=%q", blocked, rule)
-	}
-}
-
-// TestEvaluateRequestGuard: the pure decision — nil scanner passthrough,
-// block/off channel combinations — shared by the live path and /debug/route.
-func TestEvaluateRequestGuard(t *testing.T) {
-	body := []byte(secretBody("token " + guardTestSecret))
-	d := EvaluateRequestGuard(GuardConfig{Secrets: "block"}, nil, body)
-	if len(d.Secrets) != 0 || string(d.ForwardBody) != string(body) {
-		t.Errorf("nil scanner must pass through untouched: %+v", d)
-	}
-
-	sc := guardScanner(t, nil)
-	d = EvaluateRequestGuard(GuardConfig{Secrets: "log", Paths: "off"}, sc, body)
-	if len(d.Secrets) == 0 {
-		t.Error("secrets=log must report the hit names")
-	}
-	if kind, _ := d.Blocks(GuardConfig{Secrets: "log"}); kind != "" {
-		t.Errorf("log action never blocks, got %q", kind)
-	}
-	if kind, names := d.Blocks(GuardConfig{Secrets: "block"}); kind != "secret" || len(names) == 0 {
-		t.Errorf("block action = %q %v, want secret", kind, names)
-	}
-
-	d = EvaluateRequestGuard(GuardConfig{Secrets: "redact", Paths: "off"}, sc, body)
-	if strings.Contains(string(d.ForwardBody), guardTestSecret) {
-		t.Error("redact must rewrite the secret out of the forward body")
-	}
-
-	d = EvaluateRequestGuard(GuardConfig{Secrets: "off", Paths: "log", ExtraPaths: []string{"/secret/custom"}}, guardScanner(t, []string{"/secret/custom"}), []byte(secretBody("see /secret/custom")))
-	if len(d.WeakPath) == 0 {
-		t.Error("paths-only scan must classify the prose hit weak")
-	}
-}
-
-// TestAuditGuardHitNilLogger: nil logger (audit off for the generation) is a
-// no-op, never a panic.
-func TestAuditGuardHitNilLogger(t *testing.T) {
-	AuditGuardHit(nil, GuardAuditHit{Kind: "secret", Names: []string{"known_secret"}, Action: "log", RequestID: "r", Agent: "a", Proto: "openai", Exposed: "m"})
-}
-
 // TestServeFailoverLegCarriesFailureEvidence pins the 2026-11-11 incident
 // contract end to end: a target whose upstream answers 401 must leave a
 // request-log leg row carrying the OBSERVED status (401, not a synthetic
@@ -836,7 +567,12 @@ func TestServeFailoverLegCarriesFailureEvidence(t *testing.T) {
 	}
 	reqLog.Shutdown()
 
-	detail, err := requestlog.QueryRecords(logDir, requestlog.Filter{})
+	idx, err := requestlog.OpenIndex(logDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	detail, err := idx.Records(requestlog.Filter{})
 	if err != nil {
 		t.Fatal(err)
 	}

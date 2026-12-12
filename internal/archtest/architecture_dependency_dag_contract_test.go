@@ -20,158 +20,96 @@ const internalImportPathPrefix = "model-proxy/internal/"
 // exhaustive: package discovery rejects both missing and stale classifications.
 func internalRepositoryImportPolicy() map[string]map[string]bool {
 	return map[string]map[string]bool{
-		"model-proxy/internal/accounts": {"model-proxy/internal/credstore": true},
-		"model-proxy/internal/admin": {
-			"model-proxy/internal/accounts": true, "model-proxy/internal/appapi": true,
-			"model-proxy/internal/catalog":    true,
-			"model-proxy/internal/config":     true,
-			"model-proxy/internal/configedit": true, "model-proxy/internal/credstore": true,
-			"model-proxy/internal/login":            true,
-			"model-proxy/internal/observe/counters": true, "model-proxy/internal/observe/logx": true,
-			"model-proxy/internal/observe/requestlog": true, "model-proxy/internal/observe/seclog": true, "model-proxy/internal/observe/stats": true,
-			"model-proxy/internal/presets": true, "model-proxy/internal/pricing": true,
-			"model-proxy/internal/probe": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerstore": true,
-			"model-proxy/internal/routing": true, "model-proxy/internal/runtime": true,
-			"model-proxy/internal/runtime/wirecap": true, "model-proxy/internal/takeover": true,
+		"model-proxy/internal/accounts": nil,
+		"model-proxy/internal/archtest": nil,
+		"model-proxy/internal/catalog":  {"model-proxy/internal/upstreamproxy": true},
+		"model-proxy/internal/cli": {
+			"model-proxy/internal/accounts":           true,
+			"model-proxy/internal/catalog":            true,
+			"model-proxy/internal/config":             true,
+			"model-proxy/internal/display":            true,
+			"model-proxy/internal/login":              true,
+			"model-proxy/internal/mcp":                true,
+			"model-proxy/internal/observe/logx":       true,
+			"model-proxy/internal/observe/requestlog": true,
+			"model-proxy/internal/observe/stats":      true,
+			"model-proxy/internal/probe":              true,
+			"model-proxy/internal/protocol":           true,
+			"model-proxy/internal/provider":           true,
+			"model-proxy/internal/providerbuild":      true,
+			"model-proxy/internal/routing":            true,
+			"model-proxy/internal/runtime/wirecap":    true,
+			"model-proxy/internal/takeover":           true,
+			"model-proxy/internal/upstreamproxy":      true,
+			"model-proxy/internal/webauth":            true,
+		},
+		"model-proxy/internal/cli/clitest": {"model-proxy/internal/accounts": true, "model-proxy/internal/config": true},
+		"model-proxy/internal/config":      {"model-proxy/internal/catalog": true, "model-proxy/internal/upstreamproxy": true},
+		"model-proxy/internal/testsyn":     nil, // shared test-only sync primitives (imports "testing"; imported only from _test.go)
+		"model-proxy/internal/display":     nil,
+		"model-proxy/internal/forward": {
+			"model-proxy/internal/catalog":          true,
+			"model-proxy/internal/config":           true,
+			"model-proxy/internal/webauth":          true, // gate-resolved forward-key id rides the request context into the log inputs
+			"model-proxy/internal/observe/counters": true,
+			"model-proxy/internal/observe/logx":     true, "model-proxy/internal/observe/requestlog": true,
+			"model-proxy/internal/protocol": true, "model-proxy/internal/provider": true,
+			"model-proxy/internal/routing":         true,
+			"model-proxy/internal/runtime/wirecap": true, // immutable request views and pure protocol selection
+		},
+		"model-proxy/internal/login":              {"model-proxy/internal/display": true, "model-proxy/internal/accounts": true, "model-proxy/internal/config": true, "model-proxy/internal/probe": true, "model-proxy/internal/provider": true, "model-proxy/internal/observe/logx": true, "model-proxy/internal/upstreamproxy": true},
+		"model-proxy/internal/mcp":                nil,
+		"model-proxy/internal/observe/counters":   nil,
+		"model-proxy/internal/observe/logx":       nil,
+		"model-proxy/internal/observe/requestlog": {"model-proxy/internal/config": true, "model-proxy/internal/observe/logx": true, "model-proxy/internal/webauth": true},
+		"model-proxy/internal/observe/stats":      {"model-proxy/internal/observe/counters": true, "model-proxy/internal/observe/logx": true},
+		"model-proxy/internal/probe":              {"model-proxy/internal/config": true, "model-proxy/internal/provider": true},
+		"model-proxy/internal/protocol":           {"model-proxy/internal/observe/logx": true},
+		"model-proxy/internal/provider":           {"model-proxy/internal/display": true, "model-proxy/internal/upstreamproxy": true, "model-proxy/internal/protocol": true},
+		"model-proxy/internal/providerbuild":      {"model-proxy/internal/display": true, "model-proxy/internal/accounts": true, "model-proxy/internal/config": true, "model-proxy/internal/provider": true, "model-proxy/internal/observe/logx": true, "model-proxy/internal/upstreamproxy": true},
+		"model-proxy/internal/routing":            {"model-proxy/internal/catalog": true, "model-proxy/internal/config": true, "model-proxy/internal/protocol": true, "model-proxy/internal/provider": true},
+		"model-proxy/internal/runtime":            {"model-proxy/internal/config": true, "model-proxy/internal/runtime/wirecap": true, "model-proxy/internal/provider": true, "model-proxy/internal/observe/logx": true},
+		"model-proxy/internal/runtime/wirecap":    nil,
+		"model-proxy/internal/takeover":           {"model-proxy/internal/catalog": true, "model-proxy/internal/config": true, "model-proxy/internal/routing": true, "model-proxy/internal/observe/logx": true, "model-proxy/internal/providerbuild": true, "model-proxy/internal/runtime/wirecap": true, "model-proxy/internal/webauth": true},
+		"model-proxy/internal/upstreamproxy":      nil,
+		"model-proxy/internal/app": {
+			"model-proxy/internal/accounts":           true,
+			"model-proxy/internal/catalog":            true,
+			"model-proxy/internal/config":             true,
+			"model-proxy/internal/forward":            true,
+			"model-proxy/internal/login":              true,
+			"model-proxy/internal/mcp":                true,
+			"model-proxy/internal/observe/counters":   true,
+			"model-proxy/internal/observe/logx":       true,
+			"model-proxy/internal/observe/requestlog": true, "model-proxy/internal/observe/stats": true,
+			"model-proxy/internal/probe":    true,
+			"model-proxy/internal/protocol": true, "model-proxy/internal/routing": true,
+			"model-proxy/internal/runtime": true, "model-proxy/internal/runtime/wirecap": true,
+			"model-proxy/internal/upstreamproxy": true, "model-proxy/internal/web": true, "model-proxy/internal/webauth": true,
+			"model-proxy/internal/display": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerbuild": true,
+		},
+		"model-proxy/internal/web": {
+			"model-proxy/internal/accounts":           true,
+			"model-proxy/internal/catalog":            true,
+			"model-proxy/internal/config":             true,
+			"model-proxy/internal/login":              true,
+			"model-proxy/internal/observe/counters":   true,
+			"model-proxy/internal/observe/logx":       true,
+			"model-proxy/internal/observe/requestlog": true,
+			"model-proxy/internal/observe/stats":      true,
+			"model-proxy/internal/probe":              true,
+			"model-proxy/internal/provider":           true,
+			"model-proxy/internal/routing":            true,
+			"model-proxy/internal/runtime":            true,
+			"model-proxy/internal/runtime/wirecap":    true,
+			"model-proxy/internal/takeover":           true,
 			// upstreamproxy: the /api/config and /api/accounts projections strip
 			// a configured proxy's userinfo (Redact) before it reaches the UI.
 			"model-proxy/internal/upstreamproxy": true,
 			"model-proxy/internal/webauth":       true,
 		},
-		"model-proxy/internal/archtest":   nil,
-		"model-proxy/internal/catalog":    {"model-proxy/internal/upstreamproxy": true},
-		"model-proxy/internal/cli/doctor": {"model-proxy/internal/display": true, "model-proxy/internal/accounts": true, "model-proxy/internal/appapi": true, "model-proxy/internal/cli/clicommon": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/cli/models": true, "model-proxy/internal/config": true, "model-proxy/internal/credstore": true, "model-proxy/internal/providerstore": true, "model-proxy/internal/protocol": true, "model-proxy/internal/routing": true, "model-proxy/internal/takeover": true, "model-proxy/internal/observe/seclog": true, "model-proxy/internal/provider": true},
-		"model-proxy/internal/adjudicate": nil,
-		"model-proxy/internal/cli/serve":  {"model-proxy/internal/config": true, "model-proxy/internal/observe/logx": true},
-		// framework applies a loaded config's PROCESS-WIDE settings to their
-		// state owners: accounts (credentials mode), daemonctl (CLI-side auth
-		// files) and upstreamproxy (the global `proxy` chain head — without the
-		// publish, one-shot CLI commands silently fall to env/system proxy and
-		// ignore `proxy: off`). Same publish pattern, three leaf owners.
-		"model-proxy/internal/cli/framework": {"model-proxy/internal/accounts": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/providerstore": true, "model-proxy/internal/upstreamproxy": true},
-		"model-proxy/internal/cli/login":     {"model-proxy/internal/display": true, "model-proxy/internal/accounts": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/cli/serve": true, "model-proxy/internal/config": true, "model-proxy/internal/login": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerstore": true},
-		"model-proxy/internal/cli/mcp":       {"model-proxy/internal/accounts": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/display": true, "model-proxy/internal/mcp": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerbuild": true},
-		// mcpserver serves the bundled stdio MCP children (deepseek-search):
-		// JSON-RPC handling and tool specs reuse the mcp leaf package only.
-		"model-proxy/internal/cli/mcpserver": {"model-proxy/internal/mcp": true},
-		"model-proxy/internal/cli/models":    {"model-proxy/internal/display": true, "model-proxy/internal/cli/serve": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/accounts": true, "model-proxy/internal/catalog": true, "model-proxy/internal/config": true, "model-proxy/internal/providerstore": true, "model-proxy/internal/probe": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerbuild": true, "model-proxy/internal/routing": true, "model-proxy/internal/runtime/wirecap": true},
-		"model-proxy/internal/cli": {
-			"model-proxy/internal/display": true, "model-proxy/internal/cli/framework": true,
-			"model-proxy/internal/providerstore": true,
-			"model-proxy/internal/cli/account":   true, "model-proxy/internal/cli/admin": true,
-			"model-proxy/internal/cli/audit": true, "model-proxy/internal/cli/config": true,
-			"model-proxy/internal/cli/guard": true,
-			"model-proxy/internal/cli/prune": true,
-			"model-proxy/internal/cli/diag":  true, "model-proxy/internal/cli/doctor": true,
-			"model-proxy/internal/cli/login": true, "model-proxy/internal/cli/mcp": true, "model-proxy/internal/cli/models": true,
-			"model-proxy/internal/cli/mcpserver": true,
-			"model-proxy/internal/cli/presets":   true, "model-proxy/internal/cli/provider": true, "model-proxy/internal/cli/stats": true,
-			"model-proxy/internal/cli/status": true,
-			"model-proxy/internal/config":     true, "model-proxy/internal/takeover": true,
-			"model-proxy/internal/observe/logx": true,
-		},
-		// clicommon.ParseTimeArg / SetTimeWindow are the CLI's one definition
-		// of the --from/--to flag forms: audit reads the log files itself, while
-		// stats hands the resolved window to admin read endpoints that parse
-		// unix seconds or RFC3339 only (forwarded raw, the relative forms used
-		// to buy the daemon's default window).
-		"model-proxy/internal/cli/stats": {"model-proxy/internal/accounts": true, "model-proxy/internal/cli/clicommon": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/display": true, "model-proxy/internal/observe/stats": true, "model-proxy/internal/providerbuild": true},
-		"model-proxy/internal/cli/audit": {"model-proxy/internal/cli/clicommon": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/observe/seclog": true},
-		// cli/status → upstreamproxy: RenderQuota explains a quota failure that
-		// died dialing the proxy (the text twin — snapshots keep only strings).
-		"model-proxy/internal/cli/status":  {"model-proxy/internal/appapi": true, "model-proxy/internal/cli/clicommon": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/display": true, "model-proxy/internal/routing": true, "model-proxy/internal/upstreamproxy": true},
-		"model-proxy/internal/cli/admin":   {"model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/display": true},
-		"model-proxy/internal/cli/guard":   {"model-proxy/internal/appapi": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/display": true},
-		"model-proxy/internal/cli/prune":   {"model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/display": true, "model-proxy/internal/observe/logfile": true, "model-proxy/internal/observe/requestlog": true},
-		"model-proxy/internal/cli/diag":    {"model-proxy/internal/cli/framework": true, "model-proxy/internal/cli/models": true, "model-proxy/internal/config": true, "model-proxy/internal/daemonctl": true, "model-proxy/internal/display": true, "model-proxy/internal/observe/requestlog": true, "model-proxy/internal/pricing": true, "model-proxy/internal/probe": true, "model-proxy/internal/provider": true},
-		"model-proxy/internal/cli/config":  {"model-proxy/internal/accounts": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/config": true, "model-proxy/internal/display": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerstore": true, "model-proxy/internal/routing": true, "model-proxy/internal/takeover": true},
-		"model-proxy/internal/cli/account": {"model-proxy/internal/accounts": true, "model-proxy/internal/cli/framework": true, "model-proxy/internal/cli/serve": true, "model-proxy/internal/config": true, "model-proxy/internal/display": true, "model-proxy/internal/login": true, "model-proxy/internal/providerbuild": true},
-		"model-proxy/internal/cli/clitest": {"model-proxy/internal/accounts": true},
-		"model-proxy/internal/cli/presets": {"model-proxy/internal/cli/framework": true, "model-proxy/internal/cli/login": true, "model-proxy/internal/cli/serve": true, "model-proxy/internal/config": true, "model-proxy/internal/login": true, "model-proxy/internal/presets": true, "model-proxy/internal/providerstore": true},
-		// cli/provider → upstreamproxy: `provider set|add --proxy-url` validates
-		// the setting and redacts the URL it echoes.
-		"model-proxy/internal/cli/provider":  {"model-proxy/internal/cli/framework": true, "model-proxy/internal/cli/login": true, "model-proxy/internal/cli/serve": true, "model-proxy/internal/config": true, "model-proxy/internal/presets": true, "model-proxy/internal/providerstore": true, "model-proxy/internal/upstreamproxy": true},
-		"model-proxy/internal/cli/clicommon": {"model-proxy/internal/display": true, "model-proxy/internal/appapi": true, "model-proxy/internal/daemonctl": true},
-		"model-proxy/internal/config":        {"model-proxy/internal/catalog": true, "model-proxy/internal/pricing": true, "model-proxy/internal/protocol/wire": true, "model-proxy/internal/upstreamproxy": true},
-		"model-proxy/internal/configedit":    nil,
-		"model-proxy/internal/testsyn":       nil, // shared test-only sync primitives (imports "testing"; imported only from _test.go)
-		"model-proxy/internal/credstore":     nil,
-		"model-proxy/internal/daemonctl":     {"model-proxy/internal/webauth": true}, // CLI-side S2 credential attach reuses the token-file format authority
-		"model-proxy/internal/display":       nil,
-		"model-proxy/internal/forward": {
-			"model-proxy/internal/catalog": true,
-			"model-proxy/internal/config":  true,
-			"model-proxy/internal/webauth": true, // gate-resolved forward-key id rides the request context into the log inputs
-			"model-proxy/internal/guard":   true, "model-proxy/internal/guard/session": true,
-			"model-proxy/internal/observe/counters": true, "model-proxy/internal/observe/events": true,
-			"model-proxy/internal/observe/logx": true, "model-proxy/internal/observe/requestlog": true,
-			"model-proxy/internal/observe/seclog": true,
-			"model-proxy/internal/protocol":       true, "model-proxy/internal/provider": true,
-			"model-proxy/internal/routing":         true,
-			"model-proxy/internal/runtime/wirecap": true, // immutable request views and pure protocol selection
-			"model-proxy/internal/targetexec":      true,
-		},
-		"model-proxy/internal/guard":                 nil,
-		"model-proxy/internal/guard/session":         {"model-proxy/internal/guard": true},
-		"model-proxy/internal/login":                 {"model-proxy/internal/display": true, "model-proxy/internal/accounts": true, "model-proxy/internal/config": true, "model-proxy/internal/probe": true, "model-proxy/internal/provider": true, "model-proxy/internal/observe/logx": true, "model-proxy/internal/upstreamproxy": true},
-		"model-proxy/internal/mcp":                   nil,
-		"model-proxy/internal/observe/analytics":     {"model-proxy/internal/observe/stats": true, "model-proxy/internal/pricing": true},
-		"model-proxy/internal/observe/counters":      nil,
-		"model-proxy/internal/observe/events":        nil,
-		"model-proxy/internal/observe/logfile":       {"model-proxy/internal/observe/logx": true},
-		"model-proxy/internal/observe/logx":          nil,
-		"model-proxy/internal/observe/requestlog":    {"model-proxy/internal/config": true, "model-proxy/internal/observe/logfile": true, "model-proxy/internal/observe/logx": true, "model-proxy/internal/webauth": true},
-		"model-proxy/internal/observe/seclog":        {"model-proxy/internal/observe/logfile": true, "model-proxy/internal/observe/logx": true},
-		"model-proxy/internal/observe/stats":         {"model-proxy/internal/observe/counters": true, "model-proxy/internal/observe/logx": true},
-		"model-proxy/internal/pricing":               {"model-proxy/internal/upstreamproxy": true},
-		"model-proxy/internal/probe":                 {"model-proxy/internal/config": true, "model-proxy/internal/provider": true, "model-proxy/internal/targetexec": true},
-		"model-proxy/internal/protocol":              {"model-proxy/internal/observe/logx": true, "model-proxy/internal/protocol/wire": true},
-		"model-proxy/internal/protocol/wire":         nil,
-		"model-proxy/internal/presets":               {"model-proxy/internal/config": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerstore": true},
-		"model-proxy/internal/provider":              {"model-proxy/internal/display": true, "model-proxy/internal/credstore": true, "model-proxy/internal/upstreamproxy": true, "model-proxy/internal/protocol": true},
-		"model-proxy/internal/providerstore":         {"model-proxy/internal/accounts": true, "model-proxy/internal/config": true, "model-proxy/internal/configedit": true},
-		"model-proxy/internal/providerbuild":         {"model-proxy/internal/display": true, "model-proxy/internal/accounts": true, "model-proxy/internal/config": true, "model-proxy/internal/provider": true, "model-proxy/internal/observe/logx": true, "model-proxy/internal/upstreamproxy": true},
-		"model-proxy/internal/routing":               {"model-proxy/internal/catalog": true, "model-proxy/internal/config": true, "model-proxy/internal/protocol": true, "model-proxy/internal/provider": true},
-		"model-proxy/internal/runtime":               {"model-proxy/internal/config": true, "model-proxy/internal/runtime/wirecap": true, "model-proxy/internal/provider": true, "model-proxy/internal/observe/logx": true},
-		"model-proxy/internal/runtime/wirecap":       nil,
-		"model-proxy/internal/takeover":              {"model-proxy/internal/catalog": true, "model-proxy/internal/config": true, "model-proxy/internal/routing": true, "model-proxy/internal/observe/logx": true, "model-proxy/internal/providerbuild": true, "model-proxy/internal/runtime/wirecap": true, "model-proxy/internal/webauth": true},
-		"model-proxy/internal/targetexec":            {"model-proxy/internal/config": true, "model-proxy/internal/protocol": true, "model-proxy/internal/transport/bodycapture": true, "model-proxy/internal/provider": true, "model-proxy/internal/observe/logx": true},
-		"model-proxy/internal/transport/bodycapture": nil,
-		"model-proxy/internal/upstreamproxy":         nil,
-		"model-proxy/internal/app": {
-			"model-proxy/internal/accounts": true, "model-proxy/internal/admin": true, "model-proxy/internal/appapi": true,
-			"model-proxy/internal/adjudicate": true,
-			"model-proxy/internal/catalog":    true,
-			"model-proxy/internal/config":     true,
-			"model-proxy/internal/forward":    true,
-			"model-proxy/internal/guard":      true, "model-proxy/internal/guard/session": true, "model-proxy/internal/httpx": true,
-			"model-proxy/internal/login":            true,
-			"model-proxy/internal/mcp":              true,
-			"model-proxy/internal/observe/counters": true, "model-proxy/internal/observe/events": true,
-			"model-proxy/internal/observe/logx":       true,
-			"model-proxy/internal/observe/requestlog": true, "model-proxy/internal/observe/seclog": true, "model-proxy/internal/observe/stats": true,
-			"model-proxy/internal/pricing": true, "model-proxy/internal/probe": true,
-			"model-proxy/internal/protocol": true, "model-proxy/internal/providerstore": true, "model-proxy/internal/routing": true,
-			"model-proxy/internal/runtime": true, "model-proxy/internal/runtime/wirecap": true,
-			"model-proxy/internal/targetexec":            true,
-			"model-proxy/internal/transport/bodycapture": true, "model-proxy/internal/upstreamproxy": true, "model-proxy/internal/web": true, "model-proxy/internal/webauth": true,
-			"model-proxy/internal/display": true, "model-proxy/internal/provider": true, "model-proxy/internal/providerbuild": true,
-		},
-		"model-proxy/internal/appapi":  {"model-proxy/internal/adjudicate": true, "model-proxy/internal/observe/requestlog": true, "model-proxy/internal/observe/stats": true, "model-proxy/internal/presets": true, "model-proxy/internal/pricing": true},
-		"model-proxy/internal/httpx":   nil,
-		"model-proxy/internal/web":     {"model-proxy/internal/appapi": true, "model-proxy/internal/observe/analytics": true, "model-proxy/internal/observe/logx": true, "model-proxy/internal/observe/requestlog": true, "model-proxy/internal/observe/stats": true, "model-proxy/internal/pricing": true, "model-proxy/internal/webauth": true},
 		"model-proxy/internal/webauth": nil,
 	}
-}
-
-func assertInternalPackageImportPolicy(t *testing.T, directory string) {
-	t.Helper()
-	packagePath := filepath.ToSlash(filepath.Join("model-proxy", directory))
-	allowed, ok := internalRepositoryImportPolicy()[packagePath]
-	if !ok {
-		t.Fatalf("%s has no internal repository-import policy classification", packagePath)
-	}
-	assertRepositoryPackageImports(t, directory, allowed)
 }
 
 func discoverProductionInternalPackages(root string) (map[string][]string, error) {
@@ -296,14 +234,6 @@ func sortedPolicyNodes(policy map[string]map[string]bool) []string {
 	return nodes
 }
 
-func cloneBoolMap(values map[string]bool) map[string]bool {
-	clone := make(map[string]bool, len(values))
-	for value, present := range values {
-		clone[value] = present
-	}
-	return clone
-}
-
 func repositoryImportAliasViolations(file *ast.File) []string {
 	var violations []string
 	for _, spec := range file.Imports {
@@ -411,7 +341,7 @@ import "model-proxy/internal/protocol"`, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := unexpectedRepositoryImports(file, map[string]bool{"model-proxy/internal/pricing": true})
+	got := unexpectedRepositoryImports(file, map[string]bool{"model-proxy/internal/catalog": true})
 	if len(got) != 1 || got[0] != "model-proxy/internal/protocol" {
 		t.Errorf("unexpected repository imports = %v, want [model-proxy/internal/protocol]", got)
 	}

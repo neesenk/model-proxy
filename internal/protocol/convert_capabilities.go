@@ -8,16 +8,16 @@ import (
 	sonic "github.com/bytedance/sonic"
 )
 
-// unsupportedConversionError is a client-input error, not a provider failure.
+// UnsupportedError is a client-input error, not a provider failure.
 // Another route target may still serve the request if its protocol is compatible.
-type unsupportedConversionError struct {
+type UnsupportedError struct {
 	ClientProto string
 	TargetProto string
 	Feature     string
 	Detail      string
 }
 
-func (e *unsupportedConversionError) Error() string {
+func (e *UnsupportedError) Error() string {
 	detail := e.Detail
 	if detail == "" {
 		detail = e.Feature
@@ -26,13 +26,13 @@ func (e *unsupportedConversionError) Error() string {
 		detail, e.ClientProto, e.TargetProto)
 }
 
-func asUnsupportedConversion(err error) (*unsupportedConversionError, bool) {
-	var target *unsupportedConversionError
+func AsUnsupported(err error) (*UnsupportedError, bool) {
+	var target *UnsupportedError
 	return target, errors.As(err, &target)
 }
 
 func unsupportedFeature(clientProto, targetProto, feature, detail string) error {
-	return &unsupportedConversionError{
+	return &UnsupportedError{
 		ClientProto: clientProto,
 		TargetProto: targetProto,
 		Feature:     feature,

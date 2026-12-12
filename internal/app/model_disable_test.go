@@ -94,7 +94,7 @@ func TestModelDisable_PartialDisableFailsOver(t *testing.T) {
 	// end-to-end request would still park on fallback — route sticky dwell —
 	// which is correct scheduling, not a disable leak.)
 	p.runtimeState.SetModelDisabled("primary", "m1", false)
-	ordered, _, _ := p.decideOrder(p.cfg, p.parentOf, "m1", "", p.expandedRoutes["m1"], time.Now(), false, false, p.routeKeys)
+	ordered, _, _ := p.decideOrder(p.cfg, p.parentOf, "m1", "", p.expandedRoutes["m1"], time.Now(), false, false, p.routeKeys, 0)
 	if len(ordered) != 2 || (ordered[0].Provider != "primary" && ordered[1].Provider != "primary") {
 		t.Fatalf("re-enabled order = %v, want both targets back (primary schedulable again)", ordered)
 	}
@@ -148,19 +148,6 @@ func TestModelDisable_FullyDisabledModelHidesAndAnswers404(t *testing.T) {
 	if code, _ := post(t, px.URL+"/v1/chat/completions", `{"model":"nope","messages":[{"role":"user","content":"hi"}]}`); code != http.StatusBadGateway {
 		t.Fatalf("unknown model status = %d, want 502", code)
 	}
-
-	// /debug/route previews the disabled verdict without an upstream call.
-	_, previewRaw := post(t, px.URL+"/debug/route", `{"model":"solo","messages":[{"role":"user","content":"hi"}]}`)
-	var preview map[string]any
-	if err := json.Unmarshal([]byte(previewRaw), &preview); err != nil {
-		t.Fatalf("decode preview: %v", err)
-	}
-	if preview["route_found"] != false {
-		t.Fatalf("preview route_found = %v, want false", preview["route_found"])
-	}
-	if msg, _ := preview["error"].(string); !strings.Contains(msg, "is disabled") {
-		t.Fatalf("preview error = %v, want the disable reason", preview["error"])
-	}
 }
 
 // TestModelDisable_PreviewOrderAndPinInterplay covers the Manager-side
@@ -182,7 +169,7 @@ func TestModelDisable_PreviewOrderAndPinInterplay(t *testing.T) {
 	p.runtimeState.SetModelDisabled("primary", "m1", true)
 
 	now := time.Now()
-	ordered, _, _ := p.decideOrder(p.cfg, p.parentOf, "m1", "", p.expandedRoutes["m1"], now, false, false, p.routeKeys)
+	ordered, _, _ := p.decideOrder(p.cfg, p.parentOf, "m1", "", p.expandedRoutes["m1"], now, false, false, p.routeKeys, 0)
 	if len(ordered) != 1 || ordered[0].Provider != "fallback" {
 		t.Fatalf("pinned-but-disabled order = %v, want [fallback]", ordered)
 	}

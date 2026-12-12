@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -198,10 +199,11 @@ func FuzzParseToolArgs(f *testing.F) {
 	f.Add(`  `)
 	f.Add(`[1,2,3]`)
 	f.Add(`"string"`)
+	f.Add(`{"a":1,"b":2}`)
 	f.Fuzz(func(t *testing.T, data string) {
 		a := parseToolArgs(data, nil)
 		b := parseToolArgs(data, nil)
-		if strOf(a) != strOf(b) {
+		if !reflect.DeepEqual(a, b) {
 			t.Fatalf("parseToolArgs(%q, nil) not deterministic: %v vs %v", data, a, b)
 		}
 	})

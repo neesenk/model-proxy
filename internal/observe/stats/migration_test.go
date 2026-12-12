@@ -2,97 +2,9 @@ package stats
 
 import (
 	"database/sql"
-	"encoding/json"
-	"os"
 	"path/filepath"
-	"strings"
 	"testing"
-	"time"
 )
-
-func TestImportLegacyTokensOnce(t *testing.T) {
-	store := newTestStore(t, 0)
-	path := filepath.Join(t.TempDir(), "token_usage.json")
-	legacy := map[string]legacyTokenUsage{
-		"zhipu\x00glm-5": {
-			Input:         42,
-			Output:        8,
-			CacheCreation: 2,
-			CacheRead:     3,
-			Requests:      4,
-		},
-		"provider-only": {Input: 5},
-	}
-	data, err := json.Marshal(legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	mtime := time.Unix(1_700_000_123, 0)
-	if err := os.Chtimes(path, mtime, mtime); err != nil {
-		t.Fatal(err)
-	}
-
-	imported, err := store.ImportLegacyTokens(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if imported != 2 {
-		t.Fatalf("imported = %d, want 2", imported)
-	}
-	cumulative, err := store.LoadCumulative()
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := cumulative[Key{Provider: "zhipu", Model: "glm-5"}]
-	if got.Input != 42 || got.Output != 8 || got.CacheCreation != 2 ||
-		got.CacheRead != 3 || got.TokenRequests != 4 {
-		t.Errorf("legacy counters = %+v", got)
-	}
-	if cumulative[Key{Provider: "provider-only", Model: ""}].Input != 5 {
-		t.Errorf("unsplit legacy key = %+v", cumulative)
-	}
-	rows, err := store.QueryRange(mtime.Unix()-120, mtime.Unix()+120, "", "", 60)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, row := range rows {
-		if row.Minute != mtime.Unix()/60*60 {
-			t.Errorf("legacy minute = %d, want mtime floor %d", row.Minute, mtime.Unix()/60*60)
-		}
-	}
-
-	again, err := store.ImportLegacyTokens(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again != 0 {
-		t.Errorf("second import = %d, want 0", again)
-	}
-}
-
-func TestImportLegacyTokensMissingInvalidAndNonEmpty(t *testing.T) {
-	store := newTestStore(t, 0)
-	if imported, err := store.ImportLegacyTokens(filepath.Join(t.TempDir(), "missing.json")); err != nil || imported != 0 {
-		t.Fatalf("missing import = %d, %v; want 0, nil", imported, err)
-	}
-	invalid := filepath.Join(t.TempDir(), "invalid.json")
-	if err := os.WriteFile(invalid, []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.ImportLegacyTokens(invalid); err == nil ||
-		!strings.Contains(err.Error(), "parse legacy token_usage.json") {
-		t.Fatalf("invalid import error = %v", err)
-	}
-	if err := store.Flush(60, map[Key]Counters{{Provider: "p", Model: "m"}: {Requests: 1}}); err != nil {
-		t.Fatal(err)
-	}
-	if imported, err := store.ImportLegacyTokens(invalid); err != nil || imported != 0 {
-		t.Fatalf("nonempty import = %d, %v; want 0, nil", imported, err)
-	}
-}
 
 func TestAdditiveMigrationForLegacySchemasIsIdempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.db")

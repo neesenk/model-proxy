@@ -47,30 +47,3 @@ func TestGenerationWindowMs(t *testing.T) {
 		}
 	}
 }
-
-func TestLegacyGenerationWindowMs(t *testing.T) {
-	cases := []struct {
-		name         string
-		durationMs   uint64
-		ttftMs       uint64
-		outputTokens uint64
-		want         uint64
-	}{
-		// Old streamed buckets: window survives.
-		{"streamed window", 4000, 1000, 500, 3000},
-		{"missing ttft", 4000, 0, 500, 4000},
-		{"ttft swallows call", 4000, 4000, 500, 4000},
-		// Legacy rows with bulk-shaped sums fall back via the rate bound: the
-		// observed shopee pool day aggregated 112M output tokens over a 0.4%
-		// window (≈11k tok/s implied) — full call instead.
-		{"poisoned aggregate", 2490000000, 2480000000, 112285767, 2490000000},
-		{"near-miss single", 3210, 3209, 112, 3210},
-		{"zero duration", 0, 500, 500, 0},
-	}
-	for _, tc := range cases {
-		if got := LegacyGenerationWindowMs(tc.durationMs, tc.ttftMs, tc.outputTokens); got != tc.want {
-			t.Errorf("LegacyGenerationWindowMs(%d,%d,%d) = %d, want %d (%s)",
-				tc.durationMs, tc.ttftMs, tc.outputTokens, got, tc.want, tc.name)
-		}
-	}
-}

@@ -3,7 +3,6 @@ package main
 import (
 	appdomain "model-proxy/internal/app"
 	clicmd "model-proxy/internal/cli"
-	cliserve "model-proxy/internal/cli/serve"
 	configdomain "model-proxy/internal/config"
 )
 
@@ -15,8 +14,8 @@ type serveAssembly struct{}
 // applicationRuntime aliases the app-owned runtime.
 type applicationRuntime = appdomain.Runtime
 
-func newApplicationRuntime(cfg *configdomain.Config, args cliserve.Args) *applicationRuntime {
-	return appdomain.NewRuntime(cfg, args.Config, cliserve.ResolveLogFile(args, cfg))
+func newApplicationRuntime(cfg *configdomain.Config, args clicmd.Args) *applicationRuntime {
+	return appdomain.NewRuntime(cfg, args.Config, clicmd.ResolveLogFile(args, cfg))
 }
 
 // application is the process composition owner; the command registry lives in

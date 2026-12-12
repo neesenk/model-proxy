@@ -44,29 +44,19 @@ func ProtocolHint(providerID, model string) string {
 // dialects differ per vendor family (cc-switch mapReasoningEffort).
 //
 //	"reasoning_effort" (default) — flat reasoning_effort field, kept as-is
-//	"thinking"        — thinking: {type:"enabled"|"disabled"} (zhipu/volcengine/kimi-code/deepseek/mimo)
+//	"thinking"        — thinking: {type:"enabled"|"disabled"} (zhipu/volcengine/kimi-code/deepseek)
 //	"enable_thinking" — enable_thinking: bool (qwen-plan)
 //	"openrouter"      — native reasoning: {effort} object (aqp / openrouter 系)
 func ChatReasoningMode(providerID string) string {
 	switch providerID {
-	case "zhipu", "volcengine", "kimi-code", "deepseek", "mimo":
+	case "zhipu", "volcengine", "kimi-code", "deepseek":
 		return "thinking"
 	case "qwen-plan":
 		return "enable_thinking"
-	case "aqp", "shopee", "openrouter":
+	case "aqp", "openrouter":
 		return "openrouter"
 	}
 	return "reasoning_effort"
-}
-
-// WireProtocolNote describes a provider whose wire protocol our protocol system
-// cannot express AND cannot convert to — emitted as an honest marker ("this
-// client family can't be served") instead of a wrong conversion hint. "" when
-// the provider's wire is covered (passthrough or conversion). codex is now
-// covered (Responses converter), so it no longer carries a note.
-func WireProtocolNote(providerID string) string {
-	_ = providerID
-	return ""
 }
 
 // ModelsAuthless reports whether the provider's OpenAI-style /models endpoint

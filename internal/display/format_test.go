@@ -7,9 +7,25 @@ import (
 )
 
 func TestProgressBar(t *testing.T) {
-	bar := ProgressBar(50, 2)
-	if !strings.HasPrefix(bar, "[") || !strings.HasSuffix(bar, "]") {
-		t.Errorf("ProgressBar(width=2)=%q missing brackets", bar)
+	saved := ColorEnabled
+	ColorEnabled = false
+	t.Cleanup(func() { ColorEnabled = saved })
+
+	// width < 4 clamps to 4 cells (50% = 2 filled + 2 empty).
+	if got := ProgressBar(50, 2); got != "[██░░]" {
+		t.Errorf("ProgressBar(50, 2) = %q, want %q", got, "[██░░]")
+	}
+	if got := ProgressBar(0, 4); got != "[░░░░]" {
+		t.Errorf("ProgressBar(0, 4) = %q, want %q", got, "[░░░░]")
+	}
+	if got := ProgressBar(100, 4); got != "[████]" {
+		t.Errorf("ProgressBar(100, 4) = %q, want %q", got, "[████]")
+	}
+	if got := ProgressBar(-10, 4); got != "[░░░░]" {
+		t.Errorf("ProgressBar(-10, 4) = %q, want %q", got, "[░░░░]")
+	}
+	if got := ProgressBar(150, 4); got != "[████]" {
+		t.Errorf("ProgressBar(150, 4) = %q, want %q", got, "[████]")
 	}
 }
 
@@ -33,15 +49,19 @@ func TestPad_AlreadyLong(t *testing.T) {
 }
 
 func TestFormatResetAt(t *testing.T) {
-	now := time.Now()
-	today := time.Date(now.Year(), now.Month(), now.Day(), 14, 30, 0, 0, now.Location())
-	got := FormatResetAt(today.UnixMilli())
-	if !strings.Contains(got, "14:30") || strings.Contains(got, "-") {
-		t.Errorf("FormatResetAt(today 14:30)=%q want 14:30 (no date)", got)
+	now := time.Date(2026, time.January, 15, 10, 0, 0, 0, time.Local)
+	today := time.Date(2026, time.January, 15, 14, 30, 0, 0, time.Local)
+	got := formatResetAt(today.UnixMilli(), now)
+	if got != "14:30" {
+		t.Errorf("formatResetAt(today 14:30)=%q want %q", got, "14:30")
 	}
-	other := time.Date(now.Year(), now.Month(), now.Day()+5, 9, 5, 0, 0, now.Location())
-	got = FormatResetAt(other.UnixMilli())
-	if !strings.Contains(got, "09:05") {
-		t.Errorf("FormatResetAt(other day)=%q want MM-DD 09:05", got)
+	other := time.Date(2026, time.January, 20, 9, 5, 0, 0, time.Local)
+	got = formatResetAt(other.UnixMilli(), now)
+	if got != "01-20 09:05" {
+		t.Errorf("formatResetAt(other day)=%q want %q", got, "01-20 09:05")
+	}
+	// Smoke-test the public wrapper too (non-empty output).
+	if got := FormatResetAt(other.UnixMilli()); !strings.Contains(got, "09:05") {
+		t.Errorf("FormatResetAt(other day)=%q want time 09:05", got)
 	}
 }

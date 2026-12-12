@@ -7,9 +7,9 @@ import (
 	"errors"
 	"io"
 	"model-proxy/internal/accounts"
+	"model-proxy/internal/catalog"
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/observe/counters"
-	"model-proxy/internal/pricing"
 	runtimestate "model-proxy/internal/runtime"
 	"model-proxy/internal/testsyn"
 	"net/http"
@@ -83,52 +83,47 @@ routes:
 		}
 	})
 
-	t.Run("429 bumps RateLimited429", func(t *testing.T) {
-		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(429)
-			w.Write([]byte(`{"error":"rate"}`))
-		}))
-		defer up.Close()
-		p := makeProxy(up.URL)
-		doRequest(p)
-		snap := p.metrics.Snapshot()[zk]
-		if snap.RateLimited429 != 1 {
-			t.Fatalf("after 429, rate_limited_429=%d want 1", snap.RateLimited429)
-		}
-		if snap.Requests != 0 {
-			t.Errorf("after 429, requests=%d want 0 (commit-only: failed target never served)", snap.Requests)
-		}
-		if snap.Failovers != 1 {
-			t.Errorf("after 429, failovers=%d want 1 (429 abandons target)", snap.Failovers)
-		}
-	})
-
-	t.Run("500 bumps Failures and Failovers", func(t *testing.T) {
-		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(500)
-			w.Write([]byte(`{"error":"boom"}`))
-		}))
-		defer up.Close()
-		p := makeProxy(up.URL)
-		doRequest(p)
-		snap := p.metrics.Snapshot()[zk]
-		if snap.Failures != 1 {
-			t.Fatalf("after 500, failures=%d want 1", snap.Failures)
-		}
-		if snap.Failovers != 1 {
-			t.Errorf("after 500, failovers=%d want 1 (5xx abandons target)", snap.Failovers)
-		}
-		if snap.Requests != 0 {
-			t.Errorf("after 500, requests=%d want 0 (commit-only: failed target never served)", snap.Requests)
-		}
-	})
+	for _, tc := range []struct {
+		name     string
+		status   int
+		body     string
+		want429  uint64
+		wantFail uint64
+	}{
+		{"429 bumps RateLimited429", 429, `{"error":"rate"}`, 1, 0},
+		{"500 bumps Failures and Failovers", 500, `{"error":"boom"}`, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer up.Close()
+			p := makeProxy(up.URL)
+			doRequest(p)
+			snap := p.metrics.Snapshot()[zk]
+			if snap.RateLimited429 != tc.want429 {
+				t.Fatalf("after %d, rate_limited_429=%d want %d", tc.status, snap.RateLimited429, tc.want429)
+			}
+			if snap.Failures != tc.wantFail {
+				t.Fatalf("after %d, failures=%d want %d", tc.status, snap.Failures, tc.wantFail)
+			}
+			if snap.Failovers != 1 {
+				t.Errorf("after %d, failovers=%d want 1", tc.status, snap.Failovers)
+			}
+			if snap.Requests != 0 {
+				t.Errorf("after %d, requests=%d want 0 (commit-only: failed target never served)", tc.status, snap.Requests)
+			}
+		})
+	}
 
 	t.Run("connection error bumps Failures and Failovers", func(t *testing.T) {
 		// A server that immediately closes the connection without responding.
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hj, ok := w.(http.Hijacker)
 			if !ok {
-				t.Fatalf("server doesn't support hijack")
+				t.Errorf("server doesn't support hijack")
+				return
 			}
 			c, _, _ := hj.Hijack()
 			c.Close()
@@ -313,13 +308,9 @@ func TestForward_RecordsGenerationWindow(t *testing.T) {
 // and the provider can authenticate against the mock upstream.
 func TestForwardCountsTokens(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	if err := os.MkdirAll(filepath.Join(home, ".model-proxy"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(home, ".model-proxy", "zhipu_apikey.json"), []byte(`{"api_key":"sk-test"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	setPoolHome(t, home)
+	writePoolFile(t, "zhipu", "zhipu", "sk-test")
+	vid := "zhipu#" + accounts.AccountID("zhipu", accounts.Credentials{APIKey: "sk-test"})
 	stream := []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":42}}}\n\n" +
 		"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":8}}\n\n")
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -337,7 +328,7 @@ func TestForwardCountsTokens(t *testing.T) {
 	p.Handler(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"m","stream":true}`)))
 	io.Copy(io.Discard, rec.Result().Body)
 	rec.Result().Body.Close()
-	got := p.tokens.Snapshot()[counters.TokenKey{Provider: "zhipu", Model: "glm-5"}]
+	got := p.tokens.Snapshot()[counters.TokenKey{Provider: vid, Model: "glm-5"}]
 	if got.Input != 42 || got.Output != 8 {
 		t.Errorf("tokens = %+v, want in=42 out=8", got)
 	}
@@ -346,32 +337,53 @@ func TestForwardCountsTokens(t *testing.T) {
 	}
 }
 
-// TestForwardDoesNotScanNonSSE verifies a non-SSE 2xx response is NOT wrapped:
-// the counter must stay zero (no scanner overhead, no commit) for plain JSON.
-func TestForwardDoesNotScanNonSSE(t *testing.T) {
+// TestForwardNonSSEUsageScanning verifies non-SSE 2xx JSON responses:
+// a plain JSON body without usage leaves token counters at zero, while a
+// non-SSE JSON response carrying usage increments the counter accurately.
+func TestForwardNonSSEUsageScanning(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	if err := os.MkdirAll(filepath.Join(home, ".model-proxy"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(home, ".model-proxy", "zhipu_apikey.json"), []byte(`{"api_key":"sk-test"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	setPoolHome(t, home)
+	writePoolFile(t, "zhipu", "zhipu", "sk-test")
+	vid := "zhipu#" + accounts.AccountID("zhipu", accounts.Credentials{APIKey: "sk-test"})
+	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("content-type", "application/json")
 		w.WriteHeader(200)
-		w.Write([]byte(`{"ok":true}`))
+		if calls.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","usage":{"prompt_tokens":11,"completion_tokens":7}}`))
 	}))
 	defer up.Close()
-	cfg, _ := configdomain.LoadConfigFromBytes("test", []byte("listen: 127.0.0.1:0\nproviders:\n  zhipu:\n    provider_id: zhipu\n    openai_base_url: "+up.URL+"\nroutes:\n  m: [{provider: zhipu, model: glm-5}]\n"))
+	cfg, err := configdomain.LoadConfigFromBytes("test", []byte("listen: 127.0.0.1:0\nproviders:\n  zhipu:\n    provider_id: zhipu\n    openai_base_url: "+up.URL+"\nroutes:\n  m: [{provider: zhipu, model: glm-5}]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	p := newTestProxy(t, cfg)
-	rec := httptest.NewRecorder()
-	p.Handler(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"m"}`)))
-	io.Copy(io.Discard, rec.Result().Body)
-	rec.Result().Body.Close()
-	got := p.tokens.Snapshot()[counters.TokenKey{Provider: "zhipu", Model: "glm-5"}]
+
+	rec1 := httptest.NewRecorder()
+	p.Handler(rec1, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"m"}`)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first non-SSE status = %d, want 200", rec1.Code)
+	}
+	io.Copy(io.Discard, rec1.Result().Body)
+	rec1.Result().Body.Close()
+	got := p.tokens.Snapshot()[counters.TokenKey{Provider: vid, Model: "glm-5"}]
 	if got.Input != 0 || got.Output != 0 || got.Requests != 0 {
-		t.Errorf("non-SSE tokens = %+v, want zero (non-SSE must not be scanned)", got)
+		t.Errorf("non-SSE without usage = %+v, want zero", got)
+	}
+
+	rec2 := httptest.NewRecorder()
+	p.Handler(rec2, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"m"}`)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second non-SSE status = %d, want 200", rec2.Code)
+	}
+	io.Copy(io.Discard, rec2.Result().Body)
+	rec2.Result().Body.Close()
+	got = p.tokens.Snapshot()[counters.TokenKey{Provider: vid, Model: "glm-5"}]
+	if got.Input != 11 || got.Output != 7 || got.Requests != 1 {
+		t.Errorf("non-SSE with usage = %+v, want in=11 out=7 reqs=1", got)
 	}
 }
 
@@ -401,13 +413,9 @@ func (disconnectWriter) Write([]byte) (int, error) {
 // TestForwardCountsTokens above.
 func TestForwardCommitsOnDisconnect(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	if err := os.MkdirAll(filepath.Join(home, ".model-proxy"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(home, ".model-proxy", "zhipu_apikey.json"), []byte(`{"api_key":"sk-test"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	setPoolHome(t, home)
+	writePoolFile(t, "zhipu", "zhipu", "sk-test")
+	vid := "zhipu#" + accounts.AccountID("zhipu", accounts.Credentials{APIKey: "sk-test"})
 	// Upstream delivers both usage events, then HOLDS the stream open (err==nil
 	// on the proxy's first Read) to simulate ongoing generation the client
 	// cancels. This is the critical precondition: the scanner's Read-err commit
@@ -435,7 +443,7 @@ func TestForwardCommitsOnDisconnect(t *testing.T) {
 	p := newTestProxy(t, cfg)
 	rec := &disconnectWriter{ResponseRecorder: httptest.NewRecorder()}
 	p.Handler(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"m","stream":true}`)))
-	got := p.tokens.Snapshot()[counters.TokenKey{Provider: "zhipu", Model: "m"}]
+	got := p.tokens.Snapshot()[counters.TokenKey{Provider: vid, Model: "m"}]
 	if got.Input != 42 {
 		t.Errorf("input tokens after disconnect = %d, want 42 (observed usage must commit on client-cancel, not be silently dropped)", got.Input)
 	}
@@ -463,7 +471,7 @@ const pricingIntegrationFixture = `{
 func TestPricingCachePathUsesApplicationHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	if got, want := pricing.CachePath(accounts.HomeDir()), filepath.Join(home, ".model-proxy", "pricing_cache.json"); got != want {
+	if got, want := catalog.PricingCachePath(accounts.HomeDir()), filepath.Join(home, ".model-proxy", "pricing_cache.json"); got != want {
 		t.Errorf("pricing cache path = %q, want %q", got, want)
 	}
 }
@@ -479,11 +487,11 @@ func TestDetachedPricingDetachesAndConvertsOverrides(t *testing.T) {
 		processServices: processServices{},
 	}
 
-	overrides, catalog, _ := proxy.detachedPricing()
-	if catalog != nil {
-		t.Fatalf("disabled pricing catalog = %+v, want nil", catalog)
+	overrides, priceCat, _ := proxy.detachedPricing()
+	if priceCat != nil {
+		t.Fatalf("disabled pricing catalog = %+v, want nil", priceCat)
 	}
-	entry, ok := pricing.Resolve(overrides, nil, "glm-4.6")
+	entry, ok := catalog.ResolvePrice(overrides, nil, "glm-4.6")
 	if !ok {
 		t.Fatal("converted override was not resolvable")
 	}
@@ -492,7 +500,7 @@ func TestDetachedPricingDetachesAndConvertsOverrides(t *testing.T) {
 		t.Errorf("override conversion = %+v", entry)
 	}
 
-	overrides["glm-4.6"] = pricing.Override{Input: 999}
+	overrides["glm-4.6"] = catalog.PriceOverride{Input: 999}
 	if got := proxy.cfg.Prices["glm-4.6"].Input; got != 9 {
 		t.Errorf("detached pricing mutated config override: input=%v", got)
 	}
@@ -550,7 +558,7 @@ func pricingProxy(t *testing.T, stub string) *Proxy {
 			SourceURL: stub,
 		}}},
 		processServices: processServices{lifecycle: runtimestate.NewLifecycle()},
-		pricingLoader:   pricing.EnsureFresh,
+		pricingLoader:   catalog.EnsureFreshPricing,
 	}
 }
 
@@ -588,7 +596,7 @@ func TestPricingSnapshotNeverWaitsOnTheRefresh(t *testing.T) {
 	proxy := pricingProxy(t, server.URL)
 	t.Cleanup(proxy.Close)
 
-	first := make(chan *pricing.Catalog, 1)
+	first := make(chan *catalog.PriceCatalog, 1)
 	go func() { first <- proxy.pricingSnapshot() }()
 	// The refresh is in flight (the stub has the request and holds it).
 	testsyn.WaitUntil(t, "the refresh to reach the pricing source", func() bool { return requests.Load() == 1 })
@@ -604,7 +612,7 @@ func TestPricingSnapshotNeverWaitsOnTheRefresh(t *testing.T) {
 	// More callers while it is still in flight: served at once, and still one
 	// request to the source (single flight).
 	const callers = 11
-	results := make(chan *pricing.Catalog, callers)
+	results := make(chan *catalog.PriceCatalog, callers)
 	start := make(chan struct{})
 	var wait sync.WaitGroup
 	wait.Add(callers)
@@ -724,7 +732,7 @@ func TestPricingSnapshotBacksOffAfterUnreachableSource(t *testing.T) {
 	// observed where the refresh task enters: the loader.
 	entered := make(chan struct{}, 1)
 	inner := proxy.pricingLoader
-	proxy.pricingLoader = func(options pricing.RefreshOptions) (*pricing.Catalog, error) {
+	proxy.pricingLoader = func(options catalog.RefreshOptions) (*catalog.PriceCatalog, error) {
 		select {
 		case entered <- struct{}{}:
 		default:
@@ -758,7 +766,7 @@ func TestPricingSnapshotBacksOffAfterUnreachableSource(t *testing.T) {
 func TestPricingSnapshotServesStaleCacheWhileSourceFails(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	stale := &pricing.Catalog{FetchedAt: time.Now().Add(-48 * time.Hour), Etag: `"old"`, ByModel: map[string]pricing.Entry{
+	stale := &catalog.PriceCatalog{FetchedAt: time.Now().Add(-48 * time.Hour), Etag: `"old"`, ByModel: map[string]catalog.PriceEntry{
 		"glm-4.6": {Prompt: 1, Completion: 2},
 	}}
 	if err := os.MkdirAll(filepath.Join(home, ".model-proxy"), 0o700); err != nil {
@@ -768,7 +776,7 @@ func TestPricingSnapshotServesStaleCacheWhileSourceFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(pricing.CachePath(home), cached, 0o600); err != nil {
+	if err := os.WriteFile(catalog.PricingCachePath(home), cached, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var requests atomic.Int32
@@ -817,17 +825,17 @@ func TestPricingSnapshotServesStaleCacheWhileSourceFails(t *testing.T) {
 func TestInitPricingSeedsFromDiskAndRefreshesWhenStale(t *testing.T) {
 	writeCache := func(home string, fetchedAt time.Time) {
 		t.Helper()
-		catalog := &pricing.Catalog{FetchedAt: fetchedAt, Etag: `"disk"`, ByModel: map[string]pricing.Entry{
+		priceCat := &catalog.PriceCatalog{FetchedAt: fetchedAt, Etag: `"disk"`, ByModel: map[string]catalog.PriceEntry{
 			"glm-4.6": {Prompt: 3, Completion: 4},
 		}}
-		cached, err := json.Marshal(catalog)
+		cached, err := json.Marshal(priceCat)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := os.MkdirAll(filepath.Join(home, ".model-proxy"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(pricing.CachePath(home), cached, 0o600); err != nil {
+		if err := os.WriteFile(catalog.PricingCachePath(home), cached, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -955,7 +963,7 @@ func TestPricingRefreshStopsWithTheLifecycle(t *testing.T) {
 }
 
 // TestPricingNonPositiveTTLMeanDefaultFreshness: `pricing.ttl: "0"` means the
-// default freshness, the rule pricing.EnsureFresh documents — never "always
+// default freshness, the rule catalog.EnsureFreshPricing documents — never "always
 // stale". The request path judged each landed catalog with the raw value, so
 // every refresh it started came back "still stale" and armed the failure
 // backoff: a refresh task per backoff interval, for the life of the process.

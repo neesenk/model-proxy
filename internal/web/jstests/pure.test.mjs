@@ -11,8 +11,7 @@ import {
   providerBusy, concurrencyUsage, concurrencyNote, providerRowActions, routeDownState,
   accountProviderKey, splitProviderKey, providerDisplayName,
   catalogMatchHTML, catalogMatchSummary, catalogMatchEditorHTML, aliasRowHTML, providerModelsEditorHTML,
-  ruleHitsLeaderboard,
-  sessionTimeline, sessionBarSummary, responseExcerpt, requestExcerpt, chatViewHTML, responseContentType, readableValue, parseChatRequest, chatTurnsSliceHTML, CHAT_RECENT, requestRowHTML, requestTableHeadHTML, linkedProviders, sessionHealthSummary, guardMarksHTML, guardMarksDetailHTML, requestMetaHTML, hopChainTitle, orderDetailRecords, committedRecordOf,
+  sessionTimeline, sessionBarSummary, responseExcerpt, requestExcerpt, chatViewHTML, responseContentType, readableValue, parseChatRequest, chatTurnsSliceHTML, CHAT_RECENT, requestRowHTML, requestTableHeadHTML, linkedProviders, sessionHealthSummary, requestMetaHTML, hopChainTitle, orderDetailRecords, committedRecordOf,
   cumulativeOffsets, virtualWindow, mergeRecordsPages, oldestTsSec,
   hashQueryParams, requestsFilterQuery, requestsFilterFromQuery,
   parseRequestTimeValue, requestTimeValue, requestTimeBounds, requestTimeLabel, requestTimePickerHTML,
@@ -22,9 +21,9 @@ import {
   WEEKDAYS, monthTitle, calendarMonthGrid, twoMonthWindow, shiftMonth, ymd,
   isFutureDay, rangePick, customRangeLabel, tokenRangeTriggerLabel, tokenRangePickerHTML,
   quotaUsageFromSec, quotaWindowFromSec, quotaWindowForProvider,
-  prettyJSON, formatJSONLoose, jsonToHTML, parseSSE, isSSE, highlightJSON, splitLinesByBudget, linkedModels,
+  prettyJSON, formatJSONLoose, parseSSE, isSSE, highlightJSON, splitLinesByBudget, linkedModels,
   sessionsForAgent, linkedAgents,
-  fmtGuardDetail, fmtProgressBytes, analyticsChartSeries, analyticsPointValue, analyticsTableRows, analyticsTickLabel,
+  fmtProgressBytes, analyticsChartSeries, analyticsPointValue, analyticsTableRows, analyticsTickLabel,
   ANALYTICS_METRICS, pctDelta, analyticsGranularity, analyticsGranOptions, analyticsValueText,
   HEAT_DAYS, analyticsHeatLevel, analyticsYearGrid, analyticsYearMonthSpans, analyticsHeatCellSize, analyticsHeatTip,
   analyticsRowSortKey, ANALYTICS_TABLE_SORT, analyticsTableSortValue, analyticsSortRows, analyticsTipOrder,
@@ -36,16 +35,12 @@ import {
   CLIENT_GONE_STATUS, notLoggedHint, detailReopenState, FAILOVER_PROVIDER, rowFailoverAttempt,
   quotaErrKind, isGatewayRefusalText, accountUsageState, accountRemainingLabel, accountDenialLabel, callsDeniedLabel, scheduleTierLabel, scheduleTierTitle, scheduleRouteStickyMeta, scheduleCredentialLabel, syncErrLabel, keysTableHTML, keyUsageTableHTML, keyCreatedBannerHTML, keyRelTime,
   parseModelLines, mergeFetchedModels, providerDeleteSummary, mutationWarningMessage,
-  pathStrengthFromAction, securityLegendHTML, securityExplainHTML, SECURITY_EXPLAIN_STATUS_NOTES,
-  securityKpisHTML, mergeSecurityFeed, securitySegmentsHTML, SECURITY_RANGES, securityRangeFromSecs,
-  securityFilterQuery, securityFilterFromQuery, explainCacheKey,
   POPUP_OPEN_SEL, INTERACTIVE_CONTROL_SEL, refreshHoldReason, staleDataText,
   iconPin, iconRefresh, iconChevron, statusBadgeClass, statusBadgeHTML,
   kpiDeltaClass, logLineHTML,
-takeoverRunSummary, takeoverRestoreSummary, takeoverVariantLabel,
-  takeoverProtocolLabel, takeoverWriteVariantsLabel, takeoverClientLabel,
-  highlightYAML, highlightTOML, highlightEnv, highlightConfig,
-  takeoverFamilyGroups, takeoverFamilyBadge, TAKEOVER_TEMPLATE_EXAMPLES, TAKEOVER_PLACEHOLDERS,
+  takeoverRunSummary, takeoverRestoreSummary,
+  takeoverProtocolLabel, takeoverClientBadge, takeoverBuildRequest,
+  highlightYAML, highlightTOML, highlightConfig,
   MCP_ANALYTICS_METRICS, mcpAnalyticsFilterSeries, mcpAnalyticsToolFilter, mcpAnalyticsSummaryGroups,
   mcpAnalyticsChartSeries, mcpAnalyticsMetricOptions, mcpAnalyticsPointValue, mcpAnalyticsValueText,
   mcpAnalyticsSummaryTableHTML, mcpAnalyticsEmptyHTML, mcpAnalyticsSkeletonHTML,
@@ -691,10 +686,10 @@ test('settingsDiff normalizes form strings against JSON numbers and booleans', (
 });
 
 test('settingsDiff turns a cleared field into an explicit null (delete key)', () => {
-  const loaded = { scheduling: { circuit_threshold: 5, quality_error_weight: 0 } };
-  const current = { scheduling: { circuit_threshold: '', quality_error_weight: '' } };
+  const loaded = { scheduling: { circuit_threshold: 5, quota_switch_margin: 0 } };
+  const current = { scheduling: { circuit_threshold: '', quota_switch_margin: '' } };
   assert.deepEqual(settingsDiff(loaded, current), {
-    scheduling: { circuit_threshold: null, quality_error_weight: null },
+    scheduling: { circuit_threshold: null, quota_switch_margin: null },
   });
 });
 
@@ -750,7 +745,6 @@ test('configSummaryHTML renders KPI tiles plus the feature-block grid', () => {
       log_level: 'debug', log_file: '/tmp/mp.log',
       request_log: { enabled: true, dir: '~/r' },
       stats: { db_path: '~/stats.db' },
-      guard: { secrets: 'block', paths: 'log', known_secrets: true, decode: false },
     },
   });
   assert.match(html, /^<div class="kpi-grid sum-tiles">/);
@@ -761,7 +755,6 @@ test('configSummaryHTML renders KPI tiles plus the feature-block grid', () => {
   assert.match(html, /<div class="sum-k">log<\/div><div class="sum-v" title="debug → \/tmp\/mp\.log">debug → \/tmp\/mp\.log<\/div>/);
   assert.match(html, /<div class="sum-k">request_log <span class="badge ok">on<\/span><\/div><div class="sum-v" title="~\/r">~\/r<\/div>/);
   assert.match(html, /<div class="sum-k">stats<\/div><div class="sum-v" title="~\/stats\.db">~\/stats\.db<\/div>/);
-  assert.match(html, /<div class="sum-k">guard<\/div><div class="sum-v" title="secrets block · paths log · known on · decode off">/);
 });
 
 test('configSummaryHTML marks absent keys with the code default and off blocks with a muted badge', () => {
@@ -771,7 +764,6 @@ test('configSummaryHTML marks absent keys with the code default and off blocks w
   assert.match(html, /<div class="sum-v" title="info → \/tmp\/model-proxy\.log">/);
   assert.match(html, /<div class="sum-k">request_log <span class="badge muted">off<\/span><\/div><div class="sum-v" title="—">—<\/div>/);
   assert.match(html, /<div class="sum-v" title="~\/\.model-proxy\/stats\.db \(default\)">/);
-  assert.match(html, /secrets log · paths log · known off · decode off/);
 });
 
 test('configSummaryHTML keeps enabled blocks honest about defaulted sub-keys', () => {
@@ -1185,21 +1177,6 @@ test('formatJSONLoose re-indents without validation, tolerates truncation', () =
   assert.equal(formatJSONLoose('42'), null);
 });
 
-test('jsonToHTML highlights keys, strings, numbers and literals', () => {
-  const html = jsonToHTML('{"name":"ada","n":3,"ok":true,"x":null}');
-  assert.ok(html.includes('<span class="j-key">&quot;name&quot;</span>: <span class="j-str">&quot;ada&quot;</span>'), html);
-  assert.ok(html.includes('<span class="j-num">3</span>'), html);
-  assert.ok(html.includes('<span class="j-lit">true</span>'), html);
-  assert.ok(html.includes('<span class="j-lit">null</span>'), html);
-  assert.equal(jsonToHTML('plain text'), null);
-});
-
-test('jsonToHTML escapes hostile content before wrapping tokens', () => {
-  const html = jsonToHTML('{"x":"<img src=x onerror=alert(1)>"}');
-  assert.ok(!html.includes('<img'), html);
-  assert.ok(html.includes('&lt;img'), html);
-});
-
 test('parseSSE groups events by blank line and joins multi-line data', () => {
   const events = parseSSE('event: message\ndata: {"a":1}\n\ndata: [DONE]\n\n');
   assert.deepEqual(events, [
@@ -1369,18 +1346,6 @@ test('linkedAgents and sessionsForAgent return copies (callers splice the option
   const sessions = sessionsForAgent('', LINKED_SESSIONS);
   sessions.push({ session_id: 'mutated' });
   assert.equal(LINKED_SESSIONS.length, 4);
-});
-
-test('fmtGuardDetail humanizes paths and secrets guard details', () => {
-  assert.equal(fmtGuardDetail('paths=proxy_creds action=log'), 'sensitive paths: proxy_creds · action: log');
-  assert.equal(fmtGuardDetail('secrets=aws,github action=block'), 'secrets: aws,github · action: block');
-});
-
-test('fmtGuardDetail leaves unknown details intact and trims', () => {
-  assert.equal(fmtGuardDetail('  budget monthly_usd=10  '), 'budget monthly_usd=10');
-  assert.equal(fmtGuardDetail(''), '');
-  assert.equal(fmtGuardDetail(null), '');
-  assert.equal(fmtGuardDetail(undefined), '');
 });
 
 test('fmtProgressBytes renders byte counts compactly', () => {
@@ -1903,7 +1868,7 @@ test('liveSessionSummary falls back to rows when no aggregate', () => {
 test('liveSessionSummary tolerates empty input', () => {
   const s = liveSessionSummary([], undefined);
   assert.deepEqual(s, {
-    requests: 0, errors: 0, shadow: 0, input: 0, output: 0, cacheRead: 0, cacheCreation: 0,
+    requests: 0, errors: 0, input: 0, output: 0, cacheRead: 0, cacheCreation: 0,
     avgLatencyMs: null, models: [], providers: [], cost: null, liveRows: 0,
   });
 });
@@ -2092,14 +2057,13 @@ test('mergeLiveAndPersistedRow merges the MCP tool: live end event wins, persist
   assert.equal(ended.tool, 'get_status');
 });
 
-test('mergeLiveAndPersistedRow keeps live progress and guard hits', () => {
-  const live = { requestId: 'r1', inFlight: true, progressText: 'ok', progressBytes: 42, guardHits: [{ type: 'guard' }] };
+test('mergeLiveAndPersistedRow keeps live progress', () => {
+  const live = { requestId: 'r1', inFlight: true, progressText: 'ok', progressBytes: 42 };
   const persisted = { requestId: 'r1', status: 200 };
   const got = mergeLiveAndPersistedRow(live, persisted);
   assert.equal(got.inFlight, true);
   assert.equal(got.progressText, 'ok');
   assert.equal(got.progressBytes, 42);
-  assert.equal(got.guardHits.length, 1);
 });
 
 test('mergeLiveAndPersistedRow returns persisted when live is null', () => {
@@ -2365,312 +2329,6 @@ test('accountRemainingLabel + accountUsageState: an upstream call-eligibility de
   assert.equal(callsDeniedLabel({ ...denied, Err: 'usage HTTP 500' }), '');
 });
 
-test('pathStrengthFromAction maps log-weak to weak, configured actions to strong', () => {
-  assert.equal(pathStrengthFromAction('log-weak'), 'weak');
-  assert.equal(pathStrengthFromAction('log'), 'strong');
-  assert.equal(pathStrengthFromAction('block'), 'strong');
-  assert.equal(pathStrengthFromAction(''), '');
-  assert.equal(pathStrengthFromAction(undefined), '');
-});
-
-test('securityKpisHTML summarizes blocks, verdict counts and LLM usage', () => {
-  // Verdict counts come from the SERVER-side aggregation (/api/security
-  // counts — SQL GROUP BY over the audit store plus the cumulative low
-  // counter), never from counting the client-merged feed: that blend
-  // included the in-memory ring's cached-replay rows and drifted on restart.
-  const counts = { high: 2, medium: 1, low: 2, error: 1, skipped: 1 };
-  const stats = { calls: 7, input_tokens: 12345, output_tokens: 678, low_verdicts: 2 };
-  const html = securityKpisHTML([{ session_id: 's' }], counts, stats, true);
-  if (!html.includes('class="kpi-grid"') || !html.includes('class="kpi"')) throw new Error('shared KPI tile component (.kpi-grid/.kpi)');
-  if (!html.includes('blocked sessions') || !html.includes('>1<')) throw new Error('blocked stat');
-  if (!html.includes('high verdicts') || !html.includes('>2<')) throw new Error('high stat');
-  if (!html.includes('medium verdicts') || !html.includes('>1<')) throw new Error('medium stat');
-  if (!html.includes('no session block')) throw new Error('medium stat description');
-  // The low tier is deliberately absent from the strip (suppressed noise) —
-  // it still counts in Rule hits and the JSONL trail.
-  if (/suppressed|low \(/.test(html)) throw new Error('low tier must not render as a KPI stat');
-  if (!html.includes('errors') || !html.includes('>2<')) throw new Error('errors stat (error+skipped)');
-  if (!html.includes('llm calls') || !html.includes('>7<')) throw new Error('llm calls stat');
-  if (!html.includes('llm tokens')) throw new Error('llm tokens stat');
-  if (!html.includes('13K')) throw new Error('token total uses compact format (12345+678=13023)');
-  if (!html.includes('in 12.3K') || !html.includes('out 678')) throw new Error('token split detail line');
-  if (!html.includes('class="v err"')) throw new Error('non-zero blocked/high must use the err accent');
-  // zero-state: no err accents anywhere, tokens stat renders 0
-  const clean = securityKpisHTML([], {}, {}, true);
-  if (clean.includes('class="v err"')) throw new Error('zero state must not use err accent');
-  if (!clean.includes('>0<')) throw new Error('zero calls stat');
-  // adjudication channel off and never used: one "off" stat instead of two
-  // permanent zeros (past usage still shows the real stats)
-  const off = securityKpisHTML([], {}, {}, false);
-  if (!off.includes('llm adjudication') || !off.includes('>off<')) throw new Error('off stat');
-  if (off.includes('llm calls') || off.includes('llm tokens')) throw new Error('off state must drop the usage stats');
-  const past = securityKpisHTML([], {}, { calls: 3, input_tokens: 10, output_tokens: 5 }, false);
-  if (!past.includes('llm calls') || !past.includes('>3<')) throw new Error('past usage keeps the real stats');
-  // Counts unavailable (server-side aggregation failed): verdict tiles render
-  // '—' with the reason, never misleading zeros; blocks/llm tiles keep real data.
-  const unavail = securityKpisHTML([{ session_id: 's' }], null, stats, true, 'verdict counts unavailable');
-  if (!unavail.includes('verdict counts unavailable')) throw new Error('countsError rides the verdict tiles');
-  const dashCount = (unavail.match(/<div class="v">—<\/div>/g) || []).length;
-  if (dashCount !== 3) throw new Error(`expected 3 unavailable verdict tiles, got ${dashCount}`);
-  if (unavail.includes('high verdicts') && unavail.includes('>2<')) throw new Error('unavailable counts must not render zeros/stale numbers');
-  if (!unavail.includes('llm calls') || !unavail.includes('>7<')) throw new Error('llm tiles unaffected by countsError');
-});
-
-test('securityExplainHTML renders verdict badges and per-verdict evidence', () => {
-  const html = securityExplainHTML({
-    status: 'ok',
-    adjudications: [
-      { rule: 'ssh', verdict: 'medium', reason: 'tool call touches key path', evidence: 'bash argument references ~/.ssh/id_rsa', model: 'glm-5.3-flash' },
-      { rule: 'jwt', verdict: 'high', reason: 'live token shape' },
-    ],
-    matches: [{ name: 'ssh', located: true, pre: 'x', hit: 'id_rsa', post: 'y' }],
-  });
-  if (!/>medium</.test(html)) throw new Error('medium verdict badge');
-  if (!/badge warn[^>]*>medium</.test(html)) throw new Error('medium must use the warn badge');
-  if (!html.includes('evidence: bash argument references ~/.ssh/id_rsa')) throw new Error('evidence row');
-  const count = (html.match(/evidence:/g) || []).length;
-  if (count !== 1) throw new Error(`evidence rows = ${count}, want exactly 1 (jwt has none)`);
-});
-
-test('mergeSecurityFeed carries the LLM verdict attribution for the drill views', () => {
-  const rows = mergeSecurityFeed(
-    [
-      { ts: 300, kind: 'secret', names: ['ssh'], action: 'log', request_id: 'r1', verdict: 'medium', reason: 'tool call touches key path', evidence: 'bash argument references ~/.ssh/id_rsa', model: 'glm-5.3-flash', session_id: 's1' },
-    ],
-    [
-      { ts: 100, kind: 'secret', rule: 'ssh', verdict: 'medium', reason: 'tool call touches key path', evidence: 'bash argument references ~/.ssh/id_rsa', model: 'glm-5.3-flash', request_id: 'r1', session_id: 's1', cached: true },
-    ],
-  );
-  if (rows.length !== 1) throw new Error('ring entry must fold into the audit row');
-  const r = rows[0];
-  if (r.reason !== 'tool call touches key path') throw new Error('reason must ride the merged row');
-  if (r.evidence !== 'bash argument references ~/.ssh/id_rsa') throw new Error('evidence must ride the merged row');
-  if (r.judge !== 'glm-5.3-flash') throw new Error('model attribution');
-  if (r.sessionId !== 's1') throw new Error('session attribution');
-});
-
-test('mergeSecurityFeed interleaves audit and AI rows, newest first, normalized', () => {
-  const rows = mergeSecurityFeed(
-    [
-      { ts: 300, kind: 'secret', names: ['openai_api_key'], action: 'log', agent: 'pi', exposed: 'glm', request_id: 'r1', verdict: 'high', detail: 'live key' },
-      { ts: 100, kind: 'path', names: ['ssh'], action: 'log' },
-    ],
-    [
-      { ts: 200, kind: 'secret', rule: 'openai_api_key', verdict: 'low', reason: 'fixture', model: 'glm-5.3-flash', request_id: 'r9', session_id: 's1', cached: true },
-    ],
-  );
-  if (rows.length !== 3) throw new Error('length');
-  if (rows.map((r) => r.ts).join(',') !== '300,200,100') throw new Error('ordering');
-  const audit = rows[0];
-  if (audit.src !== 'audit' || audit.requestId !== 'r1' || audit.agent !== 'pi') throw new Error('audit projection');
-  const ai = rows[1];
-  if (ai.src !== 'ai' || ai.names[0] !== 'openai_api_key' || ai.exposed !== 'glm-5.3-flash' || !ai.cached) throw new Error('ai projection');
-  const path = rows[2];
-  if (path.strength !== 'strong') throw new Error('recorded path hits default to strong (weak is never recorded)');
-  // legacy pre-decision-23 rows carried action=log-weak
-  const legacy = mergeSecurityFeed([{ ts: 1, kind: 'path', names: ['ssh'], action: 'log-weak' }], []);
-  if (legacy[0].strength !== 'weak') throw new Error('legacy log-weak derives weak');
-});
-
-test('mergeSecurityFeed folds a fresh verdict ring entry into its audit record', () => {
-  // A fresh (uncached) verdict is written to BOTH the audit log (persistent,
-  // with verdict+reason) and the ring — the same event must render once.
-  const rows = mergeSecurityFeed(
-    [
-      { ts: 300, kind: 'secret', names: ['openai_api_key'], action: 'log', agent: 'pi', exposed: 'glm', request_id: 'r1', verdict: 'high', detail: 'live key' },
-      { ts: 290, kind: 'path', names: ['ssh', 'aws_creds'], action: 'log', request_id: 'r1', verdict: 'skipped' },
-    ],
-    [
-      { ts: 305, kind: 'secret', rule: 'openai_api_key', verdict: 'high', reason: 'live key', model: 'glm-5.3-flash', request_id: 'r1', session_id: 's1', cached: false },
-      // cached occurrence: no second audit record — ring-only row stays
-      { ts: 200, kind: 'secret', rule: 'openai_api_key', verdict: 'low', reason: 'fixture', model: 'glm-5.3-flash', request_id: 'r8', session_id: 's2', cached: true },
-      // same request+rule but a DIFFERENT verdict: a distinct event, both rows
-      { ts: 150, kind: 'secret', rule: 'github_token', verdict: 'error', reason: 'judge down', model: 'glm-5.3-flash', request_id: 'r2' },
-    ],
-  );
-  if (rows.length !== 4) throw new Error('length ' + rows.length);
-  const merged = rows.find((r) => r.src === 'audit' && r.verdict === 'high');
-  if (!merged) throw new Error('merged audit row missing');
-  if (merged.judge !== 'glm-5.3-flash' || merged.cached !== false || merged.sessionId !== 's1') throw new Error('judge attribution must ride along');
-  if (merged.agent !== 'pi' || merged.names[0] !== 'openai_api_key') throw new Error('audit fields must survive the merge');
-  if (rows.some((r) => r.src === 'ai' && r.requestId === 'r1' && r.verdict === 'high')) throw new Error('ring half of the deduped event must not render');
-  const multi = rows.find((r) => r.requestId === 'r1' && r.verdict === 'skipped');
-  if (!multi || multi.names.length !== 2) throw new Error('multi-name fail-open record stays its own row');
-  const cached = rows.find((r) => r.src === 'ai' && r.cached);
-  if (!cached) throw new Error('cached ring-only row keeps its ai row');
-  const err = rows.filter((r) => r.requestId === 'r2');
-  if (err.length !== 1 || err[0].src !== 'ai') throw new Error('verdict mismatch does not dedup');
-  // classic (verdict-less) audit records never match: the ring entry for a
-  // different request id stays a standalone ai row
-  const classic = mergeSecurityFeed([{ ts: 10, kind: 'secret', names: ['x'], action: 'log', request_id: 'r3' }], [
-    { ts: 11, kind: 'secret', rule: 'x', verdict: 'low', request_id: 'r4' },
-  ]);
-  if (classic.length !== 2) throw new Error('classic records do not participate in dedup');
-});
-
-test('security filter query round-trips through the URL hash', () => {
-  if (securityFilterQuery(null) !== '') throw new Error('null');
-  if (securityFilterQuery({ kind: '', verdict: '', range: 'all', rule: '' }) !== '') throw new Error('defaults stay a clean hash');
-  const q = securityFilterQuery({ kind: 'secret', verdict: 'high', range: '7d', rule: 'openai_api_key' });
-  if (q !== 'kind=secret&verdict=high&range=7d&rule=openai_api_key') throw new Error(q);
-  const back = securityFilterFromQuery(hashQueryParams(q));
-  if (!back || back.kind !== 'secret' || back.verdict !== 'high' || back.range !== '7d' || back.rule !== 'openai_api_key') throw new Error('round-trip');
-  if (securityFilterFromQuery({}) !== null) throw new Error('no keys → null (bare hash must not clobber the filter)');
-  if (securityFilterFromQuery(null) !== null) throw new Error('null params');
-  // junk enum values drop back to defaults, free-text rule survives; 'low'
-  // is junk for the verdict filter — the feed never renders low rows, so a
-  // stale verdict=low bookmark must land on the unfiltered view
-  const junk = securityFilterFromQuery({ kind: 'bogus', verdict: 'nope', range: '99d', rule: 'my_rule' });
-  if (!junk || junk.kind !== '' || junk.verdict !== '' || junk.range !== 'all' || junk.rule !== 'my_rule') throw new Error('junk handling');
-  const lowLink = securityFilterFromQuery({ verdict: 'low' });
-  if (!lowLink || lowLink.verdict !== '') throw new Error('stale verdict=low degrades to unfiltered');
-});
-
-test('securityRangeFromSecs maps window presets to unix-second bounds', () => {
-  const now = 1700000000000;
-  if (securityRangeFromSecs('all', now) !== null) throw new Error('all → no bound');
-  if (securityRangeFromSecs('unknown', now) !== null) throw new Error('unknown → no bound');
-  if (securityRangeFromSecs('24h', now) !== 1700000000 - 86400) throw new Error('24h');
-  if (securityRangeFromSecs('30d', now) !== 1700000000 - 30 * 86400) throw new Error('30d');
-  if (SECURITY_RANGES.length !== 4 || SECURITY_RANGES[0].value !== 'all') throw new Error('preset table');
-});
-
-test('securityExplainHTML renders the LLM adjudication block', () => {
-  const html = securityExplainHTML({
-    status: 'ok',
-    matches: [{ name: 'ssh', located: true, pre: 'a', hit: '~/.ssh', post: 'b' }],
-    adjudications: [
-      { rule: 'ssh', verdict: 'high', reason: 'exfil command', model: 'glm-5.3-flash' },
-      { rule: 'openai_api_key', verdict: 'low', reason: 'fixture', cached: true },
-    ],
-  });
-  if (!html.includes('LLM adjudication:')) throw new Error('header missing');
-  if (!html.includes('badge err">high') || !html.includes('exfil command')) throw new Error('high entry');
-  if (!html.includes('badge ok">low') || !html.includes('cached')) throw new Error('low entry + cached badge');
-  if (!html.includes('glm-5.3-flash')) throw new Error('model attribution');
-  // absent verdicts render nothing extra
-  const bare = securityExplainHTML({ status: 'ok', matches: [{ name: 'x', located: false }] });
-  if (bare.includes('LLM adjudication')) throw new Error('no adjudications must not render the block');
-});
-
-test('securityLegendHTML explains every kind and action, escaped', () => {
-  const html = securityLegendHTML();
-  for (const token of ['secret', 'path', 'drift', 'log', 'redact', 'block', 'log-weak']) {
-    assert.ok(html.includes(token), `legend missing ${token}`);
-  }
-  assert.ok(html.includes('<details'), 'legend is collapsible');
-});
-
-test('securityExplainHTML highlights the hit inside the escaped snippet', () => {
-  const html = securityExplainHTML({
-    status: 'ok',
-    matches: [{
-      name: 'aws_creds', strength: 'strong', located: true,
-      explanation: 'Reference to ~/.aws/credentials.',
-      pre: 'run cat ', hit: '~/.aws/credentials', post: ' <now>',
-    }],
-  });
-  assert.ok(html.includes('<mark>~/.aws/credentials</mark>'), html);
-  assert.ok(html.includes('&lt;now&gt;'), 'snippet context must be escaped');
-  assert.ok(html.includes('badge warn'), 'strong renders as warn badge');
-  assert.ok(html.includes('Reference to ~/.aws/credentials.'));
-});
-
-test('securityExplainHTML escapes an XSS payload inside the snippet and explanation', () => {
-  const html = securityExplainHTML({
-    status: 'ok',
-    matches: [{
-      name: 'x"><img src=x onerror=alert(1)>', located: true,
-      explanation: '"><script>alert(2)</script>',
-      pre: 'aa', hit: '<img src=x onerror=alert(3)>', post: 'bb',
-    }],
-  });
-  assert.ok(!html.includes('<img'), html);
-  assert.ok(!html.includes('<script'), html);
-  assert.ok(html.includes('&lt;img'), html);
-});
-
-test('securityExplainHTML un-located matches show explanation without snippet', () => {
-  const html = securityExplainHTML({
-    status: 'ok',
-    matches: [{ name: 'known_secret_fragmented', located: false, explanation: 'cross-request note' }],
-  });
-  assert.ok(html.includes('not re-located'), html);
-  assert.ok(html.includes('cross-request note'));
-  assert.ok(!html.includes('<mark'), html);
-});
-
-test('securityExplainHTML status notes cover non-ok statuses', () => {
-  for (const status of ['no_request_log', 'not_found', 'redacted', 'cross_request', 'scanner_unavailable']) {
-    const html = securityExplainHTML({ status, matches: [] });
-    assert.ok(html.includes(SECURITY_EXPLAIN_STATUS_NOTES[status]), `${status} note missing`);
-  }
-  assert.equal(securityExplainHTML(null), '');
-  assert.equal(securityExplainHTML({ status: 'ok', matches: [] }), '<div class="msg hint">Nothing to show.</div>');
-});
-
-test('securityExplainHTML not_found note names the hot-window archive, not retention only', () => {
-  // The queryable window is the hot window (request_log.hot_retention):
-  // rotated files that roll out of it are compressed into offline .log.zst
-  // archives, invisible to the index and the scans — so a not_found from
-  // explain is not only a retention sweep.
-  const note = SECURITY_EXPLAIN_STATUS_NOTES.not_found;
-  // Both causes side by side: the retention cause stays, the hot-window
-  // archive is the newly named half (the old copy had only the former).
-  assert.ok(note.includes('retention'), 'the retention cause must stay');
-  assert.ok(note.includes('hot window'), note);
-  assert.ok(note.includes('.log.zst'), 'the offline archive format must be named');
-  // Rendering is unchanged: the note is a hint (inside the existing
-  // .sec-explain wrapper) and nothing else is emitted.
-  assert.equal(
-    securityExplainHTML({ status: 'not_found', matches: [] }),
-    `<div class="sec-explain"><div class="msg hint">${esc(note)}</div></div>`,
-  );
-});
-
-test('explainCacheKey normalizes name order and copies the input array', () => {
-  const a = explainCacheKey('r1', 'secret', ['openai_api_key', 'ssh']);
-  const b = explainCacheKey('r1', 'secret', ['ssh', 'openai_api_key']);
-  assert.equal(a, b, 'same record with reordered names must share one key');
-  assert.notEqual(a, explainCacheKey('r2', 'secret', ['openai_api_key', 'ssh']), 'different request');
-  assert.notEqual(a, explainCacheKey('r1', 'path', ['openai_api_key', 'ssh']), 'different kind');
-  const names = ['a', 'b'];
-  explainCacheKey('r', 'secret', names);
-  assert.deepEqual(names, ['a', 'b'], 'input array must not be sorted in place');
-  assert.ok(explainCacheKey('', 'secret', ['x']).startsWith('\u0000'), 'empty request id stays distinct from a real one');
-});
-
-test('securityExplainHTML groups interleaved occurrences under one rule card', () => {
-  const html = securityExplainHTML({
-    status: 'ok',
-    matches: [
-      { name: 'ssh', strength: 'strong', located: true, pre: 'a', hit: '~/.ssh', post: 'b' },
-      { name: 'openai_api_key', located: true, pre: 'x', hit: 'sk-…-ab', post: 'y' },
-      { name: 'ssh', strength: 'strong', located: true, pre: 'c', hit: '~/id_rsa', post: 'd' },
-    ],
-  });
-  const firstSsh = html.indexOf('~/.ssh');
-  const apiKey = html.indexOf('sk-…-ab');
-  const secondSsh = html.indexOf('~/id_rsa');
-  assert.ok(firstSsh >= 0 && apiKey >= 0 && secondSsh >= 0, 'all occurrences rendered');
-  // grouping is the point: one rule's occurrences render adjacently in its
-  // card instead of staying interleaved in body-offset order
-  assert.ok(firstSsh < secondSsh && secondSsh < apiKey, 'same-rule occurrences group into one card');
-  // one rule card per name: identity and explanation appear once, occurrences numbered
-  assert.equal(html.split('sec-explain-rule-head').length - 1, 2, 'two rule cards');
-  assert.ok(html.includes('#1') && html.includes('#2'), 'occurrences numbered when a rule fired twice');
-  assert.ok(!html.includes('#1') || !html.includes('#3'), 'no phantom third occurrence');
-});
-
-test('securityExplainHTML single occurrences render without an index label', () => {
-  const html = securityExplainHTML({
-    status: 'ok',
-    matches: [{ name: 'ssh', located: true, pre: 'a', hit: '~/.ssh', post: 'b' }],
-  });
-  assert.ok(!html.includes('sec-explain-occ-n'), 'one occurrence needs no #1 label');
-  assert.ok(html.includes('<mark>~/.ssh</mark>'));
-});
-
 // ---------------------------------------------------------------------------
 // Auto-refresh interaction gate (framework)
 // ---------------------------------------------------------------------------
@@ -2789,33 +2447,6 @@ test('logLineHTML handles lines without timestamp, severity or pairs', () => {
   assert.equal(logLineHTML('plain text only'), 'plain text only');
   assert.equal(logLineHTML('no-ts status=200'), 'no-ts <span class="log-k">status</span>=<span class="log-v ok">200</span>');
   assert.equal(logLineHTML('a =b stray = x c=1'), 'a =b stray = x <span class="log-k">c</span>=<span class="log-v">1</span>');
-});
-
-test('ruleHitsLeaderboard counts audit names plus suppressed lows, sorts by hits', () => {
-  const records = [
-    { ts: 100, kind: 'secret', names: ['openai_api_key', 'jwt'] },
-    { ts: 200, kind: 'secret', names: ['openai_api_key'] },
-    { ts: 300, kind: 'path', names: ['ssh'] },
-    { ts: 0, kind: 'secret', names: ['known_secret'] },
-  ];
-  const adjudications = [
-    { ts: 400, kind: 'secret', rule: 'openai_api_key', verdict: 'low' },   // suppressed: counts, no audit twin
-    { ts: 500, kind: 'secret', rule: 'custom_pat', verdict: 'high' },      // high HAS an audit record — must not double-count its absence here
-  ];
-  const rows = ruleHitsLeaderboard(records, adjudications);
-  assert.equal(rows[0].name, 'openai_api_key');
-  assert.equal(rows[0].hits, 3); // 2 audit + 1 suppressed low
-  assert.equal(rows[0].lastTs, 400);
-  assert.equal(rows[0].adjudicable, true);
-  // The known-secret exact channel never defers.
-  const known = rows.find((r) => r.name === 'known_secret');
-  assert.equal(known.adjudicable, false);
-  // 'custom_pat' has no audit record and its verdict is high, not low — the
-  // leaderboard counts only suppressed lows from the ring.
-  assert.equal(rows.some((r) => r.name === 'custom_pat'), false);
-  // Ties fall back to newest last hit; empty input normalizes.
-  assert.deepEqual(ruleHitsLeaderboard(null, null), []);
-  assert.deepEqual(ruleHitsLeaderboard([{ names: null }], []), []);
 });
 
 test('sessionTimeline stacks overlapping spans into new lanes, sequential into one', () => {
@@ -3392,21 +3023,21 @@ test('requests filter hash round-trips, omitting defaults and dropping junk', ()
   // (#requests/<stream>_<view>, app.js requestsViewKey), so it neither emits
   // nor parses here (a stray legacy ?stream= is absorbed by
   // normalizeRequestsHash before FromQuery ever runs).
-  assert.equal(requestsFilterQuery({ stream: '', session: '', agent: '', model: '', provider: '', errors: false, shadow: '', time: '' }), '');
-  assert.equal(requestsFilterQuery({ stream: 'mcp', session: '', agent: '', model: '', provider: '', errors: false, shadow: '', time: '' }), '');
-  const q = requestsFilterQuery({ stream: '', session: 'sess demo/1', agent: 'pi', model: '', provider: 'zhipu', errors: true, shadow: 'only', time: '' });
-  assert.equal(q, 'session=sess+demo%2F1&agent=pi&provider=zhipu&errors=1&shadow=only');
+  assert.equal(requestsFilterQuery({ stream: '', session: '', agent: '', model: '', provider: '', errors: false, time: '' }), '');
+  assert.equal(requestsFilterQuery({ stream: 'mcp', session: '', agent: '', model: '', provider: '', errors: false, time: '' }), '');
+  const q = requestsFilterQuery({ stream: '', session: 'sess demo/1', agent: 'pi', model: '', provider: 'zhipu', errors: true, time: '' });
+  assert.equal(q, 'session=sess+demo%2F1&agent=pi&provider=zhipu&errors=1');
   // Round-trip through hashQueryParams + fromQuery.
   const back = requestsFilterFromQuery(hashQueryParams(q));
-  assert.deepEqual(back, { stream: '', session: 'sess demo/1', agent: 'pi', model: '', provider: 'zhipu', errors: true, shadow: 'only', time: '' });
-  const mcp = requestsFilterQuery({ stream: 'mcp', session: '', agent: 'codex', model: '', provider: '', errors: false, shadow: '', time: '' });
+  assert.deepEqual(back, { stream: '', session: 'sess demo/1', agent: 'pi', model: '', provider: 'zhipu', errors: true, time: '' });
+  const mcp = requestsFilterQuery({ stream: 'mcp', session: '', agent: 'codex', model: '', provider: '', errors: false, time: '' });
   assert.equal(mcp, 'agent=codex');
-  assert.deepEqual(requestsFilterFromQuery(hashQueryParams(mcp)), { stream: '', session: '', agent: 'codex', model: '', provider: '', errors: false, shadow: '', time: '' });
+  assert.deepEqual(requestsFilterFromQuery(hashQueryParams(mcp)), { stream: '', session: '', agent: 'codex', model: '', provider: '', errors: false, time: '' });
   // The time filter rides as the user-intent cascade value; ':' URL-encodes
   // and decodes back losslessly (derived from/to never enter the hash).
-  const tq = requestsFilterQuery({ stream: '', session: '', agent: '', model: '', provider: '', errors: false, shadow: '', time: '2026-11-02T14:35' });
+  const tq = requestsFilterQuery({ stream: '', session: '', agent: '', model: '', provider: '', errors: false, time: '2026-11-02T14:35' });
   assert.equal(tq, 'time=2026-11-02T14%3A35');
-  assert.deepEqual(requestsFilterFromQuery(hashQueryParams(tq)), { stream: '', session: '', agent: '', model: '', provider: '', errors: false, shadow: '', time: '2026-11-02T14:35' });
+  assert.deepEqual(requestsFilterFromQuery(hashQueryParams(tq)), { stream: '', session: '', agent: '', model: '', provider: '', errors: false, time: '2026-11-02T14:35' });
   // A stream-only query is not a filter key: null (segment-only hash must
   // not clobber an in-memory filter).
   assert.equal(requestsFilterFromQuery({ stream: 'mcp' }), null);
@@ -3419,11 +3050,10 @@ test('requests filter hash round-trips, omitting defaults and dropping junk', ()
   assert.equal(requestsFilterFromQuery({ time: '2026-11-02T24' }), null);
   assert.equal(requestsFilterFromQuery({ time: '2026-11-02T10:60' }), null);
   assert.equal(requestsFilterFromQuery({ time: '2026-11-02T:35' }), null);
-  assert.deepEqual(requestsFilterFromQuery({ agent: 'pi', time: 'junk' }), { stream: '', session: '', agent: 'pi', model: '', provider: '', errors: false, shadow: '', time: '' });
-  // Junk shadow falls back to the tri-state default; truthy errors spellings
-  // other than 1/true normalize to false.
-  const junk = requestsFilterFromQuery({ session: 's', shadow: 'bogus', errors: 'yes' });
-  assert.deepEqual(junk, { stream: '', session: 's', agent: '', model: '', provider: '', errors: false, shadow: '', time: '' });
+  assert.deepEqual(requestsFilterFromQuery({ agent: 'pi', time: 'junk' }), { stream: '', session: '', agent: 'pi', model: '', provider: '', errors: false, time: '' });
+  // Truthy errors spellings other than 1/true normalize to false.
+  const junk = requestsFilterFromQuery({ session: 's', errors: 'yes' });
+  assert.deepEqual(junk, { stream: '', session: 's', agent: '', model: '', provider: '', errors: false, time: '' });
   // No filter keys → null (a bare #requests must not clobber live state);
   // null/undefined params normalize to null.
   assert.equal(requestsFilterFromQuery({}), null);
@@ -3587,9 +3217,7 @@ test('unified request table: one head and row renderer for all three tables', ()
   assert.ok(live.includes('data-live-key="r2"'));
   assert.ok(live.includes('subdue') && live.includes('···'), 'in-flight dim + pending badge');
   assert.ok(!/cache/.test(live), 'no token cell while in flight');
-  // Shadow badge and modelNote (guard) land in their cells.
-  const shadow = requestRowHTML({ requestId: 'r3', ts: 1, shadow: true, status: 200 }, { rowClass: 'req-row' });
-  assert.ok(shadow.includes('shadow'), 'shadow badge');
+  // modelNote (guard) lands in the model cell.
   const guard = requestRowHTML({ requestId: 'r4', ts: 1, status: 200 }, { rowClass: 'live-row', modelNote: ' <span class="badge warn">⚑ guard</span>' });
   assert.ok(/⚑ guard<\/span><\/td>/.test(guard), 'guard note sits in the model cell');
   // Attempt-only rows (uncommitted failover legs): subdued + a leg badge in
@@ -3653,7 +3281,7 @@ test('sessionHealthSummary derives health signals with gap/percentile guards', (
     { ts: 0, latencyMs: 1000, input: 100, output: 10, model: 'm1', attempt: 0 },
     { ts: 5000, latencyMs: 3000, input: 200, output: 30, model: 'm1', cacheRead: 800, attempt: 0 },
     { ts: 30000, latencyMs: 9000, input: 0, output: 60, model: 'm2', attempt: 2 },
-    { ts: 9 * 3600 * 1000, latencyMs: 2000, input: 50, output: 20, model: 'm2', shadow: true },
+    { ts: 9 * 3600 * 1000, latencyMs: 2000, input: 50, output: 20, model: 'm2' },
   ];
   const h = sessionHealthSummary(rows);
   assert.equal(h.spanMs, 9 * 3600 * 1000, 'span is first→last');
@@ -3664,9 +3292,8 @@ test('sessionHealthSummary derives health signals with gap/percentile guards', (
   assert.equal(h.cacheHitPct, 70, 'cache read share of read+input (800/1150)');
   assert.equal(h.tokPerSec, Math.round((120 / 15) * 10) / 10, 'output tokens over summed generation time');
   assert.deepEqual(h.models.map((m) => m.model + '×' + m.n), ['m1×2', 'm2×2'], 'model distribution sorted by count');
-  assert.equal(h.shadow, 1);
   // Degenerate inputs: empty, single row (no interval), zero denominators.
-  assert.deepEqual(sessionHealthSummary([]), { spanMs: 0, activeMs: 0, p50Ms: null, p95Ms: null, ttftP50Ms: null, failovers: 0, cacheHitPct: null, tokPerSec: null, models: [], shadow: 0 });
+  assert.deepEqual(sessionHealthSummary([]), { spanMs: 0, activeMs: 0, p50Ms: null, p95Ms: null, ttftP50Ms: null, failovers: 0, cacheHitPct: null, tokPerSec: null, models: [] });
   const one = sessionHealthSummary([{ ts: '2026-09-12T00:00:00Z', latencyMs: 500 }]);
   assert.equal(one.activeMs, 0, 'single request has no interval');
   assert.equal(one.p50Ms, 500);
@@ -3747,110 +3374,6 @@ test('requestRowHTML cache badge shows the hit share and highlights at 80%', () 
   assert.ok(near.includes('cache 10K(99.96%)'), near);
   const full = requestRowHTML({ requestId: 'e', ts: 1, status: 200, input: 0, output: 5, cacheRead: 5000 }, { rowClass: 'req-row' });
   assert.ok(full.includes('cache 5K(100%)'), 'exact 100% stays integer');
-});
-
-// The request↔guard correlation: badges on the row, the full trail in the
-// detail block, same-outcome multi-rule marks grouped, and unblock trail
-// rows excluded from rule-hit counts.
-test('guardMarksHTML renders interception, verdict and unblock badges', () => {
-  const html = guardMarksHTML([
-    { ts: 5, kind: 'secret', names: ['openai_api_key'], action: 'block', source: 'audit' },
-    { ts: 4, kind: 'secret', names: ['openai_api_key'], verdict: 'high', reason: 'real key', model: 'glm-5.3', source: 'judge', cached: true },
-    { ts: 3, kind: 'unblock', names: ['openai_api_key'], action: 'unblock', detail: 'session re-admitted' },
-  ]);
-  assert.ok(html.includes('⚑ block openai_api_key'), html);
-  assert.ok(html.includes('badge err'), 'a block badge is an error badge');
-  // A repeat-interception record carries action=block AND the original
-  // verdict — the BLOCK wins; rendering judge·high would hide that this
-  // request was rejected.
-  const intercepted = guardMarksHTML([
-    { ts: 2, kind: 'secret', names: ['openai_api_key'], action: 'block', verdict: 'high', reason: 'live key', source: 'audit' },
-  ]);
-  assert.ok(intercepted.includes('⚑ block openai_api_key'), intercepted);
-  assert.ok(!intercepted.includes('judge·'), intercepted);
-  assert.ok(html.includes('judge·high·cached'), html);
-  assert.ok(html.includes('unblocked'), html);
-  assert.ok(html.includes('badge ok'), 'the unblock badge uses the ok class');
-  // The verdict reason rides the title (scrubbed text, escaped).
-  assert.ok(html.includes('title="real key"'), html);
-  // Several rules under ONE outcome collapse into a single counted badge —
-  // a multi-rule request reads as one event, not a badge flood.
-  const multi = guardMarksHTML([
-    { ts: 3, kind: 'secret', names: ['kube'], verdict: 'error', reason: 'timeout', model: 'glm-5.3' },
-    { ts: 2, kind: 'secret', names: ['docker'], verdict: 'error', reason: 'timeout', model: 'glm-5.3' },
-    { ts: 1, kind: 'secret', names: ['jwt'], verdict: 'low', reason: 'fixture' },
-  ]);
-  assert.ok(multi.includes('judge·error ×2'), multi);
-  assert.ok(multi.includes('judge·low'), multi);
-  assert.ok(!multi.includes('+'), 'no overflow chip — grouping kept it to two badges');
-  // Different verdicts never merge even on the same rule.
-  const split = guardMarksHTML([
-    { ts: 2, kind: 'secret', names: ['jwt'], verdict: 'high', reason: 'a' },
-    { ts: 1, kind: 'secret', names: ['jwt'], verdict: 'low', reason: 'b' },
-  ]);
-  assert.ok(split.includes('judge·high') && split.includes('judge·low'), split);
-  // Distinct reasons under ONE verdict still merge (kind+verdict grouping):
-  // a single counted badge whose tooltip carries every rule's reason.
-  const flood = guardMarksHTML([1, 2, 3, 4, 5].map((n) => ({ ts: n, kind: 'secret', names: ['r' + n], verdict: 'low', reason: 'x' + n })));
-  assert.ok(flood.includes('judge·low ×5'), flood);
-  assert.ok(!flood.includes('+'), flood);
-  for (let i = 1; i <= 5; i++) assert.ok(flood.includes('x' + i), 'tooltip joins rule reasons');
-  // Genuinely different verdicts still cap with an overflow count.
-  const caps = guardMarksHTML(['high', 'medium', 'low', 'error', 'skipped'].map((v, i) => ({ ts: i, kind: 'secret', names: ['r' + i], verdict: v, reason: 'x' + i })));
-  assert.ok(caps.includes('+2'), caps);
-  assert.equal(guardMarksHTML([]), '');
-  assert.equal(guardMarksHTML(null), '');
-});
-
-test('requestRowHTML renders joined guard marks in the model cell', () => {
-  const row = requestRowHTML(
-    { requestId: 'r1', ts: 1, status: 400, model: 'm', guardMarks: [{ ts: 2, kind: 'secret', names: ['jwt'], action: 'block' }] },
-    { rowClass: 'req-row' },
-  );
-  assert.ok(row.includes('⚑ block jwt'), row);
-  const plain = requestRowHTML({ requestId: 'r2', ts: 1, status: 200, model: 'm' }, { rowClass: 'req-row' });
-  assert.ok(!plain.includes('guard'), 'rows without marks stay clean');
-});
-
-test('guardMarksDetailHTML renders one row per channel with per-rule reasons', () => {
-  const html = guardMarksDetailHTML([
-    { ts: 5, kind: 'secret', names: ['openai_api_key'], action: 'log', verdict: 'high', reason: 'real key', evidence: 'sk-proj prefix', model: 'glm-5.3', source: 'judge' },
-    { ts: 6, kind: 'unblock', action: 'unblock', detail: 'session re-admitted; block was kind=secret' },
-  ]);
-  // One labeled group in the shared meta-strip idiom — one row per channel.
-  assert.ok(html.includes('req-meta-guard'), html);
-  assert.ok(html.includes('<div class="req-meta-k">⚑ guard</div>'), html);
-  assert.equal(html.match(/req-guard-row/g).length, 2, html);
-  assert.ok(html.includes('<span class="badge err">high</span>'), html);
-  assert.ok(html.includes('<code>openai_api_key</code>'), html);
-  assert.ok(html.includes('judge glm-5.3'), html);
-  assert.ok(html.includes('req-guard-time'), html);
-  assert.ok(html.includes('real key'), html);
-  assert.ok(html.includes('<span class="badge ok">unblocked</span>'), html);
-  assert.ok(html.includes('session re-admitted'), html);
-  assert.equal(guardMarksDetailHTML([]), '');
-  assert.equal(guardMarksDetailHTML(null), '');
-
-  // Two rules of ONE channel with different judgment reasons: still ONE row
-  // (the channel row), one reason line per rule — each with its own verdict
-  // badge and rule name.
-  const multi = guardMarksDetailHTML([
-    { ts: 3, kind: 'path', names: ['kube'], verdict: 'medium', reason: 'cluster credentials', model: 'glm-5.3-flash' },
-    { ts: 2, kind: 'path', names: ['docker'], verdict: 'medium', reason: 'registry auth', model: 'glm-5.3-flash' },
-  ]);
-  assert.equal(multi.match(/req-guard-row/g).length, 1, multi);
-  assert.equal(multi.match(/req-guard-line/g).length, 2, multi);
-  assert.ok(multi.includes('<code>kube, docker</code>'), multi);
-  assert.ok(multi.includes('cluster credentials') && multi.includes('registry auth'), multi);
-
-  // Same verdict AND same reason across rules → a single shared reason line.
-  const shared = guardMarksDetailHTML([
-    { ts: 3, kind: 'secret', names: ['a'], verdict: 'error', reason: 'judge timeout', model: 'm' },
-    { ts: 2, kind: 'secret', names: ['b'], verdict: 'error', reason: 'judge timeout', model: 'm' },
-  ]);
-  assert.equal(shared.match(/req-guard-row/g).length, 1, shared);
-  assert.equal(shared.match(/req-guard-line/g).length, 1, shared);
-  assert.ok(shared.includes('<code>a, b</code>'), shared);
 });
 
 test('requestMetaHTML groups the record facts under labeled keys', () => {
@@ -3949,78 +3472,6 @@ test('requestMetaHTML rides the MCP tool beside the JSON-RPC method', () => {
   // No tool (protocol traffic / pre-tool records): the method stands alone.
   const bare = requestMetaHTML({ ts: 't', method: 'tools/list', path: '/mcp/web-search', attempt: 0, status: 200 }, []);
   assert.ok(bare.includes('tools/list <span class="req-meta-dim">/mcp/web-search</span>'), bare);
-});
-
-test('ruleHitsLeaderboard ignores the unblock trail', () => {
-  const rows = ruleHitsLeaderboard([
-    { ts: 100, kind: 'secret', names: ['jwt'] },
-    { ts: 200, kind: 'unblock', names: ['jwt'], action: 'unblock' },
-  ], []);
-  assert.equal(rows.length, 1, 'the unblock record must not create or inflate a rule row');
-  assert.equal(rows[0].hits, 1);
-});
-
-test('mergeSecurityFeed passes unblock trail rows through as audit rows', () => {
-  const rows = mergeSecurityFeed([
-    { ts: 900, kind: 'unblock', session_id: 's', names: ['jwt'], action: 'unblock', detail: 'session re-admitted', request_id: 'r1' },
-  ], []);
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].kind, 'unblock');
-  assert.equal(rows[0].action, 'unblock');
-  assert.equal(rows[0].src, 'audit');
-});
-
-// One request hitting several rules writes one audit record PER rule (the
-// adjudication sink is rule-granular); the feed display merges those rows
-// into ONE row per request per channel — worst verdict headlines, per-rule
-// verdicts/reasons ride as segments (securitySegmentsHTML).
-test('mergeSecurityFeed merges same-request rows per channel with segments', () => {
-  const rows = mergeSecurityFeed([
-    { ts: 100, kind: 'path', request_id: 'r14', names: ['kube'], action: 'log', verdict: 'medium', reason: 'cluster credentials' },
-    { ts: 101, kind: 'path', request_id: 'r14', names: ['docker'], action: 'log', verdict: 'medium', reason: 'registry auth' },
-    { ts: 102, kind: 'secret', request_id: 'r14', names: ['openai_api_key'], action: 'log', verdict: 'high', reason: 'real key' },
-    { ts: 103, kind: 'secret', request_id: 'r15', names: ['jwt'], action: 'log', verdict: 'error', reason: 'judge timeout' },
-    { ts: 104, kind: 'drift', names: ['config'], action: 'log' },
-  ]);
-  // kube+docker: ONE row (names joined, newest ts) with per-rule segments.
-  const pathRow = rows.find((r) => r.kind === 'path');
-  assert.ok(pathRow, 'path row exists');
-  assert.deepEqual(pathRow.names.sort(), ['docker', 'kube']);
-  assert.equal(pathRow.ts, 101);
-  assert.equal(pathRow.segments.length, 2);
-  assert.ok(pathRow.segments.some((sg) => sg.names[0] === 'kube' && sg.reason === 'cluster credentials'), JSON.stringify(pathRow.segments));
-  assert.equal(rows.filter((r) => r.kind === 'path').length, 1, 'one row per channel');
-  // A different channel (secret) of the same request stays its own row; the
-  // same channel of a DIFFERENT request stays separate; no-request-id rows
-  // (drift) never merge.
-  assert.equal(rows.length, 4, `rows = ${rows.map((r) => r.kind + ':' + r.names.join(','))}`);
-  assert.ok(rows.some((r) => r.kind === 'secret' && r.names.includes('openai_api_key') && r.verdict === 'high'));
-  assert.ok(rows.some((r) => r.kind === 'secret' && r.names.includes('jwt') && r.verdict === 'error'));
-  assert.ok(rows.some((r) => r.kind === 'drift'));
-  // Heterogeneous verdicts within one channel still merge: the worst
-  // verdict headlines the row.
-  const mixed = mergeSecurityFeed([
-    { ts: 1, kind: 'secret', request_id: 'r1', names: ['a'], verdict: 'medium', reason: 'shape only' },
-    { ts: 2, kind: 'secret', request_id: 'r1', names: ['b'], verdict: 'high', reason: 'live key' },
-  ]);
-  assert.equal(mixed.length, 1, 'one merged row');
-  assert.equal(mixed[0].verdict, 'high', 'worst verdict headlines');
-  assert.equal(mixed[0].reason, 'live key');
-  assert.equal(mixed[0].segments.length, 2);
-});
-
-test('securitySegmentsHTML renders per-rule lines only for merged rows', () => {
-  assert.equal(securitySegmentsHTML(null), '');
-  assert.equal(securitySegmentsHTML({ segments: [{ names: ['a'], verdict: 'low' }] }), '');
-  const html = securitySegmentsHTML({ segments: [
-    { names: ['kube'], verdict: 'medium', reason: 'cluster credentials' },
-    { names: ['docker'], verdict: 'medium', reason: 'registry auth', cached: true },
-  ] });
-  assert.equal(html.match(/sec-seg/g).length, 2, html);
-  assert.ok(html.includes('<code>kube</code>') && html.includes('cluster credentials'), html);
-  assert.ok(html.includes('<code>docker</code>') && html.includes('registry auth'), html);
-  assert.ok(html.includes('badge warn'), 'medium renders warn');
-  assert.ok(html.includes('badge muted">cached'), 'cached badge rides the segment');
 });
 
 test('virtual table windowing: cumulative offsets and the visible range', () => {
@@ -4340,8 +3791,8 @@ test('analyticsRowSortKey survives the move to pure.js unchanged', () => {
 
 test('takeoverRunSummary / takeoverRestoreSummary flatten mutation results', () => {
   assert.equal(
-    takeoverRunSummary({ applied: [{ name: 'pi', note: 'best coverage' }, { name: 'claude' }], skipped: ['gemini-cli'] }),
-    'taken over: pi <span class="hint">(best coverage)</span>, claude · skipped (config not present): gemini-cli',
+    takeoverRunSummary({ applied: [{ name: 'pi' }, { name: 'claude' }], skipped: ['kimi'] }),
+    'taken over: pi, claude · skipped (config not present): kimi',
   );
   assert.equal(takeoverRunSummary({ applied: [], skipped: [] }), 'nothing to do');
   assert.equal(takeoverRunSummary(null), 'nothing to do');
@@ -4350,38 +3801,14 @@ test('takeoverRunSummary / takeoverRestoreSummary flatten mutation results', () 
     'restored: pi · skipped (no backup): codex',
   );
   assert.equal(takeoverRestoreSummary({ restored: [], skipped: [] }), 'nothing to restore');
-  // Names are escaped.
   assert.ok(!takeoverRunSummary({ applied: [{ name: '<b>x' }], skipped: [] }).includes('<b>x'));
-  // With the surface given, non-default variant ids render as family + protocol label.
-  const surface = [
-    { name: 'opencode', family: 'opencode', protocol: 'anthropic' },
-    { name: 'opencode-openai', family: 'opencode', protocol: 'openai' },
-  ];
-  assert.equal(
-    takeoverRunSummary({ applied: [{ name: 'opencode-openai' }, { name: 'opencode' }], skipped: ['opencode-openai'] }, surface),
-    'taken over: opencode (Chat Completion), opencode · skipped (config not present): opencode (Chat Completion)',
-  );
 });
 
-test('takeoverProtocolLabel / takeoverWriteVariantsLabel hide raw template ids', () => {
+test('takeoverProtocolLabel maps wire protocols', () => {
   assert.equal(takeoverProtocolLabel('anthropic'), 'Anthropic');
   assert.equal(takeoverProtocolLabel('openai'), 'Chat Completion');
   assert.equal(takeoverProtocolLabel('responses'), 'Responses');
   assert.equal(takeoverProtocolLabel(''), '');
-  const surface = [
-    { name: 'opencode', protocol: 'anthropic' },
-    { name: 'opencode-responses', protocol: 'responses' },
-  ];
-  assert.equal(takeoverWriteVariantsLabel(['opencode'], surface), 'Anthropic');
-  assert.equal(
-    takeoverWriteVariantsLabel(['opencode', 'opencode-responses'], surface),
-    'Anthropic + Responses',
-  );
-  assert.equal(takeoverWriteVariantsLabel(['opencode (mcp)'], surface), 'Anthropic (mcp)');
-  // Unknown names (custom user templates) pass through; empty input is empty.
-  assert.equal(takeoverWriteVariantsLabel(['my-agent'], surface), 'my-agent');
-  assert.equal(takeoverWriteVariantsLabel([], surface), '');
-  assert.equal(takeoverWriteVariantsLabel(null, null), '');
 });
 
 // ---- takeover config highlighting ----
@@ -4400,88 +3827,116 @@ test('highlightYAML marks keys, strings, comments and escapes safely', () => {
   assert.ok(noComment.includes('x/#frag'), `in-string # dropped: ${noComment}`);
 });
 
-test('highlightTOML marks sections, keys and env marks KEY= lines', () => {
+test('highlightTOML marks sections and keys', () => {
   const toml = highlightTOML('[providers."model-proxy"]\nbase_url = "http://127.0.0.1:15722/v1"\n# comment');
   assert.ok(toml.includes('<span class="j-key">providers.&quot;model-proxy&quot;</span>'), `section span missing: ${toml}`);
   assert.ok(toml.includes('<span class="j-str">&quot;http://127.0.0.1:15722/v1&quot;</span>'), `string span missing: ${toml}`);
   assert.ok(toml.includes('<span class="j-com"># comment</span>'));
-  const env = highlightEnv('MYAGENT_BASE_URL=http://x/v1  # endpoint');
-  assert.ok(env.includes('<span class="j-key">MYAGENT_BASE_URL</span>'), `env key missing: ${env}`);
-  assert.ok(env.includes('j-com'), `env comment missing: ${env}`);
 });
 
 test('highlightConfig dispatches by format', () => {
   assert.ok(highlightConfig('{"a": 1}', 'json').includes('j-key'));
   assert.ok(highlightConfig('a: 1', 'yaml').includes('j-key'));
   assert.ok(highlightConfig('[s]\nk = "v"', 'toml').includes('j-key'));
-  assert.ok(highlightConfig('K=v', 'env').includes('j-key'));
   assert.equal(highlightConfig('<x>', 'unknown'), '&lt;x&gt;');
 });
 
-// ---- takeover family aggregation ----
+// ---- takeover client badge ----
 
-test('takeoverFamilyGroups buckets by family and aggregates state', () => {
-  const clients = [
-    { name: 'pi', family: 'pi', installed: true, taken_over: true, drift_ok: true },
-    { name: 'pi-openai', family: 'pi', installed: true, taken_over: false, drift_ok: true },
-    { name: 'claude', family: 'claude', installed: true, taken_over: false, drift_ok: true },
-    { name: 'kimi', family: 'kimi', installed: false, taken_over: false, drift_ok: true },
-  ];
-  const groups = takeoverFamilyGroups(clients);
-  assert.deepEqual(groups.map((g) => g.family), ['claude', 'kimi', 'pi']);
-  const pi = groups[2];
-  assert.equal(pi.variants.length, 2);
-  assert.ok(pi.multi && pi.installed);
-  assert.deepEqual(pi.taken.map((c) => c.name), ['pi']);
-  assert.equal(takeoverFamilyBadge(pi), '<span class="badge ok" title="pi">taken over</span>');
-  assert.equal(takeoverFamilyBadge(groups[0]), '<span class="badge muted">not taken over</span>');
-  assert.equal(takeoverFamilyBadge(groups[1]),
-    '<span class="badge muted" title="no config file found on disk for this agent">not installed</span>');
-  const drifted = takeoverFamilyGroups([
-    { name: 'a', family: 'a', installed: true, taken_over: true, drift_ok: false },
-  ])[0];
-  const driftBadge = takeoverFamilyBadge(drifted);
-  assert.ok(driftBadge.includes('badge err') && driftBadge.includes('changed externally'),
-    `drift must read as changed externally with an explanation, got: ${driftBadge}`);
-  assert.ok(driftBadge.includes('title="'), 'drift badge must carry an explanatory tooltip');
-  const allTaken = takeoverFamilyGroups([
-    { name: 'a', family: 'a', installed: true, taken_over: true, drift_ok: true },
-  ])[0];
-  assert.equal(takeoverFamilyBadge(allTaken), '<span class="badge ok" title="a">taken over</span>');
+test('takeoverClientBadge renders install, taken-over, and drift states', () => {
+  assert.equal(
+    takeoverClientBadge({ name: 'pi', installed: true, taken_over: true, drift_ok: true }),
+    '<span class="badge ok" title="pi">taken over</span>',
+  );
+  assert.equal(
+    takeoverClientBadge({ name: 'claude', installed: true, taken_over: false, drift_ok: true }),
+    '<span class="badge muted">not taken over</span>',
+  );
+  assert.equal(
+    takeoverClientBadge({ name: 'kimi', installed: false, taken_over: false, drift_ok: true }),
+    '<span class="badge muted" title="no config file found on disk for this agent">not installed</span>',
+  );
+  const driftBadge = takeoverClientBadge({ name: 'a', installed: true, taken_over: true, drift_ok: false });
+  assert.ok(driftBadge.includes('badge err') && driftBadge.includes('changed externally'));
+  assert.ok(driftBadge.includes('title="'));
+  assert.ok(driftBadge.includes('Re-takeover re-applies the proxy-managed version; Restore brings back the pre-takeover backup'),
+    `reversed drift tooltip: ${driftBadge}`);
+  assert.ok(!driftBadge.includes('Restore brings back the proxy-managed version'),
+    `stale reversed drift tooltip still present: ${driftBadge}`);
+
+  const driftDetails = takeoverClientBadge({
+    name: 'claude',
+    installed: true,
+    taken_over: true,
+    drift_ok: false,
+    current: 'http://other<1>',
+    expected: 'http://127.0.0.1:15721',
+  });
+  assert.ok(driftDetails.includes('http://other&lt;1&gt;'), `current missing/unescaped: ${driftDetails}`);
+  assert.ok(driftDetails.includes('http://127.0.0.1:15721'), `expected missing: ${driftDetails}`);
 });
 
-test('TAKEOVER_TEMPLATE_EXAMPLES covers every format and documents placeholders', () => {
-  assert.deepEqual(Object.keys(TAKEOVER_TEMPLATE_EXAMPLES).sort(), ['env', 'json', 'toml']);
-  for (const [fmt, yaml] of Object.entries(TAKEOVER_TEMPLATE_EXAMPLES)) {
-    assert.ok(yaml.includes(`format: ${fmt}`), `${fmt} example must declare its format`);
-    assert.ok(yaml.includes('file: ~'), `${fmt} example must show the file path`);
-    assert.ok(yaml.includes('{{base_url}}'), `${fmt} example must reference placeholders`);
-  }
-  const documented = TAKEOVER_PLACEHOLDERS.map((p) => p.name);
-  for (const ph of ['{{base_url}}', '{{token}}', '{{provider_id}}', '{{mcp.url}}', '{{model.id}}', '{{model.capabilities}}', '{{model.efforts}}']) {
-    assert.ok(documented.includes(ph), `placeholder ${ph} missing from the help table`);
-  }
-});
-
-test('takeoverVariantLabel names variants uniformly across agents', () => {
-  assert.equal(takeoverVariantLabel({ name: 'pi', protocol: 'anthropic', auto_selected: true }), 'Auto (Anthropic)');
-  assert.equal(takeoverVariantLabel({ name: 'pi', protocol: '', auto_selected: true }), 'Auto');
-  assert.equal(takeoverVariantLabel({ name: 'pi', protocol: 'anthropic', auto_selected: false }), 'All Anthropic');
-  assert.equal(takeoverVariantLabel({ name: 'pi-openai', protocol: 'openai' }), 'All Chat Completion');
-  assert.equal(takeoverVariantLabel({ name: 'pi-responses', protocol: 'responses' }), 'All Responses');
-  assert.equal(takeoverVariantLabel({ name: 'custom', protocol: '' }), 'custom');
-  assert.equal(takeoverVariantLabel(null), '');
-});
-
-test('takeoverClientLabel renders family names, not variant ids', () => {
-  assert.equal(takeoverClientLabel({ name: 'claude', family: 'claude', protocol: 'anthropic' }), 'claude');
-  assert.equal(takeoverClientLabel({ name: 'opencode-openai', family: 'opencode', protocol: 'openai' }),
-    'opencode (Chat Completion)');
-  assert.equal(takeoverClientLabel({ name: 'opencode-responses', family: 'opencode', protocol: 'responses' }),
-    'opencode (Responses)');
-  // No family/protocol signal → the raw name is all we have.
-  assert.equal(takeoverClientLabel({ name: 'my-agent' }), 'my-agent');
-  assert.equal(takeoverClientLabel(null), '');
+test('takeoverBuildRequest builds scoped payloads and blocks empty model subsets', () => {
+  assert.equal(
+    takeoverBuildRequest({
+      client: 'claude',
+      scopeModel: true,
+      scopeMCP: false,
+      allModels: ['m1', 'm2'],
+      modelSel: new Set(),
+      allMcp: ['s1'],
+      mcpSel: null,
+    }),
+    null,
+  );
+  assert.equal(
+    takeoverBuildRequest({
+      client: 'claude',
+      scopeModel: true,
+      scopeMCP: true,
+      allModels: ['m1'],
+      modelSel: new Set(),
+      allMcp: ['s1'],
+      mcpSel: null,
+    }),
+    null,
+  );
+  assert.equal(
+    takeoverBuildRequest({
+      client: 'claude',
+      scopeModel: false,
+      scopeMCP: false,
+      allModels: ['m1'],
+      modelSel: null,
+      allMcp: ['s1'],
+      mcpSel: null,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    takeoverBuildRequest({
+      client: 'claude',
+      scopeModel: false,
+      scopeMCP: true,
+      allModels: ['m1'],
+      modelSel: new Set(),
+      allMcp: ['s1', 's2'],
+      mcpSel: new Set(['s2']),
+    }),
+    { client: 'claude', scope: 'mcp', mcp: ['s2'] },
+  );
+  assert.deepEqual(
+    takeoverBuildRequest({
+      client: 'codex',
+      scopeModel: true,
+      scopeMCP: true,
+      allModels: ['m1', 'm2'],
+      modelSel: new Set(['m2']),
+      allMcp: ['s1'],
+      mcpSel: null,
+    }),
+    { client: 'codex', scope: '', models: ['m2'] },
+  );
 });
 
 // ---------- MCP Analytics helpers ----------

@@ -4,14 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"model-proxy/internal/appapi"
-	"model-proxy/internal/observe/requestlog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"model-proxy/internal/observe/requestlog"
 )
 
 // requestCtxKey types the context value these tests attach to HTTP requests to
@@ -24,34 +24,35 @@ type commandFake struct {
 	quotaKnown     func(string) bool
 	resetHealth    func(string) ([]string, int, error)
 	freezeHealth   func(string) ([]string, error)
-	setPin         func(string, string, time.Duration) (appapi.Pin, bool)
-	unblock        func(string) error
+	setPin         func(string, string, time.Duration) (Pin, bool)
 	clearPin       func(string) bool
 	save           func([]byte) error
-	validate       func([]byte) []appapi.ValidationIssue
-	edit           func(appapi.EditRequest) error
-	add            func(context.Context, string, appapi.AccountInput) (appapi.MutationResult, error)
-	probe          func(context.Context, string, string) (appapi.ProbeResult, error)
-	remove         func(string, string) (appapi.MutationResult, error)
-	rename         func(string, string, string) (appapi.MutationResult, error)
+	validate       func([]byte) []ValidationIssue
+	edit           func(EditRequest) error
+	add            func(context.Context, string, AccountInput) (MutationResult, error)
+	probe          func(context.Context, string, string) (ProbeResult, error)
+	remove         func(string, string) (MutationResult, error)
+	rename         func(string, string, string) (MutationResult, error)
+	createKey      func(string) (APIKeyCreated, error)
 	setKeyLabel    func(string, string) error
-	begin          func(context.Context, string) (appapi.LoginStart, error)
-	refreshMdls    func(context.Context, string) (appapi.ModelsRefreshResult, error)
+	begin          func(context.Context, string) (LoginStart, error)
+	refreshMdls    func(context.Context, string, bool) (ModelsRefreshResult, ModelsRefreshJob, error)
 	setModelDisabl func(string, string, bool) error
-	probeMCP       func(context.Context, string) (appapi.MCPProbeResult, error)
-	takeoverRun    func(appapi.TakeoverRunRequest) (appapi.TakeoverRunResult, error)
-	takeoverRest   func(string) (appapi.TakeoverRestoreResult, error)
-	templateSave   func(string, []byte) error
-	templateDel    func(string) error
-	replay         func(context.Context, string, string) (appapi.ReplayResult, error)
-	routeTest      func(context.Context, string) (appapi.RouteTestResult, error)
-	catalogPull    func(context.Context) (appapi.ModelsCatalogPull, error)
-	deleteProv     func(context.Context, string) (appapi.ProviderDeleteResult, error)
+	probeMCP       func(context.Context, string) (MCPProbeResult, error)
+	takeoverRun    func(TakeoverRunRequest) (TakeoverRunResult, error)
+	takeoverRest   func(string) (TakeoverRestoreResult, error)
+	replay         func(context.Context, string, string) (ReplayResult, error)
+	routeTest      func(context.Context, string) (RouteTestResult, error)
+	catalogPull    func(context.Context) (ModelsCatalogPull, error)
+	deleteProv     func(context.Context, string) (ProviderDeleteResult, error)
 }
 
-func (fake *commandFake) APIKeys() (appapi.KeysResult, error) { return appapi.KeysResult{}, nil }
-func (fake *commandFake) CreateAPIKey(string) (appapi.APIKeyCreated, error) {
-	return appapi.APIKeyCreated{}, nil
+func (fake *commandFake) APIKeys() (KeysResult, error) { return KeysResult{}, nil }
+func (fake *commandFake) CreateAPIKey(label string) (APIKeyCreated, error) {
+	if fake.createKey != nil {
+		return fake.createKey(label)
+	}
+	return APIKeyCreated{}, nil
 }
 func (fake *commandFake) RevokeAPIKey(string) error { return nil }
 func (fake *commandFake) SetAPIKeyLabel(id, label string) error {
@@ -99,21 +100,13 @@ func (fake *commandFake) FreezeHealth(provider string) ([]string, error) {
 	return nil, nil
 }
 
-func (fake *commandFake) SetPin(route, provider string, ttl time.Duration) (appapi.Pin, bool) {
+func (fake *commandFake) SetPin(route, provider string, ttl time.Duration) (Pin, bool) {
 	if fake.setPin != nil {
 		return fake.setPin(route, provider, ttl)
 	}
-	return appapi.Pin{}, true
+	return Pin{}, true
 }
 
-func (fake *commandFake) SecurityAllowed() []appapi.SecurityAllowed { return nil }
-func (fake *commandFake) SecurityDisallow(hash string) error        { return nil }
-func (fake *commandFake) SecurityUnblock(sessionID string) error {
-	if fake.unblock != nil {
-		return fake.unblock(sessionID)
-	}
-	return nil
-}
 func (fake *commandFake) ClearPin(route string) bool {
 	if fake.clearPin != nil {
 		return fake.clearPin(route)
@@ -128,107 +121,93 @@ func (fake *commandFake) SaveConfig(contents []byte) error {
 	return nil
 }
 
-func (fake *commandFake) ValidateConfig(contents []byte) []appapi.ValidationIssue {
+func (fake *commandFake) ValidateConfig(contents []byte) []ValidationIssue {
 	if fake.validate != nil {
 		return fake.validate(contents)
 	}
 	return nil
 }
 
-func (fake *commandFake) EditConfig(req appapi.EditRequest) error {
+func (fake *commandFake) EditConfig(req EditRequest) error {
 	if fake.edit != nil {
 		return fake.edit(req)
 	}
 	return nil
 }
 
-func (fake *commandFake) AddAccount(ctx context.Context, provider string, input appapi.AccountInput) (appapi.MutationResult, error) {
+func (fake *commandFake) AddAccount(ctx context.Context, provider string, input AccountInput) (MutationResult, error) {
 	if fake.add != nil {
 		return fake.add(ctx, provider, input)
 	}
-	return appapi.MutationResult{}, nil
+	return MutationResult{}, nil
 }
 
-func (fake *commandFake) ProbeAccount(ctx context.Context, provider, id string) (appapi.ProbeResult, error) {
+func (fake *commandFake) ProbeAccount(ctx context.Context, provider, id string) (ProbeResult, error) {
 	if fake.probe != nil {
 		return fake.probe(ctx, provider, id)
 	}
-	return appapi.ProbeResult{}, nil
+	return ProbeResult{}, nil
 }
 
-func (fake *commandFake) RemoveAccount(provider, id string) (appapi.MutationResult, error) {
+func (fake *commandFake) RemoveAccount(provider, id string) (MutationResult, error) {
 	if fake.remove != nil {
 		return fake.remove(provider, id)
 	}
-	return appapi.MutationResult{}, nil
+	return MutationResult{}, nil
 }
 
-func (fake *commandFake) RenameAccount(provider, id, label string) (appapi.MutationResult, error) {
+func (fake *commandFake) RenameAccount(provider, id, label string) (MutationResult, error) {
 	if fake.rename != nil {
 		return fake.rename(provider, id, label)
 	}
-	return appapi.MutationResult{}, nil
+	return MutationResult{}, nil
 }
 
-func (fake *commandFake) BeginLogin(ctx context.Context, provider, accountID string) (appapi.LoginStart, error) {
+func (fake *commandFake) BeginLogin(ctx context.Context, provider, accountID string) (LoginStart, error) {
 	if fake.begin != nil {
 		return fake.begin(ctx, provider)
 	}
-	return appapi.LoginStart{}, nil
+	return LoginStart{}, nil
 }
 
-func (fake *commandFake) RunTakeover(req appapi.TakeoverRunRequest) (appapi.TakeoverRunResult, error) {
+func (fake *commandFake) RunTakeover(req TakeoverRunRequest) (TakeoverRunResult, error) {
 	if fake.takeoverRun != nil {
 		return fake.takeoverRun(req)
 	}
-	return appapi.TakeoverRunResult{}, nil
+	return TakeoverRunResult{}, nil
 }
 
-func (fake *commandFake) RestoreTakeover(client string) (appapi.TakeoverRestoreResult, error) {
+func (fake *commandFake) RestoreTakeover(client string) (TakeoverRestoreResult, error) {
 	if fake.takeoverRest != nil {
 		return fake.takeoverRest(client)
 	}
-	return appapi.TakeoverRestoreResult{}, nil
+	return TakeoverRestoreResult{}, nil
 }
 
-func (fake *commandFake) SaveTakeoverTemplate(name string, yaml []byte) error {
-	if fake.templateSave != nil {
-		return fake.templateSave(name, yaml)
-	}
-	return nil
-}
-
-func (fake *commandFake) DeleteTakeoverTemplate(name string) error {
-	if fake.templateDel != nil {
-		return fake.templateDel(name)
-	}
-	return nil
-}
-
-func (fake *commandFake) Replay(ctx context.Context, id, provider string) (appapi.ReplayResult, error) {
+func (fake *commandFake) Replay(ctx context.Context, id, provider string) (ReplayResult, error) {
 	if fake.replay != nil {
 		return fake.replay(ctx, id, provider)
 	}
-	return appapi.ReplayResult{}, nil
+	return ReplayResult{}, nil
 }
 
-func (fake *commandFake) TestRoute(ctx context.Context, model string) (appapi.RouteTestResult, error) {
+func (fake *commandFake) TestRoute(ctx context.Context, model string) (RouteTestResult, error) {
 	if fake.routeTest != nil {
 		return fake.routeTest(ctx, model)
 	}
-	return appapi.RouteTestResult{}, nil
+	return RouteTestResult{}, nil
 }
 
-func (fake *commandFake) PullModelsCatalog(ctx context.Context) (appapi.ModelsCatalogPull, error) {
+func (fake *commandFake) PullModelsCatalog(ctx context.Context) (ModelsCatalogPull, error) {
 	if fake.catalogPull != nil {
 		return fake.catalogPull(ctx)
 	}
-	return appapi.ModelsCatalogPull{}, nil
+	return ModelsCatalogPull{}, nil
 }
 
-func newCommandTestServer(t *testing.T, commands appapi.CommandAPI) *Server {
+func newCommandTestServer(t *testing.T, commands commandAPI) *Server {
 	t.Helper()
-	server, err := New(Options{Reads: testReadAPI{}, Commands: commands})
+	server, err := New(Options{reads: &readAPIStub{}, commands: commands})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,17 +274,17 @@ func TestCommandTokensResetContract(t *testing.T) {
 func TestCommandModelsRefreshContract(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		var gotProvider string
-		server := newCommandTestServer(t, &commandFake{refreshMdls: func(_ context.Context, provider string) (appapi.ModelsRefreshResult, error) {
+		server := newCommandTestServer(t, &commandFake{refreshMdls: func(_ context.Context, provider string, _ bool) (ModelsRefreshResult, ModelsRefreshJob, error) {
 			gotProvider = provider
-			return appapi.ModelsRefreshResult{
+			return ModelsRefreshResult{
 				Provider:      provider,
 				Kept:          []string{"glm"},
 				Added:         []string{"glm"},
 				Removed:       []string{},
 				PolicyDropped: []string{},
-				ProbeDropped:  []appapi.ModelsRefreshDrop{},
+				ProbeDropped:  []ModelsRefreshDrop{},
 				ConfigUpdated: true,
-			}, nil
+			}, nil, nil
 		}})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/models/refresh", `{"provider":"zhipu"}`), http.StatusOK, map[string]any{
 			"provider":       "zhipu",
@@ -317,7 +296,7 @@ func TestCommandModelsRefreshContract(t *testing.T) {
 			"config_updated": true,
 		})
 		if gotProvider != "zhipu" {
-			t.Fatalf("RefreshModels provider=%q want zhipu", gotProvider)
+			t.Fatalf("PrepareModelsRefresh provider=%q want zhipu", gotProvider)
 		}
 	})
 	t.Run("missing provider field", func(t *testing.T) {
@@ -332,8 +311,8 @@ func TestCommandModelsRefreshContract(t *testing.T) {
 		}
 	})
 	t.Run("command error maps to port status", func(t *testing.T) {
-		server := newCommandTestServer(t, &commandFake{refreshMdls: func(context.Context, string) (appapi.ModelsRefreshResult, error) {
-			return appapi.ModelsRefreshResult{}, appapi.NewHTTPError(http.StatusNotFound, "unknown provider: ghost")
+		server := newCommandTestServer(t, &commandFake{refreshMdls: func(context.Context, string, bool) (ModelsRefreshResult, ModelsRefreshJob, error) {
+			return ModelsRefreshResult{}, nil, NewHTTPError(http.StatusNotFound, "unknown provider: ghost")
 		}})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/models/refresh", `{"provider":"ghost"}`), http.StatusNotFound, map[string]any{"error": "unknown provider: ghost"})
 	})
@@ -475,12 +454,12 @@ func TestCommandPinContract(t *testing.T) {
 		var route, provider string
 		var ttl time.Duration
 		expires := time.Date(2026, time.July, 29, 3, 4, 5, 0, time.FixedZone("test", -7*60*60))
-		server := newCommandTestServer(t, &commandFake{setPin: func(gotRoute, gotProvider string, gotTTL time.Duration) (appapi.Pin, bool) {
+		server := newCommandTestServer(t, &commandFake{setPin: func(gotRoute, gotProvider string, gotTTL time.Duration) (Pin, bool) {
 			route, provider, ttl = gotRoute, gotProvider, gotTTL
 			if gotRoute == "permanent" {
-				return appapi.Pin{}, true
+				return Pin{}, true
 			}
-			return appapi.Pin{ExpiresAt: expires}, true
+			return Pin{ExpiresAt: expires}, true
 		}})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/pin", `{"route":"fast","provider":"aqp","ttl_seconds":90}`), http.StatusOK, map[string]any{"route": "fast", "provider": "aqp", "expires_at": "2026-07-29T10:04:05Z", "status": "pinned"})
 		if route != "fast" || provider != "aqp" || ttl != 90*time.Second {
@@ -493,9 +472,9 @@ func TestCommandPinContract(t *testing.T) {
 	})
 	t.Run("validation and unavailable target", func(t *testing.T) {
 		calls := 0
-		server := newCommandTestServer(t, &commandFake{setPin: func(string, string, time.Duration) (appapi.Pin, bool) {
+		server := newCommandTestServer(t, &commandFake{setPin: func(string, string, time.Duration) (Pin, bool) {
 			calls++
-			return appapi.Pin{}, false
+			return Pin{}, false
 		}})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/pin", "{"), http.StatusBadRequest, map[string]any{"error": "parse pin body: unexpected EOF"})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/pin", `{"route":""}`), http.StatusBadRequest, map[string]any{"error": "route and provider are required"})
@@ -525,7 +504,7 @@ func TestCommandConfigContract(t *testing.T) {
 		server := newCommandTestServer(t, &commandFake{save: func(contents []byte) error {
 			saved = append([]byte(nil), contents...)
 			if string(contents) == "bad: [" {
-				return appapi.NewHTTPError(http.StatusUnprocessableEntity, "invalid YAML")
+				return NewHTTPError(http.StatusUnprocessableEntity, "invalid YAML")
 			}
 			return nil
 		}})
@@ -537,8 +516,8 @@ func TestCommandConfigContract(t *testing.T) {
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/config", `{"yaml":"bad: ["}`), http.StatusUnprocessableEntity, map[string]any{"error": "invalid YAML"})
 	})
 	t.Run("edit validates kind and sends exact structured request", func(t *testing.T) {
-		var got appapi.EditRequest
-		server := newCommandTestServer(t, &commandFake{edit: func(request appapi.EditRequest) error {
+		var got EditRequest
+		server := newCommandTestServer(t, &commandFake{edit: func(request EditRequest) error {
 			got = request
 			if request.Name == "broken" {
 				return errors.New("reload failed")
@@ -547,11 +526,12 @@ func TestCommandConfigContract(t *testing.T) {
 		}})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/config/edit", "{"), http.StatusBadRequest, map[string]any{"error": "unexpected EOF"})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/config/edit", `{"kind":"nope"}`), http.StatusBadRequest, map[string]any{"error": "unknown edit kind: nope"})
+		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/config/edit", `{"kind":"guard"}`), http.StatusBadRequest, map[string]any{"error": "unknown edit kind: guard"})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/config/edit", `{"kind":"route","name":"fast","data":{"model":"gpt"}}`), http.StatusOK, map[string]any{"status": "reloaded"})
 		if got.Kind != "route" || got.Name != "fast" || len(got.Data) != 1 || got.Data["model"] != "gpt" {
 			t.Fatalf("EditConfig request=%#v", got)
 		}
-		for _, kind := range []string{"general", "scheduling", "request_log", "stats", "guard", "provider", "route"} {
+		for _, kind := range []string{"general", "scheduling", "request_log", "stats", "provider", "route"} {
 			requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/config/edit", `{"kind":"`+kind+`"}`), http.StatusOK, map[string]any{"status": "reloaded"})
 			if got.Kind != kind {
 				t.Fatalf("EditConfig kind=%q want %q", got.Kind, kind)
@@ -562,10 +542,10 @@ func TestCommandConfigContract(t *testing.T) {
 	t.Run("validate lints without saving", func(t *testing.T) {
 		var got []byte
 		server := newCommandTestServer(t, &commandFake{
-			validate: func(contents []byte) []appapi.ValidationIssue {
+			validate: func(contents []byte) []ValidationIssue {
 				got = append([]byte(nil), contents...)
 				if strings.Contains(string(contents), "bad") {
-					return []appapi.ValidationIssue{{Line: 3, Message: "boom"}}
+					return []ValidationIssue{{Line: 3, Message: "boom"}}
 				}
 				return nil
 			},
@@ -589,16 +569,16 @@ func TestCommandConfigContract(t *testing.T) {
 func TestCommandAccountContract(t *testing.T) {
 	t.Run("add routing input context and errors", func(t *testing.T) {
 		var provider string
-		var input appapi.AccountInput
+		var input AccountInput
 		var contextValue any
 		calls := 0
-		server := newCommandTestServer(t, &commandFake{add: func(ctx context.Context, gotProvider string, gotInput appapi.AccountInput) (appapi.MutationResult, error) {
+		server := newCommandTestServer(t, &commandFake{add: func(ctx context.Context, gotProvider string, gotInput AccountInput) (MutationResult, error) {
 			calls++
 			provider, input, contextValue = gotProvider, gotInput, ctx.Value(requestCtxKey("request"))
 			if gotProvider == "fail" {
-				return appapi.MutationResult{}, appapi.NewHTTPError(http.StatusConflict, "already exists")
+				return MutationResult{}, NewHTTPError(http.StatusConflict, "already exists")
 			}
-			return appapi.MutationResult{ID: "acct-1", Warning: "reload deferred"}, nil
+			return MutationResult{ID: "acct-1", Warning: "reload deferred"}, nil
 		}})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/accounts/", `{}`), http.StatusBadRequest, map[string]any{"error": "expected /api/accounts/<provider>"})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/accounts/aqp/extra", `{}`), http.StatusBadRequest, map[string]any{"error": "expected /api/accounts/<provider>"})
@@ -620,15 +600,15 @@ func TestCommandAccountContract(t *testing.T) {
 	t.Run("test routing presentation context and errors", func(t *testing.T) {
 		var provider, id string
 		var contextValue any
-		server := newCommandTestServer(t, &commandFake{probe: func(ctx context.Context, gotProvider, gotID string) (appapi.ProbeResult, error) {
+		server := newCommandTestServer(t, &commandFake{probe: func(ctx context.Context, gotProvider, gotID string) (ProbeResult, error) {
 			provider, id, contextValue = gotProvider, gotID, ctx.Value(requestCtxKey("request"))
 			if gotID == "missing" {
-				return appapi.ProbeResult{}, appapi.NewHTTPError(http.StatusGone, "deleted")
+				return ProbeResult{}, NewHTTPError(http.StatusGone, "deleted")
 			}
 			if gotID == "failed" {
-				return appapi.ProbeResult{OK: false, HTTPStatus: 429, Reason: "rate limited", Provider: gotProvider, AccountID: gotID, Model: "m", Latency: 1750 * time.Millisecond}, nil
+				return ProbeResult{OK: false, HTTPStatus: 429, Reason: "rate limited", Provider: gotProvider, AccountID: gotID, Model: "m", Latency: 1750 * time.Millisecond}, nil
 			}
-			return appapi.ProbeResult{OK: true, HTTPStatus: 200, Provider: gotProvider, AccountID: gotID, Model: "m", Latency: 3 * time.Millisecond}, nil
+			return ProbeResult{OK: true, HTTPStatus: 200, Provider: gotProvider, AccountID: gotID, Model: "m", Latency: 3 * time.Millisecond}, nil
 		}})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/accounts/aqp/test", ""), http.StatusBadRequest, map[string]any{"error": "expected /api/accounts/<provider>/<id>/test"})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/accounts/aqp/failed/test", ""), http.StatusOK, map[string]any{"status": "failed", "reason": "rate limited", "http_status": float64(429), "latency_ms": float64(1750), "provider": "aqp", "account_id": "failed", "model": "m"})
@@ -644,13 +624,13 @@ func TestCommandAccountContract(t *testing.T) {
 	t.Run("remove routing and errors", func(t *testing.T) {
 		var provider, id string
 		calls := 0
-		server := newCommandTestServer(t, &commandFake{remove: func(gotProvider, gotID string) (appapi.MutationResult, error) {
+		server := newCommandTestServer(t, &commandFake{remove: func(gotProvider, gotID string) (MutationResult, error) {
 			calls++
 			provider, id = gotProvider, gotID
 			if gotID == "fail" {
-				return appapi.MutationResult{}, errors.New("cannot remove")
+				return MutationResult{}, errors.New("cannot remove")
 			}
-			return appapi.MutationResult{Warning: "reload deferred"}, nil
+			return MutationResult{Warning: "reload deferred"}, nil
 		}})
 		requireCommandResponse(t, commandRequest(server, http.MethodDelete, "/api/accounts/aqp", ""), http.StatusBadRequest, map[string]any{"error": "expected /api/accounts/<provider>/<id>"})
 		requireCommandResponse(t, commandRequest(server, http.MethodDelete, "/api/accounts/aqp/", ""), http.StatusBadRequest, map[string]any{"error": "expected /api/accounts/<provider>/<id>"})
@@ -668,19 +648,19 @@ func TestCommandAccountContract(t *testing.T) {
 	})
 	t.Run("provider delete routing and errors", func(t *testing.T) {
 		var names []string
-		server := newCommandTestServer(t, &commandFake{deleteProv: func(_ context.Context, name string) (appapi.ProviderDeleteResult, error) {
+		server := newCommandTestServer(t, &commandFake{deleteProv: func(_ context.Context, name string) (ProviderDeleteResult, error) {
 			names = append(names, name)
 			switch name {
 			case "busy":
-				return appapi.ProviderDeleteResult{}, appapi.NewHTTPError(http.StatusConflict, "still has accounts")
+				return ProviderDeleteResult{}, NewHTTPError(http.StatusConflict, "still has accounts")
 			case "unreadable":
-				return appapi.ProviderDeleteResult{}, appapi.NewHTTPError(http.StatusInternalServerError, "account store read failed")
+				return ProviderDeleteResult{}, NewHTTPError(http.StatusInternalServerError, "account store read failed")
 			case "warn":
-				return appapi.ProviderDeleteResult{Warning: "reload deferred"}, nil
+				return ProviderDeleteResult{Warning: "reload deferred"}, nil
 			case "routed":
-				return appapi.ProviderDeleteResult{RoutesUpdated: []string{"r1"}, RoutesRemoved: []string{"r2"}}, nil
+				return ProviderDeleteResult{RoutesUpdated: []string{"r1"}, RoutesRemoved: []string{"r2"}}, nil
 			}
-			return appapi.ProviderDeleteResult{}, nil
+			return ProviderDeleteResult{}, nil
 		}})
 		requireCommandResponse(t, commandRequest(server, http.MethodDelete, "/api/providers/", ""), http.StatusBadRequest, map[string]any{"error": "expected /api/providers/<name>"})
 		requireCommandResponse(t, commandRequest(server, http.MethodDelete, "/api/providers/a/b", ""), http.StatusBadRequest, map[string]any{"error": "expected /api/providers/<name>"})
@@ -699,13 +679,13 @@ func TestCommandAccountContract(t *testing.T) {
 	t.Run("rename routing and errors", func(t *testing.T) {
 		var provider, id, label string
 		calls := 0
-		server := newCommandTestServer(t, &commandFake{rename: func(gotProvider, gotID, gotLabel string) (appapi.MutationResult, error) {
+		server := newCommandTestServer(t, &commandFake{rename: func(gotProvider, gotID, gotLabel string) (MutationResult, error) {
 			calls++
 			provider, id, label = gotProvider, gotID, gotLabel
 			if gotID == "fail" {
-				return appapi.MutationResult{}, errors.New("unknown account")
+				return MutationResult{}, errors.New("unknown account")
 			}
-			return appapi.MutationResult{ID: gotID}, nil
+			return MutationResult{ID: gotID}, nil
 		}})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/accounts/aqp/label", `{}`), http.StatusBadRequest, map[string]any{"error": "expected /api/accounts/<provider>/<id>/label"})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/accounts/aqp//label", `{}`), http.StatusBadRequest, map[string]any{"error": "expected /api/accounts/<provider>/<id>/label"})
@@ -729,7 +709,7 @@ func TestCommandKeysContract(t *testing.T) {
 			calls++
 			id, label = gotID, gotLabel
 			if gotID == "fail" {
-				return appapi.NewHTTPError(http.StatusNotFound, "no forward key with id fail")
+				return NewHTTPError(http.StatusNotFound, "no forward key with id fail")
 			}
 			return nil
 		}})
@@ -753,23 +733,23 @@ func TestCommandKeysContract(t *testing.T) {
 	})
 }
 
-type loginJobFunc func(context.Context) appapi.LoginUpdate
+type loginJobFunc func(context.Context) LoginUpdate
 
-func (job loginJobFunc) Run(ctx context.Context) appapi.LoginUpdate { return job(ctx) }
+func (job loginJobFunc) Run(ctx context.Context) LoginUpdate { return job(ctx) }
 
 func TestCommandLoginContract(t *testing.T) {
 	t.Run("start session then poll pending and complete", func(t *testing.T) {
 		started := make(chan struct{})
 		release := make(chan struct{})
 		finished := make(chan struct{})
-		server := newCommandTestServer(t, &commandFake{begin: func(ctx context.Context, provider string) (appapi.LoginStart, error) {
+		server := newCommandTestServer(t, &commandFake{begin: func(ctx context.Context, provider string) (LoginStart, error) {
 			if provider != "aqp" || ctx == nil {
 				t.Fatalf("BeginLogin provider=%q context=%v", provider, ctx)
 			}
-			return appapi.LoginStart{Provider: "aqp", LoginURL: "https://login.example", Job: loginJobFunc(func(context.Context) appapi.LoginUpdate {
+			return LoginStart{Provider: "aqp", LoginURL: "https://login.example", Job: loginJobFunc(func(context.Context) LoginUpdate {
 				close(started)
 				<-release
-				update := appapi.LoginUpdate{State: "done", Detail: "saved", Result: "acct-1", Warning: "reload deferred"}
+				update := LoginUpdate{State: "done", Detail: "saved", Result: "acct-1", Warning: "reload deferred"}
 				close(finished)
 				return update
 			})}, nil
@@ -794,17 +774,17 @@ func TestCommandLoginContract(t *testing.T) {
 		requireCommandResponse(t, commandRequest(server, http.MethodGet, "/api/login/"+id+"/poll", ""), http.StatusOK, map[string]any{"state": "done", "detail": "saved", "result": "acct-1", "warning": "reload deferred"})
 	})
 	t.Run("device flow, rejected start, nil job, unknown poll", func(t *testing.T) {
-		server := newCommandTestServer(t, &commandFake{begin: func(_ context.Context, provider string) (appapi.LoginStart, error) {
+		server := newCommandTestServer(t, &commandFake{begin: func(_ context.Context, provider string) (LoginStart, error) {
 			switch provider {
 			case "codex":
-				return appapi.LoginStart{Provider: "codex", VerifyURL: "https://verify.example", UserCode: "ABCD", Job: loginJobFunc(func(context.Context) appapi.LoginUpdate { return appapi.LoginUpdate{State: "done"} })}, nil
+				return LoginStart{Provider: "codex", VerifyURL: "https://verify.example", UserCode: "ABCD", Job: loginJobFunc(func(context.Context) LoginUpdate { return LoginUpdate{State: "done"} })}, nil
 			case "bad":
-				return appapi.LoginStart{}, appapi.NewHTTPError(http.StatusUnauthorized, "login unavailable")
+				return LoginStart{}, NewHTTPError(http.StatusUnauthorized, "login unavailable")
 			case "nil":
-				return appapi.LoginStart{Provider: "nil"}, nil
+				return LoginStart{Provider: "nil"}, nil
 			default:
 				t.Fatalf("unexpected provider %q", provider)
-				return appapi.LoginStart{}, nil
+				return LoginStart{}, nil
 			}
 		}})
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/login//start", ""), http.StatusBadRequest, map[string]any{"error": "expected /api/login/<provider>/start"})
@@ -821,36 +801,34 @@ func TestCommandLoginContract(t *testing.T) {
 		requireCommandResponse(t, commandRequest(server, http.MethodGet, "/api/login/unknown/poll", ""), http.StatusNotFound, map[string]any{"error": "unknown or expired session"})
 	})
 	t.Run("shutdown rejects a new job and records terminal error", func(t *testing.T) {
-		server := newCommandTestServer(t, &commandFake{begin: func(context.Context, string) (appapi.LoginStart, error) {
-			return appapi.LoginStart{Provider: "aqp", LoginURL: "https://login.example", Job: completedLogin{}}, nil
+		server := newCommandTestServer(t, &commandFake{begin: func(context.Context, string) (LoginStart, error) {
+			return LoginStart{Provider: "aqp", LoginURL: "https://login.example", Job: completedLogin{}}, nil
 		}})
 		server.Close()
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/login/aqp/start", ""), http.StatusServiceUnavailable, map[string]any{"error": "server is shutting down"})
 	})
 }
 
-func (*commandFake) AddPreset(string) ([]string, string, error) { return nil, "", nil }
-
-func (*commandFake) AddProvider(context.Context, appapi.ProviderAddRequest) (appapi.ProviderAddResult, error) {
-	return appapi.ProviderAddResult{}, nil
+func (*commandFake) AddProvider(context.Context, ProviderAddRequest) (ProviderAddResult, error) {
+	return ProviderAddResult{}, nil
 }
 
-func (fake *commandFake) DeleteProvider(ctx context.Context, name string) (appapi.ProviderDeleteResult, error) {
+func (fake *commandFake) DeleteProvider(ctx context.Context, name string) (ProviderDeleteResult, error) {
 	if fake.deleteProv != nil {
 		return fake.deleteProv(ctx, name)
 	}
-	return appapi.ProviderDeleteResult{}, nil
+	return ProviderDeleteResult{}, nil
 }
 
-func (*commandFake) PreviewProviderModels(context.Context, appapi.ProviderModelsPreviewRequest) ([]string, error) {
+func (*commandFake) PreviewProviderModels(context.Context, ProviderModelsPreviewRequest) ([]string, error) {
 	return nil, nil
 }
 
-func (fake *commandFake) RefreshModels(ctx context.Context, provider string) (appapi.ModelsRefreshResult, error) {
+func (fake *commandFake) PrepareModelsRefresh(ctx context.Context, provider string, force bool) (ModelsRefreshResult, ModelsRefreshJob, error) {
 	if fake.refreshMdls != nil {
-		return fake.refreshMdls(ctx, provider)
+		return fake.refreshMdls(ctx, provider, force)
 	}
-	return appapi.ModelsRefreshResult{Provider: provider}, nil
+	return ModelsRefreshResult{Provider: provider}, nil, nil
 }
 
 func (fake *commandFake) SetModelDisabled(provider, model string, disabled bool) error {
@@ -860,18 +838,18 @@ func (fake *commandFake) SetModelDisabled(provider, model string, disabled bool)
 	return nil
 }
 
-func (fake *commandFake) ProbeMCP(ctx context.Context, name string) (appapi.MCPProbeResult, error) {
+func (fake *commandFake) ProbeMCP(ctx context.Context, name string) (MCPProbeResult, error) {
 	if fake.probeMCP != nil {
 		return fake.probeMCP(ctx, name)
 	}
-	return appapi.MCPProbeResult{OK: true, ServerName: "fake", Tools: []string{"search"}}, nil
+	return MCPProbeResult{OK: true, ServerName: "fake", Tools: []string{"search"}}, nil
 }
 
 func TestModelsRefreshReceivesRequestCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	called := false
-	server := newCommandTestServer(t, &commandFake{refreshMdls: func(got context.Context, name string) (appapi.ModelsRefreshResult, error) {
+	server := newCommandTestServer(t, &commandFake{refreshMdls: func(got context.Context, name string, _ bool) (ModelsRefreshResult, ModelsRefreshJob, error) {
 		called = true
 		if name != "up" || got != ctx {
 			t.Error("refresh did not receive exact request context and provider")
@@ -880,7 +858,7 @@ func TestModelsRefreshReceivesRequestCancellation(t *testing.T) {
 		if !errors.Is(got.Err(), context.Canceled) {
 			t.Error("request cancellation did not propagate")
 		}
-		return appapi.ModelsRefreshResult{}, got.Err()
+		return ModelsRefreshResult{}, nil, got.Err()
 	}})
 	r := httptest.NewRequest(http.MethodPost, "/api/models/refresh", strings.NewReader(`{"provider":"up"}`)).WithContext(ctx)
 	w := httptest.NewRecorder()
@@ -921,7 +899,7 @@ func TestModelsDisableHandler(t *testing.T) {
 	// must not treat it as "nothing happened".
 	t.Run("persist failure after the in-memory toggle is a 500 with the stable prefix", func(t *testing.T) {
 		server := newCommandTestServer(t, &commandFake{setModelDisabl: func(provider, model string, disabled bool) error {
-			return appapi.NewHTTPError(
+			return NewHTTPError(
 				http.StatusInternalServerError,
 				"toggle applied in memory but persisting it failed: write state",
 			)
@@ -949,4 +927,427 @@ func TestModelsDisableHandler(t *testing.T) {
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/models/disable", `{"provider":"zhipu","model":"glm-4.7","disabled":false}`),
 			http.StatusOK, map[string]any{"provider": "zhipu", "model": "glm-4.7", "disabled": false, "status": "enabled"})
 	})
+}
+
+type fakeModelsRefreshJob struct {
+	result  ModelsRefreshResult
+	started chan struct{}
+	release chan struct{}
+	done    chan error
+	aborted chan error
+}
+
+func (job *fakeModelsRefreshJob) Run(ctx context.Context) error {
+	close(job.started)
+	select {
+	case <-job.release:
+		job.done <- nil
+		return nil
+	case <-ctx.Done():
+		job.done <- ctx.Err()
+		return ctx.Err()
+	}
+}
+func (job *fakeModelsRefreshJob) Result() ModelsRefreshResult { return job.result }
+func (job *fakeModelsRefreshJob) Abort(err error) {
+	job.aborted <- err
+}
+
+func TestHandleModelsRefreshStartsAsyncJobAndReturnsDiff(t *testing.T) {
+	immediate := ModelsRefreshResult{
+		Provider: "zp", Kept: []string{}, Added: []string{}, Removed: []string{},
+		PolicyDropped: []string{}, ProbeDropped: []ModelsRefreshDrop{},
+		UpstreamAdded: []string{"new"}, UpstreamDelisted: []string{"old"},
+		Probing: true, Total: 2, Force: true,
+	}
+	job := &fakeModelsRefreshJob{started: make(chan struct{}), release: make(chan struct{}), done: make(chan error, 1), aborted: make(chan error, 1)}
+	var released bool
+	defer func() {
+		if !released {
+			close(job.release)
+		}
+	}()
+	var gotForce bool
+	server := newCommandTestServer(t, &commandFake{refreshMdls: func(_ context.Context, provider string, force bool) (ModelsRefreshResult, ModelsRefreshJob, error) {
+		if provider != "zp" {
+			t.Fatalf("provider = %q", provider)
+		}
+		gotForce = force
+		return immediate, job, nil
+	}})
+	recorder := commandRequest(server, http.MethodPost, "/api/models/refresh", `{"provider":"zp","force":true}`)
+	requireCommandResponse(t, recorder, http.StatusOK, map[string]any{
+		"provider": "zp", "kept": []any{}, "added": []any{}, "removed": []any{},
+		"policy_dropped": []any{}, "probe_dropped": []any{},
+		"upstream_added": []any{"new"}, "upstream_delisted": []any{"old"},
+		"config_updated": false, "probing": true, "total": float64(2), "force": true,
+	})
+	if !gotForce {
+		t.Fatal("force was not forwarded to PrepareModelsRefresh")
+	}
+	<-job.started
+	released = true
+	close(job.release)
+	if err := <-job.done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHandleModelsRefreshAdmissionFailureAbortsJob(t *testing.T) {
+	job := &fakeModelsRefreshJob{aborted: make(chan error, 1)}
+	server := newCommandTestServer(t, &commandFake{refreshMdls: func(context.Context, string, bool) (ModelsRefreshResult, ModelsRefreshJob, error) {
+		return ModelsRefreshResult{Provider: "zp", Probing: true}, job, nil
+	}})
+	server.tasks.Close()
+	recorder := commandRequest(server, http.MethodPost, "/api/models/refresh", `{"provider":"zp"}`)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503; body=%s", recorder.Code, recorder.Body.String())
+	}
+	if err := <-job.aborted; err == nil {
+		t.Fatal("job was not aborted after task admission failed")
+	}
+}
+
+// handlers_diag_test.go — transport contract for the diagnostics mutations
+// (/api/replay, /api/routes/test, /api/models/catalog/refresh): decode
+// discipline and error classification; the semantics live in internal/admin.
+
+func TestReplayHandler(t *testing.T) {
+	var gotID, gotProvider string
+	commands := &commandFake{
+		replay: func(_ context.Context, id, provider string) (ReplayResult, error) {
+			gotID, gotProvider = id, provider
+			return ReplayResult{Status: 200, Body: `{"ok":true}`, LatencyMs: 12}, nil
+		},
+	}
+	s := newCommandTestServer(t, commands)
+
+	rec := commandRequest(s, http.MethodPost, "/api/replay", `{"id":"r1","provider":"deepseek"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("replay = %d (%s)", rec.Code, rec.Body)
+	}
+	if gotID != "r1" || gotProvider != "deepseek" {
+		t.Errorf("service got id=%q provider=%q", gotID, gotProvider)
+	}
+	body := commandJSON(t, rec)
+	if body["status"] != float64(200) || body["body"] != `{"ok":true}` {
+		t.Errorf("body = %v", body)
+	}
+
+	// Malformed body → 400, never reaches the service.
+	gotID = ""
+	if rec := commandRequest(s, http.MethodPost, "/api/replay", `{`); rec.Code != http.StatusBadRequest || gotID != "" {
+		t.Errorf("malformed = %d (service called with %q)", rec.Code, gotID)
+	}
+	// Backend guard (shadow record, unknown provider…) carries the message.
+	commands.replay = func(context.Context, string, string) (ReplayResult, error) {
+		return ReplayResult{}, NewHTTPError(http.StatusBadRequest, "record r1 is a shadow evaluation record")
+	}
+	rec = commandRequest(s, http.MethodPost, "/api/replay", `{"id":"r1","provider":"p"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "shadow") {
+		t.Errorf("guard = %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestRouteTestHandler(t *testing.T) {
+	var gotModel string
+	commands := &commandFake{
+		routeTest: func(_ context.Context, model string) (RouteTestResult, error) {
+			gotModel = model
+			return RouteTestResult{Model: model, Results: []RouteTestTarget{
+				{Provider: "p1", Model: "m1", OK: true, HTTPStatus: 200, LatencyMs: 120},
+				{Provider: "p2", Model: "m1", OK: false, HTTPStatus: 429, Reason: "rate limited", LatencyMs: 30},
+			}}, nil
+		},
+	}
+	s := newCommandTestServer(t, commands)
+
+	rec := commandRequest(s, http.MethodPost, "/api/routes/test", `{"model":"glm-5.2"}`)
+	if rec.Code != http.StatusOK || gotModel != "glm-5.2" {
+		t.Fatalf("routes/test = %d (model %q)", rec.Code, gotModel)
+	}
+	body := commandJSON(t, rec)
+	results := body["results"].([]any)
+	if len(results) != 2 || results[0].(map[string]any)["ok"] != true || results[1].(map[string]any)["reason"] != "rate limited" {
+		t.Errorf("results = %v", body["results"])
+	}
+
+	// Unknown model → 404 with the route list.
+	commands.routeTest = func(context.Context, string) (RouteTestResult, error) {
+		return RouteTestResult{}, NewHTTPError(http.StatusNotFound, `no route for model "ghost"`)
+	}
+	rec = commandRequest(s, http.MethodPost, "/api/routes/test", `{"model":"ghost"}`)
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "no route") {
+		t.Errorf("unknown model = %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestModelsCatalogRefreshHandler(t *testing.T) {
+	called := false
+	commands := &commandFake{
+		catalogPull: func(context.Context) (ModelsCatalogPull, error) {
+			called = true
+			return ModelsCatalogPull{Status: "refreshed", Count: 12345, ETag: "abc"}, nil
+		},
+	}
+	s := newCommandTestServer(t, commands)
+	rec := commandRequest(s, http.MethodPost, "/api/models/catalog/refresh", "")
+	if rec.Code != http.StatusOK || !called {
+		t.Fatalf("catalog refresh = %d (called %v)", rec.Code, called)
+	}
+	body := commandJSON(t, rec)
+	if body["status"] != "refreshed" || body["count"] != float64(12345) {
+		t.Errorf("body = %v", body)
+	}
+
+	commands.catalogPull = func(context.Context) (ModelsCatalogPull, error) {
+		return ModelsCatalogPull{}, errors.New("models.dev unreachable")
+	}
+	rec = commandRequest(s, http.MethodPost, "/api/models/catalog/refresh", "")
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "unreachable") {
+		t.Errorf("fetch failure = %d %s, want 502 with message", rec.Code, rec.Body)
+	}
+}
+
+func TestTakeoverSurfaceHandler(t *testing.T) {
+	reads := &readAPIStub{takeover: func() (TakeoverSurface, error) {
+		return TakeoverSurface{
+			Clients: []TakeoverClient{{
+				Name: "claude", Protocol: "anthropic", Format: "json",
+				File: "/home/u/.claude/settings.json", Installed: true, TakenOver: true, DriftOK: true, HasMCP: true,
+			}},
+			BackupDir: "/cfg/.model-proxy",
+		}, nil
+	}}
+	s := newReadServer(t, reads)
+	rec := commandRequest(s, http.MethodGet, "/api/takeover", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/takeover = %d (%s)", rec.Code, rec.Body)
+	}
+	body := commandJSON(t, rec)
+	clients, ok := body["clients"].([]any)
+	if !ok || len(clients) != 1 {
+		t.Fatalf("clients = %v", body["clients"])
+	}
+	first := clients[0].(map[string]any)
+	if first["name"] != "claude" || first["taken_over"] != true || first["drift_ok"] != true {
+		t.Errorf("client row = %v", first)
+	}
+	if body["backup_dir"] == "" {
+		t.Errorf("backup_dir missing: %v", body)
+	}
+
+	reads2 := &readAPIStub{takeover: func() (TakeoverSurface, error) {
+		return TakeoverSurface{}, errors.New("config unavailable")
+	}}
+	s2 := newReadServer(t, reads2)
+	rec2 := commandRequest(s2, http.MethodGet, "/api/takeover", "")
+	if rec2.Code != http.StatusInternalServerError || !strings.Contains(rec2.Body.String(), "config unavailable") {
+		t.Errorf("error = %d %s, want 500 with message", rec2.Code, rec2.Body)
+	}
+}
+
+func TestTakeoverRunHandler(t *testing.T) {
+	var gotReq TakeoverRunRequest
+	commands := &commandFake{
+		takeoverRun: func(req TakeoverRunRequest) (TakeoverRunResult, error) {
+			gotReq = req
+			return TakeoverRunResult{
+				Status:   "ok",
+				Applied:  []TakeoverApplied{{Name: "pi"}},
+				Skipped:  []string{"kimi"},
+				Warnings: []string{},
+			}, nil
+		},
+	}
+	s := newCommandTestServer(t, commands)
+
+	rec := commandRequest(s, http.MethodPost, "/api/takeover", `{"client":"pi","scope":"model"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/takeover = %d (%s)", rec.Code, rec.Body)
+	}
+	if gotReq.Client != "pi" || gotReq.Scope != "model" {
+		t.Errorf("service got %+v, want pi/model", gotReq)
+	}
+	body := commandJSON(t, rec)
+	if body["status"] != "ok" {
+		t.Errorf("status = %v", body["status"])
+	}
+	applied := body["applied"].([]any)
+	if len(applied) != 1 || applied[0].(map[string]any)["name"] != "pi" {
+		t.Errorf("applied = %v", body["applied"])
+	}
+
+	gotReq = TakeoverRunRequest{}
+	rec = commandRequest(s, http.MethodPost, "/api/takeover", `{`)
+	if rec.Code != http.StatusBadRequest || gotReq.Client != "" {
+		t.Errorf("malformed = %d (service called with %q)", rec.Code, gotReq.Client)
+	}
+
+	commands.takeoverRun = func(TakeoverRunRequest) (TakeoverRunResult, error) {
+		return TakeoverRunResult{}, errors.New(`unknown takeover client "nope"`)
+	}
+	rec = commandRequest(s, http.MethodPost, "/api/takeover", `{"client":"nope"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "unknown takeover client") {
+		t.Errorf("backend error = %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestTakeoverRestoreHandler(t *testing.T) {
+	var gotClient string
+	var serviceCalls int
+	commands := &commandFake{
+		takeoverRest: func(client string) (TakeoverRestoreResult, error) {
+			serviceCalls++
+			gotClient = client
+			return TakeoverRestoreResult{Status: "restored", Restored: []string{"pi"}, Skipped: []string{}}, nil
+		},
+	}
+	s := newCommandTestServer(t, commands)
+	rec := commandRequest(s, http.MethodPost, "/api/takeover/restore", `{}`)
+	if rec.Code != http.StatusOK || gotClient != "" {
+		t.Fatalf("restore = %d (client %q)", rec.Code, gotClient)
+	}
+	body := commandJSON(t, rec)
+	if body["status"] != "restored" || body["restored"].([]any)[0] != "pi" {
+		t.Errorf("body = %v", body)
+	}
+
+	calls := serviceCalls
+	rec = commandRequest(s, http.MethodPost, "/api/takeover/restore", `{`)
+	if rec.Code != http.StatusBadRequest || serviceCalls != calls {
+		t.Errorf("malformed = %d (service calls %d→%d)", rec.Code, calls, serviceCalls)
+	}
+	commands.takeoverRest = func(string) (TakeoverRestoreResult, error) {
+		return TakeoverRestoreResult{}, NewHTTPError(http.StatusBadRequest, "no backup for client \"pi\"")
+	}
+	rec = commandRequest(s, http.MethodPost, "/api/takeover/restore", `{"client":"pi"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "no backup for client") {
+		t.Errorf("backend error = %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestTakeoverPreviewHandler(t *testing.T) {
+	reads := &readAPIStub{takeoverPreview: func(req TakeoverRunRequest, managedOnly bool) (TakeoverPreview, error) {
+		if req.Client == "pi" {
+			return TakeoverPreview{
+				Client: req.Client,
+				Writes: []TakeoverPreviewWrite{{
+					Client: "pi", Format: "json", File: "~/.pi/agent/models.json",
+					Exists: true, Content: "{}",
+				}},
+			}, nil
+		}
+		return TakeoverPreview{}, NewHTTPError(http.StatusBadRequest, "unknown takeover client "+req.Client)
+	}}
+	s := newReadServer(t, reads)
+
+	rec := commandRequest(s, http.MethodPost, "/api/takeover/preview", `{"client":"pi","scope":"model"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview → %d: %s", rec.Code, rec.Body.String())
+	}
+	var body TakeoverPreview
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Client != "pi" || len(body.Writes) != 1 || body.Writes[0].Client != "pi" || !body.Writes[0].Exists {
+		t.Errorf("preview body = %+v", body)
+	}
+
+	rec = commandRequest(s, http.MethodPost, "/api/takeover/preview", `{"client":"nope"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("unknown client → %d, want 400", rec.Code)
+	}
+}
+
+// r6LabelBody encodes the {label} request body (a label may carry line
+// breaks, so the JSON is built, not spelled).
+func r6LabelBody(t *testing.T, label string) string {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{"label": label})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// TestR6KeysSurfaceServiceRejection: when the service refuses a label, both
+// endpoints answer 400 with exactly the service's error body.
+func TestR6KeysSurfaceServiceRejection(t *testing.T) {
+	const (
+		controlChars = "label must not contain control characters"
+		tooLong      = "label is longer than 64 characters"
+	)
+	cases := []struct {
+		name      string
+		path      string
+		label     string
+		wantLabel string
+		wantErr   string
+	}{
+		{"create control characters", "/api/keys", "phone\nmp-key-0f0f", "phone\nmp-key-0f0f", controlChars},
+		{"create too long", "/api/keys", " " + strings.Repeat("a", 65) + " ", strings.Repeat("a", 65), tooLong},
+		{"relabel control characters", "/api/keys/one/label", "phone\r\nmp-key-0f0f", "phone\r\nmp-key-0f0f", controlChars},
+		{"relabel too long", "/api/keys/one/label", " " + strings.Repeat("a", 65) + " ", " " + strings.Repeat("a", 65) + " ", tooLong},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotID, gotLabel string
+			rejected := NewHTTPError(http.StatusBadRequest, tc.wantErr)
+			server := newCommandTestServer(t, &commandFake{
+				createKey: func(label string) (APIKeyCreated, error) {
+					gotLabel = label
+					return APIKeyCreated{}, rejected
+				},
+				setKeyLabel: func(id, label string) error {
+					gotID, gotLabel = id, label
+					return rejected
+				},
+			})
+			requireCommandResponse(t, commandRequest(server, http.MethodPost, tc.path, r6LabelBody(t, tc.label)),
+				http.StatusBadRequest, map[string]any{"error": tc.wantErr})
+			// The transport is a thin decode/classify layer: the label reaches
+			// the service as-is (create: trimmed), so the service owns the
+			// validation and its message.
+			if gotLabel != tc.wantLabel || (strings.HasPrefix(tc.path, "/api/keys/") && gotID != "one") {
+				t.Errorf("service got id %q, label %q; want label %q", gotID, gotLabel, tc.wantLabel)
+			}
+		})
+	}
+}
+
+// TestR6KeysMultilingualLabelPassesThrough: a label with spaces, Chinese and
+// emoji crosses the transport untouched on both endpoints.
+func TestR6KeysMultilingualLabelPassesThrough(t *testing.T) {
+	// Fixed test data standing in for a minted key.
+	const minted = "mp-key-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+	var gotLabel string
+	server := newCommandTestServer(t, &commandFake{
+		createKey: func(label string) (APIKeyCreated, error) {
+			gotLabel = label
+			// The DTO the real service builds for a minted key.
+			return APIKeyCreated{
+				APIKey: APIKey{ID: "1a2b3c4d", Label: label, Prefix: "mp-key-0f0f…"},
+				Token:  minted,
+			}, nil
+		},
+		setKeyLabel: func(id, label string) error {
+			gotLabel = label
+			return nil
+		},
+	})
+
+	requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/keys", r6LabelBody(t, "  手机 📱 平板  ")),
+		http.StatusOK, map[string]any{
+			"id": "1a2b3c4d", "label": "手机 📱 平板", "prefix": "mp-key-0f0f…",
+			"requests_24h": float64(0), "token": minted,
+		})
+	if gotLabel != "手机 📱 平板" {
+		t.Errorf("create reached the service with label %q, want the trimmed multilingual label", gotLabel)
+	}
+	requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/keys/one/label", r6LabelBody(t, "  中文 label 😀  ")),
+		http.StatusOK, map[string]any{"id": "one", "status": "renamed"})
+	if gotLabel != "  中文 label 😀  " {
+		t.Errorf("relabel reached the service with label %q, want it verbatim", gotLabel)
+	}
 }

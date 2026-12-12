@@ -35,29 +35,28 @@ func (p *AqpProvider) AuthReady() bool {
 	return err == nil && a != nil && a.SSOSessionCookie != ""
 }
 
-// loadAccount reads the SSO account through the seam (pooled virtual) or the
-// legacy single-account file.
+// loadAccount reads the SSO account through the per-account OAuth blob seam.
 func (p *AqpProvider) loadAccount() (*AqpAccountData, error) {
-	if p.cfg.OAuthStore != nil {
-		blob, err := p.cfg.OAuthStore.Load()
-		if err != nil {
-			return nil, err
-		}
-		if len(blob) == 0 {
-			return nil, nil
-		}
-		var a AqpAccountData
-		if err := json.Unmarshal(blob, &a); err != nil {
-			return nil, fmt.Errorf("parse aqp oauth store: %w", err)
-		}
-		return &a, nil
+	if p.cfg.OAuthStore == nil {
+		return nil, nil
 	}
-	return LoadAqpAccount(p.cfg.OAuthAuthFile)
+	blob, err := p.cfg.OAuthStore.Load()
+	if err != nil {
+		return nil, err
+	}
+	if len(blob) == 0 {
+		return nil, nil
+	}
+	var a AqpAccountData
+	if err := json.Unmarshal(blob, &a); err != nil {
+		return nil, fmt.Errorf("parse aqp oauth store: %w", err)
+	}
+	return &a, nil
 }
 
 func init() {
 	Register("aqp", func(cfg *Config, providerName string) (Provider, error) {
-		key := NewAqpKeyProviderWithStore(cfg.AqpMintURL, cfg.OAuthAuthFile, cfg.OAuthStore)
+		key := NewAqpKeyProviderWithStore(cfg.AqpMintURL, cfg.OAuthStore)
 		key.proxyURL = cfg.ProxyURL
 		key.ttl = cfg.AqpKeyTTL
 		return &AqpProvider{cfg: cfg, auth: cfg.authOrDefault(key)}, nil
@@ -90,16 +89,6 @@ func (p *AqpProvider) KeyTTL() time.Duration {
 	return 0
 }
 
-// ReportSecrets implements SecretReporter by delegating to the auth injector
-// when it reports in-memory secrets (the real AqpKeyProvider reports its
-// minted key; test fakes report nothing). Values feed the guard known-secret
-// scanner only — memory only, never serialized or logged.
-func (p *AqpProvider) ReportSecrets() []string {
-	if r, ok := p.auth.(SecretReporter); ok {
-		return r.ReportSecrets()
-	}
-	return nil
-}
 func (p *AqpProvider) RewriteRequest(targetURL string, body []byte, path string) (string, []byte) {
 	if strings.Contains(path, "/messages") && !strings.Contains(targetURL, "beta=") {
 		if strings.Contains(targetURL, "?") {
@@ -111,15 +100,9 @@ func (p *AqpProvider) RewriteRequest(targetURL string, body []byte, path string)
 	return targetURL, body
 }
 
-// Logout removes this account's OAuth store: the seam's own slot for pooled
-// virtuals, the legacy single-account file otherwise. Absence is success.
-func (p *AqpProvider) Logout() error {
-	if p.cfg.OAuthStore != nil {
-		return p.cfg.OAuthStore.Delete()
-	}
-	return removeAuthFile(p.cfg.OAuthAuthFile)
+func (p *AqpProvider) FetchModels(ctx context.Context) ([]string, error) {
+	return fetchModelsBearerContext(ctx, p.cfg, p.AuthHeaders)
 }
-func (p *AqpProvider) FetchModels() ([]string, error) { return fetchModelsBearer(p.cfg, p.AuthHeaders) }
 
 // aqpBaseURL returns the compass backend base URL for the monthly_usage fetch:
 // cfg.AqpBaseURL when set (tests), else the production AqpBase constant.
@@ -284,4 +267,107 @@ func ParseAqpQuota(mu *MonthlyProjectUsage, account string) *QuotaSnapshot {
 	})
 	s.RemainingPct = rem
 	return s
+}
+
+// AqpErrorTranslator renders the compass gateway's error dialect — the
+// upstream behind aqp and shopee accounts — into the common faults.
+// AqpProvider embeds it; the forward path reaches it through ErrorTranslator
+// and never names the vendor.
+type AqpErrorTranslator struct{}
+
+// TranslateError maps one compass answer to the common fault it means. Every
+// shape is the bytes recorded on the wire (docs/backend-contracts.md, compass
+// 网关契约):
+//
+//   - a project out of budget answers 402 with a retcode envelope that spells
+//     none of the quota words — {"retcode":40200,"message":"Project: <id>, no
+//     available budget"} (recorded on the wire 2026-12-01 00:03:05) → rate
+//     limited (quota);
+//   - a model the endpoint does not serve answers 400 with
+//     {"retcode":40403,"message":"Model not supported by this endpoint"} →
+//     model denied. A plan-tier "not supported" is not about the model;
+//   - a model that wants the adaptive thinking spelling rejects budget-based
+//     thinking with 400 ("thinking.type.enabled" is not supported for this
+//     model. Use "thinking.type.adaptive") → the thinking lesson.
+//
+// The evidence is read from the envelope's own message — the flattened
+// retcode form or the nested error object — never as loose text: an error
+// page or a request echoing the words says nothing about the account.
+func (AqpErrorTranslator) TranslateError(reply UpstreamReply) (Translation, bool) {
+	if reply.Status < http.StatusBadRequest {
+		return Translation{}, false
+	}
+	envelope, ok := parseErrorEnvelope(reply.Body)
+	if !ok {
+		return Translation{}, false
+	}
+	message := strings.ToLower(envelope.Message + " " + envelope.Error.Message)
+	switch {
+	case budgetDeniedStatus(reply.Status) && strings.Contains(message, "no available budget"):
+		return Translation{Fault: FaultRateLimited, Limit: LimitQuota}, true
+	case modelDeniedStatus(reply.Status) && strings.Contains(message, "model not supported by this endpoint"):
+		return Translation{Fault: FaultModelDenied}, true
+	case reply.Status == http.StatusBadRequest && thinkingAdaptiveWanted(message):
+		return Translation{Fault: FaultThinkingAdaptive}, true
+	}
+	return Translation{}, false
+}
+
+// ClassifyModelProbe adds compass-only model-routing and protocol-entitlement
+// facts to the probe classifier. TranslateError deliberately does NOT claim
+// them: the forward path's generic failure policy stays unchanged.
+func (translator AqpErrorTranslator) ClassifyModelProbe(reply UpstreamReply) (Translation, bool) {
+	if compassModelProbeNoBackend(reply) || compassModelProbeEntitlement(reply) {
+		return Translation{Fault: FaultModelDenied}, true
+	}
+	return translator.TranslateError(reply)
+}
+
+func compassModelProbeEntitlement(reply UpstreamReply) bool {
+	if !modelDeniedStatus(reply.Status) {
+		return false
+	}
+	envelope, ok := parseErrorEnvelope(reply.Body)
+	if !ok {
+		return false
+	}
+	message := strings.ToLower(envelope.Message + " " + envelope.Error.Message)
+	return strings.Contains(message, "does not have access to responses api") ||
+		strings.Contains(message, "not allowed to sample from this model")
+}
+
+func compassModelProbeNoBackend(reply UpstreamReply) bool {
+	if reply.Status != http.StatusBadGateway {
+		return false
+	}
+	envelope, ok := parseErrorEnvelope(reply.Body)
+	if !ok {
+		return false
+	}
+	if compassNoBackendEnvelope(envelope) {
+		return true
+	}
+	// The chat/responses form wraps the upstream JSON error in the outer
+	// message string; the anthropic form carries it directly.
+	var nested errorEnvelope
+	if json.Unmarshal([]byte(envelope.Message), &nested) != nil {
+		return false
+	}
+	return compassNoBackendEnvelope(nested)
+}
+
+func compassNoBackendEnvelope(envelope errorEnvelope) bool {
+	message := strings.ToLower(envelope.Message + " " + envelope.Error.Message)
+	return fmt.Sprint(envelope.Error.Code) == "502003" && strings.Contains(message, "no available service")
+}
+
+// thinkingAdaptiveWanted reads the 400 message (lowercased) of an anthropic
+// dialect upstream that rejects budget-based thinking on a model that wants
+// the adaptive spelling. It names the thinking type, a rejection and the
+// adaptive spelling; a parameter rejection mentions neither the first nor
+// the last.
+func thinkingAdaptiveWanted(lower string) bool {
+	return strings.Contains(lower, "thinking.type") &&
+		(strings.Contains(lower, "not supported") || strings.Contains(lower, "unsupported")) &&
+		strings.Contains(lower, "adaptive")
 }

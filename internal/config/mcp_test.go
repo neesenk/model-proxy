@@ -363,6 +363,10 @@ func TestMCPStdioValidation(t *testing.T) {
 		{"bad env indirection", func(s *MCPServer) { s.Env["Z_AI_MODE"] = "env:bad-var" }, "invalid env: indirection"},
 		{"literal on benign env key is allowed", func(s *MCPServer) { s.Env["Z_AI_MODE"] = "ZHIPU" }, ""},
 		{"literal on credential-shaped key", func(s *MCPServer) { s.Env["Z_AI_API_KEY"] = "sk-literal" }, "credential-shaped name"},
+		{"bad auth value on stdio", func(s *MCPServer) { s.Auth = "oauth" }, `auth "oauth" invalid`},
+		{"auth provider without provider on stdio", func(s *MCPServer) { s.Auth = "provider"; s.Provider = ""; delete(s.Env, "Z_AI_API_KEY") }, `requires provider:`},
+		{"bad timeout on stdio", func(s *MCPServer) { s.Timeout = "later" }, "not a valid duration"},
+		{"non-positive timeout on stdio", func(s *MCPServer) { s.Timeout = "0s" }, "not a valid duration"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

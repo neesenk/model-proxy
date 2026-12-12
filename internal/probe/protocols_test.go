@@ -163,24 +163,39 @@ func TestProbeModelProtocolsRetryPerLeg(t *testing.T) {
 func TestProbeModelsBatchOrderAndConcurrency(t *testing.T) {
 	var mu sync.Mutex
 	inFlight, maxInFlight := 0, 0
+	reachedFull := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(reachedFull) }) }
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		inFlight++
 		if inFlight > maxInFlight {
 			maxInFlight = inFlight
 		}
+		atFull := inFlight == 4
 		mu.Unlock()
-		time.Sleep(5 * time.Millisecond)
+		if atFull {
+			release()
+		}
+		// Hold the first wave until all 4 legs (2 models × 2 legs) are in
+		// flight simultaneously, deterministically proving concurrency without sleep.
+		select {
+		case <-reachedFull:
+		case <-r.Context().Done():
+		}
 		mu.Lock()
 		inFlight--
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
+	defer release()
 
 	ids := []string{"m1", "m2", "m3", "m4", "m5"}
 	prov := configdomain.Provider{OpenAIBaseURL: srv.URL}
-	out := ProbeModels(context.Background(), srv.Client(), prov, matrixImpl{}, ids, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out := ProbeModels(ctx, srv.Client(), prov, matrixImpl{}, ids, 2)
 	if len(out) != len(ids) {
 		t.Fatalf("results = %d, want %d", len(out), len(ids))
 	}
@@ -192,10 +207,10 @@ func TestProbeModelsBatchOrderAndConcurrency(t *testing.T) {
 			t.Errorf("results[%d] chat leg = %+v, want 200", i, r)
 		}
 	}
-	// 2 models in flight × 2 probed legs each = 4; a 3rd concurrent model
-	// would push it to 6.
-	if maxInFlight > 4 {
-		t.Errorf("max in-flight = %d, want <= 4 (2 models × 2 legs)", maxInFlight)
+	// 2 models in flight × 2 probed legs each = 4; sequential execution would
+	// hit at most 2, and a 3rd concurrent model would push it to 6.
+	if maxInFlight != 4 {
+		t.Errorf("max in-flight = %d, want exactly 4 (2 models × 2 legs)", maxInFlight)
 	}
 }
 
@@ -217,33 +232,6 @@ func (codexShapedImpl) ProbeRequest(modelID string) provider.ProbeRequest {
 		"stream": true,
 	})
 	return provider.ProbeRequest{Method: http.MethodPost, Path: "/responses", Body: body}
-}
-
-func TestPickModel(t *testing.T) {
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"with-models": {Models: []string{"m1", "m2"}},
-			"routed":      {},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
-			"r": {{Provider: "routed", Model: "route-m"}},
-		},
-	}
-	derived := map[string][]configdomain.RouteTarget{
-		"d": {{Provider: "derived-only", Model: "derived-m"}},
-	}
-	if got := PickModel(cfg, derived, "with-models"); got != "m1" {
-		t.Errorf("with-models = %q, want m1 (config models first)", got)
-	}
-	if got := PickModel(cfg, derived, "routed"); got != "route-m" {
-		t.Errorf("routed = %q, want route-m", got)
-	}
-	if got := PickModel(cfg, derived, "derived-only"); got != "derived-m" {
-		t.Errorf("derived-only = %q, want derived-m", got)
-	}
-	if got := PickModel(cfg, derived, "missing"); got != "" {
-		t.Errorf("missing = %q, want empty", got)
-	}
 }
 
 func TestDoBodyLimitAndAccept(t *testing.T) {
@@ -271,14 +259,13 @@ func TestDoBodyLimitAndAccept(t *testing.T) {
 
 func TestAttachProbeToolShapesPerLeg(t *testing.T) {
 	cases := []struct {
-		leg      Leg
-		body     string
-		wantPath []string // dotted key path to the tools array
-		wantKey  string   // distinguishing key inside the tool object
+		leg     Leg
+		body    string
+		wantKey string // distinguishing key inside the tool object
 	}{
-		{LegChat, `{"model":"m","messages":[]}`, nil, "function"},
-		{LegAnthropic, `{"model":"m","messages":[],"max_tokens":1}`, nil, "input_schema"},
-		{LegResponses, `{"model":"m","input":"hi"}`, nil, "parameters"},
+		{LegChat, `{"model":"m","messages":[]}`, "function"},
+		{LegAnthropic, `{"model":"m","messages":[],"max_tokens":1}`, "input_schema"},
+		{LegResponses, `{"model":"m","input":"hi"}`, "parameters"},
 	}
 	for _, c := range cases {
 		out := attachProbeTool([]byte(c.body), c.leg)
@@ -344,46 +331,6 @@ type dialectImpl struct {
 
 func (d dialectImpl) ProbeRequest(modelID string) provider.ProbeRequest {
 	return provider.ProbeRequest{Method: http.MethodPost, Path: d.path, Body: []byte(d.body)}
-}
-
-// TestProbeProviderOpenAILegsAgentGrade pins the provider-level convergence:
-// both openai legs go through the same pipeline as model-level probes —
-// function-tool declaration attached, impl dialect merged, max_completion_tokens
-// retry applied — so a provider-level yes means callable WITH tools.
-func TestProbeProviderOpenAILegsAgentGrade(t *testing.T) {
-	var bodiesMu sync.Mutex
-	bodies := map[string]string{}
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		bodiesMu.Lock()
-		bodies[r.URL.Path] = string(b)
-		bodiesMu.Unlock()
-		if strings.Contains(string(b), `"max_tokens"`) {
-			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte(`{"error":{"message":"Unsupported parameter: 'max_tokens' ... Use 'max_completion_tokens' instead."}}`))
-			return
-		}
-		w.Write([]byte(`{}`))
-	}))
-	defer up.Close()
-
-	prov := configdomain.Provider{OpenAIBaseURL: up.URL}
-	impl := stubImpl{}
-	chat, responses := ProbeProviderOpenAILegs(context.Background(), http.DefaultClient, prov, impl, "m1")
-	if chat.Err != nil || responses.Err != nil {
-		t.Fatalf("probe errors: chat=%v responses=%v", chat.Err, responses.Err)
-	}
-	if chat.Status != 200 || responses.Status != 200 {
-		t.Fatalf("statuses = chat:%d responses:%d, want 200/200 after max_completion_tokens retry", chat.Status, responses.Status)
-	}
-	for path, body := range bodies {
-		if !strings.Contains(body, `"get_weather"`) {
-			t.Errorf("leg %s probe body is not agent-grade (no function tool): %s", path, body)
-		}
-	}
-	if len(bodies) != 2 {
-		t.Errorf("probed paths = %v, want chat + responses", bodies)
-	}
 }
 
 // TestLegsSummary: the drop reason a models refresh reports renders every

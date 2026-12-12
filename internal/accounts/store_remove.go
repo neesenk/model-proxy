@@ -6,8 +6,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-
-	"model-proxy/internal/credstore"
 )
 
 // restoredKeychainMarker is the secretless provenance left by a successful
@@ -41,7 +39,7 @@ func (s Store) writeRestoredKeychainMarker(name string, p Pool) error {
 	if err != nil {
 		return fmt.Errorf("marshal keychain restore marker for pool %s: %w", name, err)
 	}
-	if err := credstore.AtomicWriteFile(s.restoredKeychainMarkerPath(name), data, 0o600); err != nil {
+	if err := atomicWriteFile(s.restoredKeychainMarkerPath(name), data, 0o600); err != nil {
 		return fmt.Errorf("write keychain restore marker for pool %s: %w", name, err)
 	}
 	return nil
@@ -100,10 +98,9 @@ func (s Store) RemoveAccount(name, providerID, id string) error {
 	return s.removeAccounts(name, providerID, selected, false)
 }
 
-// RemoveAllAccounts clears the authoritative plural pool while preserving the
-// empty-file tombstone that blocks legacy fallback. Every account recorded in
-// restore provenance is cleaned from keychain before the plaintext pool is
-// changed.
+// RemoveAllAccounts clears the authoritative plural pool while writing an
+// empty pool file. Every account recorded in restore provenance is cleaned
+// from keychain before the plaintext pool is changed.
 func (s Store) RemoveAllAccounts(name, providerID string) error {
 	return s.removeAccounts(name, providerID, nil, true)
 }
@@ -150,7 +147,16 @@ func (s Store) removeAccounts(name, providerID string, selected map[string]struc
 				pool.Version = 1
 			}
 			sort.SliceStable(pool.Accounts, func(i, j int) bool { return pool.Accounts[i].ID < pool.Accounts[j].ID })
-			if err := s.writeMetadataFile(name, pool); err != nil {
+			var inlineOAuth map[string]bool
+			for _, a := range pool.Accounts {
+				if IsOAuthAccount(a) && len(a.OAuth) > 0 {
+					if inlineOAuth == nil {
+						inlineOAuth = map[string]bool{}
+					}
+					inlineOAuth[a.ID] = true
+				}
+			}
+			if err := s.writeMetadataFileWithInline(name, pool, inlineOAuth); err != nil {
 				return fmt.Errorf("write pool %s after account removal: %w", s.PoolPath(name), err)
 			}
 			return nil
@@ -231,14 +237,10 @@ func (s Store) loadPoolForRemoval(name, providerID string) (Pool, bool, error) {
 		}
 		return normalizePool(providerID, p), false, nil
 	}
-	if !os.IsNotExist(err) {
-		return Pool{}, false, err
+	if os.IsNotExist(err) {
+		return Pool{}, false, nil
 	}
-	snapshot, err := s.LoadSnapshot(name, providerID)
-	if err != nil {
-		return Pool{}, false, err
-	}
-	return snapshot.Pool, false, nil
+	return Pool{}, false, err
 }
 
 func validateMetadataPool(p Pool) error {
@@ -294,7 +296,7 @@ func (s Store) cleanupRestoredKeychain(name string, selected map[string]struct{}
 	if err != nil {
 		return fmt.Errorf("marshal keychain restore marker for pool %s: %w", name, err)
 	}
-	if err := credstore.AtomicWriteFile(s.restoredKeychainMarkerPath(name), data, 0o600); err != nil {
+	if err := atomicWriteFile(s.restoredKeychainMarkerPath(name), data, 0o600); err != nil {
 		return fmt.Errorf("update keychain restore marker for pool %s: %w", name, err)
 	}
 	return nil

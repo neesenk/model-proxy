@@ -45,17 +45,25 @@ func TestTakeoverWritersPreserveFileMode(t *testing.T) {
 			t.Fatalf("mode of new file = %o, want 0600", got)
 		}
 	})
-	t.Run("codex template rewrite preserves 0600", func(t *testing.T) {
+	t.Run("codex rewrite preserves 0600", func(t *testing.T) {
 		dir := t.TempDir()
-		file := filepath.Join(dir, "codex.toml")
+		t.Setenv("HOME", dir)
+		file := filepath.Join(dir, ".codex", "config.toml")
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(file, []byte("model_provider = \"old\"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := presetFor(t, "codex", file).Rewrite(baseCfg(), nil, nil); err != nil {
+		cs, err := takeover.ListClients("codex")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cs[0].Rewrite(baseCfg(), nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		if got := fileMode(t, file); got != 0o600 {
-			t.Fatalf("mode after codex template rewrite = %o, want 0600 preserved", got)
+			t.Fatalf("mode after codex rewrite = %o, want 0600 preserved", got)
 		}
 	})
 	t.Run("Restore preserves 0600", func(t *testing.T) {

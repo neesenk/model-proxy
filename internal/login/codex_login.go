@@ -58,6 +58,8 @@ type CodexLoginServerOptions struct {
 	DeviceTokURL string
 	TokenURL     string // oauth/token (exchange + refresh)
 	HTTPClient   *http.Client
+	// pollWait optionally overrides the inter-poll timer wait in tests.
+	pollWait func(context.Context, time.Duration) error
 }
 
 func (o *CodexLoginServerOptions) Defaults() {
@@ -90,12 +92,7 @@ type CodeSuccessResponse struct {
 	CodeVerifier      string `json:"code_verifier"`
 }
 
-func RequestUserCode(opts *CodexLoginServerOptions, clientID string) (*UserCodeResponse, error) {
-	return RequestUserCodeContext(context.Background(), opts, clientID)
-}
-
-// requestUserCodeContext is requestUserCode with caller-controlled cancellation
-// of the device-flow bootstrap HTTP request.
+// RequestUserCodeContext requests a Codex OAuth device user code.
 func RequestUserCodeContext(ctx context.Context, opts *CodexLoginServerOptions, clientID string) (*UserCodeResponse, error) {
 	body, _ := json.Marshal(map[string]string{"client_id": clientID})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, opts.UsercodeURL, strings.NewReader(string(body)))
@@ -153,14 +150,8 @@ func DevicePollErrorCode(body []byte) string {
 	return ""
 }
 
-// pollForToken polls deviceauth/token until the user authorizes (or 15min timeout).
-// Returns the authorization_code + code_verifier on success.
-func PollForToken(opts *CodexLoginServerOptions, deviceAuthID, userCode string, interval int) (*CodeSuccessResponse, error) {
-	return PollForTokenContext(context.Background(), opts, deviceAuthID, userCode, interval)
-}
-
-// pollForTokenContext is pollForToken with caller-controlled cancellation. The
-// context covers both each device-token HTTP request and the wait between polls.
+// PollForTokenContext polls deviceauth/token until the user authorizes (or
+// 15min timeout). The context covers both each HTTP request and the wait.
 func PollForTokenContext(ctx context.Context, opts *CodexLoginServerOptions, deviceAuthID, userCode string, interval int) (*CodeSuccessResponse, error) {
 	if interval <= 0 {
 		interval = 5
@@ -211,7 +202,14 @@ func PollForTokenContext(ctx context.Context, opts *CodexLoginServerOptions, dev
 			return nil, fmt.Errorf("device token poll: HTTP %d: %s", resp.StatusCode, display.Truncate(string(rb), 200))
 		}
 
-		timer := time.NewTimer(time.Duration(interval) * time.Second)
+		waitDur := time.Duration(interval) * time.Second
+		if opts.pollWait != nil {
+			if err := opts.pollWait(ctx, waitDur); err != nil {
+				return nil, fmt.Errorf("poll device token canceled: %w", err)
+			}
+			continue
+		}
+		timer := time.NewTimer(waitDur)
 		select {
 		case <-ctx.Done():
 			if !timer.Stop() {
@@ -227,13 +225,8 @@ func PollForTokenContext(ctx context.Context, opts *CodexLoginServerOptions, dev
 	return nil, fmt.Errorf("device login timed out after 15 minutes")
 }
 
-// exchangeCodeForTokens trades the authorization_code for access/refresh/id tokens.
-func ExchangeCodeForTokens(opts *CodexLoginServerOptions, clientID, authCode, codeVerifier string) (*provider.CodexAuthFile, error) {
-	return ExchangeCodeForTokensContext(context.Background(), opts, clientID, authCode, codeVerifier)
-}
-
-// exchangeCodeForTokensContext is exchangeCodeForTokens with caller-controlled
-// cancellation of the token-exchange HTTP request.
+// ExchangeCodeForTokensContext trades the authorization_code for
+// access/refresh/id tokens.
 func ExchangeCodeForTokensContext(ctx context.Context, opts *CodexLoginServerOptions, clientID, authCode, codeVerifier string) (*provider.CodexAuthFile, error) {
 	form := url.Values{
 		"grant_type":    {"authorization_code"},

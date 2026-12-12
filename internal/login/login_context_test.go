@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -158,13 +159,9 @@ func TestPollForTokenContext_CancelsRetryWait(t *testing.T) {
 func TestAqpFetchAPIKeyAtContext_CancelsInFlightRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	entered := make(chan struct{}, 1)
-	storePath := t.TempDir() + "/aqp_oauth_auth.json"
-	if err := provider.SaveAqpAccount(storePath, &provider.AqpAccountData{
-		SSOSessionCookie: "SSO_C=test-session",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	client := NewAqpClient(storePath)
+	client := NewAqpClient()
+	u, _ := url.Parse(client.Base)
+	client.Jar.SetCookies(u, []*http.Cookie{{Name: provider.SsoCookieName, Value: "test-session"}})
 	client.HTTP = &http.Client{Transport: loginRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		entered <- struct{}{}
 		<-req.Context().Done()
@@ -212,7 +209,7 @@ func TestExchangeCodeForTokensContext_CancelsInFlightRequest(t *testing.T) {
 func TestAqpBootstrapAtContext_CancelsInFlightRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	entered := make(chan struct{}, 1)
-	client := NewAqpClient(t.TempDir() + "/aqp_oauth_auth.json")
+	client := NewAqpClient()
 	client.HTTP = &http.Client{Transport: loginRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		entered <- struct{}{}
 		<-req.Context().Done()

@@ -34,7 +34,7 @@ func TestAggregateAndSynthesizeAllProtocolStreams(t *testing.T) {
 	}
 }
 
-// requestWantsStream is on the per-request hot path and reads ONLY the
+// WantsStream is on the per-request hot path and reads ONLY the
 // top-level "stream" key: a literal boolean true counts, coercible lookalikes
 // (string/number) and nested occurrences do not.
 func TestRequestWantsStreamTopLevelBoolOnly(t *testing.T) {
@@ -58,8 +58,8 @@ func TestRequestWantsStreamTopLevelBoolOnly(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := requestWantsStream([]byte(tc.body)); got != tc.want {
-				t.Fatalf("requestWantsStream(%s) = %v, want %v", tc.body, got, tc.want)
+			if got := WantsStream([]byte(tc.body)); got != tc.want {
+				t.Fatalf("WantsStream(%s) = %v, want %v", tc.body, got, tc.want)
 			}
 		})
 	}

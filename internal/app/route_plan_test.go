@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	configdomain "model-proxy/internal/config"
@@ -14,197 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
-
-// ---- route_preview_test.go ----
-
-// TestDebugRoute_Preview: POST /debug/route answers where a request would go
-// right now — route resolution, ordered targets, per-target fit — without an
-// upstream call and without mutating scheduler state (sticky must not latch).
-func TestDebugRoute_Preview(t *testing.T) {
-	cfg, _ := configdomain.LoadConfigFromBytes("test", []byte(`listen: 127.0.0.1:0
-providers:
-  zhipu: {provider_id: zhipu, openai_base_url: https://x}
-  deepseek: {provider_id: deepseek, openai_base_url: https://y}
-routes:
-  claude-glm: [{provider: zhipu, model: glm}, {provider: deepseek, model: ds}]
-  glm: [{provider: zhipu, model: glm}, {provider: deepseek, model: ds}]
-`))
-	loginAPIKeyFixtures(t, [2]string{"zhipu", "zhipu"}, [2]string{"deepseek", "deepseek"})
-	p := newTestProxy(t, cfg)
-	post := func(body string, headers map[string]string) map[string]any {
-		req := httptest.NewRequest(http.MethodPost, "/debug/route", strings.NewReader(body))
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-		rec := httptest.NewRecorder()
-		p.Handler(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("preview status = %d, body = %s", rec.Code, rec.Body)
-		}
-		var out map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatalf("preview json: %v, body = %s", err, rec.Body)
-		}
-		return out
-	}
-
-	// anthropic default proto: the claude-* alias is an explicit route.
-	out := post(`{"model":"claude-glm","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
-	if out["route_found"] != true || out["exposed"] != "claude-glm" {
-		t.Fatalf("alias route preview = %v", out)
-	}
-	ordered, ok := out["ordered"].([]any)
-	if !ok || len(ordered) != 2 {
-		t.Fatalf("ordered = %v, want both route targets", out["ordered"])
-	}
-	first := ordered[0].(map[string]any)
-	// Route targets fan out to the pool's virtual keys; the ordered entry
-	// carries the virtual runtime key (with pool_parent reporting the config
-	// name).
-	if first["provider"] != fixturePoolVID("zhipu", "zhipu") || first["model"] != "glm" {
-		t.Errorf("first ordered target = %v", first)
-	}
-	if _, has := first["fits"]; !has {
-		t.Errorf("fit verdict missing: %v", first)
-	}
-
-	// provider/model prefix: decomposed to the bare route, narrowed to that
-	// provider, and reported like a force-provider.
-	out = post(`{"model":"deepseek/glm","messages":[]}`, nil)
-	if out["route_found"] != true || out["exposed"] != "glm" || out["provider_prefix"] != "deepseek" {
-		t.Fatalf("provider-prefixed preview = %v", out)
-	}
-	ordered = out["ordered"].([]any)
-	if len(ordered) != 1 || ordered[0].(map[string]any)["provider"] != fixturePoolVID("deepseek", "deepseek") {
-		t.Fatalf("provider-prefixed ordered = %v", out["ordered"])
-	}
-
-	// Unknown model: route_found false, no error status.
-	out = post(`{"model":"no-such","messages":[]}`, nil)
-	if out["route_found"] != false {
-		t.Fatalf("unknown model preview = %v", out)
-	}
-
-	// Missing model field: reported in the payload.
-	out = post(`{"messages":[]}`, nil)
-	if out["route_found"] != false || out["error"] == nil {
-		t.Fatalf("missing model preview = %v", out)
-	}
-
-	// force-provider participates; a typo'd provider is surfaced, not fatal.
-	out = post(`{"model":"glm","messages":[]}`, map[string]string{"x-mp-force-provider": "deepseek"})
-	ordered = out["ordered"].([]any)
-	if len(ordered) != 1 || ordered[0].(map[string]any)["provider"] != fixturePoolVID("deepseek", "deepseek") {
-		t.Fatalf("forced preview ordered = %v", out["ordered"])
-	}
-	out = post(`{"model":"glm","messages":[]}`, map[string]string{"x-mp-force-provider": "typo"})
-	if out["route_found"] != true || out["error"] == nil || len(out["ordered"].([]any)) != 0 {
-		t.Fatalf("typo force preview = %v", out)
-	}
-
-	// No scheduler mutation: the same preview twice yields the same first
-	// target (a committed schedule would advance pool spread / could latch
-	// sticky), and the manager reports no sticky for the route.
-	before := post(`{"model":"glm","messages":[]}`, map[string]string{"x-claude-code-session-id": "s1"})
-	after := post(`{"model":"glm","messages":[]}`, map[string]string{"x-claude-code-session-id": "s1"})
-	if before["sticky"] != nil || after["sticky"] != nil {
-		t.Errorf("preview latched sticky: before=%v after=%v", before["sticky"], after["sticky"])
-	}
-	firstOf := func(out map[string]any) string {
-		return out["ordered"].([]any)[0].(map[string]any)["provider"].(string)
-	}
-	if firstOf(before) != firstOf(after) {
-		t.Errorf("preview mutated scheduling: %s → %s", firstOf(before), firstOf(after))
-	}
-
-	// Bad proto → 400.
-	req := httptest.NewRequest(http.MethodPost, "/debug/route?proto=gemini", strings.NewReader(`{"model":"glm"}`))
-	rec := httptest.NewRecorder()
-	p.Handler(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Errorf("bad proto status = %d, want 400", rec.Code)
-	}
-}
-
-func TestDebugRoute_PreviewAppliesGuardBeforeScheduling(t *testing.T) {
-	base := testConfigYAML(
-		"routes:\n  glm: [{provider: zhipu, model: glm}]\n",
-		"guard: {secrets: %s, audit: false}\n")
-	body := []byte(guardRequestBody())
-	preview := func(t *testing.T, action string, primeBody []byte) map[string]any {
-		t.Helper()
-		cfg, err := configdomain.LoadConfigFromBytes("test", []byte(fmt.Sprintf(base, action)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		loginAPIKeyFixtures(t, [2]string{"zhipu", "zhipu"})
-		p := newTestProxy(t, cfg)
-		req := httptest.NewRequest(http.MethodPost, "/debug/route", strings.NewReader(string(body)))
-		rec := httptest.NewRecorder()
-		p.Handler(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("preview status = %d, body = %s", rec.Code, rec.Body)
-		}
-		var out map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatalf("preview json: %v", err)
-		}
-		return out
-	}
-
-	t.Run("redact hashes forwarded body", func(t *testing.T) {
-		cfg, err := configdomain.LoadConfigFromBytes("test", []byte(fmt.Sprintf(base, "redact")))
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := newTestProxy(t, cfg)
-		redacted := p.guardScanner.Redact(body)
-		out := preview(t, "redact", redacted)
-		guardState := out["guard"].(map[string]any)
-		if guardState["body_redacted"] != true || guardState["blocked"] != false {
-			t.Fatalf("redact guard state = %+v", guardState)
-		}
-	})
-
-	t.Run("block skips scheduling", func(t *testing.T) {
-		out := preview(t, "block", body)
-		if ordered, ok := out["ordered"].([]any); !ok || len(ordered) != 0 {
-			t.Fatalf("blocked preview ordered = %#v, want empty", out["ordered"])
-		}
-		guardState := out["guard"].(map[string]any)
-		if guardState["blocked"] != true {
-			t.Fatalf("block guard state = %+v", guardState)
-		}
-	})
-
-	t.Run("strong path block skips scheduling", func(t *testing.T) {
-		pathBody := []byte(`{"model":"glm","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"~/.ssh/id_rsa"}}]}]}`)
-		cfg, err := configdomain.LoadConfigFromBytes("test", []byte(testConfigYAML(
-			"routes:\n  glm: [{provider: zhipu, model: glm}]\n",
-			"guard: {secrets: off, paths: block, audit: false}\n")))
-		if err != nil {
-			t.Fatal(err)
-		}
-		loginAPIKeyFixtures(t, [2]string{"zhipu", "zhipu"})
-		p := newTestProxy(t, cfg)
-		req := httptest.NewRequest(http.MethodPost, "/debug/route", strings.NewReader(string(pathBody)))
-		rec := httptest.NewRecorder()
-		p.Handler(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("path preview status = %d, body = %s", rec.Code, rec.Body)
-		}
-		var out map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatal(err)
-		}
-		guardState := out["guard"].(map[string]any)
-		if guardState["blocked"] != true || guardState["strong_paths"] == nil {
-			t.Fatalf("path block guard state = %+v", guardState)
-		}
-	})
-}
 
 // ---- implicit_routes_test.go ----
 
@@ -226,10 +35,8 @@ func TestDerivedRoute_ForwardsAliasedModel(t *testing.T) {
 	defer up.Close()
 
 	home := t.TempDir()
-	credDir := filepath.Join(home, ".model-proxy")
-	os.MkdirAll(credDir, 0o700)
-	os.WriteFile(filepath.Join(credDir, "zhipu_apikey.json"), []byte(`{"api_key":"k"}`), 0o600)
-	t.Setenv("HOME", home)
+	setPoolHome(t, home)
+	writePoolFile(t, "zhipu", "zhipu", "k")
 
 	cfg := &configdomain.Config{
 		Listen: "127.0.0.1:0",
@@ -272,12 +79,12 @@ func TestTakeover_IncludesDerivedRoutes(t *testing.T) {
 	if _, ok := routes["glm-4.6"]; !ok {
 		t.Fatalf("route table should include glm-4.6: %v", routes)
 	}
-	tpl, err := takeover.TemplateByName("opencode", "")
+	cs, err := takeover.ListClients("opencode")
 	if err != nil {
 		t.Fatal(err)
 	}
-	tpl.File = file
-	if err := tpl.Rewrite(cfg, nil, routes); err != nil {
+	cs[0].File = file
+	if err := cs[0].Rewrite(cfg, nil, routes); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(file)
@@ -290,10 +97,8 @@ func TestTakeover_IncludesDerivedRoutes(t *testing.T) {
 // so clients can discover them.
 func TestDerivedRoute_ListedInV1Models(t *testing.T) {
 	home := t.TempDir()
-	credDir := filepath.Join(home, ".model-proxy")
-	os.MkdirAll(credDir, 0o700)
-	os.WriteFile(filepath.Join(credDir, "zhipu_apikey.json"), []byte(`{"api_key":"k"}`), 0o600)
-	t.Setenv("HOME", home)
+	setPoolHome(t, home)
+	writePoolFile(t, "zhipu", "zhipu", "k")
 
 	cfg := &configdomain.Config{
 		Listen: "127.0.0.1:0",
@@ -325,10 +130,9 @@ func TestDerivedRoute_ListedInV1Models(t *testing.T) {
 
 // ---- resolve_proxy_test.go ----
 
-// TestResolver_ExpandAndPick: the unified provider resolver — pool expansion
-// (Expand), session-sticky + health-aware single-virtual pick (Pick). Non-pooled
-// providers pass through; unknown / not-built providers yield no runnable virtual.
-func TestResolver_ExpandAndPick(t *testing.T) {
+// TestResolver_Expand: the unified provider resolver expands pooled parents
+// into virtuals and passes non-pooled providers through unchanged.
+func TestResolver_Expand(t *testing.T) {
 	dir := t.TempDir()
 	setPoolHome(t, dir)
 	writePoolFile(t, "zhipu", "zhipu", "KEY-A", "KEY-B")
@@ -339,7 +143,7 @@ func TestResolver_ExpandAndPick(t *testing.T) {
 		},
 	}
 	p := newTestProxy(t, cfg)
-	r := newResolver(p, p.providers, p.poolIndex)
+	r := newResolver(p.poolIndex)
 
 	// Expand: pooled parent → both virtuals, Model/Priority/Protocol preserved.
 	got := r.Expand(configdomain.RouteTarget{Provider: "zhipu", Model: "glm", Priority: 2, Protocol: "openai"})
@@ -358,108 +162,13 @@ func TestResolver_ExpandAndPick(t *testing.T) {
 		}
 	}
 
-	// Pick with a session key is STICKY: the same key always lands on the same
-	// virtual (cache-warm for a conversation).
-	sessA, ok := r.Pick(configdomain.RouteTarget{Provider: "zhipu", Model: "glm"}, "session-A")
-	if !ok {
-		t.Fatal("Pick pooled !ok")
-	}
-	if p.parentOf[sessA.Provider] != "zhipu" {
-		t.Error("Pick did not return a zhipu virtual")
-	}
-	for i := 0; i < 5; i++ {
-		pick, ok := r.Pick(configdomain.RouteTarget{Provider: "zhipu", Model: "glm"}, "session-A")
-		if !ok || pick.Provider != sessA.Provider {
-			t.Errorf("Pick session-A iter %d = %q, want stable %q (session-sticky)", i, pick.Provider, sessA.Provider)
-		}
-	}
-	// A different session key lands on a (likely) different virtual — distinct
-	// sessions spread across the pool. With 2 accounts and a good hash, both
-	// appear across a handful of distinct keys.
-	seen := map[string]bool{sessA.Provider: true}
-	for _, key := range []string{"s1", "s2", "s3", "s4", "s5", "s6"} {
-		pick, ok := r.Pick(configdomain.RouteTarget{Provider: "zhipu", Model: "glm"}, key)
-		if !ok {
-			t.Fatalf("Pick %s !ok", key)
-		}
-		seen[pick.Provider] = true
-	}
-	if len(seen) != 2 {
-		t.Errorf("distinct session keys covered %d virtuals, want 2 (%v)", len(seen), seen)
-	}
-
-	// Non-pooled provider: Expand passes through; Pick on a built non-pooled name
-	// returns it, on a not-built name returns !ok.
+	// Non-pooled provider: Expand passes through.
 	p2 := newTestProxy(t, &configdomain.Config{
 		Listen:    "127.0.0.1:1",
 		Providers: map[string]configdomain.Provider{"single": {OpenAIBaseURL: "https://x", Provider: testProviderID}},
 	})
-	r2 := newResolver(p2, p2.providers, p2.poolIndex)
+	r2 := newResolver(p2.poolIndex)
 	if e := r2.Expand(configdomain.RouteTarget{Provider: "single", Model: "m"}); len(e) != 1 || e[0].Provider != "single" {
 		t.Errorf("Expand non-pooled = %+v, want [{single}]", e)
-	}
-	// "single" is a file-backed static provider (built even when not logged in) →
-	// Pick returns it. A name with NO built impl (not in cfg.Providers at all) → !ok.
-	if pick, ok := r2.Pick(configdomain.RouteTarget{Provider: "single"}, ""); !ok || pick.Provider != "single" {
-		t.Errorf("Pick built non-pooled = %+v ok=%v, want {single}/ok", pick, ok)
-	}
-	if _, ok := r2.Pick(configdomain.RouteTarget{Provider: "does-not-exist"}, ""); ok {
-		t.Error("Pick on a name with no built impl should be !ok")
-	}
-
-	// Health-aware failover: circuit-open the sticky account → Pick fails over to
-	// the healthy sibling instead of returning the dead one.
-	seedRuntimeCircuit(t, p, sessA.Provider, time.Now().Add(time.Hour))
-	fallback, ok := r.Pick(configdomain.RouteTarget{Provider: "zhipu", Model: "glm"}, "session-A")
-	if !ok {
-		t.Fatal("Pick session-A with sticky account circuit-open should fail over, got !ok")
-	}
-	if fallback.Provider == sessA.Provider {
-		t.Errorf("Pick did not fail over from the circuit-open sticky account %q (still picked it)", sessA.Provider)
-	}
-	if p.parentOf[fallback.Provider] != "zhipu" {
-		t.Error("failover pick is not a zhipu virtual")
-	}
-
-	// All accounts circuit-open → Pick !ok (no healthy virtual).
-	other := fallback.Provider
-	seedRuntimeCircuit(t, p, other, time.Now().Add(time.Hour))
-	if _, ok := r.Pick(configdomain.RouteTarget{Provider: "zhipu", Model: "glm"}, "session-A"); ok {
-		t.Error("Pick with ALL accounts circuit-open should be !ok")
-	}
-}
-
-// TestResolver_PickSkipsModelLockedVirtual (bug 6): the resolver is the health
-// gate for Fusion panel/judge legs + Shadow. It used to check PROVIDER health
-// only (circuit/rate-limit), so a model the main routing path had already
-// locked (recordModelFailure) was still picked here — Fusion/Shadow kept
-// requesting a known-bad (provider, model) until the lockout expired. Pick must
-// treat a model-locked (virtual, model) as unavailable, like tryTarget does.
-func TestResolver_PickSkipsModelLockedVirtual(t *testing.T) {
-	dir := t.TempDir()
-	setPoolHome(t, dir)
-	writePoolFile(t, "zhipu", "zhipu", "KEY-A", "KEY-B")
-	cfg := &configdomain.Config{Listen: "127.0.0.1:1", Providers: map[string]configdomain.Provider{
-		"zhipu": {OpenAIBaseURL: "https://z", Provider: "zhipu"},
-	}}
-	p := newTestProxy(t, cfg)
-	r := newResolver(p, p.providers, p.poolIndex)
-
-	// Pre-lock: the model resolves to a healthy virtual.
-	if _, ok := r.Pick(configdomain.RouteTarget{Provider: "zhipu", Model: "glm"}, "session-1"); !ok {
-		t.Fatal("pre-lock Pick returned !ok; want a healthy virtual")
-	}
-
-	// Lock the model on EVERY virtual (the main routing path would skip them all).
-	for _, vid := range p.poolIndex["zhipu"] {
-		p.recordModelFailure(vid, "glm", configdomain.Scheduling{ModelLockout: "1h"})
-	}
-	if _, ok := r.Pick(configdomain.RouteTarget{Provider: "zhipu", Model: "glm"}, "session-1"); ok {
-		t.Errorf("post-lock Pick returned ok for a fully model-locked pool; resolver must skip locked (provider,model)")
-	}
-
-	// A DIFFERENT model on the same pool is unaffected — the lock is model-specific.
-	if _, ok := r.Pick(configdomain.RouteTarget{Provider: "zhipu", Model: "glm-other"}, "session-1"); !ok {
-		t.Errorf("unlocked model on same pool should still resolve")
 	}
 }

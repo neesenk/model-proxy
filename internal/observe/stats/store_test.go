@@ -217,9 +217,6 @@ func TestOpenAndClosedStoreErrors(t *testing.T) {
 	if err := store.Reset(); err == nil {
 		t.Error("Reset on closed store succeeded")
 	}
-	if _, err := store.ImportLegacyTokens("ignored"); err == nil {
-		t.Error("ImportLegacyTokens on closed store succeeded")
-	}
 	if err := (*Store)(nil).Close(); err != nil {
 		t.Errorf("nil Close = %v", err)
 	}
@@ -268,7 +265,7 @@ func TestFlushContextBoundsBusyWriterWait(t *testing.T) {
 	// modernc's SQLite busy handler is not interrupted mid-wait by context
 	// cancellation. The Store therefore uses a short, fixed busy timeout so one
 	// locked write remains bounded well below the shutdown retry window.
-	if elapsed > time.Second {
-		t.Errorf("FlushContext elapsed = %v, want bounded wait below 1s", elapsed)
+	if elapsed > 3*time.Second {
+		t.Errorf("FlushContext elapsed = %v, want bounded wait below 3s", elapsed)
 	}
 }

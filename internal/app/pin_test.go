@@ -3,7 +3,6 @@ package app
 import (
 	"encoding/json"
 	"io"
-	"model-proxy/internal/appapi"
 	configdomain "model-proxy/internal/config"
 	"net/http"
 	"net/http/httptest"
@@ -148,7 +147,16 @@ func TestScheduleStatus_ShowsPin(t *testing.T) {
 	}
 	p := newTestProxy(t, cfg)
 	setPinForTest(p, "glm", "deepseek", time.Hour)
-	var st appapi.StatusSchedule
+	var st struct {
+		Models map[string]struct {
+			First      string `json:"first"`
+			Pin        string `json:"pin"`
+			PinExpires string `json:"pin_expires"`
+			Ordered    []struct {
+				Provider string `json:"provider"`
+			} `json:"ordered"`
+		} `json:"models"`
+	}
 	if err := json.Unmarshal(p.scheduleStatus(), &st); err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +279,7 @@ func TestPin_ForcesThroughCircuit(t *testing.T) {
 	// Open b's circuit (3 consecutive failures → circuit_threshold default 3).
 	sched := configdomain.Scheduling{CircuitPersist: "0"} // threshold()=3, cooldown()=10m
 	for i := 0; i < 3; i++ {
-		p.recordFailure("b", sched)
+		p.recordFailure("b", sched, 0)
 	}
 	hb, ok := p.runtimeState.Dashboard(time.Now()).Providers["b"]
 	open := ok && hb.CircuitOpenUntil.After(time.Now())
@@ -323,11 +331,9 @@ func TestPin_TTLExpiryRestoresScheduling(t *testing.T) {
 	px := httptest.NewServer(http.HandlerFunc(p.Handler))
 	defer px.Close()
 
-	// Pin glm → b with a short TTL. While pinned, b is a hard choice: its 500s
-	// do NOT fail over to a; the single pinned target failing hard answers
-	// with the proxy's all-targets-failed 502 (4xx commits verbatim, 5xx does
-	// not), and the failures still trip b's circuit.
-	if !setPinForTest(p, "glm", "b", 400*time.Millisecond) {
+	// Pin glm → b with a generous TTL so 4 sequential requests under -race
+	// never outrun it, then shorten the pin TTL right before verifying expiry.
+	if !setPinForTest(p, "glm", "b", 10*time.Second) {
 		t.Fatal("setPin with TTL failed")
 	}
 	for i := 0; i < 3; i++ {
@@ -350,7 +356,10 @@ func TestPin_TTLExpiryRestoresScheduling(t *testing.T) {
 		t.Fatalf("pinned-through-circuit request: status = %d, want 502", st)
 	}
 
-	// TTL lapse is observable in the runtime snapshot — poll for it, no sleep.
+	// Now replace with a short TTL and observe natural expiry in the snapshot.
+	if !setPinForTest(p, "glm", "b", 30*time.Millisecond) {
+		t.Fatal("setPin with short TTL failed")
+	}
 	waitUntil(t, "pin TTL expiry", func() bool {
 		_, active := p.runtimeState.Dashboard(time.Now()).Pins["glm"]
 		return !active

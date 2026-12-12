@@ -3,6 +3,7 @@ package app
 import (
 	"sync"
 	"testing"
+	"time"
 
 	configdomain "model-proxy/internal/config"
 )
@@ -116,7 +117,7 @@ func TestAdminPortsWiresTakeoverAuthCache(t *testing.T) {
 		Listen:    "127.0.0.1:1234",
 		Providers: map[string]configdomain.Provider{},
 	})
-	ports := p.adminPorts(func() string { return "" }, nil, nil, nil)
+	ports := p.adminPorts(func() string { return "" }, nil, nil)
 	if ports.TakeoverAuthenticatedProviders == nil {
 		t.Fatal("adminPorts must wire TakeoverAuthenticatedProviders (the per-generation cache)")
 	}
@@ -138,5 +139,23 @@ func TestDisabledModelSet_ExpandsPoolVirtualKeys(t *testing.T) {
 	}
 	if got := disabledModelSet(map[string][]string{"zhipu": {"m1"}}, nil, "zhipu"); !got["m1"] || len(got) != 1 {
 		t.Fatalf("parent-only set = %v, want exactly {m1}", got)
+	}
+}
+
+func TestModelRefreshRuntimeClientCapsProbeTimeout(t *testing.T) {
+	cfg := proxyTestConfig("http://127.0.0.1:1")
+	cfg.Scheduling.UpstreamTimeout = "1800s"
+	p := newTestProxy(t, cfg)
+	ports := p.adminPorts(func() string { return "" }, nil, nil)
+	if got := ports.ModelRefreshRuntime("up").Client.Timeout; got != 30*time.Second {
+		t.Fatalf("refresh probe timeout = %s, want 30s (upstream_timeout is only an upper bound)", got)
+	}
+
+	cfg2 := proxyTestConfig("http://127.0.0.1:1")
+	cfg2.Scheduling.UpstreamTimeout = "2500ms"
+	p = newTestProxy(t, cfg2)
+	ports = p.adminPorts(func() string { return "" }, nil, nil)
+	if got := ports.ModelRefreshRuntime("up").Client.Timeout; got != 2500*time.Millisecond {
+		t.Fatalf("refresh probe timeout = %s, want the shorter configured 2.5s", got)
 	}
 }

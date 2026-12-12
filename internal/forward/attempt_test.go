@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"model-proxy/internal/observe/requestlog"
 	"model-proxy/internal/protocol"
-	"model-proxy/internal/targetexec"
 )
 
 // TestNewTargetAttemptOnlyGroupsPreparedInputs (moved from app): the factory
@@ -16,7 +16,7 @@ import (
 func TestNewTargetAttemptOnlyGroupsPreparedInputs(t *testing.T) {
 	cfg := &Config{}
 	runtime := Snapshot{Cfg: cfg, Generation: 41}
-	plan := targetexec.NewPlan(targetexec.PlanInput{
+	plan := NewPlan(PlanInput{
 		Target:          RouteTarget{Provider: "upstream", Model: "target-model"},
 		ProviderConfig:  Provider{OpenAIBaseURL: "https://example.invalid", Provider: "test-static"},
 		ClientProtocol:  protocol.Responses,
@@ -32,15 +32,15 @@ func TestNewTargetAttemptOnlyGroupsPreparedInputs(t *testing.T) {
 	attempt := newTargetAttempt(
 		runtime,
 		plan,
-		targetexec.Exchange{Request: req, Writer: writer, Body: body},
-		targetexec.Scope{
+		Exchange{Request: req, Writer: writer, Body: body},
+		Scope{
 			CalledModel:      "client-model",
 			Agent:            "test-agent",
-			Log:              targetexec.LogContext{RequestID: "req-1", Exposed: "public-model"},
+			Log:              requestlog.LogCtx{RequestID: "req-1", Exposed: "public-model"},
 			ResponsesHistory: []any{"history"},
 			ResponsesSession: "session-1",
 		},
-		targetexec.Policy{
+		Policy{
 			Force:      true,
 			LastTarget: true,
 			ContextRetry: func() []RouteTarget {
@@ -90,10 +90,10 @@ func TestNewTargetAttemptOnlyGroupsPreparedInputs(t *testing.T) {
 func TestNewTargetAttemptNilConfigTolerated(t *testing.T) {
 	attempt := newTargetAttempt(
 		Snapshot{Generation: 7},
-		targetexec.Plan{},
-		targetexec.Exchange{},
-		targetexec.Scope{},
-		targetexec.Policy{},
+		Plan{},
+		Exchange{},
+		Scope{},
+		Policy{},
 	)
 	if attempt.Runtime().Generation != 7 {
 		t.Fatalf("generation = %d, want 7", attempt.Runtime().Generation)
@@ -105,7 +105,6 @@ func TestNewTargetAttemptNilConfigTolerated(t *testing.T) {
 // body and snapshots the response header.
 func TestRequestLogInputMapsRuntimeValuesAndPrefersOriginalBody(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
-	request.Header.Set("x-claude-code-session-id", "session-1")
 	response := &http.Response{
 		StatusCode: http.StatusCreated,
 		Header: http.Header{
@@ -117,9 +116,10 @@ func TestRequestLogInputMapsRuntimeValuesAndPrefersOriginalBody(t *testing.T) {
 	rewritten := []byte(`{"model":"backend-model","messages":[]}`)
 	startedAt := time.Unix(1_000, 0)
 
-	input := BuildRequestLogInput(
-		LogCtx{
+	input := requestlog.BuildInput(
+		requestlog.LogCtx{
 			RequestID: "request-1",
+			SessionID: "session-1",
 			Attempt:   2,
 			Exposed:   "public-route",
 			OrigBody:  original,
@@ -169,8 +169,8 @@ func TestRequestLogInputFallsBackToUpstreamBodyForInternalLeg(t *testing.T) {
 	response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
 	upstream := []byte(`{"model":"panel-model","input":"prompt"}`)
 
-	input := BuildRequestLogInput(
-		LogCtx{RequestID: "request-1", Exposed: "public-route"},
+	input := requestlog.BuildInput(
+		requestlog.LogCtx{RequestID: "request-1", Exposed: "public-route"},
 		request,
 		"responses",
 		"public-route",
@@ -191,8 +191,8 @@ func TestRequestLogInputCarriesAgent(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
 
-	input := BuildRequestLogInput(
-		LogCtx{RequestID: "req-agent", Exposed: "route", Agent: "claude-code"},
+	input := requestlog.BuildInput(
+		requestlog.LogCtx{RequestID: "req-agent", Exposed: "route", Agent: "claude-code"},
 		request,
 		"anthropic",
 		"m",
@@ -212,11 +212,11 @@ func TestRequestLogInputCarriesConversionDiagnostics(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
 
-	input := BuildRequestLogInput(
-		LogCtx{
+	input := requestlog.BuildInput(
+		requestlog.LogCtx{
 			RequestID:   "req-diag",
 			Exposed:     "route",
-			Diagnostics: []targetexec.ConversionDiagnostic{{Code: "tools_dropped", Detail: "2 server tools"}},
+			Diagnostics: []requestlog.ConversionDiagnostic{{Code: "tools_dropped", Detail: "2 server tools"}},
 		},
 		request,
 		"anthropic",

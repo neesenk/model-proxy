@@ -110,9 +110,8 @@ type AnalyticsBucket struct {
 	// backfilled with their request count at migration).
 	FirstByteCount uint64 `json:"first_byte_count"`
 	DurationSum    uint64 `json:"duration_ms_sum"`
-	// GenerationSum carries per-call generation windows (summed; 0 on rows
-	// written before the column existed — readers fall back to
-	// LegacyGenerationWindowMs over the duration/ttft sums).
+	// GenSum carries per-call generation windows (summed at commit time via
+	// GenerationWindowMs).
 	GenSum        uint64  `json:"generation_ms_sum"`
 	LastRequestAt int64   `json:"last_request_at"`
 	AvgLatencyMs  float64 `json:"avg_latency_ms"`

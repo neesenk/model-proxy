@@ -14,7 +14,7 @@ import (
 // round-trip through the atomic save.
 
 func TestDisabledModelsPathDerivation(t *testing.T) {
-	if got := DisabledModelsPath("/h/.model-proxy/quota_state.json"); got != "/h/.model-proxy/disabled_models.json" {
+	if got := DisabledModelsPath(filepath.FromSlash("/h/.model-proxy/quota_state.json")); got != filepath.FromSlash("/h/.model-proxy/disabled_models.json") {
 		t.Fatalf("DisabledModelsPath = %q", got)
 	}
 	// The home form lands in the canonical state dir beside quota_state.json.
@@ -83,8 +83,8 @@ func TestSaveDisabledModelsFileRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		t.Fatalf("on-disk form: %v", err)
 	}
-	if doc.Version != DisabledModelsFileVersion {
-		t.Errorf("version = %d, want %d", doc.Version, DisabledModelsFileVersion)
+	if doc.Version != disabledModelsFileVersion {
+		t.Errorf("version = %d, want %d", doc.Version, disabledModelsFileVersion)
 	}
 
 	// No stray temp files from the atomic write.

@@ -31,23 +31,7 @@ var customToolParameters = map[string]any{
 // additional_tools items — codex 0.145 declares tools only there; nil when
 // none). Custom tools are never namespaced, container subtools included.
 func responsesCustomToolSet(reqBody []byte) map[string]bool {
-	var src map[string]any
-	if err := sonic.Unmarshal(reqBody, &src); err != nil {
-		return nil
-	}
-	var out map[string]bool
-	for _, e := range nsExpandTools(responsesRequestTools(src)) {
-		if strOpt(e.tm["type"]) != "custom" {
-			continue
-		}
-		if name := strOpt(e.tm["name"]); name != "" {
-			if out == nil {
-				out = map[string]bool{}
-			}
-			out[name] = true
-		}
-	}
-	return out
+	return parseResponsesToolContext(reqBody, true).custom
 }
 
 // wrapCustomTool maps a Responses custom tool to a chat function tool:

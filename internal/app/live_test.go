@@ -1,12 +1,9 @@
 package app
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
 	"io"
 	configdomain "model-proxy/internal/config"
-	observeevents "model-proxy/internal/observe/events"
+	observeevents "model-proxy/internal/observe/counters"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -487,64 +484,6 @@ func TestValidateLiveWeatherCall(t *testing.T) {
 
 // ---- live_events_test.go ----
 
-// TestForward_EmitsLiveEvents: a served request publishes a start event (on
-// entry) and an end event (on commit) to the hub, carrying agent/route/provider/
-// status/latency.
-func TestForward_EmitsLiveEvents(t *testing.T) {
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("content-type", "application/json")
-		w.Write([]byte(`{}`))
-	}))
-	defer up.Close()
-
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"z": {OpenAIBaseURL: up.URL, Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"glm": {{Provider: "z", Model: "glm"}}},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["z"] = &testProv{key: "k"}
-	ch, _, cancel := p.events.Subscribe()
-	defer cancel()
-
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/responses", strings.NewReader(`{"model":"glm","input":[]}`))
-	req.Header.Set("user-agent", "claude-cli/1.0")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-
-	// Collect events with a short grace for the async publish. Progress events
-	// may be interleaved, so ignore them and wait until we have both start and end.
-	var startEv, endEv observeevents.Event
-	deadline := time.After(time.Second)
-	for startEv.Type == "" || endEv.Type == "" {
-		select {
-		case e := <-ch:
-			switch e.Type {
-			case "start":
-				startEv = e
-			case "end":
-				endEv = e
-			}
-		case <-deadline:
-			t.Fatalf("did not receive start+end events; start=%+v end=%+v", startEv, endEv)
-		}
-	}
-	if startEv.Agent != "claude-code" || startEv.Exposed != "glm" {
-		t.Errorf("start event = %+v want agent claude-code / exposed glm", startEv)
-	}
-	if endEv.Provider != "z" || endEv.UpstreamModel != "glm" || endEv.Status != 200 {
-		t.Errorf("end event = %+v want provider z / glm / 200", endEv)
-	}
-	if endEv.LatencyMs < 0 {
-		t.Errorf("end latency=%d negative", endEv.LatencyMs)
-	}
-}
-
 // TestForward_LiveEndEventCarriesStreamUsage proves that the terminal live
 // event is published only after the client-facing SSE stream has passed through
 // targetexec's usage capture. The usage frame is the normal OpenAI Chat
@@ -617,125 +556,5 @@ func TestForward_LiveEndEventCarriesStreamUsage(t *testing.T) {
 		end.Exposed != "glm" || end.Provider != "z" || end.UpstreamModel != "gpt-x" || end.Status != http.StatusOK ||
 		end.Input != 12 || end.Output != 9 || end.CacheRead != 5 || end.CacheCreation != 0 || end.LatencyMs < 0 {
 		t.Errorf("start=%+v terminal=%+v, want matching request id; claude-code/openai/glm/z/gpt-x/200; usage 12/9 (17−5 cached) cache-read 5; non-negative latency", start, end)
-	}
-}
-
-// TestServeEvents_SSE: the /api/events endpoint streams events as SSE `data:`
-// lines; a published event reaches an HTTP subscriber.
-func TestServeEvents_SSE(t *testing.T) {
-	p := newTestProxy(t, &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"z": {OpenAIBaseURL: "https://x", Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"glm": {{Provider: "z", Model: "glm"}}},
-	})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { observeevents.ServeEvents(p.events, w, r) }))
-	defer srv.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if ct := resp.Header.Get("content-type"); !strings.Contains(ct, "text/event-stream") {
-		t.Errorf("content-type=%q want text/event-stream", ct)
-	}
-
-	// Publish an event; it must arrive as an SSE data line.
-	p.events.Publish(observeevents.Event{
-		Type: "end", RequestID: "sse-test", Agent: "codex",
-		Exposed: "glm", Provider: "z", Status: http.StatusOK,
-	})
-	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	var got observeevents.Event
-	for sc.Scan() {
-		line := sc.Text()
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &got); err != nil {
-			t.Fatalf("decode SSE event %q: %v", line, err)
-		}
-		if got.RequestID == "sse-test" {
-			break
-		}
-	}
-	if got.RequestID != "sse-test" {
-		t.Fatalf("did not receive the published SSE event before deadline; scan err=%v context err=%v", sc.Err(), ctx.Err())
-	}
-	want := observeevents.Event{
-		Type: "end", RequestID: "sse-test", Agent: "codex", Exposed: "glm",
-		Provider: "z", Status: http.StatusOK,
-	}
-	if got.Type != want.Type || got.Agent != want.Agent || got.Exposed != want.Exposed ||
-		got.Provider != want.Provider || got.Status != want.Status {
-		t.Errorf("SSE event = %+v, want core fields %+v", got, want)
-	}
-}
-
-// TestLiveEvents_EarlyFailures: the two early-return paths that previously
-// emitted NO event — a missing-model 400 and an unknown-model 502 — now emit a
-// terminal "end" event, so an agent retry-looping on a malformed/removed model
-// is visible (the core "catch a retry loop" use case).
-func TestLiveEvents_EarlyFailures(t *testing.T) {
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"z": {OpenAIBaseURL: "http://127.0.0.1:1", Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"glm": {{Provider: "z", Model: "glm"}}},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["z"] = &testProv{key: "k"}
-	ch, _, cancel := p.events.Subscribe()
-	defer cancel()
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	expectEnd := func(body string, wantStatus int) {
-		post(t, px.URL+"/v1/responses", body)
-		for {
-			select {
-			case e := <-ch:
-				if e.Type == "end" && e.Status == wantStatus {
-					return
-				}
-			case <-time.After(time.Second):
-				t.Fatalf("no end event (status=%d) for body %q", wantStatus, body)
-			}
-		}
-	}
-	// Missing model → 400 → end event.
-	expectEnd(`{"input":[]}`, http.StatusBadRequest)
-	// Unknown model → 502 → end event.
-	expectEnd(`{"model":"ghost","input":[]}`, http.StatusBadGateway)
-}
-
-// TestLiveEvents_AllFailed: an all-targets-failed 502 emits an explicit end
-// event even though no upstream attempt commits.
-func TestLiveEvents_AllFailed(t *testing.T) {
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"dead": {OpenAIBaseURL: "http://127.0.0.1:1", Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"glm": {{Provider: "dead", Model: "glm"}}},
-	}
-	pf2 := newTestProxy(t, cfg)
-	pf2.providers["dead"] = &testProv{key: "k"}
-	ch2, _, cancel2 := pf2.events.Subscribe()
-	defer cancel2()
-	pxf := httptest.NewServer(http.HandlerFunc(pf2.Handler))
-	defer pxf.Close()
-	if code, _ := post(t, pxf.URL+"/v1/responses", `{"model":"glm","input":[]}`); code != http.StatusBadGateway {
-		t.Fatalf("all-failed status=%d want 502", code)
-	}
-	got502 := false
-	deadline2 := time.After(time.Second)
-	for !got502 {
-		select {
-		case e := <-ch2:
-			if e.Type == "end" && e.Status == http.StatusBadGateway {
-				got502 = true
-			}
-		case <-deadline2:
-			t.Fatal("all-failed 502 did not emit a live end event")
-		}
 	}
 }

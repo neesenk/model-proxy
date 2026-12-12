@@ -15,8 +15,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-
-	"model-proxy/internal/credstore"
 )
 
 // Credentials is one account's raw credential tuple, independent of storage format.
@@ -69,7 +67,6 @@ type Source uint8
 
 const (
 	SourceMissing Source = iota
-	SourceLegacy
 	SourcePlural
 )
 
@@ -112,6 +109,14 @@ const (
 	BackendKeychain
 )
 
+// String returns the canonical config value for the backend ("file" | "keychain").
+func (b Backend) String() string {
+	if b == BackendKeychain {
+		return "keychain"
+	}
+	return "file"
+}
+
 // processBackend is the backend NewStore resolves when the caller does not
 // pick one explicitly. CLI/serve entry points set it once from the loaded
 // config (`credentials:`); processes that never load credentials config keep
@@ -123,51 +128,33 @@ var processBackend atomic.Int32
 // process. Call once after loading config, before constructing stores.
 func SetProcessBackend(b Backend) { processBackend.Store(int32(b)) }
 
+// ProcessBackend returns the process-wide credential storage backend.
+func ProcessBackend() Backend { return Backend(processBackend.Load()) }
+
 // SetProcessCredentialsMode applies the config `credentials:` selection to
-// BOTH credential stores at once — the single converged semantics: the
-// apikey-pool backend (SetProcessBackend) and credstore's OAuth blob mode.
-// Every config load point (CLI commands, login, serve construct/reload) calls
-// this so the two switches can never drift apart from the config side. The
-// env MP_CRED_STORE remains an explicit override on the OAuth side only;
-// CredentialMismatchNote surfaces that divergence.
+// credential pool storage for the rest of the process.
 func SetProcessCredentialsMode(mode string) {
 	SetProcessBackend(BackendForMode(mode))
-	oauthMode := credstore.ModeFile
-	if BackendForMode(mode) == BackendKeychain {
-		oauthMode = credstore.ModeKeychain
-	}
-	credstore.SetProcessMode(oauthMode)
 }
 
-// CredentialMismatchNote surfaces the one remaining divergence after switch
-// convergence: MP_CRED_STORE overriding only the OAuth side while pools follow
-// config/default. "" = consistent. Thin wrapper so callers (app startup log,
-// `config check`) need no credstore import edge.
-func CredentialMismatchNote(rawConfig string) string {
-	return credstore.ConfigMismatchNote(rawConfig)
-}
-
-// StoreMode describes one credential store's effective backend and where the
+// StoreMode describes the credential store's effective backend and where the
 // selection came from. Diagnostic only — carries no credential material.
 type StoreMode struct {
 	Mode   string // "file" | "keychain"
-	Source string // "config credentials:" | "env MP_CRED_STORE" | "default"
+	Source string // "config credentials:" | "default"
 }
 
-// CredentialModes reports both credential stores' effective selection for
-// `config check`. Pools follow config `credentials:` (default file); OAuth
-// stores follow credstore resolution (env MP_CRED_STORE > config > default).
-func CredentialModes(rawConfig string) (pools, oauth StoreMode) {
-	pools = StoreMode{Mode: "file", Source: "default"}
+// CredentialMode reports the effective credential storage backend and source
+// for `config check`.
+func CredentialMode(rawConfig string) StoreMode {
+	out := StoreMode{Mode: "file", Source: "default"}
 	if BackendForMode(rawConfig) == BackendKeychain {
-		pools.Mode = "keychain"
+		out.Mode = "keychain"
 	}
 	if strings.TrimSpace(rawConfig) != "" {
-		pools.Source = "config credentials:"
+		out.Source = "config credentials:"
 	}
-	mode, source := credstore.EffectiveMode()
-	oauth = StoreMode{Mode: string(mode), Source: string(source)}
-	return pools, oauth
+	return out
 }
 
 // BackendForMode maps the config `credentials:` value onto a Backend. Unknown
@@ -194,10 +181,6 @@ func (s Store) PoolPath(name string) string {
 	return filepath.Join(s.directory, name+"_apikeys.json")
 }
 
-func (s Store) LegacyPath(name string) string {
-	return filepath.Join(s.directory, name+"_apikey.json")
-}
-
 func (s Store) ensureDirectory() error {
 	if err := os.MkdirAll(s.directory, 0o700); err != nil {
 		return err
@@ -205,16 +188,14 @@ func (s Store) ensureDirectory() error {
 	return os.Chmod(s.directory, 0o700)
 }
 
-// LoadSnapshot reads the plural pool file; if absent, it wraps the legacy
-// singular <name>_apikey.json as a read-only 1-entry pool. A missing pool is a
-// successful SourceMissing snapshot. SourcePlural remains authoritative even
-// when its pool is empty or malformed, so callers cannot silently fall back.
+// LoadSnapshot reads the plural pool file (<name>_apikeys.json). A missing
+// pool is a successful SourceMissing snapshot.
 //
-// Backend dispatch: file mode reads the historical plaintext layout. Keychain
-// mode (loadSnapshotKeychain) hydrates secret values from the OS keychain and
-// lazily migrates any plaintext it finds (pool file and legacy file alike);
-// migration or read failures are fail-closed — the user explicitly chose the
-// keychain, so silently serving plaintext files would betray that choice.
+// Backend dispatch: file mode reads the plaintext layout (or restores from
+// keychain when a metadata-only pool is encountered). Keychain mode
+// (loadSnapshotKeychain) hydrates secret values from the OS keychain and
+// lazily migrates any plaintext pool it finds; migration or read failures are
+// fail-closed.
 func (s Store) LoadSnapshot(name, providerID string) (Snapshot, error) {
 	if s.backend == BackendKeychain {
 		return s.loadSnapshotKeychain(name, providerID)
@@ -236,41 +217,10 @@ func (s Store) LoadSnapshot(name, providerID string) (Snapshot, error) {
 		}
 		return Snapshot{Pool: normalizePool(providerID, p), Source: SourcePlural}, nil
 	}
-	if !os.IsNotExist(err) {
-		return Snapshot{Source: SourcePlural}, err
+	if os.IsNotExist(err) {
+		return Snapshot{Source: SourceMissing}, nil
 	}
-	// Fall back to legacy singular file.
-	sdata, serr := os.ReadFile(s.LegacyPath(name))
-	if serr != nil {
-		if os.IsNotExist(serr) {
-			return Snapshot{Source: SourceMissing}, nil
-		}
-		return Snapshot{Source: SourceLegacy}, serr
-	}
-	var v struct {
-		APIKey    string `json:"api_key"`
-		AccessKey string `json:"access_key"`
-		SecretKey string `json:"secret_key"`
-	}
-	if err := json.Unmarshal(sdata, &v); err != nil {
-		return Snapshot{Source: SourceLegacy}, fmt.Errorf("parse %s: %w", s.LegacyPath(name), err)
-	}
-	cred := Credentials{APIKey: v.APIKey, AccessKey: v.AccessKey, SecretKey: v.SecretKey}
-	snapshot := Snapshot{
-		Source: SourceLegacy,
-		Pool: Pool{
-			Version: 1,
-			Accounts: []Account{{
-				ID:     AccountID(providerID, cred),
-				Label:  providerID,
-				APIKey: v.APIKey, AccessKey: v.AccessKey, SecretKey: v.SecretKey,
-			}},
-		},
-	}
-	if err := validatePool(providerID, snapshot.Pool); err != nil {
-		return Snapshot{Source: SourceLegacy}, fmt.Errorf("validate %s: %w", s.LegacyPath(name), err)
-	}
-	return snapshot, nil
+	return Snapshot{Source: SourcePlural}, err
 }
 
 // normalizePool converges stored account IDs onto the current AccountID
@@ -379,7 +329,7 @@ func (s Store) Save(name, providerID string, p Pool) error {
 	if err != nil {
 		return fmt.Errorf("marshal pool %s: %w", name, err)
 	}
-	return credstore.AtomicWriteFile(path, data, 0o600)
+	return atomicWriteFile(path, data, 0o600)
 }
 
 // WithLock runs fn while holding a cross-process lock for the named pool.

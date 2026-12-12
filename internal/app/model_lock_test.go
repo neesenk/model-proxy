@@ -1,7 +1,7 @@
 package app
 
 import (
-	"bytes"
+	"context"
 	"io"
 	configdomain "model-proxy/internal/config"
 	"net/http"
@@ -287,109 +287,11 @@ func TestEmpty200_PostCommitLearned(t *testing.T) {
 	}
 }
 
-// TestParamStrip_LearnAndRetry: a 400 "Unsupported parameter" teaches the
-// blocklist; the current request is retried immediately with the param
-// stripped, and FUTURE requests strip it preemptively (no more 400s).
-func TestParamStrip_LearnAndRetry(t *testing.T) {
-	var sawMaxTokens atomic.Int32
-	var hits atomic.Int32
-	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		hits.Add(1)
-		w.Header().Set("content-type", "application/json")
-		if bytes.Contains(b, []byte(`"max_tokens"`)) {
-			sawMaxTokens.Add(1)
-			w.WriteHeader(400)
-			w.Write([]byte(`{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model."}}`))
-			return
-		}
-		w.Write([]byte(`{"ok":true}`))
-	}))
-	defer primary.Close()
-	fallback := newHitFakeUpstream(t, hitScript(func(int) (int, string, http.Header, time.Duration) {
-		return 200, `{"ok":true}`, nil, 0
-	}))
-	cfg := modelLockCfg(primary.URL, fallback.srv.URL)
-	p, px := newModelLockProxy(t, cfg)
-
-	// First request: 400 → learn → strip → retry → 200.
-	if st := postStatus(t, px.URL+"/v1/chat/completions", `{"model":"m1","messages":[],"max_tokens":100}`); st != 200 {
-		t.Fatalf("status = %d, want 200 (strip-retry served)", st)
-	}
-	if got := hits.Load(); got != 2 {
-		t.Errorf("primary hits = %d, want 2 (400 + stripped retry)", got)
-	}
-	if got := sawMaxTokens.Load(); got != 1 {
-		t.Errorf("bodies with max_tokens = %d, want 1 (only the first attempt)", got)
-	}
-	blocked := p.runtimeState.ParamBlocked("primary", "m1", "max_tokens")
-	if !blocked {
-		t.Error("max_tokens should be in primary's learned blocklist")
-	}
-
-	// Second request: stripped preemptively — no 400 round-trip at all.
-	if st := postStatus(t, px.URL+"/v1/chat/completions", `{"model":"m1","messages":[],"max_tokens":100}`); st != 200 {
-		t.Fatalf("status = %d, want 200", st)
-	}
-	if got := hits.Load(); got != 3 {
-		t.Errorf("primary hits = %d, want 3 (preemptive strip, no retry)", got)
-	}
-	if got := sawMaxTokens.Load(); got != 1 {
-		t.Errorf("bodies with max_tokens = %d, want still 1", got)
-	}
-}
-
-// (TestStripTopLevelParam moved to internal/targetexec/classification_test.go.)
-
-// TestParamStrip_LearnAndRetry422: deepseek's serde deserializer reports
-// unknown fields as 422 ("Failed to deserialize the JSON body into the target
-// type: unknown field `store`") where other dialects answer 400 — the
-// strip-retry must fire on that spelling too, or every first request with a
-// modern-only param terminates as a raw 422.
-func TestParamStrip_LearnAndRetry422(t *testing.T) {
-	var hits atomic.Int32
-	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		hits.Add(1)
-		w.Header().Set("content-type", "application/json")
-		if bytes.Contains(b, []byte(`"store"`)) {
-			w.WriteHeader(422)
-			w.Write([]byte(`{"error":{"message":"Failed to deserialize the JSON body into the target type: unknown field ` + "`store`" + `, expected one of ` + "`model`" + ` at line 1 column 42 (request_id: 3de22a22)","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}`))
-			return
-		}
-		w.Write([]byte(`{"ok":true}`))
-	}))
-	defer primary.Close()
-	fallback := newHitFakeUpstream(t, hitScript(func(int) (int, string, http.Header, time.Duration) {
-		return 200, `{"ok":true}`, nil, 0
-	}))
-	cfg := modelLockCfg(primary.URL, fallback.srv.URL)
-	p, px := newModelLockProxy(t, cfg)
-
-	// First request: 422 → learn → strip store → retry → 200.
-	if st := postStatus(t, px.URL+"/v1/chat/completions", `{"model":"m1","messages":[],"store":true}`); st != 200 {
-		t.Fatalf("status = %d, want 200 (strip-retry served)", st)
-	}
-	if got := hits.Load(); got != 2 {
-		t.Errorf("primary hits = %d, want 2 (422 + stripped retry)", got)
-	}
-	if !p.runtimeState.ParamBlocked("primary", "m1", "store") {
-		t.Error("store should be in primary's learned blocklist")
-	}
-
-	// Second request: stripped preemptively — no 422 round-trip.
-	if st := postStatus(t, px.URL+"/v1/chat/completions", `{"model":"m1","messages":[],"store":true}`); st != 200 {
-		t.Fatalf("status = %d, want 200", st)
-	}
-	if got := hits.Load(); got != 3 {
-		t.Errorf("primary hits = %d, want 3 (preemptive strip, no retry)", got)
-	}
-}
-
 // TestEmpty200_ClientCancelNoLock (P1-1c): a client that disconnects before
 // the first byte must NOT produce a model lock — zero bytes streamed in that
 // case means "client gone", not "empty upstream body".
 func TestEmpty200_ClientCancelNoLock(t *testing.T) {
+	arrived := make(chan struct{}, 1)
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
 		w.Header().Set("content-type", "text/event-stream")
@@ -397,7 +299,12 @@ func TestEmpty200_ClientCancelNoLock(t *testing.T) {
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush() // headers committed; body streams zero bytes while open
 		}
-		time.Sleep(500 * time.Millisecond) // outlast the client's 150ms timeout
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		// Hold open until the proxy cancels the upstream request on client disconnect.
+		<-r.Context().Done()
 	}))
 	defer primary.Close()
 	fallback := newHitFakeUpstream(t, hitScript(func(int) (int, string, http.Header, time.Duration) {
@@ -406,11 +313,26 @@ func TestEmpty200_ClientCancelNoLock(t *testing.T) {
 	cfg := modelLockCfg(primary.URL, fallback.srv.URL)
 	p, px := newModelLockProxy(t, cfg)
 
-	client := &http.Client{Timeout: 150 * time.Millisecond}
-	resp, err := client.Post(px.URL+"/v1/chat/completions", "application/json", stringReader(`{"model":"m1","messages":[]}`))
-	if err == nil {
-		resp.Body.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, px.URL+"/v1/chat/completions", stringReader(`{"model":"m1","messages":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream never received request")
 	}
+	cancel()
+	<-done
 	// Deterministic hand-off, not a fixed sleep: the zero-byte learning
 	// decision happens in the executor right before Effects.Committed fires the
 	// request's "end" event, so once that event appears the lock decision for

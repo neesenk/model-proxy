@@ -11,21 +11,22 @@ import (
 
 func TestResponsesState_RecordExpandAndPersist(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "responses_state.json")
-	s := newResponsesStateStore(path)
+	s := NewResponsesStateStore(path)
+	t.Cleanup(s.Close)
 	history := []any{map[string]any{
 		"type": "message", "role": "user",
 		"content": []any{map[string]any{"type": "input_text", "text": "weather?"}},
 	}}
 	resp := []byte(`{"id":"resp_1","status":"completed","output":[{"type":"function_call","call_id":"c1","name":"weather","arguments":"{}"}]}`)
-	if !s.recordJSON("sess", history, resp) {
+	if !s.RecordJSON("sess", history, resp) {
 		t.Fatal("recordJSON returned false")
 	}
-	s.close()
+	s.Close()
 
-	s2 := newResponsesStateStore(path)
-	defer s2.close()
+	s2 := NewResponsesStateStore(path)
+	defer s2.Close()
 	in := []byte(`{"model":"g","previous_response_id":"resp_1","input":[{"type":"function_call_output","call_id":"c1","output":"sunny"}]}`)
-	got, expanded, hit, err := s2.expand(in, "sess")
+	got, expanded, hit, err := s2.Expand(in, "sess")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,11 +47,11 @@ func TestResponsesState_RecordExpandAndPersist(t *testing.T) {
 }
 
 func TestResponsesState_MissRepairsOrphanedOutput(t *testing.T) {
-	s := newResponsesStateStore("")
+	s := NewResponsesStateStore("")
 	in := []byte(`{"model":"g","previous_response_id":"missing","input":[` +
 		`{"type":"reasoning","summary":[{"type":"summary_text","text":"secret"}]},` +
 		`{"type":"function_call_output","call_id":"c9","output":"result"}]}`)
-	_, expanded, hit, err := s.expand(in, "sess")
+	_, expanded, hit, err := s.Expand(in, "sess")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,12 +71,12 @@ func TestResponsesState_MissRepairsOrphanedOutput(t *testing.T) {
 // previous_response_id asserts its own full history; orphan repair would
 // silently change its semantics, so the items pass through untouched.
 func TestResponsesState_ExplicitHistoryNotRepaired(t *testing.T) {
-	s := newResponsesStateStore("")
+	s := NewResponsesStateStore("")
 	in := []byte(`{"model":"g","input":[` +
 		`{"type":"reasoning","summary":[{"type":"summary_text","text":"kept"}]},` +
 		`{"type":"function_call_output","call_id":"c9","output":"result"},` +
 		`{"type":"function_call","call_id":"c10","name":"w","arguments":"{}"}]}`)
-	out, expanded, hit, err := s.expand(in, "sess")
+	out, expanded, hit, err := s.Expand(in, "sess")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,14 +102,14 @@ func TestResponsesState_ExplicitHistoryNotRepaired(t *testing.T) {
 }
 
 func TestResponsesState_TTLExpiry(t *testing.T) {
-	s := newResponsesStateStore("")
+	s := NewResponsesStateStore("")
 	now := time.Unix(1000, 0)
 	s.now = func() time.Time { return now }
-	if !s.recordJSON("", []any{map[string]any{"type": "message"}}, []byte(`{"id":"r1","status":"completed","output":[]}`)) {
+	if !s.RecordJSON("", []any{map[string]any{"type": "message"}}, []byte(`{"id":"r1","status":"completed","output":[]}`)) {
 		t.Fatal("record failed")
 	}
 	now = now.Add(responsesStateTTL + time.Second)
-	_, _, hit, err := s.expand([]byte(`{"model":"g","previous_response_id":"r1","input":"next"}`), "")
+	_, _, hit, err := s.Expand([]byte(`{"model":"g","previous_response_id":"r1","input":"next"}`), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,16 +119,16 @@ func TestResponsesState_TTLExpiry(t *testing.T) {
 }
 
 func TestResponsesState_RecordsOnlyReplaySafeIncomplete(t *testing.T) {
-	s := newResponsesStateStore("")
+	s := NewResponsesStateStore("")
 	history := []any{map[string]any{"type": "message", "role": "user"}}
-	if s.recordJSON("sess", history, []byte(`{
+	if s.RecordJSON("sess", history, []byte(`{
 		"id":"filtered","status":"incomplete",
 		"incomplete_details":{"reason":"content_filter"},
 		"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]
 	}`)) {
 		t.Fatal("content-filtered incomplete response was cached for replay")
 	}
-	if !s.recordJSON("sess", history, []byte(`{
+	if !s.RecordJSON("sess", history, []byte(`{
 		"id":"limited","status":"incomplete",
 		"incomplete_details":{"reason":"max_output_tokens"},
 		"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]
@@ -141,11 +142,11 @@ func TestResponsesState_RecordsOnlyReplaySafeIncomplete(t *testing.T) {
 		body := `{"id":"alias-` + alias + `","status":"incomplete",` +
 			`"incomplete_details":{"reason":"` + alias + `"},` +
 			`"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]}`
-		if !s.recordJSON("sess", history, []byte(body)) {
+		if !s.RecordJSON("sess", history, []byte(body)) {
 			t.Fatalf("incomplete reason %q (token-limit alias) was not cached for replay", alias)
 		}
 	}
-	_, expanded, hit, err := s.expand([]byte(`{
+	_, expanded, hit, err := s.Expand([]byte(`{
 		"model":"g","previous_response_id":"limited","input":"continue"
 	}`), "sess")
 	if err != nil {
@@ -161,20 +162,20 @@ func TestResponsesState_RecordsOnlyReplaySafeIncomplete(t *testing.T) {
 // that presents session B must not expand session A's history via A's
 // response id.
 func TestResponsesState_IDFallbackRequiresEmptySession(t *testing.T) {
-	s := newResponsesStateStore("")
+	s := NewResponsesStateStore("")
 	history := []any{map[string]any{"type": "message", "role": "user"}}
-	if !s.recordJSON("sessA", history, []byte(`{"id":"rA","status":"completed","output":[]}`)) {
+	if !s.RecordJSON("sessA", history, []byte(`{"id":"rA","status":"completed","output":[]}`)) {
 		t.Fatal("record failed")
 	}
 	chain := []byte(`{"model":"g","previous_response_id":"rA","input":"next"}`)
 
-	if _, _, hit, err := s.expand(chain, "sessB"); err != nil || hit {
+	if _, _, hit, err := s.Expand(chain, "sessB"); err != nil || hit {
 		t.Fatalf("cross-session id lookup hit=%v err=%v, want miss", hit, err)
 	}
-	if _, _, hit, err := s.expand(chain, "sessA"); err != nil || !hit {
+	if _, _, hit, err := s.Expand(chain, "sessA"); err != nil || !hit {
 		t.Fatalf("same-session lookup hit=%v err=%v, want hit", hit, err)
 	}
-	if _, _, hit, err := s.expand(chain, ""); err != nil || !hit {
+	if _, _, hit, err := s.Expand(chain, ""); err != nil || !hit {
 		t.Fatalf("sessionless unique-id lookup hit=%v err=%v, want hit", hit, err)
 	}
 }
@@ -184,11 +185,11 @@ func TestResponsesState_IDFallbackRequiresEmptySession(t *testing.T) {
 // drops the oldest entries once the count cap is exceeded, and every stored
 // entry carries a precomputed serialized size.
 func TestResponsesState_CapacityEviction(t *testing.T) {
-	s := newResponsesStateStore("")
+	s := NewResponsesStateStore("")
 	for i := 0; i < responsesStateMax+8; i++ {
 		id := fmt.Sprintf("r%d", i)
 		body := fmt.Sprintf(`{"id":%q,"status":"completed","output":[]}`, id)
-		if !s.recordJSON("", []any{map[string]any{"type": "message"}}, []byte(body)) {
+		if !s.RecordJSON("", []any{map[string]any{"type": "message"}}, []byte(body)) {
 			t.Fatalf("record %s failed", id)
 		}
 	}
@@ -216,14 +217,15 @@ func TestResponsesState_CapacityEviction(t *testing.T) {
 // total-byte accounting in pruneLocked still works after a restart.
 func TestResponsesState_RestoreComputesCachedSize(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "responses_state.json")
-	s := newResponsesStateStore(path)
-	if !s.recordJSON("sess", []any{map[string]any{"type": "message"}}, []byte(`{"id":"r1","status":"completed","output":[]}`)) {
+	s := NewResponsesStateStore(path)
+	t.Cleanup(s.Close)
+	if !s.RecordJSON("sess", []any{map[string]any{"type": "message"}}, []byte(`{"id":"r1","status":"completed","output":[]}`)) {
 		t.Fatal("record failed")
 	}
-	s.close()
+	s.Close()
 
-	s2 := newResponsesStateStore(path)
-	defer s2.close()
+	s2 := NewResponsesStateStore(path)
+	defer s2.Close()
 	e, ok := s2.entries[responsesStateKey("sess", "r1")]
 	if !ok {
 		t.Fatal("entry not restored")
@@ -241,7 +243,7 @@ func TestResponsesState_RestoreComputesCachedSize(t *testing.T) {
 // line-by-line parsing fails JSON on every fragment and silently loses both
 // the response.output_item.done items and the terminal response.completed.
 func TestResponsesState_RecordsFoldedSSEFrames(t *testing.T) {
-	s := newResponsesStateStore("")
+	s := NewResponsesStateStore("")
 	history := []any{map[string]any{"type": "message", "role": "user"}}
 	stream := "event: response.output_item.done\n" +
 		"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\n" +
@@ -249,10 +251,10 @@ func TestResponsesState_RecordsFoldedSSEFrames(t *testing.T) {
 		"event: response.completed\n" +
 		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\n" +
 		"data: \"status\":\"completed\"}}\n\n"
-	if !s.recordSSE("sess", history, []byte(stream)) {
+	if !s.RecordSSE("sess", history, []byte(stream)) {
 		t.Fatal("folded SSE stream was not recorded")
 	}
-	_, expanded, hit, err := s.expand([]byte(`{"model":"g","previous_response_id":"r1","input":"next"}`), "sess")
+	_, expanded, hit, err := s.Expand([]byte(`{"model":"g","previous_response_id":"r1","input":"next"}`), "sess")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,16 +280,16 @@ func TestResponsesState_RecordsFoldedSSEFrames(t *testing.T) {
 // event records the response; assigning both payloads the final event loses
 // the tool history used by previous_response_id expansion.
 func TestResponsesState_MergedFramesKeepPerDataEventAssociation(t *testing.T) {
-	s := newResponsesStateStore("")
+	s := NewResponsesStateStore("")
 	history := []any{map[string]any{"type": "message", "role": "user"}}
 	stream := "event: response.output_item.done\n" +
 		"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc1\",\"call_id\":\"c1\",\"name\":\"lookup\",\"arguments\":\"{}\"}}\n" +
 		"event: response.completed\n" +
 		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n"
-	if !s.recordSSE("sess", history, []byte(stream)) {
+	if !s.RecordSSE("sess", history, []byte(stream)) {
 		t.Fatal("merged SSE stream was not recorded")
 	}
-	_, expanded, hit, err := s.expand([]byte(`{"model":"g","previous_response_id":"r1","input":"next"}`), "sess")
+	_, expanded, hit, err := s.Expand([]byte(`{"model":"g","previous_response_id":"r1","input":"next"}`), "sess")
 	if err != nil {
 		t.Fatal(err)
 	}

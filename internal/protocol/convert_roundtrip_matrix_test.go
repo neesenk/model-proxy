@@ -1,10 +1,9 @@
 package protocol
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
-
-	"github.com/bytedance/sonic"
 )
 
 // Round-trip matrix (ported from Switchyard's lossless_roundtrip idea,
@@ -41,7 +40,8 @@ func projectAnthropicRequest(t *testing.T, body []byte) reqProjection {
 					p.texts = append(p.texts, s)
 				}
 			case "tool_use":
-				input, _ := sonic.Marshal(bm["input"])
+				// encoding/json sorts map keys deterministically, unlike sonic.Marshal.
+				input, _ := json.Marshal(bm["input"])
 				p.toolUses = append(p.toolUses, strOf(bm["name"])+"|"+string(input))
 			case "tool_result":
 				// tool_result content is legal as a string OR a block array.

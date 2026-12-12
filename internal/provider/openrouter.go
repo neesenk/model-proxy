@@ -1,9 +1,11 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"model-proxy/internal/display"
@@ -61,20 +63,11 @@ func init() {
 	})
 }
 
-// RewriteRequest is a no-op: pure passthrough. The proxy selects the upstream
-// base URL by protocol in proxy.forward (openai_base_url for OpenAI paths,
-// anthropic_base_url for /v1/messages).
-func (p *OpenRouterProvider) RewriteRequest(targetURL string, body []byte, path string) (string, []byte) {
-	return targetURL, body
-}
-
-func (p *OpenRouterProvider) Logout() error { return p.DeleteKey() }
-
 // FetchModels lists the aggregator catalog via the OpenAI-compatible /models
 // endpoint (Bearer). The list is large (~450 ids incl. :free/:batch variants);
 // `models refresh` probes and filters it down to callable chat models.
-func (p *OpenRouterProvider) FetchModels() ([]string, error) {
-	return fetchModelsBearer(p.cfg, p.AuthHeaders)
+func (p *OpenRouterProvider) FetchModels(ctx context.Context) ([]string, error) {
+	return fetchModelsBearerContext(ctx, p.cfg, p.AuthHeaders)
 }
 
 // ExtraHeaders sets anthropic-version on every upstream request (forward +
@@ -217,4 +210,34 @@ func (p *OpenRouterProvider) Usage() error {
 	fmt.Printf("%s prepaid credits (pay-as-you-go)\n", display.Dim("Billing:   "))
 	printQuotaSnapshot(s)
 	return nil
+}
+
+// OpenRouterErrorTranslator renders OpenRouter's error dialect into the
+// common faults. OpenRouterProvider embeds it; the forward path reaches it
+// through ErrorTranslator and never names the vendor.
+type OpenRouterErrorTranslator struct{}
+
+// TranslateError maps one OpenRouter answer to the common fault it means.
+// OpenRouter answers a spent credit balance with 402 and names the spent
+// budget in error.metadata.limit_source (openrouter_credits /
+// openrouter_key_limit / openrouter_in_flight_budget), or spells it in the
+// classic "Not enough credits" message (docs/backend-contracts.md,
+// OpenRouter). Both mean rate limited (quota); the horizon is the forward
+// path's to read (a body reset hint such as "Limit resets in 3 hours" is the
+// common reset grammar). The evidence is read from the envelope itself, and
+// only on the statuses a budget is refused on — the same words on a 5xx
+// belong to the 5xx.
+func (OpenRouterErrorTranslator) TranslateError(reply UpstreamReply) (Translation, bool) {
+	if !budgetDeniedStatus(reply.Status) {
+		return Translation{}, false
+	}
+	envelope, ok := parseErrorEnvelope(reply.Body)
+	if !ok {
+		return Translation{}, false
+	}
+	if envelope.Error.Metadata.LimitSource != "" ||
+		strings.Contains(strings.ToLower(envelope.Error.Message), "not enough credits") {
+		return Translation{Fault: FaultRateLimited, Limit: LimitQuota}, true
+	}
+	return Translation{}, false
 }

@@ -2,7 +2,6 @@ package probe
 
 import (
 	"model-proxy/internal/provider"
-	"model-proxy/internal/targetexec"
 )
 
 // classifyProbeReply converts one raw upstream answer into provider-owned
@@ -14,7 +13,7 @@ func classifyProbeReply(impl provider.Provider, reply provider.UpstreamReply) pr
 			return translation
 		}
 	}
-	return targetexec.ClassifyFailure(impl, reply)
+	return provider.ClassifyFailure(impl, reply)
 }
 
 // ModelFault implements wirecap.ModelLegEvidence without importing wirecap:

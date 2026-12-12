@@ -17,7 +17,6 @@
 | kimi-code | `/usages` | plan |
 | step-plan | `GET <openai_base_url>/usage`（官方 `/step_plan/v1/usage`，Bearer；2026-12-09 起） | plan |
 | deepseek | `/user/balance` | pay-as-you-go |
-| mimo | 无（控制台 cookie 鉴权，非 API key） | pay-as-you-go（BillingUnknown）|
 | openrouter | `api/v1/key`（花费窗口 + 可选 per-key cap） | pay-as-you-go |
 | opencode-go | `GET <openai_base_url>/usage`（rolling/weekly/monthly，percent=已用，端点未公开） | plan |
 
@@ -40,8 +39,7 @@ kimi-code 根据 Duration 自动选择最长窗口；zhipu 通过 unit 映射 5h
 operator pin、model lock、model-scoped paramBlock、pool spread counter、quota
 snapshot、转发路径的凭据拒绝记录（denials，见下文）和账号并发账本（在途计数与学到的上限，
 见下文「账号并发账本」），并在同一临界区内完成 schedule、cooldown、resolver health gate、
-persistence snapshot 与 Web dashboard snapshot；quality 子状态（EWMA errRate/TTFT）
-经 `atomic.Pointer` copy-on-write 发布，写入持锁、读取免锁（见下文「Quality 打分」）。
+persistence snapshot 与 Web dashboard snapshot。
 所有复合 snapshot 都是 detached
 copy；调用方不得保留或修改 Manager 内部 map/slice。
 
@@ -66,7 +64,7 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
   `QuotaCommitRejected` generation 拒绝）；`SetQuota` 的 bool 只表示
   “被接受”（kept 也算接受），需要区分“真的提交了”的调用方必须用 CommitQuota。
   tracker 侧 `commitSnapshot` 透传该三态：`PollOne` 对 kept 返回 false
-  （不 Persist、不清 cooldown、不向 Web/admin 报“已刷新”）；`RefreshOne`
+  （不 Persist、不清 cooldown、不向 Web 报“已刷新”）；`RefreshOne`
   对 kept 不 Persist 也不写 `RefreshGuard.last`——无变化的同步不得用 debounce
   吞掉下一次可能学到东西的 refresh。
 - 副作用侧：失败的同步不参与 `QuotaRecoveredClearCooldown`（pollAll 的 `polled`
@@ -85,7 +83,7 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
   轮询在 reload 剪枝后把已移除账号重新写回），`PruneSyncErrors(generation, liveKeys)`
   在 reload 释放 `p.mu` 后按新 provider 集剪枝（不清空保留的 quota 快照；`ClearForGeneration`
   用于启动 fingerprint 不匹配，同样经它剪枝）。内存态、
-  不持久化（观测元数据，重启后首轮 poll 重建）。消费面：admin Dashboard 把它附到
+  不持久化（观测元数据，重启后首轮 poll 重建）。消费面：web Dashboard 把它附到
   `/api/status` 的 `quota[name].SyncErr/SyncErrAt`（Accounts 药丸/Usage 横幅 + SSO
   Re-login 按钮）；组合根把它经 `runtime.CredentialErrClass` 分类
   （session-expired / not-logged-in / auth；网络/5xx 不是凭据问题，不徽标；带网关拒绝页面的
@@ -108,7 +106,7 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
   `provider_meta`、`/api/accounts`、CLI 回显、浮层预填）；浮层只提交改过的键，所以存储里的账号密码
   不会被一个「看起来没变」的保存覆盖掉。归属判定与表单形态的取舍见 `docs/frontend.md`「Provider settings」。
 - **转发路径的凭据拒绝（Manager 侧 denials）**：轮询只记录 `Quota()` 同步的成败，
-  从不记录凭据拒绝——两者是独立信号。控制台型实现（qwen-plan / mimo / static）零 HTTP、
+  从不记录凭据拒绝——两者是独立信号。控制台型实现（qwen-plan / static）零 HTTP、
   永远成功，订阅失效或 key 被吊销不会留下 syncErrs；实测型实现（step-plan 自 2026-12-09
   起查官方 `/usage`）的一次成功同步只说明用量端点答了测量（被拒的 `allowed=false` 也是
   不带 `Err` 的成功测量），并不证明凭据在推理端点可用。所以 executor 在账号归因处（刷新后仍 401、账号停用
@@ -120,7 +118,7 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
   与 health 刻意不同：**该账号下一次 `RecordSuccess` 才清除**；`ReplaceGeneration`
   只按 live key 集剪枝（账号仍配置则跨 reload 保留——凭据不会因为别的东西 reload 了
   而恢复）；unfreeze（`ResetHealth`）不清（它是"现在重试"，不是恢复）；内存态、
-  不持久化。`Dashboard` 以 `CredentialDenials` 脱离式副本带出，admin 投影合并进
+  不持久化。`Dashboard` 以 `CredentialDenials` 脱离式副本带出，web 投影合并进
   `/api/status` 的 `credential_alerts` 与 `quota[name].denial`，schedule 节点徽标同源
   （轮询的凭据类记录优先，字段契约见 `docs/web-api.md`）。
 - **账号并发账本（Manager 侧 concurrency，`manager_concurrency.go`）**：每个运行态 provider
@@ -157,17 +155,12 @@ refresh 去重、poll/refresh lifecycle 和 `~/.model-proxy/quota_state.json` �
   provider/登出的账号原子丢弃，存活者继续用 cache 直到 reload 后的 `PollAsync`
   成功切换。旧实现整表清空曾把未声明 `billing:` 的实测 plan provider 在轮询窗口内
   降为 unknown 档，让声明 plan 的 provider 越过更高优先级的目标（opencode-go
-  档位翻转事故）。boot 路径不变：磁盘恢复仍受 config fingerprint 门控；键迁移
-  （provider-pools.md）在 tracker Load 之前把 quota_state.json 的裸父名条目改键到
-  虚拟键，reload 时则由 `Manager.RenameQuotaKeys` 在 generation 交换前完成同一
-   搬运——两种路径下历史 last-known-good 快照都不被 live-key 过滤丢弃。reload 侧的搬运
-   在最后一个可失败的锁外步骤（guard scanner 构建）之后、紧邻 generation 交换的写锁之前
-   执行，reload 中止时不会留下半迁移的 quota cache。
+  档位翻转事故）。boot 路径不变：磁盘恢复仍受 config fingerprint 门控。
 
 轮询范围 = **全部已构建 provider**（含池化虚拟账号 `name#<accountID>`）。`Quota()`
 能服务什么由 provider 实现决定：配了 `usage_url` 的做 HTTP 查询（deepseek 的
 `/user/balance` 余额即其 quota 窗口）；step-plan 不配 `usage_url` 也做 HTTP 查询——端点由
-`openai_base_url` 派生（`usage_url` 非空时是显式覆盖）；console-only 实现（qwen-plan / mimo /
+`openai_base_url` 派生（`usage_url` 非空时是显式覆盖）；console-only 实现（qwen-plan /
 static）零 HTTP、返回本地 Notes snapshot。config 的 `billing:` 标签**不**门禁轮询/展示/调度（2026-09-24
 移除，历史见下文「tier 档位」段），它只作为无实测快照时的显式声明档位回退。
 
@@ -180,7 +173,7 @@ static）零 HTTP、返回本地 Notes snapshot。config 的 `billing:` 标签**
 - model-scoped paramBlock；
 - config fingerprint；
 - 顶层 `wire_caps`：provider 级 wire 探测 verdict（`{base_url, chat, responses, probed_at, probe_version}`，三态以 `"yes"/"no"/"unknown"` 字符串落盘；旧版 `anthropic` 字段已随「anthropic 支持改由 config `anthropic_base_url` 声明」移除，旧文件里的该字段读取时忽略），按 parent provider 名 keyed。能力按端点归属。reload 保留同 parent、同 OpenAI base URL 的结论，更换或移除端点会丢弃旧结论并拒绝迟到的探测和 404 回写。恢复时同时要求 parent 仍存在、记录的 `base_url` 与当前 config 一致**且 `probe_version` 为当前探测语义版本**（`runtimewire.ProbeVersion`，当前 2 = 工具注入的 agent 级探测；v1 裸 ping 条目按不匹配处理、全量重探），不匹配即作废重探。探测完成与 404 纠正时经 async persist 写盘（请求路径不得同步 persist——forward 不持 `p.mu` 转发，但 persist 经 fullSnapshot 取 `p.mu.RLock`，同步调用会排在 pending reload writer 之后阻塞请求路径，故一律异步）。verdict、选择策略与并发 map 统一归 `internal/runtime/wirecap.Store`。
-- 独立文件 `model_caps.json`（quota_state.json 的 sibling，路径经 `runtimewire.ModelCapsPath(qpath)` 派生）：模型级三协议矩阵（`{version:4, providers:{<name>:{fingerprint, probed_at, models:{<id>:{chat, anthropic, responses, chat_cause?, anthropic_cause?, responses_cause?}}, upstream?:{<id>:{first_seen,last_seen,present,callable?,dropped?,pending?}}}}`，三态同 `wire_caps` 字符串）。与 `wire_caps` 同文件共存不同，模型级能力有自己的文件生命周期；原子写沿用 quota 模式（同目录唯一临时文件 + fsync + rename + best-effort 父目录 fsync，目录 0700、文件 0644）。**失效按 fingerprint（无 TTL）与文件 version**。fingerprint = `providerbuild.ProtocolConfigFingerprint`（provider_id|openai_base_url|anthropic_base_url|sorted(headers) 的 sha256 前 16 hex），boot 只恢复 fingerprint 仍匹配当前 config 的条目，provider 从 config 删除即丢；fingerprint 不覆盖 models 列表，故每个探测 pass 另行把当前 config（models: ∪ 显式/派生路由 target）不再服务的 model 条目从 store 剔除（`ModelStore.PruneModels`，prune 触发 async persist）——从 config 删掉的 model 不会滞留在矩阵和 /api/models 投影里；version 不匹配（探测语义变更，如 v2 起探测腿注入 function tool 声明、v3 起计入腿级拒绝措辞("model not supported"/"not supported by this endpoint"),v4 起裸 "not supported for" 收窄为 "not supported for <model> in <path>" 正则(排除套餐层措辞误伤)）整份文件按缺失处理、全量重探；operator disabled 的（provider, model）对（`disabled_models.json`，Manager 内存态的同一投影；过滤键集与 `TargetDisabled` 对齐——config 父名键 ∪ 池化虚拟账号键 `name#<accountID>`，虚拟键 disable 的 model 同样不探，因为 verdict 按 parent 共享）**不探测**：不发包、不占 eligibility，已存 verdict 冻结保留（`PruneModels` 的 keep 集仍含它们）；CLI/daemon `models refresh` 同样跳过探测并把 disabled 条目的已存 verdict 原样带进替换矩阵（not probed ≠ dropped）。每腿可另存 `transient`/`quota`/`auth`/`model-denied` 原因（`<leg>_cause`，可选字段，version 不变）：`ModelProtocols.ProbePending` 只让 legacy 无原因 unknown 与 `transient` unknown 进入后续探测，`quota`（账号配额耗尽）与 `auth`（鉴权/网关拒绝）不在每轮 pass 重探，`model-denied` 是确定性 No。已结论或已归因 quota/auth 的 model 不再作为同伴 transient 腿的殉葬品重探（stale fingerprint 条目仍整体重探）；探测 pass 对 inconclusive 腿打一条 warn（`[modelcaps] <p>/<m> leg <leg> inconclusive: status=N err=...`，只含 status/err 不含 body）。**unknown 合并规则（anti-flap）**：新探测矩阵里的 unknown 腿是「无信息」而非否定——`ModelStore.Put`/`ReplaceProviderModels`/CLI `persistModelCaps` 在 fingerprint 一致时把 unknown 腿合并回旧结论（`MergeOnUnknown`：新结论覆盖旧值；新 unknown 在旧腿已结论时保留旧 verdict/原因，旧腿也未结论则采用新原因），一次性 429/超时风暴不再把已结论的 yes 降级成 `? unknown`（zhipu 实测：429 腿累计近 2000 次）；已结论的修正（yes→no）不受合并阻塔，运行时 404 纠正路径不变。探测 pass 是 single-flight：`wireProbeMu`（TryLock）保证不重叠，运行中再到的触发最多合并出**一个**后续 pass（`wireProbePending`，后续 pass 起跑时读当前 generation，合并不会探旧配置），已有后续排队时其余触发直接返回——SIGHUP 风暴不再把每信号一整轮 pass 堆进 quota poller WaitGroup（会拖住 shutdown）。外层 `runWireProbeRetryChain`（`wireProbeRetryMu`/`wireProbeRetryPending`，同样 single-flight + 至多一个合并后续）在 transient unknown 仍存在时按 15s/30s/60s 追加有界重试，quota/auth 不进入重试链，shutdown 取消退避等待；单次 pass 跑在 stop-aware 且带 wall-clock 预算的 context 上（`wireProbePassContext`：quota tracker stop 即取消，预算 `wireProbePassBudget` 4s 远小于 8s 优雅退出窗口）：探测 http 请求绑定该 ctx，慢上游不会挡住 `quota.Stop()` 的 Wait 与其后的 final persist（此前 30s 单腿超时 × `context.Background()` 派发曾让 Wait 越过 supervisor hard-kill 窗口、final persist 永不执行）；被取消/超预算的腿不落任何 verdict，下轮 pass 重探。单腿超时 30s（BigModel 思考模型冷启动 TTFB 可超 10s）。探测完成与模型级 404 纠正时 async persist（quota-tracked goroutine，死锁理由同上；**写盘前 stat 目标文件 mtime，比 boot restore/每次 reload 重读时记录的基准新——即 CLI `models refresh` 等外部写者在其后写过——则不写盘，改为重读文件 + `Restore` 采纳外部状态并 re-baseline（与 reload 重读同一动作；只跳过不采纳会在无 reload 跟进时让守卫永久 latch、daemon 自身写盘被无限抑制），文件不可读才维持 defer；基准在每次读盘与自身每次成功写盘后更新**：否则 CLI 写文件 → SIGHUP 的窗口内，一个早先触发的 async persist 抢在 reload 重读前执行，会用 daemon 较旧的内存快照覆盖 CLI 刚写入的结论，split-brain 从 persist 侧复活）；`POST /api/models/refresh`（`models refresh` CLI 的 daemon 孪生）探测健康（至少一个**被探测** model 保留）时经 `ModelStore.ReplaceProviderModels` 整体替换该 provider 的条目并 async persist（全候选 disabled——什么都没探——或 impl 缺失时不替换，fail-closed，否则只含 disabled rider 存量 verdict 的矩阵会抹掉候选集外 model 的 verdict）。`upstream` 是该 provider 的上游列表台账：`first_seen`/`last_seen` 记录首次/最近仍在列表的时间，`present=false` 表示本次下架，`callable` 记录至少一腿 Yes（配置写入失败后下轮继续候选），`dropped` 记录确定性淘汰（默认刷新跳过，`--force`/Shift+点击重检），`pending` 记录 transient 待重试；未配置且末次探测只有 quota/auth unknown 的模型 `pending=false`，默认刷新同样不再探它（需 `--force`/Shift+点击）。台账随矩阵同 fingerprint 失效，CLI 与 daemon 共用同一文件和 mtime 冲突守卫；`ReplaceUpstream` 只替换台账并保留矩阵，`ReplaceProviderModels` 保留同 fingerprint 的台账。异步刷新的 `running/retrying/done/error` 进度只在 admin ports 内的 per-Service 注册表（web task owner 管理任务生命周期），不落盘。并发 map 归 `internal/runtime/wirecap.ModelStore`（跨 reload 存活）。启动时恢复已有的模型文件，每次 reload 都执行 `Restore`（reload 先**从磁盘重读** `model_caps.json`——CLI `models refresh` 直接写这个文件，reload 只恢复内存快照会让运行中的 daemon 直到重启都看不到 CLI 的 verdict；async persist 的 mtime 守卫命中时也会重读采纳（见上），reload 重读仍是主采纳路径；文件缺失/不可读时回退内存快照），在 `p.mu` 写锁内对重读结果自校验（fingerprint 变化的条目立即丢弃），并把 fingerprint map 安装为 store 的 expected fingerprints：`Put` 携带与 expected 不一致的 fingerprint（reload 前捕获 cfg 的旧探测 pass 在 swap 后才写回）会被静默丢弃，stale verdict 不能覆盖新 generation 的状态。CLI `models` 列表/refresh 表对它做**只读**投影（fingerprint 必须匹配当前 config；文件缺失/畸形静默降级为无数据，PROTOCOLS 列显示 `-`）。takeover 的协议变体选择同样**只读**消费它（`internal/takeover/probecaps.go`，同一 fingerprint 校验；探测 no 会推翻端点声明、yes 可补出静态判定拿不到的 responses 腿，缺失/陈旧一律回退静态声明）。
+- 独立文件 `model_caps.json`（quota_state.json 的 sibling，路径经 `runtimewire.ModelCapsPath(qpath)` 派生）：模型级三协议矩阵（`{version:4, providers:{<name>:{fingerprint, probed_at, models:{<id>:{chat, anthropic, responses, chat_cause?, anthropic_cause?, responses_cause?}}, upstream?:{<id>:{first_seen,last_seen,present,callable?,dropped?,pending?}}}}`，三态同 `wire_caps` 字符串）。与 `wire_caps` 同文件共存不同，模型级能力有自己的文件生命周期；原子写沿用 quota 模式（同目录唯一临时文件 + fsync + rename + best-effort 父目录 fsync，目录 0700、文件 0644）。**失效按 fingerprint（无 TTL）与文件 version**。fingerprint = `providerbuild.ProtocolConfigFingerprint`（provider_id|openai_base_url|anthropic_base_url|sorted(headers) 的 sha256 前 16 hex），boot 只恢复 fingerprint 仍匹配当前 config 的条目，provider 从 config 删除即丢；fingerprint 不覆盖 models 列表，故每个探测 pass 另行把当前 config（models: ∪ 显式/派生路由 target）不再服务的 model 条目从 store 剔除（`ModelStore.PruneModels`，prune 触发 async persist）——从 config 删掉的 model 不会滞留在矩阵和 /api/models 投影里；version 不匹配（探测语义变更，如 v2 起探测腿注入 function tool 声明、v3 起计入腿级拒绝措辞("model not supported"/"not supported by this endpoint"),v4 起裸 "not supported for" 收窄为 "not supported for <model> in <path>" 正则(排除套餐层措辞误伤)）整份文件按缺失处理、全量重探；operator disabled 的（provider, model）对（`disabled_models.json`，Manager 内存态的同一投影；过滤键集与 `TargetDisabled` 对齐——config 父名键 ∪ 池化虚拟账号键 `name#<accountID>`，虚拟键 disable 的 model 同样不探，因为 verdict 按 parent 共享）**不探测**：不发包、不占 eligibility，已存 verdict 冻结保留（`PruneModels` 的 keep 集仍含它们）；CLI/daemon `models refresh` 同样跳过探测并把 disabled 条目的已存 verdict 原样带进替换矩阵（not probed ≠ dropped）。每腿可另存 `transient`/`quota`/`auth`/`model-denied` 原因（`<leg>_cause`，可选字段，version 不变）：`ModelProtocols.ProbePending` 只让 legacy 无原因 unknown 与 `transient` unknown 进入后续探测，`quota`（账号配额耗尽）与 `auth`（鉴权/网关拒绝）不在每轮 pass 重探，`model-denied` 是确定性 No。已结论或已归因 quota/auth 的 model 不再作为同伴 transient 腿的殉葬品重探（stale fingerprint 条目仍整体重探）；探测 pass 对 inconclusive 腿打一条 warn（`[modelcaps] <p>/<m> leg <leg> inconclusive: status=N err=...`，只含 status/err 不含 body）。**unknown 合并规则（anti-flap）**：新探测矩阵里的 unknown 腿是「无信息」而非否定——`ModelStore.Put`/`ReplaceProviderModels`/CLI `persistModelCaps` 在 fingerprint 一致时把 unknown 腿合并回旧结论（`MergeOnUnknown`：新结论覆盖旧值；新 unknown 在旧腿已结论时保留旧 verdict/原因，旧腿也未结论则采用新原因），一次性 429/超时风暴不再把已结论的 yes 降级成 `? unknown`（zhipu 实测：429 腿累计近 2000 次）；已结论的修正（yes→no）不受合并阻塔，运行时 404 纠正路径不变。探测 pass 是 single-flight：`wireProbeMu`（TryLock）保证不重叠，运行中再到的触发最多合并出**一个**后续 pass（`wireProbePending`，后续 pass 起跑时读当前 generation，合并不会探旧配置），已有后续排队时其余触发直接返回——SIGHUP 风暴不再把每信号一整轮 pass 堆进 quota poller WaitGroup（会拖住 shutdown）。外层 `runWireProbeRetryChain`（`wireProbeRetryMu`/`wireProbeRetryPending`，同样 single-flight + 至多一个合并后续）在 transient unknown 仍存在时按 15s/30s/60s 追加有界重试，quota/auth 不进入重试链，shutdown 取消退避等待；单次 pass 跑在 stop-aware 且带 wall-clock 预算的 context 上（`wireProbePassContext`：quota tracker stop 即取消，预算 `wireProbePassBudget` 4s 远小于 8s 优雅退出窗口）：探测 http 请求绑定该 ctx，慢上游不会挡住 `quota.Stop()` 的 Wait 与其后的 final persist（此前 30s 单腿超时 × `context.Background()` 派发曾让 Wait 越过 supervisor hard-kill 窗口、final persist 永不执行）；被取消/超预算的腿不落任何 verdict，下轮 pass 重探。单腿超时 30s（BigModel 思考模型冷启动 TTFB 可超 10s）。探测完成与模型级 404 纠正时 async persist（quota-tracked goroutine，死锁理由同上；**写盘前 stat 目标文件 mtime，比 boot restore/每次 reload 重读时记录的基准新——即 CLI `models refresh` 等外部写者在其后写过——则不写盘，改为重读文件 + `Restore` 采纳外部状态并 re-baseline（与 reload 重读同一动作；只跳过不采纳会在无 reload 跟进时让守卫永久 latch、daemon 自身写盘被无限抑制），文件不可读才维持 defer；基准在每次读盘与自身每次成功写盘后更新**：否则 CLI 写文件 → SIGHUP 的窗口内，一个早先触发的 async persist 抢在 reload 重读前执行，会用 daemon 较旧的内存快照覆盖 CLI 刚写入的结论，split-brain 从 persist 侧复活）；`POST /api/models/refresh`（`models refresh` CLI 的 daemon 孪生）探测健康（至少一个**被探测** model 保留）时经 `ModelStore.ReplaceProviderModels` 整体替换该 provider 的条目并 async persist（全候选 disabled——什么都没探——或 impl 缺失时不替换，fail-closed，否则只含 disabled rider 存量 verdict 的矩阵会抹掉候选集外 model 的 verdict）。`upstream` 是该 provider 的上游列表台账：`first_seen`/`last_seen` 记录首次/最近仍在列表的时间，`present=false` 表示本次下架，`callable` 记录至少一腿 Yes（配置写入失败后下轮继续候选），`dropped` 记录确定性淘汰（默认刷新跳过，`--force`/Shift+点击重检），`pending` 记录 transient 待重试；未配置且末次探测只有 quota/auth unknown 的模型 `pending=false`，默认刷新同样不再探它（需 `--force`/Shift+点击）。台账随矩阵同 fingerprint 失效，CLI 与 daemon 共用同一文件和 mtime 冲突守卫；`ReplaceUpstream` 只替换台账并保留矩阵，`ReplaceProviderModels` 保留同 fingerprint 的台账。异步刷新的 `running/retrying/done/error` 进度只在 web ports 内的 per-Service 注册表（web task owner 管理任务生命周期），不落盘。并发 map 归 `internal/runtime/wirecap.ModelStore`（跨 reload 存活）。启动时恢复已有的模型文件，每次 reload 都执行 `Restore`（reload 先**从磁盘重读** `model_caps.json`——CLI `models refresh` 直接写这个文件，reload 只恢复内存快照会让运行中的 daemon 直到重启都看不到 CLI 的 verdict；async persist 的 mtime 守卫命中时也会重读采纳（见上），reload 重读仍是主采纳路径；文件缺失/不可读时回退内存快照），在 `p.mu` 写锁内对重读结果自校验（fingerprint 变化的条目立即丢弃），并把 fingerprint map 安装为 store 的 expected fingerprints：`Put` 携带与 expected 不一致的 fingerprint（reload 前捕获 cfg 的旧探测 pass 在 swap 后才写回）会被静默丢弃，stale verdict 不能覆盖新 generation 的状态。CLI `models` 列表/refresh 表对它做**只读**投影（fingerprint 必须匹配当前 config；文件缺失/畸形静默降级为无数据，PROTOCOLS 列显示 `-`）。takeover 的协议变体选择同样**只读**消费它（`internal/takeover/probecaps.go`，同一 fingerprint 校验；探测 no 会推翻端点声明、yes 可补出静态判定拿不到的 responses 腿，缺失/陈旧一律回退静态声明）。
 
 模型刷新端口的单次快照、旧 fingerprint 拒绝、取消与 config 提交边界见
 [`Web/API — 模型刷新提交边界`](../web-api.md#模型刷新提交边界)。
@@ -195,12 +188,9 @@ tracker 在每次 commit 新快照（pollAll/pollOne/429 refresh）时，以**�
 
 ### config generation 一致性
 
-Proxy 为每次成功 reload 分配单调递增的 config generation。forward、decisions selector、
-resolver spread、quota poll 和 guard 判定调用（`internal/app/model_call.go` 的
-调度 seam：读 Manager.DecideOrder 排序与冷却可用性、用独立 sticky 槽
-`guard-adjudicate:<model>`，把判定腿的成败/429 回写 health——与 forward 共享
-同一健康视图）都携带开始时的 generation；health、sticky、
-modelLock、paramBlock、spread、quota 和 quality（错误率与 TTFT 样本同 gate）
+Proxy 为每次成功 reload 分配单调递增的 config generation。forward、
+resolver spread 和 quota poll 都携带开始时的 generation；health、sticky、
+modelLock、spread 和 quota
 mutation 由 Manager 在同一锁内校验
 generation，旧请求和慢 poll 的结果直接丢弃。**例外：quota 是后端同步观测，
 cache 跨 reload 存活（见 quotaTracker 节的同步语义），只随 generation swap
@@ -212,8 +202,8 @@ reload 按 `Proxy.mu → runtime.Manager` 一次性切换 cfg/providers/routes g
 `Proxy` 的字段按所有权分组成两个内嵌结构：`generationState` 是这次交换的完整
 reload swap unit（本段列出的全部字段），`processServices` 是跨 reload 存活的进程级
 服务；archtest 钉死两个分组的精确成员，新字段不得直接落在 `Proxy` 顶层。
-`Manager.ReplaceGeneration` 原子清空旧 health、sticky、model lock、paramBlock、
-spread 和 quality（发布空 quality map），operator pin 有意跨 reload 保留；quota
+`Manager.ReplaceGeneration` 原子清空旧 health、sticky、model lock 和
+spread，operator pin 有意跨 reload 保留；quota
 cache 有意跨 reload 存活并剪枝到 live key 集（同步语义见 quotaTracker 节）；并发账本
 同样只剪枝——在途计数是进程事实，上限是关于存活账号的观测。`persist()` 按同一锁顺序捕获
 config fingerprint 和 Manager 的 `generation + quota + health + route-keyed
@@ -224,7 +214,7 @@ fingerprint + 已清空的 health/sticky + 剪枝后的 quota cache」——紧�
 
 ### 已知缺口与目标契约
 
-- health/model lock/paramBlock mutation 应进入 debounce 单写者，而不是只依赖下次 quota poll。
+- health/model lock mutation 应进入 debounce 单写者，而不是只依赖下次 quota poll。
 
 恢复只采纳未过期条目，且 config fingerprint 必须匹配。恢复的 circuit failure count 置为 threshold，使下一次失败立即重新开路；网关拒绝计数同样置为 `GatewayRefusalThreshold`，下一次被网关拒绝的探针重新开路。
 
@@ -291,8 +281,8 @@ request context——net/http 对「对端离开」和「服务端自己关闭�
 Serve 自身失败后的 teardown `Server.Close` 同样先以 `shutdown: server closed, connection
 force-closed` 报名。归因行的形态与判据见 `protocol-conversion.md`「提交后流中止的归因
 日志」。长生成的 drain 存活率取决于 8 秒预算，批任务在跑时重启必然截断在途流。
-锁定测试 `internal/cli/serve/shutdown_inflight_test.go`、
-`internal/targetexec/executor_server_close_test.go`。
+锁定测试 `internal/cli/shutdown_test.go`、
+`internal/forward/executor_server_close_test.go`。
 
 ## 锁顺序
 
@@ -300,14 +290,13 @@ force-closed` 报名。归因行的形态与判据见 `protocol-conversion.md`�
 
 | 外层 | 可获取的内层锁 | 使用场景 |
 |---|---|---|
-| `adjudicate.Service.mu` | `Proxy.mu.RLock` | `Enqueue` 通过 `AdjudicationConfig` 读取当前配置。这个回调只读内存，Proxy 持锁期间禁止进入裁决队列。 |
 | `QuotaTracker.persistMu` | `Proxy.mu.RLock`（通过 `FullSnapshot`） | 串行化 quota 文件的快照与写盘。reload 释放 Proxy 状态锁后才调用 `Persist`。 |
 | `Proxy.modelCapsPersistMu` | `Proxy.mu.RLock`、wirecap 模型存储锁 | daemon 的模型文件读写串行化。采纳外部刷新时在同一配置读锁内验证 fingerprint 并恢复条目。 |
 | `Proxy.mu` | `runtime.Manager` 或 `wirecap.Store`、`wirecap.ModelStore` 的状态锁 | 在一个配置代内获取请求视图、捕获持久化快照或发布 reload 状态。 |
 
 并发空位广播（`WaitInflightSlot` / `ReleaseInflightSlot`）遵守同一方向：释放出空位的 release、unfreeze 清除上限、reload 剪枝掉账号，都在 `m.mu` 内关闭并退役广播 channel，这只是内存操作；被唤醒的等待者只是重新去拿 `m.mu` 复核自己的目标——有空位才返回，否则重新停驻——持锁期间不回调任何人。
 
-Manager 与 wirecap 持锁时禁止反向调用 Proxy、裁决服务或 quota tracker。文件读取、写入与 HTTP 编码均在释放配置和状态锁后执行；文件串行化锁可以覆盖相应文件操作。后台 probe 的 `wireProbeMu` 只串行化扫描，持有状态锁的路径不得等待它。
+Manager 与 wirecap 持锁时禁止反向调用 Proxy 或 quota tracker。文件读取、写入与 HTTP 编码均在释放配置和状态锁后执行；文件串行化锁可以覆盖相应文件操作。后台 probe 的 `wireProbeMu` 只串行化扫描，持有状态锁的路径不得等待它。
 
 ## 调度分
 
@@ -325,14 +314,14 @@ surplus =
 `QuotaSnapshot.UsageWindow(now)` 是**当前计费周期起点的唯一权威定义**：ultimate 窗口的
 `ResetsAt − Duration`（7d/30d 周期由 provider 解析器写入的 `Duration` 区分，与
 Surplus/fLeft 读同一 ultimate 窗口）。不可解析（非 plan、带错误、无可用 reset/周期或起点
-不在过去）返回零值。admin Dashboard 投影时把它写到脱离式副本的 `UsageFrom` 字段
+不在过去）返回零值。web Dashboard 投影时把它写到脱离式副本的 `UsageFrom` 字段
 （运行态快照不携带、调度与持久化不读），Web Accounts 页 Token usage 的默认窗口消费它；
 不得在别处（前端/CLI）重推导周期语义。
 
 排序顺序：
 
 ```text
-tierRank → priority asc → score desc（score = surplus − qualityPenalty）
+tierRank → priority asc → surplus desc
 ```
 
 - tier 顺序是 `plan < unknown < payg`，不可直接使用 `BillingClass` iota。
@@ -387,58 +376,14 @@ config generation 时取得的这一个 DashboardSnapshot 计算，不得再次�
 
 `POST /debug/route`（`internal/app/proxy_read_endpoints.go`，body = 客户端原样请求体，
 `?proto=` 覆盖协议，默认 anthropic）是**单请求版**的决策预览：复刻 forward 的早期
-步骤（model 提取、route 查找、pin/force 收窄、同一纯 guard 判定），粘滞键与真实请求同一个
+步骤（model 提取、route 查找、pin/force 收窄），粘滞键与真实请求同一个
 `forward.AffinityKey`（按收到的原始 body 派生，`session_key` 字段回显），
 排序同样走 `PreviewOrder`（`Commit=false`，不推进 spread、不落 sticky）；force 收窄与
 真实请求同规则（`forward.ScheduleStickyOff` / `forward.ScheduleSourceOf`：不读会话绑定，
 `schedule_source` 为 `force`），并输出
 per-target 的 request-fit 判定（`routing.FitVerdict`，与 `Planner.Apply` 同语义，
-带 reason：能力缺失或 `estimated/context` 比例）。guard 判定的结果进 `guard` 对象
-（`secrets_action`、`paths_action`、`blocked`、命中的 `secrets`/`strong_paths`/`weak_paths`、
-`body_redacted`）；`guard.secrets=redact` 时以重写后的 body 查 key，secret 或强路径
-命中 block 时在排序前返回空 `ordered` 与 `error: guard would block <kind>: <names>`。
-预览不发起上游调用，也不写 guard counter/event/audit/session fragment 状态。
-
-## Quality 打分（error rate + TTFT）
-
-quality 状态是 **copy-on-write**：record 路径（持 `m.mu`）发布新的不可变
-`map[string]providerQuality`（值类型），读侧（`DecideOrder`）先不持锁加载指针并把
-衰减投影（map 分配 + 每 provider 的 EWMA 计算）移出调度临界区；取得 `m.mu` 后必须
-复核该指针仍是当前值。常见路径锁内不做 quality 分配；若 record 或
-`ReplaceGeneration` 恰好在预投影与加锁之间发布了新指针，则在锁内从新指针重做一次
-投影，禁止把旧 generation 的 quality 与新的 quota/health/sticky 等状态拼接。
-Dashboard 复用同一预投影与指针复核流程。
-
-排序键实际是 `score = surplus − qualityPenalty`：
-
-- 每个 provider 维护两个 EWMA（半衰期 2m，代码常量）：错误率（RecordFailure=1 /
-  RecordSuccess=0）与归一化 TTFT（Committed 成功 2xx **且应答流式到达**时采样，10s
-  参考值封顶）。TTFT 只在首 token 可观测时有意义：缓冲到达的应答——非流式上游的完整
-  JSON、JSON 展开成 SSE 给流式调用方、流折叠成 JSON 给非流式调用方——首字节即整答，
-  TTFT 等于生成时长而不是「多快开始应答」，不采样、不推进锚点（执行器按 `upstreamStream
-  && clientStream` 判定，经 `targetexec.AttemptDTO.Streamed` 交给 Committed；决策 59）。**取舍**：TTFT 不可观测时按「无证据」处理，
-  而不是按上游响应头时间或整通时长估算——只发非流式调用的账号因此没有 TTFT 罚分，
-  这与从未被采样过的账号一致；上游把 SSE 整体缓冲到结束才吐（调用方确实到最后一刻
-  才收到首字节）仍算流式到达、照常采样。看板的 LAT/TTFT 均值同一口径，见 `docs/web-api.md`
-  「延迟与失败口径」。锁定测试 `internal/targetexec/executor_test.go` 的
-  `TestExecutorCommittedStreamedFlag`（五种到达形态的真值表）、`internal/app/target_test.go`
-  的 `TestCommittedBufferedTTFTIsNotQualityEvidence`、`internal/app/forward_quality_ttft_test.go`
-  的 `TestForward_QualityTTFTOnlyFromStreamedAnswers`（转发管线端到端）。
-  两个信号各自持有独立的采样锚点时间——错误样本只推进错误率锚点，TTFT 样本只推进
-  TTFT 锚点：共享锚点会让持续失败期把旧 TTFT 罚分"保鲜"，且恢复后的首个 TTFT 样本
-  以 dt≈0 混入而几乎不动陈旧罚分。模型级失败（RecordModelFailure）、429 冷却与网关拒绝
-  （RecordGatewayRefusal——边缘/WAF 403，只走自己的连续计数，见 `routing-and-failure.md`
-  「普通转发的 403 归因」）不进错误率——它们各有独立机制，重复计入会双重惩罚。
-- 决策时信号先各自衰减到 `now` 再计罚分：停止失败一段时间的 provider 不会背陈旧
-  罚分；罚分 <1e-6 吸附为 0，渐近衰减的残余不得翻转原本精确打平的顺序。
-- 权重来自 `scheduling.quality_error_weight`（默认 100=1.0）/
-  `quality_ttft_weight`（默认 20=0.2），指针语义：显式 0 关闭该信号，未设置用
-  默认。两个权重都为 0 时排序与引入质量打分前逐字节一致。
-- 罚分同时进入 sticky 切换的 margin 比较——粘性账号质量恶化经同一个
-  `quota_switch_margin` 闸门逃逸，无独立逃逸路径。
-- quality 状态不持久化（重启后快速重建）；`unfreeze`/ResetHealth 一并清除——
-  操作员说"立即重试"时不得残留降权。Dashboard 携带 Quality，PreviewOrder parity
-  覆盖。
+带 reason：能力缺失或 `estimated/context` 比例）。
+预览不发起上游调用。
 
 ## Sticky
 
@@ -476,41 +421,6 @@ session sticky 的会话键按 `forward.AffinityKey` 取（`x-claude-code-sessio
 - `x-mp-force-provider` 是单请求覆盖；
 - pin 仅在内存中，reload 不清，重启清除。
 
-## Latch（route_policy escalation 的会话级状态）
-
-`route_policy.<route>.escalation` 的会话状态由 `internal/runtime.Manager` 以 `latch map[latchKey]Latch`
-持有，键为 `(x-claude-code-session-id, route)`（`latchKey{SessionKey, Route}`，与 `repeat_turn`
-滑窗的 `repeatTurnKey` 同粒度）：route A 的坏运行累计不会被 route B 的好运行重置，route A
-升级的 latch target 也不会前置 route B 的请求：
-
-- 值类型 `Latch{Target string, Since time.Time, BadRuns int}`：`Target` 是 `provider/model` 字符串；
-  `Since` 是最近一次升级/刷新时间；`BadRuns` 是连续坏运行计数。
-- **内存 only、不持久化**；`ReplaceGeneration` 随其他 generation-scoped 状态一并清空。
-- 写入路径是 `Manager.RecordLatchOutcome(LatchOutcome, generation)`：过期判定、BadRuns
-  增减与升级在**单次 `Manager.mu` 临界区**内完成（无回调、无 I/O），同 (session, route)
-  并发请求的 outcome 不会互相覆盖（旧的 `LatchValue`→`SetLatch` 两段式读-改-写存在丢失更新
-  窗口）。forward 只传信号（坏信号数/好运行标记 + dwell/consecutive/target 语义参数）。
-  **`RecordLatchOutcome` 是唯一写路径**；无生产调用者的 `SetLatch`/`ClearLatch` 已删除。
-- `LatchValue` 是读取侧（forward 判策略用），不需要 generation 参数：跨代陈旧读在结构上
-  不可能——`ReplaceGeneration` 在同一 `m.mu` 临界区内整表重建 latch map，持锁读者永远
-  看不到上一代写入的值。
-- 过期（`now - Since > dwell`）的 latch 在读取侧不生效；`RecordLatchOutcome` 会把过期
-  latch **从 map 删除**（不只是按不存在处理），并顺带清扫**同 route** 其他 session 的
-  过期键——route 的 dwell 来自 config、同一 generation 内固定，所以 outcome 携带的 Dwell
-  正是这些键本来会被判定的窗口（不同 route 可能 dwell 不同，故不跨 route 清扫）。map
-  规模由此界于「一个 dwell 窗口内活跃的 session × route」，不再在 generation 内单调涨到
-  下次 reload。latch 目标被能力过滤/operator disable 剔除出
-  当前 ordered 集时读取侧同样不生效（照常走 bands/selector），路由侧契约见
-  `docs/architecture/request-routing.md`。
-- 客户端侧转换失败 400（请求对全部候选均不可转换、上游从未被联系）**不进入** outcome 记录——
-  与 guard 拦截同口径（客户端请求形状问题，不是 upstream 坏运行）。
-- `repeat_turn` 信号使用同一份 generation-scoped、内存-only 的滑窗状态：
-  `Manager.CheckRepeatTurn(sessionKey, route, turnKey, now, window, generation)` 按
-  `(sessionKey, route)` 索引，窗口时长复用 `escalation.dwell`，上限
-  `maxRepeatTurnWindowEntries` 条/窗口，过期条目在查询时驱逐；条目全部过期的**同 route**
-  窗口整键删除（窗口同为 config 派生、generation 内固定，空窗不可能再产生 duplicate
-  判定），理由与 latch 清扫相同。
-
 ## Disabled models（operator 模型禁用）
 
 `POST /api/models/disable {provider, model, disabled}`（UI Status→Models 每行
@@ -522,9 +432,6 @@ Disable/Enable）是 (provider, model) 粒度的 operator 覆盖，状态归
   命中被禁目标时按无匹配处理，回落正常调度——禁用是更强的 operator 意图）；
 - `PreviewOrder` 走同一剔除（Dashboard 快照携带脱离式副本），
   `/debug/schedule`、`/api/status.schedule` 与真实调度一致；
-- decisions 腿的 identity 选择在 `routing.Resolver.Pick` 入口拒答
-  （config 级 (provider, model) 精确键，池化父名天然覆盖全部虚拟账号，
-  无需枚举）；guard 判定腿经共享 `p.schedule`→`DecideOrder`，同样被剔除；
 - **对外隐藏**：`GET /v1/models` 跳过全部目标被禁用的暴露名（部分禁用的
   多 provider 模型照常列出并 failover）；forward 路由查找在 pin 之前
   同样过滤，全禁用模型终局 404 `model … is disabled`（与未知模型的 502
@@ -554,7 +461,7 @@ Disable/Enable）是 (provider, model) 粒度的 operator 覆盖，状态归
   不进入冷却判定）；持久化失败时内存开关照常生效、错误上报给 UI
   （重启会丢这一次）；
 - 校验 fail-closed：provider 必须在当前 config、model 必须属该 provider
-  的服务集（models: ∪ 路由 target），否则 400（`internal/admin`
+  的服务集（models: ∪ 路由 target），否则 400（`internal/web`
   `SetModelDisabled`）；已从 config 移除的残留键不会匹配任何目标，无害。
 
 ## Freeze
@@ -563,13 +470,13 @@ Disable/Enable）是 (provider, model) 粒度的 operator 覆盖，状态归
 
 - 匹配语义与 unfreeze 同形（池化父名=全部虚拟账号）但**必须显式指定 provider：空名不匹配任何目标（无 freeze-all）**——与 unfreeze 的 no-arg = all 刻意不对称（全冻结=自我断供，只有逃生口保留批量形式——决策 5）；API 空/缺 `provider` 返回 400 `provider is required`，CLI 不带参数是 usage 错误。匹配在**已知 provider key 全集**（组合根在 `p.mu` 下同锁读出的 `p.providers`：config 名 + 池化虚拟 `name#id`）上迭代并惰性建 health 条目，因此从未失败过的 provider 也能冻结；unknown 名匹配为空。
 - 无到期时间；`RecordSuccess`/`RecordFailure`/`RecordRateLimit` 均不清除——只有 ResetHealth（unfreeze，删整条 health 条目）能解冻。
-- 不动 quality EWMA、模型锁、quota、sticky、pin、paramBlock、并发上限与在途计数（对比：unfreeze 会清 quality EWMA 与并发上限）。
+- 不动模型锁、quota、sticky、pin、并发上限与在途计数（对比：unfreeze 会清并发上限）。
 - 持久化：`PersistedHealth.frozen`（omitempty）随 `quota_state.json` health 段落盘，**frozen-only 条目**（无未来冷却、无模型态）不触发零时间丢弃规则；RestoreHealth 在无未来冷却时也恢复 frozen 条目。同一 config 指纹门控，指纹不匹配不恢复——防止不同配置或测试二进制把同名 provider 的旧状态恢复到当前实例（决策 6）。
 - `CooldownState` 分类：frozen 是 down 但**不是 rate-limit 类**——走 `default` 分支，`allRateLimited=false`、`until=now`，全冻结路由终局 502（不进入 wait-retry：`DecideFailure` 只在 earliest 严格未来时等待，`now` 不产生等待也不空转——唯一例外是全部候选仅因并发占满而不可用，此时等的是空位而不是时间点，见 `docs/architecture/routing-and-failure.md`「全部候选饱和」）。
 
 ## Unfreeze
 
-`unfreeze [provider]` / `POST /api/health/reset` 是人工逃生口（no-arg = 全部，决策 5）：清除熔断、限频和模型锁（含 operator 手动冻结标志——删条目即解冻），以及该账号学到的并发上限（明说与推断都清——上限学错时的逃生口；在途计数不动，在跑的请求仍占位直到结束），不清 sticky、pin、paramBlock，也不清转发路径的凭据拒绝记录（unfreeze 是"现在重试"，凭据并没有恢复——只有该账号的下一次成功能清除它）。
+`unfreeze [provider]` / `POST /api/health/reset` 是人工逃生口（no-arg = 全部，决策 5）：清除熔断、限频和模型锁（含 operator 手动冻结标志——删条目即解冻），以及该账号学到的并发上限（明说与推断都清——上限学错时的逃生口；在途计数不动，在跑的请求仍占位直到结束），不清 sticky、pin，也不清转发路径的凭据拒绝记录（unfreeze 是"现在重试"，凭据并没有恢复——只有该账号的下一次成功能清除它）。
 
 空 body 清全部；池化父名清所有虚拟账号。畸形 JSON 必须返回 400，持久化成功后才能返回 200。
 
@@ -600,8 +507,6 @@ Disable/Enable）是 (provider, model) 粒度的 operator 覆盖，状态归
   `TestPollPersistLoadAllowedOnDiskShape`）。
 - quota 提交三态信号：CommitQuota 的 applied/kept/rejected；失败同步不 Persist、
   PollOne 报 false、RefreshOne 不记 debounce。
-- latch/repeat-turn 的同 route 过期清扫（map 界于 dwell 窗口内活跃 session）、
-  过期 latch 删除后读取/升级语义不变。
 - quotaTracker 的并发 poll/manual refresh/429 refresh 去重、停止接纳和文件单写
   正确性；不得通过 tracker 内部 quota map 断言。
 - 失败同步可见性：syncErrs 记录/成功清除/reload `PruneSyncErrors` 与
@@ -638,7 +543,7 @@ Disable/Enable）是 (provider, model) 粒度的 operator 覆盖，状态归
 - fingerprint mismatch、旧请求/慢 quota poll/resolver spread 跨 generation、
   reload clear、pin 跨 reload 保留、mutation 后立即重启。
 - pin、force、unfreeze/freeze 与 failover 的交互。
-- disabled models：decideOrder/PreviewOrder 剔除（含父名键与 pin 回落）、Resolver.Pick 拒答、
+- disabled models：decideOrder/PreviewOrder 剔除（含父名键与 pin 回落）、
   /v1/models 隐藏与 forward 404、部分禁用 failover、ReplaceGeneration 保留、fail-closed 校验、
   schedule 投影 blocked/skipped 不列被禁 target（`TestScheduleStatus_BlockedReasonsDisabledVsDown`、
   `TestScheduleStatus_SkippedReasonsOnPartialChain`、

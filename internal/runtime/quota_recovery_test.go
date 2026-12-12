@@ -258,7 +258,8 @@ func TestPollAllSyncFailureKeepsLastSnapshotAndHasNoSideEffects(t *testing.T) {
 			return map[string]provider.Provider{"zhipu": prov}
 		}, m)
 
-	tr.PollAll(time.Now())
+	t0 := time.Now()
+	tr.PollAll(t0)
 	seeded := m.Quota("zhipu")
 	if seeded == nil || seeded.Err != "" || seeded.Billing != provider.BillingPlan {
 		t.Fatalf("seed poll did not commit a good snapshot: %+v", seeded)
@@ -266,22 +267,23 @@ func TestPollAllSyncFailureKeepsLastSnapshotAndHasNoSideEffects(t *testing.T) {
 
 	// The upstream starts 429-predicting a cooldown, then its usage endpoint
 	// breaks ("http 401" is a permanent fetch error: no retries).
-	m.RecordRateLimit("zhipu", time.Now().Add(80*time.Minute), Transient, 0)
+	m.RecordRateLimit("zhipu", t0.Add(80*time.Minute), Transient, 0)
 	snapshot = &provider.QuotaSnapshot{Billing: provider.BillingUnknown, Err: "http 401"}
-	tr.PollAll(time.Now())
+	tr.PollAll(t0.Add(time.Second))
 
 	if kept := m.Quota("zhipu"); kept == nil || kept.Err != "" ||
 		kept.Billing != provider.BillingPlan || !kept.AsOf.Equal(seeded.AsOf) {
 		t.Fatalf("failed sync mutated the last snapshot: %+v", kept)
 	}
-	if m.TargetHealthy("zhipu", "glm-5.3", time.Now()) {
+	if m.TargetHealthy("zhipu", "glm-5.3", t0.Add(time.Second)) {
 		t.Fatal("failed sync must not clear the 429 cooldown (no side effects)")
 	}
 
 	// Recovery: the next successful sync switches over and lifts the cooldown.
-	snapshot = recoveredSnapshot(time.Now(), 0.8)
-	tr.PollAll(time.Now())
-	if !m.TargetHealthy("zhipu", "glm-5.3", time.Now()) {
+	t2 := t0.Add(2 * time.Second)
+	snapshot = recoveredSnapshot(t2, 0.8)
+	tr.PollAll(t2)
+	if !m.TargetHealthy("zhipu", "glm-5.3", t2) {
 		t.Fatal("successful sync must clear the stale cooldown again")
 	}
 	if s := m.Quota("zhipu"); s.Err != "" || s.AsOf.Equal(seeded.AsOf) {

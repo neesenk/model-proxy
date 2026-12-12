@@ -3,33 +3,24 @@
 ## 适用范围
 
 修改 `internal/accounts/*`、`internal/routing/resolver.go`、
-`internal/providerbuild`、登录/登出、多账号 quota 或 decisions provider 解析时必读。
+`internal/providerbuild`、登录/登出或多账号 quota 解析时必读。
 
 ## 凭据文件
 
-池化 provider 使用 `~/.model-proxy/<name>_apikeys.json`。对曾使用旧格式的
-provider，单数 `<name>_apikey.json` 仅作为只读 fallback，包装成一条账号；
-`static` 从引入起只使用 plural pool，没有可运行的 legacy singular 路径。
+全部 provider（API-key 类、`static`、以及 OAuth 类 `aqp`/`codex`）统一使用账号池文件
+`~/.model-proxy/<name>_apikeys.json`（已移除旧单数 `_apikey.json` / `_oauth_auth.json`
+单账号回退路径）。
 
-文件 schema、稳定账号 ID、plural 优先/legacy fallback、原子保存和跨进程锁由
-`internal/accounts` 统一拥有；它只允许向存储叶子 `internal/credstore` 依赖以访问
+文件 schema、稳定账号 ID、原子保存和跨进程锁由
+`internal/accounts` 统一拥有（含 OS keychain 后端访问与原子文件写，为叶子包）。
 keychain/原子文件能力。该包暴露 `HomeDir()`（`os.UserHomeDir()`）供调用方显式解析路径，
 其余存储 API 接收已解析的 home directory、不隐式读取 HOME，
 也不得依赖 Config、Provider、Proxy、Web/CLI 或执行网络验证。
 
-**开关语义**（决策 24）：`credentials:` 是凭据存储的单一开关，同时驱动 apikey 池后端与
-credstore 的 OAuth 模式（config 加载点统一调 `accounts.SetProcessCredentialsMode`）。优先级为
-**env `MP_CRED_STORE` 非空 > config `credentials:` > 默认 file**；env 保留为已发布的显式 override，
-只作用于 OAuth 侧（`auto` 收敛为 opt-in 的探测语义，不再是默认）。env 与 config 不一致是唯一
-可能的分歧，`config check` 与启动/reload 日志各打一行说明两侧生效值与来源。此前池后端走 config
-`credentials:`、OAuth blob 走 env，两套开关语义割裂；收敛的代价是行为变更——此前未设开关、靠
-auto 默认进 keychain 的 OAuth blob，升级后默认按 file 读取，需显式设 `credentials: keychain`
-（或 env）继续读原条目。锁定测试 `internal/credstore/credstore_test.go`
-（`TestResolveModePriorityMatrix`、`TestConfigMismatchNote`）、`internal/cli/config/config_cmd_test.go`
-（`TestCLI_ConfigCheckCredentialsSummary`）。
+**开关语义**（决策 24）：`credentials:` 是全部凭据池（API-key 与 OAuth 统一）的唯一后端开关（`file` 默认 | `keychain`），config 加载点统一调 `accounts.SetProcessCredentialsMode` 生效（原仅用于旧单文件 OAuth 的 `MP_CRED_STORE` 与 `credstore.Ref` 已随纯池化一并移除）。锁定测试 `internal/cli/config_takeover_test.go`（`TestCLI_ConfigCheckCredentialsSummary`）。
 
 存储后端由 config `credentials:` 选择（`accounts.Backend`）：`file`（默认）把
-秘密值内联在 0600 pool JSON；`keychain` 经 credstore 把 api_key/access_key/
+秘密值内联在 0600 pool JSON；`keychain` 把 api_key/access_key/
 secret_key 写入 OS keychain（service "model-proxy"），pool 文件只含 metadata
 （`{version, accounts:[{id,label,added_at,...}]}`，秘密字段为空）——读写路径为
 `saveKeychain`/`loadSnapshotKeychain`，keychain 不可达、缺条目或 hydrated 凭据
@@ -46,7 +37,7 @@ Volcengine 的非 API-only 身份必须同时恢复 AK/SK 并复核同一 ID，�
 
 **取舍**（决策 22）：`credentials: keychain` 是用户显式的安全选择——后端不可达（headless Linux
 无 Secret Service、钥匙串被锁）或元数据账户的 keychain 条目丢失时，`accounts.Store` 的读写直接
-报错（`credstore.ErrUnavailable`/`ErrNotFound`），而不是悄悄退回读取明文池文件：回落会让「秘密
+报错（`errKeychainUnavailable`/`errKeychainNotFound`），而不是悄悄退回读取明文池文件：回落会让「秘密
 已进钥匙串」的预期在故障时无声失效，且明文文件可能正是用户想摆脱的东西。代价是 keychain 故障
 期间该 provider 整体不可用，需要修复后端，或把 `credentials:` 改回 `file` 走回迁（决策 25）。
 删除语义同样偏向不留孤儿：先删 keychain 条目成功才落元数据文件（删除失败则整个保存报错），
@@ -80,10 +71,8 @@ metadata-only 语义，CLI/Web 不得自行 `os.Remove` 或重写 pool。stdin�
 `0600`，保存使用同目录临时文件后 rename，避免读到半写 JSON。
 
 运行时构建只调用一次 `Store.LoadSnapshot`，由同一个结果携带 `Pool` 与
-`SourceMissing | SourceLegacy | SourcePlural`。plural 成功读取后始终是权威来源，
-即使账号列表为空也不能再读取 legacy；plural/legacy 不可读或 JSON 损坏时禁用该
-provider。只有 missing/legacy 来源允许普通 API-key provider 保持旧 file-backed
-路径；`static` 是 plural-only，missing/legacy 时同样不构建。
+`SourceMissing | SourcePlural`。plural 是唯一权威凭据来源：缺失、账号列表为空、
+不可读或 JSON 损坏时禁用该 provider（认证类 provider 与 `static` 均不构建）。
 
 同一次 `providerbuild.BuildProviders` pass 必须同时产出 runtime providers、`poolIndex`、
 `parentOf`；startup/reload 将 build 结果直接
@@ -104,7 +93,7 @@ Save 时写回；metadata-only 池的 ID 同时是现有 keychain namespace，�
 remove 后重新 login。
 
 API-key provider（当前包括 static、zhipu、deepseek、volcengine、
-kimi-code、mimo、qwen-plan、step-plan、openrouter、opencode-go、typesafe）与
+kimi-code、qwen-plan、step-plan、openrouter、opencode-go）与
 OAuth provider（aqp、codex）都支持池化（见下「OAuth 账号池」）。login 按 id
 去重，支持 label/replace，成功后触发热 reload。
 
@@ -117,10 +106,8 @@ OAuth provider（aqp、codex）都支持池化（见下「OAuth 账号池」）�
 ```
 
 **plural 凭据池按虚拟键展开，与池大小无关**——单账号池同样展开为
-`parent#<accountID>`，父名不是任何运行时键（只有 legacy 单文件/未登录的
-file-backed 实例保持裸名）。账号 id 是稳定身份：兄弟账号增删不改变本账号的
-键，token 用量、quota 快照与 request log 归属因此跨账号变更连续。历史版本
-单账号池绑裸名，跨越该边界的旧数据由键迁移重键（见下「键迁移（启动与 reload）」）。
+`parent#<accountID>`，父名不是任何运行时键。账号 id 是稳定身份：兄弟账号增删不改变本账号的
+键，token 用量、quota 快照与 request log 归属因此跨账号变更连续。
 
 每个虚拟实例必须把自己的 API key 绑定到 `provider.Config.BoundAPIKey`；同一
 provider 实例的 `AuthHeaders` 为 forward 以及采用该通用认证入口的
@@ -129,12 +116,12 @@ AccessKey/SecretKey 绑定到同一实例，供 V4-signed quota 调用；FetchMo
 （ListArkAgentPlanModel）同样用该虚拟自己的 AK/SK 签名（残留边界见
 「已知边界」）。不得恢复一套独立的 `cfg.Auth` 分支。
 
-volcengine 每账号包含 `{api_key, access_key, secret_key}`。绑定凭据存在时，`resolveAKSK` 必须排他使用该账号，不得回落到兄弟账号文件。chat-only 虚拟（`BoundAPIKey` 非空、无 AK/SK）是合法形态：Quota 与 FetchModels 都必须直接报 AK/SK 未配置，不得回读 legacy 单账号文件——legacy 回读仅保留给未绑定的单账号实例，且经 credstore Ref 读取（keychain 模式同样覆盖）。
+volcengine 每账号包含 `{api_key, access_key, secret_key}`。`resolveAKSK` 只使用绑定到本实例的 AK/SK。chat-only 虚拟（`BoundAPIKey` 非空、无 AK/SK）是合法形态：Quota 与 FetchModels 都必须直接报 AK/SK 未配置。
 
 ## OAuth 账号池（aqp/codex）
 
 aqp/codex 复用同一套池文件（`<name>_apikeys.json`）与机制（锁、原子写、
-SourcePlural 权威、虚拟键展开、spread/sticky、用量归属、键迁移），差异在
+SourcePlural 权威、虚拟键展开、spread/sticky、用量归属），差异在
 凭据形态与身份锚定：
 
 - **凭据 blob**：每账号的 OAuth 凭据整体存于 `Account.OAuth`（对 accounts 包
@@ -143,21 +130,16 @@ SourcePlural 权威、虚拟键展开、spread/sticky、用量归属、键迁移
   keychain 模式下 blob 为每账号一个 keychain 条目（`<name>/<id>/oauth`），超
   平台上限时按 codex 单文件先例显式回落 inline（0600 池文件）。
 - **条目超限**（决策 27）：OS 钥串后端有物理条目上限（darwin 命令行预算 ~3000 原始字节、
-  windows 凭据 blob 2560 字节；codex OAuth 档案典型 2.6-3.6KB，常超限）。credstore `Ref.Load`
-  的懒迁移写入被拒时**返回明文数据**：尺寸超限是 blob+后端的确定性属性，不是可用性或降级
-  问题，明文权威副本完好、后续每次 Load 都会重试并落回同处；此前一律 fail-closed 会让进程
-  明明读得到的凭据变得不可读。写入路径（`Save`/`KeychainSet`）按平台预检尺寸、提前返回
-  `ErrEntryTooLarge`（darwin 超限命令会在进程已启动后才被拒、搁置子进程）；错误类别与
-  `ErrUnavailable` 分开，排障与修复路径不同：前者改回 `credentials: file`，后者修后端。这与
-  决策 22 的「不可用 fail-closed」不冲突：可用性故障仍原样报错。锁定测试
-  `internal/credstore/credstore_test.go`（`TestRefLoadOversizedBlobKeepsServingPlaintext`、
-  `TestMapKeyringErrPreservesSizeClass`）。
-- **OAuth blob 的回迁与跨模式清理**（决策 25）：OAuth blob 不自动回迁，切回 file 需重新 login；
-  但 keychain Save/Load 会写无秘密的 `<authfile>.keychain-origin`（legacy keychain-only 首次
-  Load 补写），`Ref.Delete` 在当前 keychain 模式或 `.keychain-origin` / `.migrated.bak` 表明曾
-  使用 keychain 时一并删 keychain 条目；删除失败保留 origin marker 以便跨模式重试；纯 file 历史
-  无 marker/档案时永不触碰后端。锁定测试 `internal/accounts/store_restore_test.go`、
-  `internal/credstore/credstore_test.go`。
+  windows 凭据 blob 2560 字节；codex OAuth 档案典型 2.6-3.6KB，常超限）。写入路径按平台
+  预检尺寸、提前返回 `errKeychainEntryTooLarge`（darwin 超限命令会在进程已启动后才被拒、
+  搁置子进程），OAuth 池自动回落为 0600 池文件 inline；错误类别与 `errKeychainUnavailable`
+  分开，可用性故障仍按决策 22 fail-closed。锁定测试 `internal/accounts/keychain_backend_test.go`、
+  `internal/accounts/oauth_pool_keychain_test.go`。
+- **跨模式清理与回迁**（决策 25）：`credentials:` 从 `keychain` 切回 `file` 时由
+  `store_restore.go` 按条目回迁（部分条目缺失保留 metadata 并提示重新 login），并落无秘密的
+  `<pool>.keychain-origin` 标记；`RemoveAccount`/`RemoveAllAccounts` 依据该标记清理残留
+  keychain 条目，删除失败保留标记以便重试；纯 file 历史永不触碰后端。锁定测试
+  `internal/accounts/store_restore_test.go`。
 - **id 锚定**：`OAuthAccountID(upstream)` = sha256(上游账号身份)[:16]——aqp 用
   employee email、codex 用 chatgpt_account_id（缺失时回落 refresh_token 哈希）。
   id 在添加时一次性锚定，**token 轮换不重算**（normalizePool 跳过 OAuth 条目）。
@@ -166,16 +148,12 @@ SourcePlural 权威、虚拟键展开、spread/sticky、用量归属、键迁移
   归因的部署应保证 id_token 可解析出 chatgpt_account_id。
 - **provider 存储缝**：`provider.OAuthBlobStore`（Load/Save/Delete）——池化实例
   绑定 `poolOAuthStore`（providerbuild）：读走原子池读，**写（codex refresh 的
-  轮换 refresh_token）在池跨进程锁内 load→替换本条目→save**；无池时回落
-  `FileOAuthStore`（legacy 单文件路径，即历史行为）。
+  轮换 refresh_token）在池跨进程锁内 load→替换本条目→save**。
 - **登录**：`login.AddOAuthAccount` 在锁内 upsert——同上游身份 = **静默替换**
-  （重新授权；label/added_at 保留），首次建池时把 legacy 单账号文件吸收为条目
-  #1（见「凭据文件」节的 plural 权威规则）。Web Re-login 可带 `account=<id>`
+  （重新授权；label/added_at 保留）。Web Re-login 可带 `account=<id>`
   定向替换（授权到别的账号时报错，不改原账号）。
 - **畸形池 fail-closed**：OAuth provider 名下的 plural 池若含非 OAuth 条目
   （手误写入 API-key 池），整个 provider 禁用并 warn。
-- legacy `<name>_oauth_auth.json` 只在无池时生效（裸名单实例）；guard 已知密钥
-  集按账号枚举（标签 `oauth:<name>#<id>`）。
 
 ## 账号 label（显示名）
 
@@ -188,49 +166,13 @@ reload。运行时键里的 `#<accountID>` 哈希是关联用途，不做用户�
 虚拟键折叠为 `parent · <label>`（pure.js `providerDisplayName`），仅 Accounts
 页的 `id:` 副行展示完整 id 供删除/排查对号。
 
-## 键迁移（启动与 reload）
-
-历史版本把单账号 plural 池绑在裸父名下：这些数据（stats.db 分钟桶、
-quota_state.json 快照）在池恒虚拟键后必须跟随账号迁移，否则首次加账号/
-升级后全部视图失去历史。裸名 → 虚拟键的重键在两个时机执行
-（`internal/app/provider_key_migration.go` 派生 from→to，归属规则共用）：
-
-- **归属**：裸名历史记在池只有单账号的年代，归属 `added_at` 最早的现存账号
-  （不可解析/缺失按最新处理，id 作确定性 tie-break）；
-- **启动**（NewProxy 构建后、quota tracker Load 前）：
-  - **stats.db**：`Store.RenameProviderKey` 在 Bootstrap 内、基线恢复**之前**
-    执行——`minute_buckets`/`agent_buckets` 的裸名行与目标虚拟键行按桶合并
-    （计数加和、`last_request_at` 取 max），内存累计计数器随基线 seed 到新键；
-  - **quota_state.json**：`providers` 段的裸名条目改名为虚拟键（目标已存在时
-    丢弃较旧的裸名条目），sticky/health 短时效状态不迁移；
-- **reload**（`Proxy.Reload`）：OAuth re-login 首次转池发生在任意运行时刻，
-  不能等重启（2026-10-28 aqp 事故：转池到重启之间 token usage 全空）。quota
-  快照在 generation 交换**前**经 `runtime.Manager.RenameQuotaKeys` 搬到虚拟键
-  （同一「目标已存在则更新鲜」语义），stats 侧在交换**后**经
-  `stats.Flusher.RenameProviderKeyLive`：磁盘行、累计计数器、flusher diff
-  基线、pending 批次四者同迁，累计视图（/api/tokens）与区间查询当场一致，
-  不重启、不双计。交换后仍在途的旧代请求会把计数落回裸名键——量级为在途
-  请求个位数，下一次迁移（重启或再 reload）幂等吸收；
-- 迁移幂等（无裸名行即 no-op）、失败降级为 warning（历史留在旧键下），不阻塞
-  启动/reload；legacy 单文件 provider 不在迁移范围（无 plural 池）。
-
 ## Resolver
 
-所有“配置 provider 名 → 可运行 provider 实例”的路径统一经过 resolver：
+所有“配置 provider 名 → 可运行 provider 实例”的路径统一经过 `routing.Resolver`：
 
-- `Expand`：父 provider 展开为全部虚拟账号，用于正常路由和 failover；
-- `Pick`：为 decisions 等单目标调用选择一个 built 且 healthy 的虚拟账号。
+- `Expand`：将配置的 `RouteTarget`（可能是池化父名如 `zhipu`）按当前 generation 的 `poolIndex` 快照展开为全部可运行虚拟账号（`zhipu#<account>`），保留 `Model`/`Priority`/`Protocol`，供 `BuildExpandedRoutes` 构建完整路由与 failover 链。
 
-resolver 负责 identity mapping 和健康预过滤，不负责占用 half-open slot。权威 gate 仍由调用方的 `takeHalfOpenSlot` 完成。
-
-resolver 不持有 composition root `*Proxy`；它只依赖 `resolverState` 暴露的
-Manager health gate 与 generation-aware spread index 能力，以及当前
-`RuntimeSnapshot` 的 provider/pool map。无 session 的 spread 推进必须携带该
-snapshot 的 generation；reload 后到达的旧请求不得改变新 generation 的轮询
-位置。因此 pooled identity 选择不能顺带访问 reload、完整调度、Web 或其他
-Proxy 状态，也不得自行持有 health/spread map。
-
-任何 resolver 失败都必须 fail-closed，禁止继续使用池化父名构造无认证请求。
+`Resolver` 只负责身份映射（纯快照、无状态），不持有 composition root `*Proxy`，也不做健康/并发门禁预过滤（路由门禁与 `takeHalfOpenSlot` 留在转发循环与 `runtime.Manager`）。任何无效/未构建的虚拟账号在构建/派发门禁处 fail-closed，禁止继续使用池化父名构造无认证请求。
 
 ## Session sticky
 
@@ -251,30 +193,24 @@ spread 提前。quota 策略下，winning rank 还受 `quota_switch_margin` 约�
 
 ## 已知边界
 
-volcengine `FetchModels` 已按账号绑定：每个虚拟用自己的 AK/SK 签名 `ListArkAgentPlanModel`；chat-only 虚拟（无 AK/SK）返回 needs AK/SK 错误，不借用 legacy 单账号文件；未绑定的单账号实例传空 AK/SK，由实现经 credstore 回读 `<name>_apikey.json`。池化时 `models refresh` 仍取排序后首个虚拟——若该虚拟是 chat-only 则报 needs AK/SK，不会自动换用带 AK/SK 的兄弟虚拟。探测全失败时保留合并模型集，不写空。
+volcengine `FetchModels` 已按账号绑定：每个虚拟用自己的 AK/SK 签名 `ListArkAgentPlanModel`；chat-only 虚拟（无 AK/SK）返回 needs AK/SK 错误。池化时 `models refresh` 仍取排序后首个虚拟——若该虚拟是 chat-only 则报 needs AK/SK，不会自动换用带 AK/SK 的兄弟虚拟。探测全失败时保留合并模型集，不写空。
 
 ## 回归测试
 
-- 单账号池、多账号池和 legacy fallback；单账号 plural 池同样展开虚拟键
+- 单账号池与多账号池；单账号 plural 池同样展开虚拟键
   （`TestBuildProviders_SingleEntryPluralPoolBindsVirtualKey`）。
-- 键迁移：裸名 stats/quota 历史重键到最早账号的虚拟键（启动与 reload 双时机，含合并与幂等，
-  `TestStartupProviderKeyMigration_*`、stats 层 `TestRenameProviderKeyMergesBuckets`）；
-  无 plural 池的 provider 不迁移。
 - label 改名：持久化生效、账号 ID/凭据不动、未知 id 与非法 label fail-closed
-  （`accounts.TestSetLabel`、`admin.TestRenameAccount`）。
+  （`accounts.TestSetLabel`、`web.TestRenameAccount`）。
 - OAuth 池：展开虚拟键（`providerbuild.TestBuildProviders_UnrollsOAuthPool`）、
-  畸形池禁用、legacy 裸名单保持；`poolOAuthStore` 写回只动本账号
+  畸形池禁用；`poolOAuthStore` 写回只动本账号
   （`TestPoolOAuthStore_SaveReplacesOnlyOwnAccount`）；codex refresh 经 seam 落
   池（`provider.TestCodexOAuth_RefreshWritesBackThroughSeam`）；upsert 静默替换
-  保留 label/added_at、legacy 吸收为条目 #1（`login.TestAddOAuthAccount_*`）。
-- plural 与 legacy 并存时只用 plural；损坏/空 plural 必须零上游请求。
+  保留 label/added_at（`login.TestAddOAuthAccount_*`）。
+- 缺失/损坏/空 plural 必须零上游请求。
 - 空 key、空/重复/含 `#` 的账号 ID 和不完整 Volcengine AK/SK 必须拒绝。
 - keychain→file 的 Volcengine AK/SK 缺半、非 canonical ID、部分恢复、逐个重新
   login 与显式删除；marker 必须无秘密、0600、失败可重试，纯 file 无 marker 不碰
   keychain。
-- legacy-only 普通 provider 保持 file-backed；static 只接受 bound plural key。
-- BoundAPIKey 不读取虚拟名字对应的不存在文件。
+- BoundAPIKey 不读取文件。
 - session 稳定、不同 session 分流、账号冷却 failover，以及 pool spread 不跨
   winning rank 且遵守 quota switch margin。
-- decisions selector 的 pooled parent 解析。
-- resolver !ok 时没有任何上游请求。

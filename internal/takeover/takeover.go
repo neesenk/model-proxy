@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"model-proxy/internal/observe/logx"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,16 +13,13 @@ import (
 
 	"model-proxy/internal/catalog"
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/observe/logx"
 )
 
-// ErrNoFile signals that a takeover client's config file is absent.
-// RunTakeover treats this as a skip (warn + continue) for `all`/`""`, but as a
-// hard error for a single named client.
+// ErrNoFile signals that a takeover client's config file (or backup) is absent.
+// Batch runs (`all`/`""`) skip it; single-client runs return an error.
 var ErrNoFile = errors.New("takeover: client config file not present")
 
-// atomicWriteFile writes data via a unique temp file in the target directory
-// followed by rename, so a crash mid-write can never leave a truncated file
-// in place of the user's client config (docs/engineering/pitfalls.md #18).
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
@@ -52,82 +48,9 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	return os.Rename(tmpName, path)
 }
 
-// backup copies file verbatim into bakDir/<name>.bak (a clean copy, easy to
-// restore), and writes meta to bakDir/<name>.bak.meta. An existing backup is
-// not overwritten → idempotent. A missing source file returns ErrNoFile
-// so RunTakeover can skip the client (for `all`) rather than abort the batch.
-// Both files are written atomically: a truncated .bak would poison every
-// future takeover (the "existing backup is kept" idempotency rule would keep
-// the corrupt copy forever) and lose the user's original client config.
-// BackupScoped copies file verbatim into bakDir/<name>.bak with the takeover
-// scope recorded in the meta (ScopeMCP backups are exempt from the model
-// drift probe — the model part was never written). Backup is the ScopeAll
-// form kept for callers that do not choose.
+// BackupScoped copies file verbatim into bakDir/<name>.bak with metadata in
+// bakDir/<name>.bak.meta. Existing backups are preserved (idempotent).
 func BackupScoped(file, bakDir, name string, scope RewriteScope) error {
-	if err := backup(file, bakDir, name, scope); err != nil {
-		return err
-	}
-	return nil
-}
-
-func Backup(file, bakDir, name string) error {
-	return backup(file, bakDir, name, ScopeAll)
-}
-
-// MarkCreated records a takeover of a config file that did NOT exist (a
-// create:true template — stepcode's optional models.json): an empty .bak
-// plus a created:true meta. The .bak keeps drift's "taken over" marker
-// working; restore reads created:true and deletes the file again instead of
-// writing empty bytes back — the pre-takeover state was "no file". An
-// existing backup (created marker or real content) is never overwritten, so
-// a re-takeover keeps the original pre-takeover state restorable.
-func MarkCreated(file, bakDir, name string, scope RewriteScope) error {
-	if err := os.MkdirAll(bakDir, 0o700); err != nil {
-		return fmt.Errorf("create backup dir %s: %w", bakDir, err)
-	}
-	bak := filepath.Join(bakDir, name+".bak")
-	if _, err := os.Stat(bak); err == nil {
-		return nil
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("stat backup %s: %w", bak, err)
-	}
-	if err := atomicWriteFile(bak, nil, 0o600); err != nil {
-		return err
-	}
-	meta := map[string]any{
-		"backed_up_at": time.Now().Format(time.RFC3339),
-		"sha256":       Sha256hex(nil),
-		"path":         file,
-		"created":      true,
-	}
-	if scope != ScopeAll {
-		meta["scope"] = string(scope)
-	}
-	mb, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicWriteFile(bak+".meta", mb, 0o600)
-}
-
-// backupCreated reports whether the backup meta marks a created-file
-// takeover (see MarkCreated). Meta problems degrade to false — a real
-// (content) backup restores as content, as before.
-func backupCreated(bak string) bool {
-	mb, err := os.ReadFile(bak + ".meta")
-	if err != nil {
-		return false
-	}
-	var meta struct {
-		Created bool `json:"created"`
-	}
-	if err := json.Unmarshal(mb, &meta); err != nil {
-		return false
-	}
-	return meta.Created
-}
-
-func backup(file, bakDir, name string, scope RewriteScope) error {
 	if _, err := os.Stat(file); err != nil {
 		if os.IsNotExist(err) {
 			return ErrNoFile
@@ -139,10 +62,6 @@ func backup(file, bakDir, name string, scope RewriteScope) error {
 	}
 	bak := filepath.Join(bakDir, name+".bak")
 	if _, err := os.Stat(bak); err != nil {
-		// Only "backup does not exist" enters the create path. Any other
-		// Stat error (permissions, I/O, invalid path) must fail closed —
-		// treating it as "no backup" would overwrite an existing backup
-		// with the post-takeover file and lose the user's original config.
 		if !os.IsNotExist(err) {
 			return fmt.Errorf("stat backup %s: %w", bak, err)
 		}
@@ -153,13 +72,14 @@ func backup(file, bakDir, name string, scope RewriteScope) error {
 		if err := atomicWriteFile(bak, data, 0o600); err != nil {
 			return err
 		}
+		normalizedScope := normalizeScope(scope)
 		meta := map[string]any{
 			"backed_up_at": time.Now().Format(time.RFC3339),
 			"sha256":       Sha256hex(data),
 			"path":         file,
 		}
-		if scope != ScopeAll {
-			meta["scope"] = string(scope)
+		if normalizedScope != ScopeAll {
+			meta["scope"] = string(normalizedScope)
 		}
 		mb, err := json.MarshalIndent(meta, "", "  ")
 		if err != nil {
@@ -168,29 +88,122 @@ func backup(file, bakDir, name string, scope RewriteScope) error {
 		if err := atomicWriteFile(bak+".meta", mb, 0o600); err != nil {
 			return err
 		}
+	} else {
+		if err := widenBackupScope(bak+".meta", scope); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// restore copies bakDir/<name>.bak verbatim back to file. A missing backup
-// returns ErrNoFile so RunRestore can skip it (for `all`) symmetrically
-// with RunTakeover's skip of a client whose config was never present.
-// Before writing, the backup is verified against the sha256 Backup recorded
-// in <bak>.meta — restoring a corrupted/tampered backup over the user's last
-// copy must fail closed. A MISSING or unreadable/corrupt meta degrades to a
-// warning and proceeds: backups taken before meta existed (or whose meta was
-// lost) must stay restorable.
-// The restored file is written atomically — a crash mid-restore must not
-// destroy the last copy of the user's config.
-// A successful restore ends the takeover: the .bak marker and its .meta are
-// removed, so the drift check (which treats .bak existence as the taken-over
-// marker) reports the client as not taken over, and a later takeover takes a
-// fresh backup instead of keeping a stale one. Marker removal failures are
-// non-fatal — the config is already restored — and only warned about.
-// A created:true backup (MarkCreated — the file did not exist before the
-// takeover) restores by DELETING the file: the pre-takeover state was "no
-// file", and writing the empty backup back would leave an invalid config
-// behind.
+func normalizeScope(s RewriteScope) RewriteScope {
+	if s == "all" {
+		return ScopeAll
+	}
+	return s
+}
+
+func mergeScope(stored, next RewriteScope) RewriteScope {
+	stored = normalizeScope(stored)
+	next = normalizeScope(next)
+	if stored == ScopeAll || next == ScopeAll || stored != next {
+		return ScopeAll
+	}
+	return stored
+}
+
+func widenBackupScope(metaPath string, newScope RewriteScope) error {
+	mb, err := os.ReadFile(metaPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(mb, &meta); err != nil || meta == nil {
+		return nil
+	}
+	storedRaw, _ := meta["scope"].(string)
+	stored := normalizeScope(RewriteScope(storedRaw))
+	merged := mergeScope(stored, newScope)
+	if merged == stored && (merged != ScopeAll || storedRaw == "") {
+		return nil
+	}
+	if merged == ScopeAll {
+		delete(meta, "scope")
+	} else {
+		meta["scope"] = string(merged)
+	}
+	updated, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(metaPath, updated, 0o600)
+}
+
+func markMCPCreated(file, bakDir, name string, scope RewriteScope) error {
+	if err := os.MkdirAll(bakDir, 0o700); err != nil {
+		return fmt.Errorf("create backup dir %s: %w", bakDir, err)
+	}
+	bak := filepath.Join(bakDir, name+".bak")
+	if _, err := os.Stat(bak); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat backup %s: %w", bak, err)
+	}
+	created := filepath.Join(bakDir, name+".created")
+	if _, err := os.Stat(created); err == nil {
+		mb, err := os.ReadFile(created)
+		if err != nil {
+			return err
+		}
+		var meta map[string]any
+		if err := json.Unmarshal(mb, &meta); err != nil || meta == nil {
+			return nil
+		}
+		storedRaw, _ := meta["scope"].(string)
+		stored := normalizeScope(RewriteScope(storedRaw))
+		merged := mergeScope(stored, scope)
+		mergedStr := string(merged)
+		if mergedStr == "" {
+			mergedStr = "all"
+		}
+		if storedRaw == mergedStr {
+			return nil
+		}
+		meta["scope"] = mergedStr
+		updated, err := json.MarshalIndent(meta, "", "  ")
+		if err != nil {
+			return err
+		}
+		return atomicWriteFile(created, updated, 0o600)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat created marker %s: %w", created, err)
+	}
+	scopeStr := string(normalizeScope(scope))
+	if scopeStr == "" {
+		scopeStr = "all"
+	}
+	meta := map[string]any{
+		"path":       file,
+		"created_at": time.Now().Format(time.RFC3339),
+		"scope":      scopeStr,
+	}
+	mb, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(created, mb, 0o600)
+}
+
+// Backup copies file into bakDir/<name>.bak with ScopeAll.
+func Backup(file, bakDir, name string) error {
+	return BackupScoped(file, bakDir, name, ScopeAll)
+}
+
+// Restore copies bakDir/<name>.bak verbatim back to file after checking its
+// recorded sha256 (when present in .bak.meta), then removes the backup markers.
 func Restore(file, bakDir, name string) error {
 	bak := filepath.Join(bakDir, name+".bak")
 	data, err := os.ReadFile(bak)
@@ -203,14 +216,7 @@ func Restore(file, bakDir, name string) error {
 	if err := verifyBackupIntegrity(bak, data); err != nil {
 		return err
 	}
-	if backupCreated(bak) {
-		// Created-file takeover (MarkCreated): the pre-takeover state was
-		// "no file", so restore deletes it instead of writing the empty
-		// backup back — no proxy-specific fragment survives the restore.
-		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("restore %s: could not remove takeover-created file: %w", file, err)
-		}
-	} else if err := atomicWriteFile(file, data, preserveMode(file)); err != nil {
+	if err := atomicWriteFile(file, data, preserveMode(file)); err != nil {
 		return err
 	}
 	for _, marker := range []string{bak, bak + ".meta"} {
@@ -221,11 +227,6 @@ func Restore(file, bakDir, name string) error {
 	return nil
 }
 
-// preserveMode returns the existing file's permission bits, or 0600 when the
-// file does not exist yet. Takeover rewrites client configs that may hold
-// real API keys next to the injected proxy entry (claude settings.json, codex
-// config.toml, opencode.json): a hardcoded 0644 would widen a 0600 original to
-// world-readable, so the existing mode always wins and new files start at 0600.
 func preserveMode(path string) os.FileMode {
 	if info, err := os.Stat(path); err == nil {
 		return info.Mode().Perm()
@@ -233,11 +234,6 @@ func preserveMode(path string) os.FileMode {
 	return 0o600
 }
 
-// verifyBackupIntegrity checks `data` against the sha256 Backup wrote to
-// <bak>.meta. Meta problems (absent, unreadable, unparseable, sha256 field
-// empty) warn and pass — the meta is an integrity AID, not a restore
-// prerequisite; a sha256 that is present but does not match the backup bytes
-// is corruption and must block the restore.
 func verifyBackupIntegrity(bak string, data []byte) error {
 	mb, err := os.ReadFile(bak + ".meta")
 	if err != nil {
@@ -262,67 +258,33 @@ func Sha256hex(b []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-// BackupDir returns the backup directory: <configDir>/.model-proxy/
+// BackupDir returns the backup directory next to configPath: <configDir>/.model-proxy.
 func BackupDir(configPath string) string {
 	return filepath.Join(filepath.Dir(configPath), ".model-proxy")
 }
 
-// ---- top-level dispatch ----
+// ---- takeover/restore orchestration ----
 
-// ModelFacts carries the application-computed route table (derived routes
-// aggregated from provider model lists, explicit routes overriding) and
-// models.dev metadata used by metadata-writing clients. ModelFactsFor
-// computes the facts (catalog loading, hydration, source markers); the CLI
-// callers pass them in, and RunTakeover only rewrites client files and emits
-// warnings from the supplied facts.
+// ModelFacts carries the pruned route table and hydrated models.dev metadata.
 type ModelFacts struct {
-	Routes  map[string][]configdomain.RouteTarget
-	Meta    map[string]map[string]catalog.Model
-	Sources map[string]map[string]int
-	// Unreachable lists exposed models dropped from Routes because no target
-	// can serve them over a chat protocol (decisions-only providers, e.g.
-	// typesafe's jev — no chat conversion exists). RunTakeoverReportOpts logs
-	// them so the models' absence from written configs is explained.
-	Unreachable []string
-	// Disabled lists exposed models dropped from Routes because the operator
-	// disabled-model override (disabled_models.json) disables EVERY target —
-	// the same routes /v1/models hides. RunTakeoverReportOpts logs them so
-	// the models' absence from written configs is explained.
-	Disabled []string
-	// NotLoggedIn lists exposed models dropped from Routes because every
-	// target's provider cannot authenticate (no account logged in — the same
-	// authNotReady/expandTarget projection that keeps them out of /v1/models
-	// and forward). Empty when NO provider is authenticated at all: the
-	// fresh-setup abstain keeps the full list (login + re-takeover fills it).
-	// RunTakeoverReportOpts logs them so the models' absence from written
-	// configs is explained.
-	NotLoggedIn []string
-	// DisabledStoreWarning carries the fail-open degradation notice recorded
-	// when the operator disabled-model store (disabled_models.json) could not
-	// be read (ModelFactsFor detects it on the no-override path): the run
-	// proceeds UNFILTERED, so operator-disabled models may be written to
-	// client configs — the operator must see that the safety list was
-	// bypassed. Surfaced in TakeoverReport.Warnings and the stderr warnings.
+	Routes               map[string][]configdomain.RouteTarget
+	Meta                 map[string]map[string]catalog.Model
+	Sources              map[string]map[string]int
+	Unreachable          []string
+	Disabled             []string
+	NotLoggedIn          []string
 	DisabledStoreWarning string
-	// SourceDefault is the application's "metadata came from conservative
-	// defaults" marker value in Sources; a negative value disables warnings.
-	SourceDefault int
-	// DefaultContext/DefaultOutput describe the conservative fallback metadata
-	// referenced by warnings.
-	DefaultContext int64
-	DefaultOutput  int
+	SourceDefault        int
+	DefaultContext       int64
+	DefaultOutput        int
 }
 
-// AppliedClient records one client config rewritten by a takeover run; Note
-// carries the protocol auto-selection rationale when one applied.
+// AppliedClient records one client rewritten by a takeover run.
 type AppliedClient struct {
 	Name string
-	Note string
 }
 
-// TakeoverReport is the structured outcome of RunTakeoverReport: which client
-// configs were rewritten, which were skipped (batch mode, config file absent),
-// and the metadata-default warnings the run emitted.
+// TakeoverReport is the structured outcome of RunTakeoverReportOpts.
 type TakeoverReport struct {
 	Applied  []AppliedClient
 	Skipped  []string
@@ -336,63 +298,37 @@ type RestoreReport struct {
 	Warnings []string
 }
 
-func RunTakeover(cfg *configdomain.Config, which, bakDir string, facts ModelFacts, templatesDir string, mode ResolveMode) error {
-	return RunTakeoverOpts(cfg, which, bakDir, facts, templatesDir, DefaultTakeoverOptions(mode))
-}
-
-// RunTakeoverOpts is RunTakeover with full options (scope + subset
-// selections).
-func RunTakeoverOpts(cfg *configdomain.Config, which, bakDir string, facts ModelFacts, templatesDir string, opts TakeoverOptions) error {
-	_, err := RunTakeoverReportOpts(cfg, which, bakDir, facts, templatesDir, opts)
-	return err
-}
-
-// RewriteScope selects what a takeover writes: the model/provider part, the
-// MCP surface, or both (the default). Backups record the scope so drift and
-// restore can tell a model-only takeover from a full one.
+// RewriteScope selects what a takeover writes: models, MCP, or both.
 type RewriteScope string
 
 const (
-	ScopeAll   RewriteScope = ""      // provider/models + MCP (the CLI default)
-	ScopeModel RewriteScope = "model" // provider/models only; MCP untouched
-	ScopeMCP   RewriteScope = "mcp"   // MCP surface only; provider/models untouched
+	ScopeAll   RewriteScope = ""
+	ScopeModel RewriteScope = "model"
+	ScopeMCP   RewriteScope = "mcp"
 )
 
 func (s RewriteScope) Valid() bool {
 	switch s {
-	case ScopeAll, ScopeModel, ScopeMCP:
+	case ScopeAll, "all", ScopeModel, ScopeMCP:
 		return true
 	}
 	return false
 }
 
-// TakeoverOptions carries the run/preview shape beyond client resolution:
-// the protocol mode, the model/mcp scope, and optional SUBSET selections —
-// nil MCP/Models means "everything the gateway exposes", a non-nil list
-// writes only the named entries (the Web dialog's partial takeover).
+// TakeoverOptions carries scope and optional subset selections (nil = all).
 type TakeoverOptions struct {
-	Mode   ResolveMode
 	Scope  RewriteScope
-	MCP    []string // gateway server/route names to write (nil = all)
-	Models []string // exposed model names to write (nil = all)
-}
-
-// DefaultTakeoverOptions is the CLI-equivalent run: unified, full scope,
-// everything the gateway exposes.
-func DefaultTakeoverOptions(mode ResolveMode) TakeoverOptions {
-	return TakeoverOptions{Mode: mode}
+	MCP    []string
+	Models []string
 }
 
 func (o TakeoverOptions) validated() (TakeoverOptions, error) {
 	if !o.Scope.Valid() {
 		return o, fmt.Errorf("unknown takeover scope %q (want model|mcp|all)", o.Scope)
 	}
-	switch o.Mode {
-	case ModeUnified, ModeSplit:
-	default:
-		if !o.Mode.IsProtocol() {
-			return o, fmt.Errorf("unknown takeover mode %q (want unified|split|anthropic|openai|responses)", o.Mode)
-		}
+	o.Scope = normalizeScope(o.Scope)
+	if o.Scope != ScopeMCP && o.Models != nil && len(o.Models) == 0 {
+		return o, fmt.Errorf("no models selected for model takeover")
 	}
 	if len(o.MCP) > 0 {
 		seen := map[string]bool{}
@@ -415,129 +351,115 @@ func (o TakeoverOptions) validated() (TakeoverOptions, error) {
 	return o, nil
 }
 
-// RunTakeoverReport is RunTakeover plus a structured report for non-CLI
-// callers (the Web admin API): the logging/progress behavior is identical,
-// but applied/skipped clients and warnings also come back as data.
-func RunTakeoverReport(cfg *configdomain.Config, which, bakDir string, facts ModelFacts, templatesDir string, mode ResolveMode, scope RewriteScope) (TakeoverReport, error) {
-	return RunTakeoverReportOpts(cfg, which, bakDir, facts, templatesDir, TakeoverOptions{Mode: mode, Scope: scope})
+// RunTakeover executes a full-scope takeover for which (""/"all" or client name).
+func RunTakeover(cfg *configdomain.Config, which, bakDir string, facts ModelFacts) error {
+	return RunTakeoverOpts(cfg, which, bakDir, facts, TakeoverOptions{})
 }
 
-// RunTakeoverReportOpts is RunTakeoverReport with full options.
-func RunTakeoverReportOpts(cfg *configdomain.Config, which, bakDir string, facts ModelFacts, templatesDir string, opts TakeoverOptions) (TakeoverReport, error) {
+// RunTakeoverOpts executes a takeover with options.
+func RunTakeoverOpts(cfg *configdomain.Config, which, bakDir string, facts ModelFacts, opts TakeoverOptions) error {
+	_, err := RunTakeoverReportOpts(cfg, which, bakDir, facts, opts)
+	return err
+}
+
+// RunTakeoverReport executes a takeover with scope and returns a structured report.
+func RunTakeoverReport(cfg *configdomain.Config, which, bakDir string, facts ModelFacts, scope RewriteScope) (TakeoverReport, error) {
+	return RunTakeoverReportOpts(cfg, which, bakDir, facts, TakeoverOptions{Scope: scope})
+}
+
+// RunTakeoverReportOpts executes a takeover and returns applied/skipped/warnings.
+func RunTakeoverReportOpts(cfg *configdomain.Config, which, bakDir string, facts ModelFacts, opts TakeoverOptions) (TakeoverReport, error) {
 	var report TakeoverReport
 	opts, err := opts.validated()
 	if err != nil {
 		return report, err
 	}
-	clients, err := ResolveClientsMode(cfg, which, templatesDir, opts.Mode)
+	clients, err := ListClients(which)
 	if err != nil {
 		return report, err
 	}
-	// Intent journal BEFORE the first mutation (see journal.go): an
-	// interrupted previous run is surfaced, then superseded by this record.
-	if interrupted, jerr := beginOp(bakDir, "takeover", clients); jerr != nil {
-		logx.Warnf("takeover: %v (continuing with degraded crash recovery)", jerr)
-		report.Warnings = append(report.Warnings, "op journal unavailable: "+jerr.Error())
-	} else if interrupted != nil {
-		w := interruptedWarning(interrupted)
-		logx.Warnf("takeover: %s", w)
-		report.Warnings = append(report.Warnings, w)
-	}
-	routes := facts.Routes
-	meta := facts.Meta
 	if facts.DisabledStoreWarning != "" {
 		report.Warnings = append(report.Warnings, facts.DisabledStoreWarning)
 	}
 	report.Warnings = append(report.Warnings, MetadataWarnings(clients, cfg, facts)...)
-	EmitTakeoverWarnings(clients, cfg, meta, facts)
+	EmitTakeoverWarnings(clients, cfg, facts)
 	if len(facts.Unreachable) > 0 {
-		logx.Infof("  ~ excluded (no chat-protocol route — cannot be served to chat clients): %s",
-			strings.Join(facts.Unreachable, ", "))
+		logx.Infof("  ~ excluded (no chat-protocol route): %s", strings.Join(facts.Unreachable, ", "))
 	}
 	if len(facts.Disabled) > 0 {
-		logx.Infof("  ~ excluded (operator disabled — hidden from /v1/models): %s",
-			strings.Join(facts.Disabled, ", "))
+		logx.Infof("  ~ excluded (operator disabled): %s", strings.Join(facts.Disabled, ", "))
 	}
 	if len(facts.NotLoggedIn) > 0 {
-		logx.Infof("  ~ excluded (provider not logged in — hidden from /v1/models until `model-proxy login` + reload, then re-takeover): %s",
-			strings.Join(facts.NotLoggedIn, ", "))
+		logx.Infof("  ~ excluded (provider not logged in): %s", strings.Join(facts.NotLoggedIn, ", "))
 	}
 
-	// `all`/`""` expands to every client; a client whose config file isn't
-	// present (e.g. that agent isn't installed) is skipped with a warning
-	// rather than aborting the whole batch. A single named client still errors
-	// - the user asked for that one specifically.
 	batch := which == "" || which == "all"
-
-	// Two phases: ALL backups first, then all rewrites. Split mode emits
-	// several specs sharing one client file (one per protocol variant) —
-	// interleaved backup→rewrite would capture the already-rewritten file as
-	// the next variant's "original", and a later restore would resurrect
-	// another variant's provider entry.
-	var survivors []ClientSpec
 	for _, c := range clients {
 		logx.Infof("takeover %s: %s (backup -> %s/)", c.Name, c.File, bakDir)
-		if c.Note != "" {
-			logx.Infof("  %s", c.Note)
-		}
-		if err := BackupScoped(c.File, bakDir, c.Name, opts.Scope); err != nil {
-			createOK := errors.Is(err, ErrNoFile) && c.Template != nil && c.Template.Create
-			if createOK && batch {
-				// Batch mode only creates a missing config when the agent is
-				// installed — `all` must not materialize configs for agents
-				// the user never ran.
-				createOK = ClientInstalled(c.Template)
-			}
-			switch {
-			case createOK:
-				// create:true template (stepcode's optional models.json): no
-				// content to back up — a created marker stands in so restore
-				// deletes the file again.
-				if err := MarkCreated(c.File, bakDir, c.Name, opts.Scope); err != nil {
-					return report, fmt.Errorf("%s backup: %w", c.Name, err)
+		if opts.Scope != ScopeMCP || c.MCPFile == "" {
+			if err := BackupScoped(c.File, bakDir, c.Name, opts.Scope); err != nil {
+				if batch && errors.Is(err, ErrNoFile) {
+					logx.Infof("  ~ %s skipped (config not present: %s)", c.Name, c.File)
+					report.Skipped = append(report.Skipped, c.Name)
+					continue
 				}
-				logx.Infof("  ~ %s config not present — creating %s", c.Name, c.File)
-			case batch && errors.Is(err, ErrNoFile):
-				logx.Infof("  ~ %s skipped (config not present: %s)", c.Name, c.File)
-				report.Skipped = append(report.Skipped, c.Name)
-				continue
-			default:
 				return report, fmt.Errorf("%s backup: %w", c.Name, err)
 			}
-		}
-		if aux := mcpAuxFile(c.Template); aux != "" {
-			// A separate MCP storage file is part of the same takeover — its
-			// backup rides under <name>-mcp so the restore unit matches. A
-			// missing aux file is normal even for a named client (a fresh
-			// install never configured MCP): the rewrite creates it.
-			if err := BackupScoped(aux, bakDir, c.Name+"-mcp", opts.Scope); err != nil && !errors.Is(err, ErrNoFile) {
-				return report, fmt.Errorf("%s mcp backup: %w", c.Name, err)
+		} else {
+			if _, err := os.Stat(c.File); err != nil {
+				if os.IsNotExist(err) {
+					if batch {
+						logx.Infof("  ~ %s skipped (config not present: %s)", c.Name, c.File)
+						report.Skipped = append(report.Skipped, c.Name)
+						continue
+					}
+					if _, mcpErr := os.Stat(c.MCPFile); mcpErr != nil {
+						if os.IsNotExist(mcpErr) {
+							return report, fmt.Errorf("%s backup: %w", c.Name, ErrNoFile)
+						}
+						return report, fmt.Errorf("%s mcp stat: %w", c.Name, mcpErr)
+					}
+				} else {
+					return report, fmt.Errorf("%s config file %s: %w", c.Name, c.File, err)
+				}
 			}
 		}
-		survivors = append(survivors, c)
-	}
-	for _, c := range survivors {
-		if err := c.RewriteOpts(cfg, meta, routes, opts); err != nil {
+		if c.MCPFile != "" && opts.Scope != ScopeModel {
+			mcpBak := filepath.Join(bakDir, c.Name+"-mcp.bak")
+			mcpCreated := filepath.Join(bakDir, c.Name+"-mcp.created")
+			hasMCPBak, err := fileExists(mcpBak)
+			if err != nil {
+				return report, fmt.Errorf("%s mcp backup stat: %w", c.Name, err)
+			}
+			hasMCPCreated, err := fileExists(mcpCreated)
+			if err != nil {
+				return report, fmt.Errorf("%s mcp created stat: %w", c.Name, err)
+			}
+			if hasMCPCreated && !hasMCPBak {
+				if err := markMCPCreated(c.MCPFile, bakDir, c.Name+"-mcp", opts.Scope); err != nil {
+					return report, fmt.Errorf("%s mcp marker: %w", c.Name, err)
+				}
+			} else if err := BackupScoped(c.MCPFile, bakDir, c.Name+"-mcp", opts.Scope); err != nil {
+				if !errors.Is(err, ErrNoFile) {
+					return report, fmt.Errorf("%s mcp backup: %w", c.Name, err)
+				}
+				if err := markMCPCreated(c.MCPFile, bakDir, c.Name+"-mcp", opts.Scope); err != nil {
+					return report, fmt.Errorf("%s mcp marker: %w", c.Name, err)
+				}
+			}
+		}
+		if err := c.RewriteOpts(cfg, facts.Meta, facts.Routes, opts); err != nil {
 			return report, fmt.Errorf("%s rewrite: %w", c.Name, err)
 		}
-		if err := verifyRewrite(c, cfg, opts.Scope); err != nil {
-			return report, err
-		}
 		logx.Infof("  ✓ %s done", c.Name)
-		report.Applied = append(report.Applied, AppliedClient{Name: c.Name, Note: c.Note})
-	}
-	if err := finishOp(bakDir); err != nil {
-		logx.Warnf("takeover: %v", err)
-		report.Warnings = append(report.Warnings, err.Error())
+		report.Applied = append(report.Applied, AppliedClient{Name: c.Name})
 	}
 	return report, nil
 }
 
-// MetadataWarnings returns one warning per default-sourced model that a
-// metadata-writing client (opencode, pi, kimi) in this takeover set will
-// emit. claude/codex don't write per-model metadata, so they are skipped to
-// avoid noise.
-func MetadataWarnings(clients []ClientSpec, cfg *configdomain.Config, facts ModelFacts) []string {
+// MetadataWarnings returns one warning per default-sourced model when any
+// metadata-writing client is in the takeover set.
+func MetadataWarnings(clients []*Client, cfg *configdomain.Config, facts ModelFacts) []string {
 	if !WritesMetadata(clients) || facts.SourceDefault < 0 {
 		return nil
 	}
@@ -551,9 +473,8 @@ func MetadataWarnings(clients []ClientSpec, cfg *configdomain.Config, facts Mode
 	return out
 }
 
-// EmitTakeoverWarnings prints the run's warnings (the disabled-store
-// degradation notice plus MetadataWarnings) to stderr, one line each.
-func EmitTakeoverWarnings(clients []ClientSpec, cfg *configdomain.Config, meta map[string]map[string]catalog.Model, facts ModelFacts) {
+// EmitTakeoverWarnings prints the run's warnings to stderr.
+func EmitTakeoverWarnings(clients []*Client, cfg *configdomain.Config, facts ModelFacts) {
 	if facts.DisabledStoreWarning != "" {
 		fmt.Fprintln(os.Stderr, "warning: "+facts.DisabledStoreWarning)
 	}
@@ -562,228 +483,102 @@ func EmitTakeoverWarnings(clients []ClientSpec, cfg *configdomain.Config, meta m
 	}
 }
 
-func RunRestore(cfg *configdomain.Config, which, bakDir, templatesDir string) error {
-	_, err := RunRestoreReport(cfg, which, bakDir, templatesDir)
+// RunRestore restores client configs from their takeover backups.
+func RunRestore(which, bakDir string) error {
+	_, err := RunRestoreReport(which, bakDir)
 	return err
 }
 
-// RunRestoreReport is RunRestore plus a structured report for non-CLI
-// callers (the Web admin API).
-func RunRestoreReport(cfg *configdomain.Config, which, bakDir, templatesDir string) (RestoreReport, error) {
+// RunRestoreReport restores client configs and returns a structured report.
+func RunRestoreReport(which, bakDir string) (RestoreReport, error) {
 	var report RestoreReport
-	clients, batch, err := restoreClients(cfg, which, templatesDir)
+	clients, err := ListClients(which)
 	if err != nil {
 		return report, err
 	}
-	// Same intent journal as takeover (see journal.go).
-	if interrupted, jerr := beginOp(bakDir, "restore", clients); jerr != nil {
-		logx.Warnf("restore: %v (continuing with degraded crash recovery)", jerr)
-		report.Warnings = append(report.Warnings, "op journal unavailable: "+jerr.Error())
-	} else if interrupted != nil {
-		w := interruptedWarning(interrupted)
-		logx.Warnf("restore: %s", w)
-		report.Warnings = append(report.Warnings, w)
-	}
+	batch := which == "" || which == "all"
 	for _, c := range clients {
 		logx.Infof("restore %s: %s (from %s/)", c.Name, c.File, bakDir)
-		if err := Restore(c.File, bakDir, c.Name); err != nil {
-			if batch && errors.Is(err, ErrNoFile) {
+		mainBak := filepath.Join(bakDir, c.Name+".bak")
+		hasMain, err := fileExists(mainBak)
+		if err != nil {
+			return report, fmt.Errorf("%s restore: %w", c.Name, err)
+		}
+		var hasMCPBak, hasMCPCreated bool
+		mcpCreated := filepath.Join(bakDir, c.Name+"-mcp.created")
+		if c.MCPFile != "" {
+			hasMCPBak, err = fileExists(filepath.Join(bakDir, c.Name+"-mcp.bak"))
+			if err != nil {
+				return report, fmt.Errorf("%s mcp restore: %w", c.Name, err)
+			}
+			hasMCPCreated, err = fileExists(mcpCreated)
+			if err != nil {
+				return report, fmt.Errorf("%s mcp restore: %w", c.Name, err)
+			}
+		}
+		if !hasMain && !hasMCPBak && !hasMCPCreated {
+			if batch {
 				logx.Infof("  ~ %s skipped (no backup in %s/)", c.Name, bakDir)
 				report.Skipped = append(report.Skipped, c.Name)
 				continue
 			}
-			return report, fmt.Errorf("%s restore: %w", c.Name, err)
+			return report, fmt.Errorf("%s restore: %w", c.Name, ErrNoFile)
 		}
-		// A separate MCP storage file was backed up as <name>-mcp — restore
-		// it as part of the same takeover (missing backup = the aux file was
-		// never present before the takeover; try anyway, ErrNoFile is skipped
-		// below via the shared path).
-		if aux := mcpAuxFile(c.Template); aux != "" {
-			if err := Restore(aux, bakDir, c.Name+"-mcp"); err != nil && !errors.Is(err, ErrNoFile) {
-				return report, fmt.Errorf("%s mcp restore: %w", c.Name, err)
+		if hasMain {
+			if err := Restore(c.File, bakDir, c.Name); err != nil {
+				return report, fmt.Errorf("%s restore: %w", c.Name, err)
 			}
 		}
-		// Side artifacts the takeover wrote next to the client config (codex's
-		// model-catalog JSON) end with the takeover too.
-		if c.Template != nil && c.Template.Models != nil && c.Template.Models.CatalogFile != "" {
-			if err := os.Remove(expandHome(c.Template.Models.CatalogFile)); err != nil && !os.IsNotExist(err) {
-				logx.Warnf("takeover: restore %s: could not remove model catalog %s: %v", c.Name, c.Template.Models.CatalogFile, err)
+		if c.MCPFile != "" {
+			if hasMCPBak {
+				if err := Restore(c.MCPFile, bakDir, c.Name+"-mcp"); err != nil {
+					return report, fmt.Errorf("%s mcp restore: %w", c.Name, err)
+				}
+			} else if hasMCPCreated {
+				if err := os.Remove(c.MCPFile); err != nil && !os.IsNotExist(err) {
+					return report, fmt.Errorf("%s mcp remove created file: %w", c.Name, err)
+				}
+				if err := os.Remove(mcpCreated); err != nil && !os.IsNotExist(err) {
+					logx.Warnf("takeover: restore %s: could not remove created marker %s: %v", c.Name, mcpCreated, err)
+				}
+			}
+		}
+		if c.CatalogFile != "" {
+			if err := os.Remove(c.CatalogFile); err != nil && !os.IsNotExist(err) {
+				logx.Warnf("takeover: restore %s: could not remove model catalog %s: %v", c.Name, c.CatalogFile, err)
 			}
 		}
 		logx.Infof("  ✓ %s restored", c.Name)
 		report.Restored = append(report.Restored, c.Name)
 	}
-	if err := finishOp(bakDir); err != nil {
-		logx.Warnf("restore: %v", err)
-		report.Warnings = append(report.Warnings, err.Error())
-	}
 	return report, nil
 }
 
-// restoreClients resolves the client set for restore — deliberately WITHOUT
-// protocol auto-selection: a backup marker belongs to whichever variant a
-// past takeover applied, and the config may have changed since, so re-running
-// selection could pick a variant that was never taken over. A multi-variant
-// family name (or ""/"all") expands to EVERY variant of the family with
-// batch semantics (missing backups are skipped); any other exact name
-// restores that one strictly (missing backup is a hard error).
-func restoreClients(cfg *configdomain.Config, which, templatesDir string) ([]ClientSpec, bool, error) {
-	clients, err := ListClients(cfg, "", templatesDir)
-	if err != nil {
-		return nil, false, err
+func fileExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
 	}
-	if which == "" || which == "all" {
-		return clients, true, nil
+	if os.IsNotExist(err) {
+		return false, nil
 	}
-	families := map[string][]ClientSpec{}
-	for _, c := range clients {
-		f := c.Template.ClientFamily()
-		families[f] = append(families[f], c)
-	}
-	if variants, ok := families[which]; ok && len(variants) > 1 {
-		return variants, true, nil
-	}
-	for _, c := range clients {
-		if c.Name == which {
-			return []ClientSpec{c}, false, nil
-		}
-	}
-	if variants, ok := families[which]; ok {
-		return variants, false, nil // single-variant family named differently
-	}
-	return nil, false, fmt.Errorf("unknown takeover client %q — available templates: %s", which, clientNames(clients))
+	return false, err
 }
 
-func clientNames(clients []ClientSpec) string {
-	names := make([]string, 0, len(clients))
-	for _, c := range clients {
-		names = append(names, c.Name)
-	}
-	return strings.Join(names, ", ")
-}
-
-type ClientSpec struct {
-	Name    string
-	File    string
-	Rewrite func(cfg *configdomain.Config, meta map[string]map[string]catalog.Model, routes map[string][]configdomain.RouteTarget) error
-	// RewriteOpts applies the same rewrite with full options (scope + MCP/
-	// model subset selections). Derived from the template (plus the split
-	// model filter); plain Rewrite stays for direct template adapters.
-	RewriteOpts func(cfg *configdomain.Config, meta map[string]map[string]catalog.Model, routes map[string][]configdomain.RouteTarget, opts TakeoverOptions) error
-	// Template is the resolved client template (preset or user-defined) —
-	// doctor's drift probe and facts' metadata decision read it.
-	Template *Template
-	// Note carries the auto-selection rationale when ResolveClients picked
-	// this variant from a multi-template family ("" for exact-name or
-	// single-variant resolution). RunTakeover logs it.
-	Note string
-}
-
-// ClientInstalled reports whether the agent a template targets is present on
-// this machine: its config file exists, or — for create:true templates whose
-// config file is OPTIONAL (stepcode's models.json, zcode's
-// provider_config.json, workbuddy's models.json — the agent creates them
-// only when the user customizes) — the agent's config directory exists.
-// This is the single authoritative installed-detection: the config-init
-// wizard, `takeover all` batch creation and the Web surface projection all
-// share it.
-func ClientInstalled(t *Template) bool {
-	if t == nil {
-		return false
-	}
-	if _, err := os.Stat(t.File); err == nil {
-		return true
-	}
-	if t.Create {
-		if st, err := os.Stat(filepath.Dir(t.File)); err == nil && st.IsDir() {
-			return true
-		}
-	}
-	return false
-}
-
-// ListClients resolves the client set for which ("" / "all" = every template,
-// sorted by name; otherwise the single named template) from embedded presets
-// overridden by user templates in templatesDir ("" = DefaultTemplatesDir()).
-// An unknown name is a hard error listing the available templates.
-func ListClients(cfg *configdomain.Config, which, templatesDir string) ([]ClientSpec, error) {
-	if templatesDir == "" {
-		templatesDir = DefaultTemplatesDir()
-	}
-	templates, err := LoadTemplates(templatesDir)
-	if err != nil {
-		return nil, err
-	}
-	if which != "" && which != "all" {
-		var found *Template
-		for _, t := range templates {
-			if t.Name == which {
-				found = t
-				break
-			}
-		}
-		if found == nil {
-			names := make([]string, 0, len(templates))
-			for _, t := range templates {
-				names = append(names, t.Name)
-			}
-			return nil, fmt.Errorf("unknown takeover client %q — available templates: %s", which, strings.Join(names, ", "))
-		}
-		templates = []*Template{found}
-	}
-	out := make([]ClientSpec, 0, len(templates))
-	for _, t := range templates {
-		t := t
-		out = append(out, ClientSpec{
-			Name:        t.Name,
-			File:        t.File,
-			Template:    t,
-			Rewrite:     t.Rewrite,
-			RewriteOpts: t.RewriteOpts,
-		})
-	}
-	return out, nil
-}
-
-// WritesMetadata reports whether any client in the set writes per-model
-// metadata (templates with a models: block). Used to skip the models.dev fetch for
-// claude/codex-only takeovers.
-func WritesMetadata(clients []ClientSpec) bool {
-	for _, c := range clients {
-		if c.Template != nil && c.Template.Models != nil {
-			return true
-		}
-	}
-	return false
-}
-
-// ReadJSONConfig reads a JSON config file (returns an empty map if absent).
+// ReadJSONConfig reads a JSON object file (returns an empty map if absent).
 func ReadJSONConfig(file string) (map[string]any, error) {
-	data, err := os.ReadFile(file)
+	data, err := readOptionalFile(file)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return map[string]any{}, nil
-		}
 		return nil, err
 	}
-	var v map[string]any
-	if err := json.Unmarshal(data, &v); err != nil {
-		return nil, err
-	}
-	if v == nil {
-		v = map[string]any{}
-	}
-	return v, nil
+	return decodeJSONMap(data)
 }
 
+// WriteJSONConfig encodes v as indented JSON and writes it atomically.
 func WriteJSONConfig(file string, v map[string]any) error {
 	out, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(file)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	return atomicWriteFile(file, out, preserveMode(file))
+	return writeAtomicEnsuringDir(file, out)
 }

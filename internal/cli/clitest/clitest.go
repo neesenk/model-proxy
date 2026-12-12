@@ -133,6 +133,9 @@ func runCLICommand(t *testing.T, stdin *strings.Reader, home, cwd, subcmd, cfgPa
 	if home == "" {
 		home = t.TempDir()
 	}
+	if cfgPath != "" {
+		SeedProviderStoreFromConfig(t, home, cfgPath)
+	}
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
@@ -165,7 +168,10 @@ func SetStdin(t *testing.T, s string) {
 		t.Fatal(err)
 	}
 	os.Stdin = r
-	t.Cleanup(func() { os.Stdin = orig })
+	t.Cleanup(func() {
+		os.Stdin = orig
+		_ = r.Close()
+	})
 	if _, err := w.Write([]byte(s)); err != nil {
 		t.Fatal(err)
 	}

@@ -75,22 +75,6 @@ func (m *Manager) ResetHealth(name string, parentOf map[string]string) (cleared 
 			cleared = append(cleared, providerName)
 		}
 	}
-	// unfreeze is the operator saying "retry now": the quality EWMA must not
-	// keep demoting a provider the operator just cleared.
-	if cur := m.qualitySnapshot(); len(cur) > 0 {
-		next := make(map[string]providerQuality, len(cur))
-		pruned := false
-		for providerName, q := range cur {
-			if match(providerName) {
-				pruned = true
-				continue
-			}
-			next[providerName] = q
-		}
-		if pruned {
-			m.storeQualityLocked(next)
-		}
-	}
 	for key := range m.modelLocks {
 		if match(key.Provider) {
 			delete(m.modelLocks, key)
@@ -244,7 +228,6 @@ func (m *Manager) RecordSuccess(name, model string, generation uint64) {
 	// A 2xx through this account is the credential proving itself: the
 	// forwarding-path denial (if any) is over.
 	delete(m.denials, name)
-	m.recordQualityLocked(name, 0, time.Now())
 }
 
 // RecordFailure increments a provider's consecutive-failure streak and opens
@@ -273,7 +256,6 @@ func (m *Manager) RecordFailure(name string, threshold int, cooldown, persist ti
 	if state.consecutiveFailures >= threshold && now.Sub(state.streakStartedAt) >= persist {
 		state.circuitOpenUntil = now.Add(cooldown)
 	}
-	m.recordQualityLocked(name, 1, now)
 }
 
 // GatewayRefusalThreshold is how many CONSECUTIVE gateway refusals (spanning
@@ -359,27 +341,47 @@ func (m *Manager) RecordModelFailure(providerName, model string, lockout time.Du
 // "everything available" and terminates as a bare 502 with no Retry-After.
 // Saturation participates the same way and for the same reason: the scheduler
 // drops a saturated account before any upstream can 429.
-func (m *Manager) CooldownState(targets []Target, now time.Time, quotaMaxAge time.Duration) (allDown, allRateLimited bool, earliest time.Time) {
+// WaitState is the joint post-pass health/quota/concurrency snapshot for the
+// forward wait-retry loop, captured under a single lock acquisition so
+// AllDown, Waitable, and RecoveredUntried always observe one consistent state.
+type WaitState struct {
+	AllDown          bool
+	AllRateLimited   bool
+	Earliest         time.Time
+	Waitable         []Target
+	RecoveredUntried bool
+}
+
+// EvaluateWaitState inspects targets once under m.mu for the wait-retry
+// decision: whether every target is unavailable (and whether all down reasons
+// are rate-limit/quota/saturation), the soonest recovery horizon, which
+// targets are blocked solely on full concurrency slots, and whether any
+// available target was not tried in the finished pass.
+func (m *Manager) EvaluateWaitState(targets []Target, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) WaitState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(targets) == 0 {
-		return false, false, time.Time{}
+		return WaitState{}
 	}
+	var out WaitState
+	anyFree := false
 	for _, target := range targets {
-		// Saturation counts like any other unavailability; model locks stay
-		// out of it, as documented above.
 		if m.slotFreeLocked(target, now, quotaMaxAge) {
-			return false, false, time.Time{}
+			anyFree = true
+			if !tried[target.Provider] {
+				out.RecoveredUntried = true
+			}
+		} else if m.waitableLocked(target, now, quotaMaxAge) {
+			out.Waitable = append(out.Waitable, target)
 		}
 	}
+	if anyFree {
+		return out
+	}
 
-	allDown, allRateLimited = true, true
+	out.AllDown, out.AllRateLimited = true, true
 	for _, target := range targets {
 		state := m.health[target.Provider]
-		// Quota exhaustion is a rate-limit-class down reason: the account IS
-		// limited, just measured proactively instead of via an upstream 429.
-		// A target is down while EITHER reason holds, so its recovery time is
-		// the later of the two.
 		var rateLimitUntil time.Time
 		if state != nil && now.Before(state.rateLimitedUntil) {
 			rateLimitUntil = state.rateLimitedUntil
@@ -387,15 +389,12 @@ func (m *Manager) CooldownState(targets []Target, now time.Time, quotaMaxAge tim
 		if quotaUntil := QuotaExhaustedUntil(m.quotas[target.Provider], now, quotaMaxAge); quotaUntil.After(rateLimitUntil) {
 			rateLimitUntil = quotaUntil
 		}
-		// A full concurrency slot-set is a rate-limit-class down reason with no
-		// time horizon: it lifts the moment a request completes (earliest
-		// clamps to now below).
 		rateLimited := !rateLimitUntil.IsZero() || m.saturatedLocked(target.Provider)
 		circuitOpen := state != nil && !state.circuitOpenUntil.IsZero() && now.Before(state.circuitOpenUntil)
 		var until time.Time
 		switch {
 		case rateLimited && circuitOpen:
-			allRateLimited = false
+			out.AllRateLimited = false
 			until = rateLimitUntil
 			if state.circuitOpenUntil.After(until) {
 				until = state.circuitOpenUntil
@@ -403,40 +402,33 @@ func (m *Manager) CooldownState(targets []Target, now time.Time, quotaMaxAge tim
 		case rateLimited:
 			until = rateLimitUntil
 		case circuitOpen:
-			allRateLimited = false
+			out.AllRateLimited = false
 			until = state.circuitOpenUntil
 		default:
-			allRateLimited = false
+			out.AllRateLimited = false
 			until = now
 		}
 		if until.Before(now) {
 			until = now
 		}
-		if earliest.IsZero() || until.Before(earliest) {
-			earliest = until
+		if out.Earliest.IsZero() || until.Before(out.Earliest) {
+			out.Earliest = until
 		}
 	}
-	return allDown, allRateLimited, earliest
+	return out
+}
+
+// CooldownState inspects a route's target providers for the wait-retry
+// decision (delegates to EvaluateWaitState).
+func (m *Manager) CooldownState(targets []Target, now time.Time, quotaMaxAge time.Duration) (allDown, allRateLimited bool, earliest time.Time) {
+	ws := m.EvaluateWaitState(targets, nil, now, quotaMaxAge)
+	return ws.AllDown, ws.AllRateLimited, ws.Earliest
 }
 
 // HasRecoveredUntried reports the TOCTOU case: a target is available now but
-// was NOT tried in the failed pass. A freshly quota-exhausted target never
-// counts as recovered — the skip means it was deliberately not called, and
-// treating it as "recovered" would spin idle rescheduling rounds on an
-// all-exhausted route.
+// was NOT tried in the failed pass (delegates to EvaluateWaitState).
 func (m *Manager) HasRecoveredUntried(targets []Target, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, target := range targets {
-		state := m.health[target.Provider]
-		if !QuotaExhaustedUntil(m.quotas[target.Provider], now, quotaMaxAge).IsZero() {
-			continue
-		}
-		if (state == nil || state.available(now)) && !m.saturatedLocked(target.Provider) && !tried[target.Provider] {
-			return true
-		}
-	}
-	return false
+	return m.EvaluateWaitState(targets, tried, now, quotaMaxAge).RecoveredUntried
 }
 
 func (m *Manager) RecordRateLimit(name string, until time.Time, kind RateLimitKind, generation uint64) bool {

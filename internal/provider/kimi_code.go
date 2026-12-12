@@ -2,10 +2,12 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"model-proxy/internal/display"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -55,27 +57,13 @@ func init() {
 // /usages + /models endpoints) and x-api-key (Anthropic /v1/messages endpoint),
 // so one provider config serves both protocols. Overrides ApiKeyBase.AuthHeaders
 // (which only sets Bearer + deletes x-api-key). Mirrors DeepSeekProvider.
-func (p *KimiCodeProvider) AuthHeaders(req *http.Request) error {
-	key, err := p.LoadKey()
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("x-api-key", key)
-	return nil
-}
+func (p *KimiCodeProvider) AuthHeaders(req *http.Request) error { return p.dualAuthHeaders(req) }
 
 // RewriteRequest is a no-op: the proxy selects the upstream base URL by protocol
 // (anthropic_base_url for /messages, openai_base_url otherwise). Kimi Code
 // customizes only auth (see AuthHeaders).
-func (p *KimiCodeProvider) RewriteRequest(targetURL string, body []byte, path string) (string, []byte) {
-	return targetURL, body
-}
-
-func (p *KimiCodeProvider) Logout() error { return p.DeleteKey() }
-
-func (p *KimiCodeProvider) FetchModels() ([]string, error) {
-	return fetchModelsBearer(p.cfg, p.AuthHeaders)
+func (p *KimiCodeProvider) FetchModels(ctx context.Context) ([]string, error) {
+	return fetchModelsBearerContext(ctx, p.cfg, p.AuthHeaders)
 }
 
 // FetchModelInfos is the display-name-aware FetchModels upgrade (see
@@ -92,13 +80,7 @@ func (p *KimiCodeProvider) FetchModelInfos() ([]ModelInfo, error) {
 // cfg.UsageURL when set (test/mirror override). Returns "" when neither is set
 // (not configured → Quota treats it as unmeasured).
 func (p *KimiCodeProvider) usagesURL() string {
-	if p.cfg.UsageURL != "" {
-		return p.cfg.UsageURL
-	}
-	if p.cfg.OpenAIBaseURL == "" {
-		return ""
-	}
-	return strings.TrimRight(p.cfg.OpenAIBaseURL, "/") + "/usages"
+	return derivedUsageURL(p.cfg, "/usages")
 }
 
 // Quota GETs /usages and parses the membership quota envelope. On any failure
@@ -107,66 +89,39 @@ func (p *KimiCodeProvider) usagesURL() string {
 // rather than crashing the poll. 404 specifically means "membership not active
 // / usage endpoint unavailable" — surfaced as a hint.
 func (p *KimiCodeProvider) Quota() (*QuotaSnapshot, error) {
-	url := p.usagesURL()
-	if url == "" {
-		return &QuotaSnapshot{Billing: BillingUnknown, Err: "openai_base_url not set"}, nil
-	}
-	headers := map[string]string{"Accept": "application/json"}
-	for k, v := range p.cfg.Headers {
-		headers[k] = v
-	}
-	body, fail, ok := usageGet(url, p.cfg.ProxyURL, p.AuthHeaders, headers, func(code int) string {
-		switch code {
-		case 404:
-			return "HTTP 404 — usage endpoint unavailable (no Kimi Code membership?)"
-		case 401, 403:
-			return fmt.Sprintf("HTTP %d — check API key", code)
-		}
-		return fmt.Sprintf("HTTP %d", code)
-	})
-	if !ok {
-		return fail, nil
-	}
-	s, _ := ParseKimiCodeQuota(body, "")
-	if s == nil {
-		return quotaFormatSnapshot("not kimi-code usages format", body), nil
-	}
-	return s, nil
+	return fetchJSONQuota(
+		p.usagesURL(),
+		p.cfg.ProxyURL,
+		p.AuthHeaders,
+		p.cfg.Headers,
+		"HTTP 404 — usage endpoint unavailable (no Kimi Code membership?)",
+		"not kimi-code usages format",
+		ParseKimiCodeQuota,
+	)
 }
 
 // Usage prints the Kimi Code membership quota. On fetch failure falls back to
 // listing config models (volcengine pattern) so `usage kimi-code` is never mute.
 func (p *KimiCodeProvider) Usage() error {
-	fmt.Printf("%s %s\n", display.Dim("Provider:  "), display.Bold(display.Blue(p.cfg.ProviderName)))
-	s, err := p.Quota()
-	if err != nil || s == nil || s.Billing != BillingPlan {
-		why := "unavailable"
-		if s != nil && s.Err != "" {
-			why = s.Err
-		}
-		fmt.Printf("%s %s\n", display.Dim("Usage:      "), display.Red("("+why+")"))
-		fmt.Printf("%s check quota at %s or via the Kimi Code CLI /usage command\n", display.Dim("            "), display.Cyan("https://www.kimi.com/code/console"))
-		listConfigModels(p.cfg.Models)
-		return nil
-	}
-	fmt.Printf("%s %s\n", display.Dim("Plan:       "), display.Magenta(display.Or(s.Plan, "Kimi Code membership")))
-	DecorateExhaustionEta(p.cfg.ProviderName, s)
-	for _, w := range s.Windows {
-		line := formatQuotaWindowLine(w)
-		if w.Ultimate {
-			line += exhaustionHint(s.ExhaustionEta, time.Now())
-		}
-		fmt.Println(line)
-		// Kimi Code token windows use an abstract 0-100 scale — the absolute
-		// used/total IS the percentage already shown by the bar, so it's
-		// redundant. Show the absolute line only for money windows (extra-usage
-		// wallet / monthly cap), where the amount is meaningful.
-		if w.Kind == "money" && w.Total > 0 {
-			fmt.Printf("%s %.0f used / %.0f total (%.0f remaining)\n",
-				display.Dim(display.Pad("Usage:", 18)), w.Used, w.Total, w.Total-w.Used)
-		}
-	}
-	return nil
+	return printPlanUsage(
+		p.cfg.ProviderName,
+		"            ", "check quota at "+display.Cyan("https://www.kimi.com/code/console")+" or via the Kimi Code CLI /usage command",
+		"Kimi Code membership",
+		p.cfg.Models,
+		p.Quota,
+		false,
+		func(s *QuotaSnapshot) {
+			for _, w := range s.Windows {
+				printQuotaWindowLine(w, s.ExhaustionEta)
+				// Kimi Code token windows use an abstract 0-100 scale; show
+				// the absolute line only for money windows.
+				if w.Kind == "money" && w.Total > 0 {
+					fmt.Printf("%s %.0f used / %.0f total (%.0f remaining)\n",
+						display.Dim(display.Pad("Usage:", 18)), w.Used, w.Total, w.Total-w.Used)
+				}
+			}
+		},
+	)
 }
 
 // ParseKimiCodeQuota parses the Kimi Code /usages body into a QuotaSnapshot.
@@ -253,8 +208,8 @@ func ParseKimiCodeQuota(body []byte, account string) (*QuotaSnapshot, error) {
 			detail = map[string]any{} // window-only label still useful
 		}
 		secs := kimiWindowSeconds(numToInt(l.Window.Duration), l.Window.TimeUnit)
-		label := kimiLimitLabel(detail, numToInt(l.Window.Duration), l.Window.TimeUnit, secs)
-		w, ok := kimiWindowFromDetail(detail, label, secs)
+		label := kimiLimitLabel(detail, secs)
+		w, ok := kimiWindowFromDetail(detail, label)
 		if !ok {
 			continue
 		}
@@ -268,7 +223,7 @@ func ParseKimiCodeQuota(body []byte, account string) (*QuotaSnapshot, error) {
 		order++
 	}
 	if summary := asMap(u.Usage); summary != nil {
-		if w, ok := kimiWindowFromDetail(summary, "Weekly limit", 0); ok {
+		if w, ok := kimiWindowFromDetail(summary, "Weekly limit"); ok {
 			w.Kind = "tokens"
 			w.Duration = 7 * 24 * time.Hour
 			tws = append(tws, tw{w: w, dur: 7 * 24 * time.Hour, order: order})
@@ -339,23 +294,13 @@ func ParseKimiCodeQuota(body []byte, account string) (*QuotaSnapshot, error) {
 	// If we couldn't find an Ultimate (weekly) window, the membership state is
 	// unmeasured — degrade to BillingUnknown so the scheduler falls back to
 	// priority-based ordering rather than a bogus 0 surplus.
-	if !hasUltimate(s.Windows) {
+	if ultimateWindow(s) == nil {
 		s.Billing = BillingUnknown
 		s.RemainingPct = -1
 		return s, nil
 	}
 	s.RemainingPct = ultimateRemaining(s.Windows)
 	return s, nil
-}
-
-// hasUltimate reports whether any window is marked Ultimate.
-func hasUltimate(windows []QuotaWindow) bool {
-	for i := range windows {
-		if windows[i].Ultimate {
-			return true
-		}
-	}
-	return false
 }
 
 // asMap unmarshals a RawMessage into a map[string]any, returning nil on failure
@@ -375,7 +320,7 @@ func asMap(raw json.RawMessage) map[string]any {
 // record. used is derived from `remaining` when `used` is absent (the CLI parser
 // does the same — field spelling drifts). Returns ok=false when neither used nor
 // limit is present (nothing to display).
-func kimiWindowFromDetail(detail map[string]any, label string, _ int64) (QuotaWindow, bool) {
+func kimiWindowFromDetail(detail map[string]any, label string) (QuotaWindow, bool) {
 	limit := intFromKeys(detail, "limit")
 	used := intFromKeys(detail, "used")
 	if used == nil {
@@ -446,7 +391,7 @@ func kimiWindowSeconds(duration int, timeUnit string) int64 {
 
 // kimiLimitLabel builds a display label for a limits[] entry, preferring the
 // detail's name/title; else a duration-based label ("5h limit", "7d limit").
-func kimiLimitLabel(detail map[string]any, duration int, timeUnit string, secs int64) string {
+func kimiLimitLabel(detail map[string]any, secs int64) string {
 	if name := strFromKeys(detail, "name", "title", "scope"); name != "" {
 		return name
 	}
@@ -463,8 +408,6 @@ func kimiLimitLabel(detail map[string]any, duration int, timeUnit string, secs i
 			return fmt.Sprintf("%ds limit", secs)
 		}
 	}
-	_ = duration
-	_ = timeUnit
 	return "Limit"
 }
 
@@ -557,4 +500,39 @@ func parseKimiTime(s string) time.Time {
 		}
 	}
 	return time.Time{}
+}
+
+// KimiCodeErrorTranslator renders Kimi Code's error dialect into the common
+// faults. KimiCodeProvider embeds it; the forward path reaches it through
+// ErrorTranslator and never names the vendor.
+type KimiCodeErrorTranslator struct{}
+
+// kimiDeveloperRoleRe reads the 400 body of a chat dialect that predates the
+// OpenAI developer role: "role 'developer' is not a valid role".
+var kimiDeveloperRoleRe = regexp.MustCompile(`(?i)role ?["'` + "`" + `]?developer["'` + "`" + `]? .{0,24}(?:is not|not a valid|not valid|not supported|are not valid)`)
+
+// TranslateError maps one Kimi Code answer to the common fault it means.
+// Every shape is the bytes recorded on the wire:
+//
+//   - the exhausted five-hour coding-plan window is answered 403 "You've
+//     reached your 5-hour usage limit. Your quota will reset when the current
+//     5-hour window ends." (recorded on the wire 2026-09-20) → rate limited (quota). The
+//     evidence is the envelope's own message, read only on the statuses a
+//     budget is refused on;
+//   - a chat body carrying the OpenAI developer role is rejected 400 with
+//     "role 'developer' is not a valid role" → the developer-role lesson.
+func (KimiCodeErrorTranslator) TranslateError(reply UpstreamReply) (Translation, bool) {
+	if reply.Status < http.StatusBadRequest {
+		return Translation{}, false
+	}
+	if budgetDeniedStatus(reply.Status) {
+		if envelope, ok := parseErrorEnvelope(reply.Body); ok &&
+			strings.Contains(strings.ToLower(envelope.Error.Message+" "+envelope.Message), "usage limit") {
+			return Translation{Fault: FaultRateLimited, Limit: LimitQuota}, true
+		}
+	}
+	if requestShapeStatus(reply.Status) && kimiDeveloperRoleRe.Match(reply.Body) {
+		return Translation{Fault: FaultDeveloperRole}, true
+	}
+	return Translation{}, false
 }

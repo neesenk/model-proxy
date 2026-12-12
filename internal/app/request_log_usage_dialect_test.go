@@ -41,7 +41,6 @@ func forwardAnthropicPassthrough(t *testing.T, stream []byte) (*Proxy, []request
 	dir := t.TempDir()
 	proxy.initRequestLog(configdomain.RequestLogConfig{Enabled: true, Dir: dir, AggregateStreams: true})
 	proxy.reqLogStarted = proxy.lifecycle.Run(func(<-chan struct{}) { proxy.reqLog.Run() })
-	proxy.reqLogIndexStarted = proxy.lifecycle.Run(func(<-chan struct{}) { proxy.reqLogIndex.Run() })
 	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
 	defer server.Close()
 
@@ -117,7 +116,7 @@ func assertAnthropicPassthroughLedgers(t *testing.T, proxy *Proxy, record reques
 	if !record.ResponseAggregated || record.ResponseSize != int64(len(stream)) {
 		t.Errorf("record aggregated=%v size=%d, want aggregated with wire size %d", record.ResponseAggregated, record.ResponseSize, len(stream))
 	}
-	if got, want := requestlog.ExtractUsage(record.ResponseBody), (requestlog.Usage{Input: want.Input, Output: want.Output, CacheRead: want.CacheRead}); got != want {
-		t.Errorf("usage projected from the logged record = %+v, want %+v", got, want)
+	if got, want := record.EffectiveUsage(), (requestlog.Usage{Input: want.Input, Output: want.Output, CacheRead: want.CacheRead}); got != want {
+		t.Errorf("persisted usage on logged record = %+v, want %+v", got, want)
 	}
 }

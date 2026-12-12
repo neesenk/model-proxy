@@ -116,11 +116,7 @@ func (t *sseConverterCore) ReadError() error { return t.scanErr }
 func (t *sseConverterCore) drainDone() (eof bool) { return len(t.out) == 0 }
 
 func (t *openaiSSEToAnthropicSSE) emit(event string, payload map[string]any) {
-	b, _ := sonic.Marshal(payload)
-	t.out = append(t.out, []byte("event: "+event+"\n")...)
-	t.out = append(t.out, []byte("data: ")...)
-	t.out = append(t.out, b...)
-	t.out = append(t.out, []byte("\n\n")...)
+	sseEmit(&t.out, event, payload)
 }
 
 func (t *openaiSSEToAnthropicSSE) ensureStart() {
@@ -248,21 +244,10 @@ func (t *openaiSSEToAnthropicSSE) finish() {
 	// Same cache split as the non-streaming converter: openai's prompt_tokens
 	// INCLUDES cached and cache-creation tokens; anthropic's input_tokens
 	// excludes both (clamp ≥0).
-	inTok := t.inTok - t.cachedTok - t.createTok
-	if inTok < 0 {
-		inTok = 0
-	}
-	usage := map[string]any{"input_tokens": inTok, "output_tokens": t.outTok}
-	if t.cachedTok > 0 {
-		usage["cache_read_input_tokens"] = t.cachedTok
-	}
-	if t.createTok > 0 {
-		usage["cache_creation_input_tokens"] = t.createTok
-	}
 	t.emit("message_delta", map[string]any{
 		"type":  "message_delta",
 		"delta": map[string]any{"stop_reason": sr, "stop_sequence": nil},
-		"usage": usage,
+		"usage": anthropicUsageMap(t.inTok, t.outTok, t.cachedTok, t.createTok),
 	})
 	t.emit("message_stop", map[string]any{"type": "message_stop"})
 	t.closed = true
@@ -505,38 +490,15 @@ func newAnthropicToOpenAISSE(r io.Reader, model string) *anthropicSSEToOpenAISSE
 // reads/creation separately from input_tokens; openai folds them into
 // prompt_tokens (cache reads surfaced via prompt_tokens_details).
 func (t *anthropicSSEToOpenAISSE) usagePayload() map[string]any {
-	prompt := t.inputTokens + t.cacheRead + t.cacheCreate
-	u := map[string]any{
-		"prompt_tokens": prompt, "completion_tokens": t.outputTokens,
-		"total_tokens": prompt + t.outputTokens,
-	}
-	// Both cache shares ride inside the inclusive prompt_tokens; the details
-	// spelling surfaces them so the usage scanners can split the buckets back
-	// out (cache_write_tokens is the converter emission convention — see
-	// openaiSSEToAnthropicSSE's read side).
-	details := map[string]any{}
-	if t.cacheRead > 0 {
-		details["cached_tokens"] = t.cacheRead
-	}
-	if t.cacheCreate > 0 {
-		details["cache_write_tokens"] = t.cacheCreate
-	}
-	if len(details) > 0 {
-		u["prompt_tokens_details"] = details
-	}
-	return u
+	return chatUsageMap(t.inputTokens+t.cacheRead+t.cacheCreate, t.outputTokens, t.cacheRead, t.cacheCreate, 0)
 }
 
 func (t *anthropicSSEToOpenAISSE) emitChunk(delta map[string]any, finish any) {
-	m := map[string]any{
+	sseEmitData(&t.out, map[string]any{
 		"id": t.id, "object": "chat.completion.chunk", "model": t.model,
 		"created": t.created,
 		"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}},
-	}
-	b, _ := sonic.Marshal(m)
-	t.out = append(t.out, []byte("data: ")...)
-	t.out = append(t.out, b...)
-	t.out = append(t.out, []byte("\n\n")...)
+	})
 }
 
 // emitUsageChunk emits the spec-shaped terminal usage chunk
@@ -544,15 +506,11 @@ func (t *anthropicSSEToOpenAISSE) emitChunk(delta map[string]any, finish any) {
 // data: [DONE] whose choices is an empty array and whose usage shows the
 // token usage. The finish chunk itself carries only finish_reason.
 func (t *anthropicSSEToOpenAISSE) emitUsageChunk() {
-	m := map[string]any{
+	sseEmitData(&t.out, map[string]any{
 		"id": t.id, "object": "chat.completion.chunk", "model": t.model,
 		"created": t.created,
 		"choices": []any{}, "usage": t.usagePayload(),
-	}
-	b, _ := sonic.Marshal(m)
-	t.out = append(t.out, []byte("data: ")...)
-	t.out = append(t.out, b...)
-	t.out = append(t.out, []byte("\n\n")...)
+	})
 }
 
 func (t *anthropicSSEToOpenAISSE) ensureRole() {
@@ -592,7 +550,7 @@ func (t *anthropicSSEToOpenAISSE) drainDone() (eof bool) {
 			t.usageSent = true
 		}
 		if !t.doneSent {
-			t.out = append(t.out, []byte("data: [DONE]\n\n")...)
+			sseDone(&t.out)
 			t.doneSent = true
 		}
 	}
@@ -601,13 +559,12 @@ func (t *anthropicSSEToOpenAISSE) drainDone() (eof bool) {
 
 // emitStreamErrorChunk appends the OpenAI-shaped terminal error chunk.
 func (t *anthropicSSEToOpenAISSE) emitStreamErrorChunk(message string) {
-	errObj, _ := sonic.Marshal(map[string]any{
-		"message": message,
-		"type":    "api_error", "param": nil, "code": nil,
+	sseEmitData(&t.out, map[string]any{
+		"error": map[string]any{
+			"message": message,
+			"type":    "api_error", "param": nil, "code": nil,
+		},
 	})
-	t.out = append(t.out, []byte("data: {\"error\":")...)
-	t.out = append(t.out, errObj...)
-	t.out = append(t.out, []byte("}\n\n")...)
 }
 
 func (t *anthropicSSEToOpenAISSE) scanError(err error) {

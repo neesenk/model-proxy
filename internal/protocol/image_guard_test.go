@@ -26,7 +26,7 @@ func testPNGDataURL(t *testing.T, width, height int) string {
 func TestShrinkRequestImagesBoundsDimensions(t *testing.T) {
 	url := testPNGDataURL(t, 3000, 2)
 	body := []byte(`{"image_url":"` + url + `"}`)
-	out, changed := shrinkRequestImages(body, 1<<20, 2048)
+	out, changed := ShrinkImages(body, 1<<20, 2048)
 	if !changed {
 		t.Fatal("expected oversized dimensions to be normalized")
 	}
@@ -53,7 +53,7 @@ func TestShrinkRequestImagesBoundsDimensions(t *testing.T) {
 func TestImageGuard_PreservesBigIntegersOnRewrite(t *testing.T) {
 	url := testPNGDataURL(t, 3000, 2)
 	body := []byte(`{"snowflake_id":9007199254740993,"nested":{"ids":[2535301200456458802,-9007199254740993]},"image_url":"` + url + `"}`)
-	out, changed := shrinkRequestImages(body, 1<<20, 2048)
+	out, changed := ShrinkImages(body, 1<<20, 2048)
 	if !changed {
 		t.Fatal("expected oversized image to be rewritten")
 	}
@@ -66,7 +66,7 @@ func TestImageGuard_PreservesBigIntegersOnRewrite(t *testing.T) {
 
 	// Untouched bodies (no rewrite) stay byte-identical.
 	plain := []byte(`{"snowflake_id":9007199254740993,"message":"no image"}`)
-	got, ok := shrinkRequestImages(plain, 1<<20, 2048)
+	got, ok := ShrinkImages(plain, 1<<20, 2048)
 	if ok || !bytes.Equal(got, plain) {
 		t.Fatalf("no-image body must stay byte-identical: %s, changed=%v", got, ok)
 	}

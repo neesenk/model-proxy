@@ -4,26 +4,26 @@ import (
 	"encoding/json"
 	"io"
 	"strings"
-
-	"model-proxy/internal/protocol/wire"
 )
 
-// Protocol identifies one supported wire protocol. The canonical definition
-// lives in the leaf package internal/protocol/wire so configuration
-// validation shares the closed set without importing the conversion
-// machinery; the aliases below keep the historical protocol.* API stable.
-type Protocol = wire.Protocol
+// Protocol identifies one supported wire protocol.
+type Protocol string
 
 const (
-	Anthropic = wire.Anthropic
-	OpenAI    = wire.OpenAI
-	Responses = wire.Responses
-	Decisions = wire.Decisions
+	Anthropic Protocol = "anthropic"
+	OpenAI    Protocol = "openai"
+	Responses Protocol = "responses"
+	Decisions Protocol = "decisions"
 )
 
-// Parse validates a wire protocol name.
+// Parse validates a wire protocol name against the closed set.
 func Parse(value string) (Protocol, bool) {
-	return wire.Parse(value)
+	switch p := Protocol(value); p {
+	case Anthropic, OpenAI, Responses, Decisions:
+		return p, true
+	default:
+		return "", false
+	}
 }
 
 // ForPath identifies the protocol implied by an inbound API path.
@@ -91,8 +91,6 @@ type RequestOptions struct {
 	StrictLossy bool
 }
 
-type convertReqOpts = RequestOptions
-
 // ConvertRequestWithOptions converts a request using target-specific options.
 func ConvertRequestWithOptions(body []byte, client, backend Protocol, opts RequestOptions) ([]byte, error) {
 	return convertRequestFor(body, string(client), string(backend), opts)
@@ -127,11 +125,6 @@ func ConvertErrorResponse(body []byte, client, backend Protocol, status int) ([]
 	return convertErrorResponse(body, string(client), string(backend), status)
 }
 
-// WantsStream reports whether a request body asks for streaming output.
-func WantsStream(body []byte) bool {
-	return requestWantsStream(body)
-}
-
 // AggregateSSE folds a complete captured SSE stream into a JSON response.
 func AggregateSSE(raw []byte, proto Protocol) ([]byte, error) {
 	return aggregateSSEToResponse(raw, string(proto))
@@ -149,11 +142,6 @@ func AggregateSSEQuiet(raw []byte, proto Protocol) ([]byte, error) {
 // event sequence.
 func ResponseToSSE(body []byte, proto Protocol) ([]byte, error) {
 	return responseToSSE(body, string(proto))
-}
-
-// ShrinkImages bounds inline image data URLs in a request body.
-func ShrinkImages(body []byte, maxBytes, maxDimension int) ([]byte, bool) {
-	return shrinkRequestImages(body, maxBytes, maxDimension)
 }
 
 // ExtractResponseText returns assistant-visible text from a non-streaming
@@ -216,54 +204,6 @@ func ExtractResponseText(body []byte, proto Protocol) string {
 	return ""
 }
 
-// UnsupportedError describes a request feature that cannot be represented by
-// a target protocol without semantic loss.
-type UnsupportedError = unsupportedConversionError
-
-// AsUnsupported extracts an unsupported-conversion error.
-func AsUnsupported(err error) (*UnsupportedError, bool) {
-	return asUnsupportedConversion(err)
-}
-
-// ResponsesStateStore is the bounded Responses previous_response_id store.
-type ResponsesStateStore = responsesStateStore
-
 // ResponsesStateCaptureLimit bounds a captured response body before state
 // extraction.
 const ResponsesStateCaptureLimit = 2 << 20
-
-// NewResponsesStateStore opens a Responses continuation store.
-func NewResponsesStateStore(path string) *ResponsesStateStore {
-	return newResponsesStateStore(path)
-}
-
-// ResponsesStatePath derives the state path from the quota-state path.
-func ResponsesStatePath(quotaPath string) string {
-	return responsesStatePath(quotaPath)
-}
-
-// PreviousResponseID extracts previous_response_id from a Responses request.
-func PreviousResponseID(body []byte) string {
-	return responsesPreviousID(body)
-}
-
-// Close flushes and stops the store.
-func (s *responsesStateStore) Close() {
-	s.close()
-}
-
-// Expand resolves previous_response_id and returns the complete stateless
-// request body, request history, and cache-hit status.
-func (s *responsesStateStore) Expand(body []byte, session string) ([]byte, []any, bool, error) {
-	return s.expand(body, session)
-}
-
-// RecordJSON records a non-streaming Responses result for continuation.
-func (s *responsesStateStore) RecordJSON(session string, requestHistory []any, body []byte) bool {
-	return s.recordJSON(session, requestHistory, body)
-}
-
-// RecordSSE records a captured Responses SSE result for continuation.
-func (s *responsesStateStore) RecordSSE(session string, requestHistory []any, body []byte) bool {
-	return s.recordSSE(session, requestHistory, body)
-}

@@ -224,8 +224,8 @@ func TestNormalizeResponseModelDecoderSemantics(t *testing.T) {
 		name, body, want string
 	}{
 		{"model after nested containers", `{"a":{"b":[1,{"c":"model"}]},"model":"k3","z":1}`, `{"a":{"b":[1,{"c":"model"}]},"model":"kimi","z":1}`},
-		{"escaped key", `{"model":"k3"}`, `{"model":"kimi"}`},
-		{"escaped value", `{"model":"k3"}`, `{"model":"kimi"}`},
+		{"escaped key", `{"\u006dodel":"k3"}`, `{"\u006dodel":"kimi"}`},
+		{"escaped value", `{"model":"\u006b3"}`, `{"model":"kimi"}`},
 		{"first of duplicate keys", `{"model":"k3","model":"k4"}`, `{"model":"kimi","model":"k4"}`},
 		{"numbers and literals before", `{"n":-1.5e+3,"t":true,"f":false,"z":null,"model":"k3"}`, `{"n":-1.5e+3,"t":true,"f":false,"z":null,"model":"kimi"}`},
 		{"garbage after the value is not examined", `{"model":"k3",}`, `{"model":"kimi",}`},

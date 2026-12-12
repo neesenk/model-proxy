@@ -1,7 +1,10 @@
 package provider
 
 import (
+	"context"
 	"net/http"
+	"net/url"
+	"strings"
 )
 
 // StaticProvider authenticates with a credential-pool API key (the
@@ -30,23 +33,14 @@ func (p *StaticProvider) AuthHeaders(req *http.Request) error {
 func (p *StaticProvider) Refresh() error {
 	return nil
 }
-func (p *StaticProvider) RewriteRequest(targetURL string, body []byte, path string) (string, []byte) {
-	return targetURL, body
-}
-func (p *StaticProvider) Logout() error {
-	return errNotSupported
-}
-func (p *StaticProvider) Usage() error {
-	return errNotSupported
-}
 
 // FetchModels lists models from the OpenAI-compatible /models endpoint on the
 // configured base with the pool-bound Bearer key — most static endpoints
 // (OpenAI-compatible gateways) serve it. A gateway that hides the list
 // errors, and the callers (models refresh / the Web add-provider preview)
 // fall back to their configured/probed sets.
-func (p *StaticProvider) FetchModels() ([]string, error) {
-	return fetchModelsBearer(p.cfg, p.AuthHeaders)
+func (p *StaticProvider) FetchModels(ctx context.Context) ([]string, error) {
+	return fetchModelsBearerContext(ctx, p.cfg, p.AuthHeaders)
 }
 
 // Quota: static providers have no measurable quota - always BillingUnknown.
@@ -58,7 +52,7 @@ func (p *StaticProvider) Quota() (*QuotaSnapshot, error) {
 	return &QuotaSnapshot{
 		Billing:      BillingUnknown,
 		RemainingPct: -1,
-		Notes:        []string{"static provider: no usage/quota surface (the key lives in the provider headers)"},
+		Notes:        []string{"static provider: no usage/quota surface"},
 	}, nil
 }
 
@@ -67,3 +61,17 @@ var errNotSupported = &notSupportedErr{}
 type notSupportedErr struct{}
 
 func (e *notSupportedErr) Error() string { return "not supported for this provider type" }
+
+// ClassifyModelProbe lets a static OpenAI-compatible provider use the compass
+// probe dialect only when its configured upstream IS compass. Other static
+// providers never inherit the 502003 model-denial rule.
+func (p *StaticProvider) ClassifyModelProbe(reply UpstreamReply) (Translation, bool) {
+	if p == nil || p.cfg == nil {
+		return Translation{}, false
+	}
+	base, err := url.Parse(p.cfg.OpenAIBaseURL)
+	if err != nil || !strings.EqualFold(base.Hostname(), "compass.llm.shopee.io") {
+		return Translation{}, false
+	}
+	return (AqpErrorTranslator{}).ClassifyModelProbe(reply)
+}

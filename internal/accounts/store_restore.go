@@ -3,8 +3,6 @@ package accounts
 import (
 	"encoding/json"
 	"fmt"
-
-	"model-proxy/internal/credstore"
 )
 
 // Keychain→file restore (config `credentials:` switched back to file after a
@@ -27,20 +25,25 @@ import (
 //     restore candidate: validatePool rejects it as before — that shape means
 //     a hand-edited or half-written file, not a mode switch.
 
-// isMetadataOnly reports whether every account in p lacks secret values — the
-// on-disk shape saveKeychain writes. An inline OAuth blob counts as a secret
-// value (keychain mode strips it into its own entry); an empty pool is just an
-// empty pool.
+// isMetadataOnly reports whether p needs keychain hydration: no account carries
+// API-key/AK/SK secrets AND at least one account lacks secrets (allowing
+// hybrid OAuth pools where an oversize blob stayed inline alongside
+// keychain-backed entries). Empty pools and all-inline OAuth pools return
+// false.
 func isMetadataOnly(p Pool) bool {
 	if len(p.Accounts) == 0 {
 		return false
 	}
+	missingSecret := false
 	for _, a := range p.Accounts {
-		if a.APIKey != "" || a.AccessKey != "" || a.SecretKey != "" || len(a.OAuth) > 0 {
+		if a.APIKey != "" || a.AccessKey != "" || a.SecretKey != "" {
 			return false
 		}
+		if !IsOAuthAccount(a) || len(a.OAuth) == 0 {
+			missingSecret = true
+		}
 	}
-	return true
+	return missingSecret
 }
 
 // restoreFromKeychain hydrates a metadata-only pool from the keychain under
@@ -68,7 +71,7 @@ func (s Store) restoreFromKeychain(name, providerID string, p Pool) (Snapshot, e
 			restored = append(restored, a)
 			continue
 		}
-		apiKey, err := credstore.KeychainGet(keychainKey(name, a.ID, keychainFieldAPIKey))
+		apiKey, err := keychainGet(keychainKey(name, a.ID, keychainFieldAPIKey))
 		if err != nil || apiKey == "" {
 			// Missing entry OR unreachable backend: the user chose file mode,
 			// so keychain trouble must not take the restorable accounts down
@@ -157,7 +160,7 @@ func (s Store) restoreFromKeychain(name, providerID string, p Pool) (Snapshot, e
 	if err != nil {
 		return Snapshot{Source: SourcePlural}, fmt.Errorf("marshal pool %s: %w", s.PoolPath(name), err)
 	}
-	if err := credstore.AtomicWriteFile(s.PoolPath(name), data, 0o600); err != nil {
+	if err := atomicWriteFile(s.PoolPath(name), data, 0o600); err != nil {
 		return Snapshot{Source: SourcePlural}, fmt.Errorf("rewrite pool %s plaintext: %w", s.PoolPath(name), err)
 	}
 	return Snapshot{Pool: pool, Source: SourcePlural}, nil

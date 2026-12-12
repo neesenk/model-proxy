@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,63 +12,57 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
 
-	"model-proxy/internal/appapi"
+	"model-proxy/internal/catalog"
+	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/observe/requestlog"
 	observestats "model-proxy/internal/observe/stats"
-	"model-proxy/internal/presets"
-	"model-proxy/internal/pricing"
+	"model-proxy/internal/provider"
 	"model-proxy/internal/webauth"
 )
 
 type readAPIStub struct {
-	dashboard         appapi.Dashboard
-	logFile           string
-	logDir            string
-	queries           appapi.RequestLogQueries
-	accounts          []appapi.ProviderAccounts
-	tokens            []appapi.TokenUsage
-	agentRows         []appapi.AgentUsage
-	tokensFrom        int64
-	agentsFrom        int64
-	tokensTo          int64
-	agentsTo          int64
-	statsSince        int64
-	stats             func(appapi.StatsQuery) ([]observestats.Bucket, error)
-	agents            func(appapi.AgentStatsQuery) ([]observestats.AgentBucket, error)
-	analytics         func(appapi.AnalyticsQuery) ([]observestats.AnalyticsBucket, error)
-	analyticsAgents   func(appapi.AnalyticsQuery) []string
-	pricing           appapi.PricingSnapshot
-	pins              []appapi.Pin
-	security          func(appapi.SecurityQuery) (appapi.SecurityResult, error)
-	explain           func(string, string, []string) (appapi.SecurityExplainResult, error)
-	blocks            []appapi.SecurityBlock
-	recent            []appapi.SecurityAdjudication
-	adjudicationStats appapi.SecurityAdjudicationStats
-	config            func() (appapi.ConfigDocument, error)
-	presets           []presets.Preset
-	mcpSurface        appapi.MCPSurface
-	mcpAnalytics      func(appapi.MCPAnalyticsQuery) (appapi.MCPAnalyticsResult, error)
-	models            appapi.ModelsDocument
-	takeover          func(string) (appapi.TakeoverSurface, error)
-	takeoverPreview   func(appapi.TakeoverRunRequest, bool) (appapi.TakeoverPreview, error)
-	takeoverTemplate  func(string) (appapi.TakeoverTemplateDoc, error)
+	dashboard       Dashboard
+	logFile         string
+	logDir          string
+	queries         RequestLogQueries
+	accounts        []ProviderAccounts
+	tokens          []TokenUsage
+	agentRows       []AgentUsage
+	tokensFrom      int64
+	agentsFrom      int64
+	tokensTo        int64
+	agentsTo        int64
+	statsSince      int64
+	stats           func(StatsQuery) ([]observestats.Bucket, error)
+	agents          func(AgentStatsQuery) ([]observestats.AgentBucket, error)
+	analytics       func(AnalyticsQuery) ([]observestats.AnalyticsBucket, error)
+	analyticsAgents func(AnalyticsQuery) []string
+	pricing         PricingSnapshot
+	pins            []Pin
+	config          func() (ConfigDocument, error)
+	presets         []configdomain.Preset
+	mcpSurface      MCPSurface
+	mcpAnalytics    func(MCPAnalyticsQuery) (MCPAnalyticsResult, error)
+	models          ModelsDocument
+	takeover        func() (TakeoverSurface, error)
+	takeoverPreview func(TakeoverRunRequest, bool) (TakeoverPreview, error)
 }
 
-func (r *readAPIStub) Dashboard(time.Time) appapi.Dashboard { return r.dashboard }
-func (r *readAPIStub) LogFile() string                      { return r.logFile }
-func (r *readAPIStub) RequestLogDirectory() string          { return r.logDir }
-func (r *readAPIStub) RequestLogQueries() appapi.RequestLogQueries {
+func (r *readAPIStub) Dashboard(time.Time) Dashboard { return r.dashboard }
+func (r *readAPIStub) LogFile() string               { return r.logFile }
+func (r *readAPIStub) RequestLogDirectory() string   { return r.logDir }
+func (r *readAPIStub) RequestLogQueries() RequestLogQueries {
 	return r.queries
 }
 
 // dirRequestLogQueries adapts a raw request-log directory to the query port
-// through the scan functions — the handler tests pin JSON shapes, the
-// index-backed equivalence lives in internal/observe/requestlog.
+// via requestlog.OpenIndex for handler shape tests.
 type dirRequestLogQueries struct{ dir string }
 
 func (dirRequestLogQueries) KeyUsage(requestlog.Filter, string) ([]requestlog.KeyUsageEntry, error) {
@@ -75,102 +70,86 @@ func (dirRequestLogQueries) KeyUsage(requestlog.Filter, string) ([]requestlog.Ke
 }
 
 func (d dirRequestLogQueries) SummariesWithFacets(f requestlog.Filter) ([]requestlog.Summary, requestlog.Facets, error) {
-	return requestlog.QuerySummariesWithFacets(d.dir, f)
+	idx, err := requestlog.OpenIndex(d.dir, "")
+	if err != nil {
+		return nil, requestlog.Facets{}, err
+	}
+	defer idx.Close()
+	return idx.SummariesWithFacets(f)
 }
 func (d dirRequestLogQueries) Detail(id, stream string) ([]requestlog.Record, error) {
 	if stream == "mcp" {
 		return nil, nil
 	}
-	return requestlog.QueryRecords(d.dir, requestlog.Filter{RequestID: id, Limit: 50})
+	idx, err := requestlog.OpenIndex(d.dir, "")
+	if err != nil {
+		return nil, err
+	}
+	defer idx.Close()
+	return idx.Detail(id)
 }
 func (d dirRequestLogQueries) SessionSummaries(limit int, costOf func(string, string, requestlog.Usage) float64) ([]requestlog.SessionSummary, error) {
-	return requestlog.SessionSummaries(d.dir, limit, costOf)
+	idx, err := requestlog.OpenIndex(d.dir, "")
+	if err != nil {
+		return nil, err
+	}
+	defer idx.Close()
+	return idx.SessionSummaries(limit, costOf)
 }
-
-// The raw directory adapter has no guard sources; the correlation join lives
-// in the admin-decorated port.
-func (d dirRequestLogQueries) GuardAnnotations([]string) map[string][]requestlog.GuardMark {
-	return nil
-}
-func (r *readAPIStub) Accounts() []appapi.ProviderAccounts { return r.accounts }
-func (r *readAPIStub) Tokens(from, to int64) ([]appapi.TokenUsage, error) {
+func (r *readAPIStub) Accounts() []ProviderAccounts { return r.accounts }
+func (r *readAPIStub) Tokens(from, to int64) ([]TokenUsage, error) {
 	r.tokensFrom, r.tokensTo = from, to
 	return r.tokens, nil
 }
-func (r *readAPIStub) Agents(from, to int64) ([]appapi.AgentUsage, error) {
+func (r *readAPIStub) Agents(from, to int64) ([]AgentUsage, error) {
 	r.agentsFrom, r.agentsTo = from, to
 	return r.agentRows, nil
 }
-func (r *readAPIStub) StatsSince() int64 { return r.statsSince }
-func (r *readAPIStub) Stats(q appapi.StatsQuery) ([]observestats.Bucket, error) {
+func (r *readAPIStub) StatsSince() int64    { return r.statsSince }
+func (r *readAPIStub) MCPStatsSince() int64 { return r.statsSince }
+func (r *readAPIStub) Stats(q StatsQuery) ([]observestats.Bucket, error) {
 	if r.stats == nil {
 		return nil, nil
 	}
 	return r.stats(q)
 }
-func (r *readAPIStub) AgentStats(q appapi.AgentStatsQuery) ([]observestats.AgentBucket, error) {
+func (r *readAPIStub) AgentStats(q AgentStatsQuery) ([]observestats.AgentBucket, error) {
 	if r.agents == nil {
 		return nil, nil
 	}
 	return r.agents(q)
 }
-func (r *readAPIStub) Analytics(q appapi.AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
+func (r *readAPIStub) Analytics(q AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
 	if r.analytics == nil {
 		return nil, nil
 	}
 	return r.analytics(q)
 }
-func (r *readAPIStub) AnalyticsAgentNames(q appapi.AnalyticsQuery) []string {
+func (r *readAPIStub) AnalyticsAgentNames(q AnalyticsQuery) []string {
 	if r.analyticsAgents == nil {
 		return nil
 	}
 	return r.analyticsAgents(q)
 }
-func (r *readAPIStub) Pricing() appapi.PricingSnapshot { return r.pricing }
-func (r *readAPIStub) Pins() []appapi.Pin              { return r.pins }
-func (r *readAPIStub) Security(q appapi.SecurityQuery) (appapi.SecurityResult, error) {
-	if r.security == nil {
-		return appapi.SecurityResult{}, nil
-	}
-	return r.security(q)
-}
-func (r *readAPIStub) SecurityExplain(requestID, kind string, names []string) (appapi.SecurityExplainResult, error) {
-	if r.explain == nil {
-		return appapi.SecurityExplainResult{}, nil
-	}
-	return r.explain(requestID, kind, names)
-}
-func (r *readAPIStub) SecurityAllowed() []appapi.SecurityAllowed { return nil }
-func (r *readAPIStub) SecurityBlocks() []appapi.SecurityBlock {
-	if r.blocks == nil {
-		return []appapi.SecurityBlock{}
-	}
-	return r.blocks
-}
-func (r *readAPIStub) SecurityAdjudications() appapi.SecurityAdjudicationFeed {
-	recent := r.recent
-	if recent == nil {
-		recent = []appapi.SecurityAdjudication{}
-	}
-	return appapi.SecurityAdjudicationFeed{Adjudications: recent, Stats: r.adjudicationStats}
-}
-func (r *readAPIStub) ConfigDocument() (appapi.ConfigDocument, error) {
+func (r *readAPIStub) Pricing() PricingSnapshot { return r.pricing }
+func (r *readAPIStub) Pins() []Pin              { return r.pins }
+func (r *readAPIStub) ConfigDocument() (ConfigDocument, error) {
 	if r.config == nil {
-		return appapi.ConfigDocument{}, nil
+		return ConfigDocument{}, nil
 	}
 	return r.config()
 }
 
 func newReadServerWithCommands(t *testing.T, reads *readAPIStub, commands *commandFake) *Server {
 	t.Helper()
-	return newReadServer(t, reads, func(o *Options) { o.Commands = commands })
+	return newReadServer(t, reads, func(o *Options) { o.commands = commands })
 }
 
 func newReadServer(t *testing.T, reads *readAPIStub, opts ...func(*Options)) *Server {
 	t.Helper()
 	options := Options{
-		Reads:    reads,
-		Commands: testCommandAPI{},
+		reads:    reads,
+		commands: &commandFake{},
 		Assets: fstest.MapFS{
 			"assets/index.html": {Data: []byte("INDEX")},
 			"assets/styles.css": {Data: []byte("CSS")},
@@ -218,11 +197,11 @@ func decodeReadJSON(t *testing.T, recorder *httptest.ResponseRecorder, out any) 
 // {"providers":{},"catalog":{"count":0}} (never null).
 func TestReadModelsEndpoint(t *testing.T) {
 	probed := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
-	reads := &readAPIStub{models: appapi.ModelsDocument{Providers: map[string]appapi.ProviderModelCaps{
+	reads := &readAPIStub{models: ModelsDocument{Providers: map[string]ProviderModelCaps{
 		"up": {
 			Fingerprint: "0123456789abcdef",
 			ProbedAt:    probed,
-			Models: map[string]appapi.ModelProtocols{
+			Models: map[string]ModelProtocols{
 				"m1": {Chat: "yes", Anthropic: "no", Responses: "unknown"},
 			},
 		},
@@ -256,9 +235,9 @@ func TestReadModelsEndpoint(t *testing.T) {
 	// Empty store → {"providers":{},"catalog":{"count":0},"match":[],"disabled":{},"unprobed":{}}
 	// (non-null collections; the admin projection always initializes them, the
 	// transport normalizes nil Disabled/Unprobed stubs the same way).
-	reads.models = appapi.ModelsDocument{
-		Providers: map[string]appapi.ProviderModelCaps{},
-		Match:     []appapi.ModelMatchEntry{},
+	reads.models = ModelsDocument{
+		Providers: map[string]ProviderModelCaps{},
+		Match:     []ModelMatchEntry{},
 	}
 	rec = serveRead(t, s, http.MethodGet, "/api/models")
 	if rec.Code != http.StatusOK {
@@ -330,7 +309,7 @@ func TestReadUIAndAPIRouter(t *testing.T) {
 	}
 
 	id := s.sessions.Create("p", "verify")
-	if got, ok := s.sessions.Snapshot(id); !ok || got != (appapi.LoginUpdate{State: "pending", Detail: "verify"}) {
+	if got, ok := s.sessions.Snapshot(id); !ok || got != (LoginUpdate{State: "pending", Detail: "verify"}) {
 		t.Fatalf("session snapshot = (%#v, %v)", got, ok)
 	}
 }
@@ -338,21 +317,21 @@ func TestReadUIAndAPIRouter(t *testing.T) {
 func TestReadStatusAccountsTokensPinsAndConfig(t *testing.T) {
 	expires := time.Date(2026, 7, 30, 1, 2, 3, 0, time.FixedZone("test", 8*3600))
 	reads := &readAPIStub{
-		dashboard: appapi.Dashboard{
+		dashboard: Dashboard{
 			Uptime: "1m", Listen: "127.0.0.1:8317", Health: map[string]any{"p": "healthy"},
 			ModelLocks: map[string][]map[string]any{"r": {{"provider": "p"}}}, Quota: map[string]any{"p": 99},
-			Schedule: json.RawMessage(`{"enabled":true}`), Counters: map[string]appapi.Metrics{"p": {Requests: 2}},
+			Schedule: json.RawMessage(`{"enabled":true}`), Counters: map[string]Metrics{"p": {Requests: 2}},
 			Warnings:         []string{"watch quota"},
-			CredentialAlerts: []appapi.CredentialAlert{{Key: "aqp#acc1", Class: "session-expired", Err: "session expired (HTTP 401): Session expired", Since: 1762857510}},
+			CredentialAlerts: []CredentialAlert{{Key: "aqp#acc1", Class: "session-expired", Err: "session expired (HTTP 401): Session expired", Since: 1762857510}},
 		},
-		accounts:   []appapi.ProviderAccounts{{Name: "upstream", ProviderID: "p", Billing: "metered", Accounts: []appapi.Account{{ID: "a", Label: "primary"}}}},
-		tokens:     []appapi.TokenUsage{{Provider: "p", Model: "m", Input: 3, Output: 4, CacheCreation: 1, CacheRead: 2, Total: 10, Requests: 1}},
-		agentRows:  []appapi.AgentUsage{{Agent: "pi", Requests: 1, Input: 3, Output: 4, CacheCreation: 1, CacheRead: 2, Total: 10, Models: []appapi.AgentModelUsage{{Provider: "p", Model: "m", Requests: 1, Input: 3, Output: 4, CacheCreation: 1, CacheRead: 2, Total: 10}}}},
+		accounts:   []ProviderAccounts{{Name: "upstream", ProviderID: "p", Billing: "metered", Accounts: []Account{{ID: "a", Label: "primary"}}}},
+		tokens:     []TokenUsage{{Provider: "p", Model: "m", Input: 3, Output: 4, CacheCreation: 1, CacheRead: 2, Total: 10, Requests: 1}},
+		agentRows:  []AgentUsage{{Agent: "pi", Requests: 1, Input: 3, Output: 4, CacheCreation: 1, CacheRead: 2, Total: 10, Models: []AgentModelUsage{{Provider: "p", Model: "m", Requests: 1, Input: 3, Output: 4, CacheCreation: 1, CacheRead: 2, Total: 10}}}},
 		statsSince: 1788874500,
-		pins:       []appapi.Pin{{Route: "chat", Provider: "p", ExpiresAt: expires}, {Route: "all", Provider: "fallback"}},
-		config: func() (appapi.ConfigDocument, error) {
+		pins:       []Pin{{Route: "chat", Provider: "p", ExpiresAt: expires}, {Route: "all", Provider: "fallback"}},
+		config: func() (ConfigDocument, error) {
 			threshold := 7
-			return appapi.ConfigDocument{YAML: "listen: :8317\n", Summary: appapi.ConfigSummary{Listen: ":8317", ProviderCount: 1, RouteCount: 2}, ProviderModels: map[string][]string{"p": {"m"}}, Routes: map[string][]appapi.ConfigRouteTarget{"chat": {{Provider: "p", Model: "m", Priority: 3}}}, Settings: appapi.ConfigSettings{LogLevel: "warn", Scheduling: appapi.ConfigScheduling{CircuitThreshold: &threshold}}}, nil
+			return ConfigDocument{YAML: "listen: :8317\n", Summary: ConfigSummary{Listen: ":8317", ProviderCount: 1, RouteCount: 2}, ProviderModels: map[string][]string{"p": {"m"}}, Routes: map[string][]ConfigRouteTarget{"chat": {{Provider: "p", Model: "m", Priority: 3}}}, RouteStrategies: map[string]string{"chat": "load_balance"}, Settings: ConfigSettings{LogLevel: "warn", Scheduling: ConfigScheduling{CircuitThreshold: &threshold}}}, nil
 		},
 	}
 	s := newReadServer(t, reads, func(o *Options) { o.Version = "v-test" })
@@ -363,12 +342,12 @@ func TestReadStatusAccountsTokensPinsAndConfig(t *testing.T) {
 		Version          string                      `json:"version"`
 		Listen           string                      `json:"listen"`
 		Warnings         []string                    `json:"warnings"`
-		Counters         map[string]appapi.Metrics   `json:"counters"`
+		Counters         map[string]Metrics          `json:"counters"`
 		Schedule         json.RawMessage             `json:"schedule"`
 		Health           map[string]any              `json:"health"`
 		Quota            map[string]any              `json:"quota"`
 		Locks            map[string][]map[string]any `json:"model_locks"`
-		CredentialAlerts []appapi.CredentialAlert    `json:"credential_alerts"`
+		CredentialAlerts []CredentialAlert           `json:"credential_alerts"`
 	}
 	decodeReadJSON(t, status, &gotStatus)
 	if status.Code != http.StatusOK || gotStatus.Uptime != "1m" || gotStatus.Version != "v-test" || gotStatus.Listen != "127.0.0.1:8317" || gotStatus.Counters["p"].Requests != 2 || gotStatus.Health["p"] != "healthy" || gotStatus.Quota["p"] != float64(99) || len(gotStatus.Locks["r"]) != 1 || string(gotStatus.Schedule) != `{"enabled":true}` || strings.Join(gotStatus.Warnings, ",") != "watch quota" {
@@ -380,7 +359,7 @@ func TestReadStatusAccountsTokensPinsAndConfig(t *testing.T) {
 
 	accounts := serveRead(t, s, http.MethodGet, "/api/accounts")
 	var gotAccounts struct {
-		Providers []appapi.ProviderAccounts `json:"providers"`
+		Providers []ProviderAccounts `json:"providers"`
 	}
 	decodeReadJSON(t, accounts, &gotAccounts)
 	if accounts.Code != http.StatusOK || len(gotAccounts.Providers) != 1 || gotAccounts.Providers[0].Accounts[0].ID != "a" {
@@ -388,59 +367,27 @@ func TestReadStatusAccountsTokensPinsAndConfig(t *testing.T) {
 	}
 	tokens := serveRead(t, s, http.MethodGet, "/api/tokens")
 	var gotTokens struct {
-		Usage  []appapi.TokenUsage `json:"usage"`
-		Agents []appapi.AgentUsage `json:"agents"`
-		Since  int64               `json:"since"`
-		Window string              `json:"window"`
+		Usage  []TokenUsage `json:"usage"`
+		Agents []AgentUsage `json:"agents"`
+		Since  int64        `json:"since"`
 	}
 	decodeReadJSON(t, tokens, &gotTokens)
 	if tokens.Code != http.StatusOK || len(gotTokens.Usage) != 1 ||
-		gotTokens.Usage[0] != (appapi.TokenUsage{Provider: "p", Model: "m", Input: 3, Output: 4, CacheCreation: 1, CacheRead: 2, Total: 10, Requests: 1}) {
+		gotTokens.Usage[0] != (TokenUsage{Provider: "p", Model: "m", Input: 3, Output: 4, CacheCreation: 1, CacheRead: 2, Total: 10, Requests: 1}) {
 		t.Fatalf("tokens = %#v", gotTokens)
 	}
-	wantAgent := appapi.AgentUsage{Agent: "pi", Requests: 1, Input: 3, Output: 4, CacheCreation: 1, CacheRead: 2, Total: 10,
-		Models: []appapi.AgentModelUsage{{Provider: "p", Model: "m", Requests: 1, Input: 3, Output: 4, CacheCreation: 1, CacheRead: 2, Total: 10}}}
+	wantAgent := AgentUsage{Agent: "pi", Requests: 1, Input: 3, Output: 4, CacheCreation: 1, CacheRead: 2, Total: 10,
+		Models: []AgentModelUsage{{Provider: "p", Model: "m", Requests: 1, Input: 3, Output: 4, CacheCreation: 1, CacheRead: 2, Total: 10}}}
 	if len(gotTokens.Agents) != 1 || !reflect.DeepEqual(gotTokens.Agents[0], wantAgent) {
 		t.Fatalf("tokens.agents = %#v", gotTokens.Agents)
 	}
-	if gotTokens.Window != "all" || reads.tokensFrom != 0 || reads.agentsFrom != 0 {
-		t.Errorf("default tokens window = %q (from %d/%d), want \"all\" with from=0",
-			gotTokens.Window, reads.tokensFrom, reads.agentsFrom)
+	if reads.tokensFrom != 0 || reads.agentsFrom != 0 {
+		t.Errorf("default tokens from = %d/%d, want 0", reads.tokensFrom, reads.agentsFrom)
 	}
 
-	// ?window=1h switches both projections to the persisted-bucket view
-	// (from > 0, minute-truncated) and echoes the window; ?window=all is the
-	// explicit form of the default; an unknown window is rejected 400.
-	windowed := serveRead(t, s, http.MethodGet, "/api/tokens?window=1h")
-	var gotWindowed struct {
-		Window string `json:"window"`
-	}
-	decodeReadJSON(t, windowed, &gotWindowed)
-	if windowed.Code != http.StatusOK || gotWindowed.Window != "1h" {
-		t.Fatalf("windowed tokens = (%d, %#v)", windowed.Code, gotWindowed)
-	}
-	if reads.tokensFrom <= 0 || reads.agentsFrom <= 0 {
-		t.Errorf("window=1h from = %d/%d, want > 0", reads.tokensFrom, reads.agentsFrom)
-	}
-	if reads.tokensFrom%60 != 0 {
-		t.Errorf("window start %d not truncated to a minute boundary", reads.tokensFrom)
-	}
-	if rec := serveRead(t, s, http.MethodGet, "/api/tokens?window=all"); rec.Code != http.StatusOK || reads.tokensFrom != 0 {
-		t.Errorf("window=all = (%d, from %d), want 200 with from=0", rec.Code, reads.tokensFrom)
-	}
-	badWindow := serveRead(t, s, http.MethodGet, "/api/tokens?window=fortnight")
-	var badWindowBody struct {
-		Error string `json:"error"`
-	}
-	decodeReadJSON(t, badWindow, &badWindowBody)
-	if badWindow.Code != http.StatusBadRequest || !strings.Contains(badWindowBody.Error, "window") {
-		t.Errorf("unknown window = (%d, %#v), want 400 naming the window contract", badWindow.Code, badWindowBody)
-	}
-
-	// from/to is the range form of the selector: unix seconds or RFC3339
+	// from/to selects a persisted-bucket range: unix seconds or RFC3339
 	// (same parser as /api/stats), from truncated down to the minute
-	// boundary. Unparseable bounds, from > to, and window+from/to combos are
-	// all 400.
+	// boundary. Unparseable bounds and from > to are 400.
 	ranged := serveRead(t, s, http.MethodGet, "/api/tokens?from=1788874517&to=1788878100")
 	var rangedBody struct {
 		From int64 `json:"from"`
@@ -487,8 +434,6 @@ func TestReadStatusAccountsTokensPinsAndConfig(t *testing.T) {
 		"/api/tokens?from=soon",
 		"/api/tokens?to=tomorrow",
 		"/api/tokens?from=200&to=100",
-		"/api/tokens?window=1h&from=100",
-		"/api/tokens?window=1h&to=100",
 	} {
 		rec := serveRead(t, s, http.MethodGet, url)
 		if rec.Code != http.StatusBadRequest {
@@ -513,19 +458,22 @@ func TestReadStatusAccountsTokensPinsAndConfig(t *testing.T) {
 	}
 
 	config := serveRead(t, s, http.MethodGet, "/api/config")
-	var gotConfig appapi.ConfigDocument
+	var gotConfig ConfigDocument
 	decodeReadJSON(t, config, &gotConfig)
 	if config.Code != http.StatusOK || gotConfig.Summary.RouteCount != 2 || gotConfig.ProviderModels["p"][0] != "m" || gotConfig.Routes["chat"][0].Priority != 3 {
 		t.Fatalf("config = %#v", gotConfig)
 	}
-	// The scalar settings projection must survive the handler's explicit
-	// field mapping (docs/web-api.md GET /api/config).
+	// The scalar settings and route_strategies projections must survive
+	// GET /api/config intact (docs/web-api.md GET /api/config).
 	if gotConfig.Settings.LogLevel != "warn" || gotConfig.Settings.Scheduling.CircuitThreshold == nil || *gotConfig.Settings.Scheduling.CircuitThreshold != 7 {
 		t.Fatalf("config settings = %#v", gotConfig.Settings)
 	}
+	if gotConfig.RouteStrategies["chat"] != "load_balance" {
+		t.Fatalf("config route_strategies = %#v, want chat=load_balance", gotConfig.RouteStrategies)
+	}
 
-	reads.config = func() (appapi.ConfigDocument, error) {
-		return appapi.ConfigDocument{}, errors.New("config unavailable")
+	reads.config = func() (ConfigDocument, error) {
+		return ConfigDocument{}, errors.New("config unavailable")
 	}
 	failed := serveRead(t, s, http.MethodGet, "/api/config")
 	var routeError struct {
@@ -635,9 +583,9 @@ func TestReadLogsAndRequestLogEndpoints(t *testing.T) {
 
 	writeReadLog(t, tmp,
 		requestlog.Record{Ts: "2026-07-29T12:00:00Z", RequestID: "old", CalledModel: "m", Provider: "p", Status: 200, RequestBody: "secret", ResponseBody: "reply", ResponseHeaders: `{"x-request-id":"x"}`},
-		requestlog.Record{Ts: "2026-07-29T12:01:00Z", RequestID: "wanted", Shadow: true, Agent: "claude-code", CalledModel: "Model-X", Provider: "Provider-X", Status: 500, RequestBody: "secret", ResponseBody: "reply", ResponseHeaders: `{"x-request-id":"x"}`},
+		requestlog.Record{Ts: "2026-07-29T12:01:00Z", RequestID: "wanted", Agent: "claude-code", CalledModel: "Model-X", Provider: "Provider-X", Status: 500, RequestBody: "secret", ResponseBody: "reply", ResponseHeaders: `{"x-request-id":"x"}`},
 	)
-	list := serveRead(t, s, http.MethodGet, "/api/requests?model=model-x&provider=provider-x&errors=1&shadow=only&status=500&limit=5000&from=2026-07-29T12:00:30Z&to=2026-07-29T12:02:00Z")
+	list := serveRead(t, s, http.MethodGet, "/api/requests?model=model-x&provider=provider-x&errors=1&status=500&limit=5000&from=2026-07-29T12:00:30Z&to=2026-07-29T12:02:00Z")
 	var gotList struct {
 		Enabled bool                 `json:"enabled"`
 		Records []requestlog.Summary `json:"records"`
@@ -682,8 +630,7 @@ func TestReadLogsAndRequestLogEndpoints(t *testing.T) {
 
 	detail := serveRead(t, s, http.MethodGet, "/api/requests/wanted")
 	var gotDetail struct {
-		Records []requestlog.Record    `json:"records"`
-		Guard   []requestlog.GuardMark `json:"guard"`
+		Records []requestlog.Record `json:"records"`
 	}
 	decodeReadJSON(t, detail, &gotDetail)
 	if detail.Code != http.StatusOK || len(gotDetail.Records) != 1 || gotDetail.Records[0].RequestBody != "secret" || gotDetail.Records[0].ResponseHeaders != `{"x-request-id":"x"}` {
@@ -691,11 +638,6 @@ func TestReadLogsAndRequestLogEndpoints(t *testing.T) {
 	}
 	if gotDetail.Records[0].Agent != "claude-code" {
 		t.Errorf("detail record agent = %q, want claude-code", gotDetail.Records[0].Agent)
-	}
-	// The guard envelope is always present on the detail surface — an empty
-	// array when the request has no guard trail (nil map coerced, never null).
-	if gotDetail.Guard == nil || len(gotDetail.Guard) != 0 {
-		t.Errorf("detail guard = %#v, want empty non-null", gotDetail.Guard)
 	}
 	missing := serveRead(t, s, http.MethodGet, "/api/requests/nope")
 	var routeError struct {
@@ -727,7 +669,11 @@ func TestReadLogsAndRequestLogEndpoints(t *testing.T) {
 	if noDetail.Code != http.StatusNotFound || routeError.Error != "request logging is off or no id given" {
 		t.Fatalf("disabled detail = (%d, %#v)", noDetail.Code, routeError)
 	}
-	reads.queries = dirRequestLogQueries{filepath.Join(t.TempDir(), "missing")}
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reads.queries = dirRequestLogQueries{notADir}
 	listFailure := serveRead(t, s, http.MethodGet, "/api/requests")
 	decodeReadJSON(t, listFailure, &routeError)
 	if listFailure.Code != http.StatusInternalServerError || !strings.HasPrefix(routeError.Error, "request query: ") {
@@ -742,55 +688,6 @@ func TestReadLogsAndRequestLogEndpoints(t *testing.T) {
 
 // TestReadRequestsSessionFilter: the /api/requests?session= param narrows the
 // request-log scan to one client session.
-// guardJoinStubQueries pins the detail surface's guard envelope passthrough:
-// whatever the decorated port joins for the request id rides the response
-// next to the records.
-type guardJoinStubQueries struct {
-	dirRequestLogQueries
-	marks map[string][]requestlog.GuardMark
-}
-
-func (g guardJoinStubQueries) GuardAnnotations(ids []string) map[string][]requestlog.GuardMark {
-	out := make(map[string][]requestlog.GuardMark, len(ids))
-	for _, id := range ids {
-		if m, ok := g.marks[id]; ok {
-			out[id] = m
-		}
-	}
-	return out
-}
-
-func TestReadRequestDetailCarriesGuardTrail(t *testing.T) {
-	tmp := t.TempDir()
-	writeReadLog(t, tmp,
-		requestlog.Record{Ts: "2026-07-29T12:00:00Z", RequestID: "r1", CalledModel: "m", Provider: "p", Status: 400, RequestBody: "b", ResponseBody: "blocked"},
-	)
-	s := newReadServer(t, &readAPIStub{queries: guardJoinStubQueries{
-		dirRequestLogQueries: dirRequestLogQueries{tmp},
-		marks: map[string][]requestlog.GuardMark{
-			"r1": {
-				{Ts: 4000, Kind: "secret", Names: []string{"openai_api_key"}, Action: "block", Source: "audit"},
-				{Ts: 3000, Kind: "secret", Names: []string{"openai_api_key"}, Verdict: "high", Reason: "real key", Model: "glm-5.3", Source: "judge", Cached: true},
-			},
-		},
-	}})
-	detail := serveRead(t, s, http.MethodGet, "/api/requests/r1")
-	var got struct {
-		Records []requestlog.Record    `json:"records"`
-		Guard   []requestlog.GuardMark `json:"guard"`
-	}
-	decodeReadJSON(t, detail, &got)
-	if detail.Code != http.StatusOK || len(got.Records) != 1 {
-		t.Fatalf("detail = (%d, %d records)", detail.Code, len(got.Records))
-	}
-	if len(got.Guard) != 2 {
-		t.Fatalf("guard = %#v, want the joined marks", got.Guard)
-	}
-	if got.Guard[0].Action != "block" || got.Guard[1].Verdict != "high" || got.Guard[1].Model != "glm-5.3" || !got.Guard[1].Cached {
-		t.Errorf("guard marks = %#v", got.Guard)
-	}
-}
-
 func TestReadRequestsSessionFilter(t *testing.T) {
 	tmp := t.TempDir()
 	writeReadLog(t, tmp,
@@ -814,34 +711,35 @@ type yearWindow struct{ lo, hi int64 }
 
 func (y yearWindow) contains(v int64) bool { return v >= y.lo && v <= y.hi }
 
-func yearWindowBounds(now time.Time) yearWindow {
-	first := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.Local).AddDate(0, -12, 0)
-	return yearWindow{lo: first.Add(-24 * time.Hour).Unix(), hi: first.Add(24 * time.Hour).Unix()}
+func yearWindowBoundsRange(before, after time.Time) yearWindow {
+	lo := time.Date(before.Year(), before.Month(), 1, 0, 0, 0, 0, time.Local).AddDate(0, -12, 0).Add(-24 * time.Hour)
+	hi := time.Date(after.Year(), after.Month(), 1, 0, 0, 0, 0, time.Local).AddDate(0, -12, 0).Add(24 * time.Hour)
+	return yearWindow{lo: lo.Unix(), hi: hi.Unix()}
 }
 
 func TestReadStatsAgentsAndAnalyticsQueries(t *testing.T) {
-	var statsQuery appapi.StatsQuery
-	var agentQuery appapi.AgentStatsQuery
-	var analyticsQueries []appapi.AnalyticsQuery
+	var statsQuery StatsQuery
+	var agentQuery AgentStatsQuery
+	var analyticsQueries []AnalyticsQuery
 	reads := &readAPIStub{
-		stats: func(q appapi.StatsQuery) ([]observestats.Bucket, error) {
+		stats: func(q StatsQuery) ([]observestats.Bucket, error) {
 			statsQuery = q
 			return []observestats.Bucket{{Provider: "p", Model: "m", Minute: 120, Requests: 2}}, nil
 		},
-		agents: func(q appapi.AgentStatsQuery) ([]observestats.AgentBucket, error) {
+		agents: func(q AgentStatsQuery) ([]observestats.AgentBucket, error) {
 			agentQuery = q
 			return []observestats.AgentBucket{{Agent: "a", Provider: "p", Model: "m", Minute: 120, Requests: 3}}, nil
 		},
-		analytics: func(q appapi.AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
+		analytics: func(q AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
 			analyticsQueries = append(analyticsQueries, q)
 			return []observestats.AnalyticsBucket{
 				// AvgDurationMs is store-derived (duration_sum/requests); the fake
 				// fills both fields the way the real projection does.
-				{Provider: "p", Model: "priced", Bucket: 100, Requests: 2, Failovers: 1, RateLimited429: 2, Input: 10, Output: 5, CacheRead: 2, CacheCreation: 1, DurationSum: 4000, AvgDurationMs: 2000},
+				{Provider: "p", Model: "priced", Bucket: 100, Requests: 2, Failovers: 1, RateLimited429: 2, Input: 10, Output: 5, CacheRead: 2, CacheCreation: 1, DurationSum: 4000, GenSum: 4000, AvgDurationMs: 2000},
 				{Provider: "p", Model: "unknown", Bucket: 200, Requests: 1, Failovers: 3, Input: 7, Output: 3},
 			}, nil
 		},
-		pricing: appapi.PricingSnapshot{Catalog: &pricing.Catalog{ByModel: map[string]pricing.Entry{"priced": {Prompt: .001, Completion: .002, CacheRead: .003, CacheWrite: .004}}}},
+		pricing: PricingSnapshot{Catalog: &catalog.PriceCatalog{ByModel: map[string]catalog.PriceEntry{"priced": {Prompt: .001, Completion: .002, CacheRead: .003, CacheWrite: .004}}}},
 	}
 	s := newReadServer(t, reads)
 	stats := serveRead(t, s, http.MethodGet, "/api/stats?from=100&to=1970-01-01T00:03:20Z&provider=p&model=m&bucket=61s")
@@ -852,7 +750,7 @@ func TestReadStatsAgentsAndAnalyticsQueries(t *testing.T) {
 		Buckets []observestats.Bucket `json:"buckets"`
 	}
 	decodeReadJSON(t, stats, &statsResponse)
-	if stats.Code != http.StatusOK || statsQuery != (appapi.StatsQuery{From: 100, To: 200, Provider: "p", Model: "m", BucketSecs: 120}) || statsResponse.Bucket != 120 || len(statsResponse.Buckets) != 1 || statsResponse.Buckets[0].Requests != 2 {
+	if stats.Code != http.StatusOK || statsQuery != (StatsQuery{From: 100, To: 200, Provider: "p", Model: "m", BucketSecs: 120}) || statsResponse.Bucket != 120 || len(statsResponse.Buckets) != 1 || statsResponse.Buckets[0].Requests != 2 {
 		t.Fatalf("stats query=%#v response=%#v", statsQuery, statsResponse)
 	}
 
@@ -864,11 +762,13 @@ func TestReadStatsAgentsAndAnalyticsQueries(t *testing.T) {
 		Buckets []observestats.AgentBucket `json:"buckets"`
 	}
 	decodeReadJSON(t, agents, &agentsResponse)
-	if agents.Code != http.StatusOK || agentQuery != (appapi.AgentStatsQuery{From: 100, To: 200, Agent: "a", Provider: "p", Model: "m", BucketSecs: 60}) || agentsResponse.Bucket != 60 || agentsResponse.Buckets[0].Requests != 3 {
+	if agents.Code != http.StatusOK || agentQuery != (AgentStatsQuery{From: 100, To: 200, Agent: "a", Provider: "p", Model: "m", BucketSecs: 60}) || agentsResponse.Bucket != 60 || agentsResponse.Buckets[0].Requests != 3 {
 		t.Fatalf("agent query=%#v response=%#v", agentQuery, agentsResponse)
 	}
 
+	beforeAnalytics := time.Now()
 	analytics := serveRead(t, s, http.MethodGet, "/api/analytics?from=100&to=200&provider=p&model=all&granularity=month")
+	afterAnalytics := time.Now()
 	// The unified derived-metric block (same shape on totals, compare and
 	// each series) is the single authority for tokens/tok-s/cache-hit/err%.
 	var analyticsResponse struct {
@@ -921,12 +821,12 @@ func TestReadStatsAgentsAndAnalyticsQueries(t *testing.T) {
 	// equal-length comparison window immediately before it (one minute
 	// earlier so the inclusive minute bounds never overlap), and the FIXED
 	// trailing-year heatmap window at day granularity (from ≈ now-365d).
-	wantQueries := []appapi.AnalyticsQuery{
+	wantQueries := []AnalyticsQuery{
 		{From: 100, To: 200, Provider: "p", Model: "all", Granularity: "month", By: "model"},
 		{From: -60, To: 40, Provider: "p", Model: "all", Granularity: "month", By: "model"},
 	}
-	var yearQuery *appapi.AnalyticsQuery
-	windowed := []appapi.AnalyticsQuery{}
+	var yearQuery *AnalyticsQuery
+	windowed := []AnalyticsQuery{}
 	for _, q := range analyticsQueries {
 		if q.Granularity == "day" {
 			yearQuery = &q
@@ -942,7 +842,7 @@ func TestReadStatsAgentsAndAnalyticsQueries(t *testing.T) {
 	// err% = 0 with requests (non-null), cost = $0.03 (priced bucket only).
 	if analytics.Code != http.StatusOK || !reflect.DeepEqual(windowed, wantQueries) ||
 		yearQuery.Provider != "p" || yearQuery.Model != "all" || yearQuery.By != "model" ||
-		!yearWindowBounds(time.Now()).contains(yearQuery.From) ||
+		!yearWindowBoundsRange(beforeAnalytics, afterAnalytics).contains(yearQuery.From) ||
 		analyticsResponse.Granularity != "month" || analyticsResponse.By != "model" ||
 		analyticsResponse.Totals.Input != 17 || analyticsResponse.Totals.Output != 8 || analyticsResponse.Totals.Tokens != 28 ||
 		analyticsResponse.Totals.TokSec == nil || math.Abs(*analyticsResponse.Totals.TokSec-2) > 1e-9 ||
@@ -985,13 +885,13 @@ func TestReadStatsAgentsAndAnalyticsQueries(t *testing.T) {
 		t.Fatalf("invalid by = (%d, %#v)", invalidBy.Code, routeError)
 	}
 
-	reads.stats = func(appapi.StatsQuery) ([]observestats.Bucket, error) { return nil, errors.New("store down") }
+	reads.stats = func(StatsQuery) ([]observestats.Bucket, error) { return nil, errors.New("store down") }
 	statsFailure := serveRead(t, s, http.MethodGet, "/api/stats?from=1&to=2")
 	decodeReadJSON(t, statsFailure, &routeError)
 	if statsFailure.Code != http.StatusInternalServerError || routeError.Error != "stats query: store down" {
 		t.Fatalf("stats failure = (%d, %#v)", statsFailure.Code, routeError)
 	}
-	reads.agents = func(appapi.AgentStatsQuery) ([]observestats.AgentBucket, error) {
+	reads.agents = func(AgentStatsQuery) ([]observestats.AgentBucket, error) {
 		return nil, errors.New("agent store down")
 	}
 	agentFailure := serveRead(t, s, http.MethodGet, "/api/agents?from=1&to=2")
@@ -999,7 +899,7 @@ func TestReadStatsAgentsAndAnalyticsQueries(t *testing.T) {
 	if agentFailure.Code != http.StatusInternalServerError || routeError.Error != "agent stats query: agent store down" {
 		t.Fatalf("agent failure = (%d, %#v)", agentFailure.Code, routeError)
 	}
-	reads.analytics = func(appapi.AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
+	reads.analytics = func(AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
 		return nil, errors.New("analytics store down")
 	}
 	analyticsFailure := serveRead(t, s, http.MethodGet, "/api/analytics?from=1&to=2")
@@ -1015,15 +915,15 @@ func TestReadStatsAgentsAndAnalyticsQueries(t *testing.T) {
 // unpriced under another — a model-only key would list it in both buckets.
 func TestReadAnalyticsPriceCoverageByProviderModel(t *testing.T) {
 	reads := &readAPIStub{
-		analytics: func(appapi.AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
+		analytics: func(AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
 			return []observestats.AnalyticsBucket{
 				{Provider: "p", Model: "k3", Bucket: 100, Requests: 1, Input: 10, Output: 5},
 				{Provider: "q", Model: "k3", Bucket: 100, Requests: 1, Input: 10, Output: 5},
 			}, nil
 		},
-		pricing: appapi.PricingSnapshot{
-			Catalog: &pricing.Catalog{ByModel: map[string]pricing.Entry{"kimi-k3": {Prompt: .001, Completion: .002}}},
-			Aliases: map[string]string{pricing.AliasKey("p", "k3"): "kimi-k3"},
+		pricing: PricingSnapshot{
+			Catalog: &catalog.PriceCatalog{ByModel: map[string]catalog.PriceEntry{"kimi-k3": {Prompt: .001, Completion: .002}}},
+			Aliases: map[string]string{catalog.PriceAliasKey("p", "k3"): "kimi-k3"},
 		},
 	}
 	s := newReadServer(t, reads)
@@ -1043,11 +943,8 @@ func TestReadAnalyticsPriceCoverageByProviderModel(t *testing.T) {
 }
 
 func TestReadHelperBranches(t *testing.T) {
-	if err := appapi.RequirePorts(nil, testCommandAPI{}); err == nil || err.Error() != "appapi ReadAPI is nil" {
-		t.Fatalf("nil reads error = %v", err)
-	}
-	if err := appapi.RequirePorts(testReadAPI{}, nil); err == nil || err.Error() != "appapi CommandAPI is nil" {
-		t.Fatalf("nil commands error = %v", err)
+	if _, err := New(Options{}); err == nil || err.Error() != "web AdminService is nil" {
+		t.Fatalf("nil service error = %v", err)
 	}
 	for _, test := range []struct {
 		in   string
@@ -1101,7 +998,7 @@ func TestReadHelperBranches(t *testing.T) {
 		t.Fatalf("unclassified port error = (%d, %q)", recorder.Code, recorder.Body.String())
 	}
 	zeroStatus := httptest.NewRecorder()
-	writePortErr(zeroStatus, http.StatusTeapot, &appapi.HTTPError{Message: "zero"})
+	writePortErr(zeroStatus, http.StatusTeapot, &HTTPError{Message: "zero"})
 	if zeroStatus.Code != http.StatusTeapot || zeroStatus.Body.String() != `{"error":"zero"}` {
 		t.Fatalf("zero-status port error = (%d, %q)", zeroStatus.Code, zeroStatus.Body.String())
 	}
@@ -1140,166 +1037,6 @@ func TestReadLogsUnavailableAndFailure(t *testing.T) {
 	}
 }
 
-func TestReadSecurityEndpoint(t *testing.T) {
-	var securityQuery appapi.SecurityQuery
-	reads := &readAPIStub{
-		security: func(q appapi.SecurityQuery) (appapi.SecurityResult, error) {
-			securityQuery = q
-			return appapi.SecurityResult{
-				Enabled: true,
-				Records: []appapi.SecurityRecord{
-					{Ts: 1700000000123, Kind: "secret", RequestID: "r1", Agent: "codex", Protocol: "anthropic", Exposed: "gpt-x", Names: []string{"aws-access-key"}, Action: "blocked"},
-				},
-				Skipped: 2,
-			}, nil
-		},
-	}
-	s := newReadServer(t, reads)
-
-	// Full query: kind passes through, from/to parse like /api/stats (unix
-	// seconds or RFC3339) and convert to the audit log's millisecond domain
-	// (to inclusive to the end of the named second); the response mirrors the
-	// read port's DTO verbatim.
-	ok := serveRead(t, s, http.MethodGet, "/api/security?kind=secret&from=1700000000&to=2023-11-14T22:13:30Z&limit=5")
-	var response struct {
-		Enabled bool                    `json:"enabled"`
-		Records []appapi.SecurityRecord `json:"records"`
-		Skipped int                     `json:"skipped"`
-	}
-	decodeReadJSON(t, ok, &response)
-	if ok.Code != http.StatusOK || securityQuery != (appapi.SecurityQuery{Kind: "secret", From: 1700000000000, To: 1700000010999, Limit: 5}) {
-		t.Fatalf("security = (%d, query=%#v)", ok.Code, securityQuery)
-	}
-	if !response.Enabled || response.Skipped != 2 || len(response.Records) != 1 ||
-		response.Records[0].Ts != 1700000000123 || response.Records[0].Kind != "secret" ||
-		response.Records[0].Agent != "codex" || response.Records[0].Exposed != "gpt-x" ||
-		len(response.Records[0].Names) != 1 || response.Records[0].Names[0] != "aws-access-key" ||
-		response.Records[0].Action != "blocked" {
-		t.Fatalf("security response = %#v", response)
-	}
-
-	// Defaults and caps: no params -> limit 100, unbounded time; limit is
-	// capped at 1000.
-	serveRead(t, s, http.MethodGet, "/api/security")
-	if securityQuery != (appapi.SecurityQuery{Limit: 100}) {
-		t.Fatalf("default security query = %#v", securityQuery)
-	}
-	serveRead(t, s, http.MethodGet, "/api/security?limit=5000")
-	if securityQuery != (appapi.SecurityQuery{Limit: 1000}) {
-		t.Fatalf("capped security query = %#v", securityQuery)
-	}
-
-	var routeError struct {
-		Error string `json:"error"`
-	}
-	invalid := serveRead(t, s, http.MethodGet, "/api/security?kind=tokens")
-	decodeReadJSON(t, invalid, &routeError)
-	if invalid.Code != http.StatusBadRequest || routeError.Error != "kind must be secret, path, drift or unblock" {
-		t.Fatalf("invalid kind = (%d, %#v)", invalid.Code, routeError)
-	}
-	// The unblock trail is a first-class kind on the filter surface.
-	serveRead(t, s, http.MethodGet, "/api/security?kind=unblock")
-	if securityQuery != (appapi.SecurityQuery{Kind: "unblock", Limit: 100}) {
-		t.Fatalf("unblock query = %#v", securityQuery)
-	}
-
-	// Verdict-counts failure (records loaded, aggregation failed): the wire
-	// carries counts_error and omits counts, so the client renders
-	// "unavailable" instead of silent zeros.
-	reads.security = func(appapi.SecurityQuery) (appapi.SecurityResult, error) {
-		return appapi.SecurityResult{
-			Enabled:     true,
-			Records:     []appapi.SecurityRecord{{Ts: 1700000000123, Kind: "secret"}},
-			CountsError: "verdict counts unavailable",
-		}, nil
-	}
-	degraded := serveRead(t, s, http.MethodGet, "/api/security")
-	var degradedResponse struct {
-		Enabled     bool                          `json:"enabled"`
-		Counts      *appapi.SecurityVerdictCounts `json:"counts"`
-		CountsError string                        `json:"counts_error"`
-		Records     []appapi.SecurityRecord       `json:"records"`
-	}
-	decodeReadJSON(t, degraded, &degradedResponse)
-	if degraded.Code != http.StatusOK || !degradedResponse.Enabled || degradedResponse.Counts != nil ||
-		degradedResponse.CountsError != "verdict counts unavailable" || len(degradedResponse.Records) != 1 {
-		t.Fatalf("degraded security = (%d, %#v)", degraded.Code, degradedResponse)
-	}
-	if !strings.Contains(degraded.Body.String(), `"counts_error"`) || strings.Contains(degraded.Body.String(), `"counts"`) {
-		t.Fatalf("degraded security wire must carry counts_error and omit counts: %s", degraded.Body.String())
-	}
-
-	reads.security = func(appapi.SecurityQuery) (appapi.SecurityResult, error) {
-		return appapi.SecurityResult{}, errors.New("audit dir unreadable")
-	}
-	failure := serveRead(t, s, http.MethodGet, "/api/security")
-	decodeReadJSON(t, failure, &routeError)
-	// The underlying error (which may embed local paths) must NOT reach the
-	// client — only the generic message is exposed.
-	if failure.Code != http.StatusInternalServerError || routeError.Error != "failed to query security log" {
-		t.Fatalf("security failure = (%d, %#v)", failure.Code, routeError)
-	}
-}
-
-func TestReadSecurityExplain(t *testing.T) {
-	var gotID, gotKind string
-	var gotNames []string
-	reads := &readAPIStub{
-		explain: func(requestID, kind string, names []string) (appapi.SecurityExplainResult, error) {
-			gotID, gotKind, gotNames = requestID, kind, names
-			return appapi.SecurityExplainResult{
-				Status:    appapi.SecurityExplainOK,
-				RequestID: requestID,
-				Kind:      kind,
-				Matches: []appapi.SecurityMatch{{
-					Name: "aws_creds", Strength: "strong", Located: true,
-					Pre: "cat ", Hit: "~/.aws/credentials", Post: "",
-					Explanation: "Reference to ~/.aws/credentials.",
-				}},
-			}, nil
-		},
-	}
-	s := newReadServer(t, reads)
-
-	ok := serveRead(t, s, http.MethodGet, "/api/security/explain?request_id=r1&kind=path&name=aws_creds,%20ssh%20")
-	var response appapi.SecurityExplainResult
-	decodeReadJSON(t, ok, &response)
-	if ok.Code != http.StatusOK || gotID != "r1" || gotKind != "path" ||
-		len(gotNames) != 2 || gotNames[0] != "aws_creds" || gotNames[1] != "ssh" {
-		t.Fatalf("explain = (%d, id=%q kind=%q names=%v)", ok.Code, gotID, gotKind, gotNames)
-	}
-	if response.Status != "ok" || len(response.Matches) != 1 ||
-		response.Matches[0].Strength != "strong" || !response.Matches[0].Located {
-		t.Fatalf("explain response = %#v", response)
-	}
-
-	var routeError struct {
-		Error string `json:"error"`
-	}
-	for _, url := range []string{
-		"/api/security/explain?request_id=r1&kind=drift&name=x",
-		"/api/security/explain?request_id=r1&kind=bogus&name=x",
-		"/api/security/explain?kind=secret&name=x",
-		"/api/security/explain?request_id=r1&kind=secret",
-	} {
-		resp := serveRead(t, s, http.MethodGet, url)
-		decodeReadJSON(t, resp, &routeError)
-		if resp.Code != http.StatusBadRequest || routeError.Error == "" {
-			t.Fatalf("%s = (%d, %#v), want 400 with a message", url, resp.Code, routeError)
-		}
-	}
-
-	reads.explain = func(string, string, []string) (appapi.SecurityExplainResult, error) {
-		return appapi.SecurityExplainResult{}, errors.New("request log unreadable")
-	}
-	failure := serveRead(t, s, http.MethodGet, "/api/security/explain?request_id=r1&kind=secret&name=openai_api_key")
-	decodeReadJSON(t, failure, &routeError)
-	// Same convention as /api/security: no underlying error detail leaks.
-	if failure.Code != http.StatusInternalServerError || routeError.Error != "failed to analyze security record" {
-		t.Fatalf("explain failure = (%d, %#v)", failure.Code, routeError)
-	}
-}
-
 func TestReadServerStartStops(t *testing.T) {
 	s := newReadServer(t, &readAPIStub{})
 	if !s.Start() {
@@ -1311,7 +1048,7 @@ func TestReadServerStartStops(t *testing.T) {
 	}
 }
 
-var _ appapi.CommandAPI = testCommandAPI{}
+var _ commandAPI = &commandFake{}
 
 // --- GET /metrics (Prometheus text exposition, S7) ---
 
@@ -1319,14 +1056,14 @@ var _ appapi.CommandAPI = testCommandAPI{}
 // provider counters (one with traffic, one idle).
 func newMetricsTestServer(t *testing.T) *Server {
 	t.Helper()
-	reads := &readAPIStub{dashboard: appapi.Dashboard{
-		Counters: map[string]appapi.Metrics{
+	reads := &readAPIStub{dashboard: Dashboard{
+		Counters: map[string]Metrics{
 			"zhipu":    {Requests: 5, Failures: 1, LatencySum: 1000, TTFTSum: 400, FirstByteCount: 5},
 			"deepseek": {},            // idle: must not emit series
 			"batch":    {Requests: 9}, // buffered answers only: requests, no first byte
 		},
 	}}
-	s, err := New(Options{Reads: reads, Commands: &testCommandAPI{}, Version: "t"})
+	s, err := New(Options{reads: reads, commands: &commandFake{}, Version: "t"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1373,25 +1110,6 @@ func TestMetricsEndpointPrometheusExposition(t *testing.T) {
 	}
 }
 
-func TestMetricsEndpointRejectsNonGet(t *testing.T) {
-	s := newMetricsTestServer(t)
-	rec := httptest.NewRecorder()
-	serveWebRequest(s, rec, httptest.NewRequest("POST", "/metrics", nil))
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("POST /metrics status=%d, want 405", rec.Code)
-	}
-}
-
-func TestMetricsLabelEscaping(t *testing.T) {
-	v := appapi.Dashboard{Counters: map[string]appapi.Metrics{
-		`we"ird`: {Requests: 1},
-	}}
-	body := renderPrometheus(v)
-	if !strings.Contains(body, `provider="we\"ird"`) {
-		t.Errorf("label value not escaped:\n%s", body)
-	}
-}
-
 // --- S2 admin-surface auth on the web transport ---
 
 func newAuthedServer(t *testing.T, enabled bool) (*Server, *webauth.Source) {
@@ -1405,8 +1123,8 @@ func newAuthedServer(t *testing.T, enabled bool) (*Server, *webauth.Source) {
 		}
 		src = webauth.NewSource(path)
 	}
-	reads := &readAPIStub{dashboard: appapi.Dashboard{Counters: map[string]appapi.Metrics{}}}
-	s, err := New(Options{Reads: reads, Commands: &testCommandAPI{}, Version: "t",
+	reads := &readAPIStub{dashboard: Dashboard{Counters: map[string]Metrics{}}}
+	s, err := New(Options{reads: reads, commands: &commandFake{}, Version: "t",
 		AdminAuth: func() *webauth.Source { return src }})
 	if err != nil {
 		t.Fatal(err)
@@ -1588,8 +1306,8 @@ func TestAdminAuthAllowsConfiguredListenHostnameOnly(t *testing.T) {
 	}
 	src := webauth.NewSource(path)
 	s, err := New(Options{
-		Reads:         &readAPIStub{dashboard: appapi.Dashboard{Counters: map[string]appapi.Metrics{}}},
-		Commands:      &testCommandAPI{},
+		reads:         &readAPIStub{dashboard: Dashboard{Counters: map[string]Metrics{}}},
+		commands:      &commandFake{},
 		AdminAuth:     func() *webauth.Source { return src },
 		BrowserListen: "proxy.team.test:8123",
 	})
@@ -1624,8 +1342,8 @@ func TestAdminAuthSourceCapturedOncePerRequest(t *testing.T) {
 	src := webauth.NewSource(path)
 	calls := 0
 	s, err := New(Options{
-		Reads:    &readAPIStub{dashboard: appapi.Dashboard{Counters: map[string]appapi.Metrics{}}},
-		Commands: &testCommandAPI{},
+		reads:    &readAPIStub{dashboard: Dashboard{Counters: map[string]Metrics{}}},
+		commands: &commandFake{},
 		AdminAuth: func() *webauth.Source {
 			calls++
 			return src
@@ -1658,138 +1376,34 @@ func TestAdminAuthDisabledKeepsLoopbackTrust(t *testing.T) {
 	}
 }
 
-func (r *readAPIStub) Presets() []presets.Preset     { return r.presets }
-func (r *readAPIStub) MCPSurface() appapi.MCPSurface { return r.mcpSurface }
-func (r *readAPIStub) MCPAnalytics(q appapi.MCPAnalyticsQuery) (appapi.MCPAnalyticsResult, error) {
+func (r *readAPIStub) Presets() []configdomain.Preset { return r.presets }
+func (r *readAPIStub) MCPSurface() MCPSurface         { return r.mcpSurface }
+func (r *readAPIStub) MCPAnalytics(q MCPAnalyticsQuery) (MCPAnalyticsResult, error) {
 	if r.mcpAnalytics == nil {
-		return appapi.MCPAnalyticsResult{}, nil
+		return MCPAnalyticsResult{}, nil
 	}
 	return r.mcpAnalytics(q)
 }
 
-func (r *readAPIStub) ModelsDocument() appapi.ModelsDocument {
+func (r *readAPIStub) ModelsDocument() ModelsDocument {
 	if r.models.Providers == nil {
-		return appapi.ModelsDocument{Providers: map[string]appapi.ProviderModelCaps{}}
+		return ModelsDocument{Providers: map[string]ProviderModelCaps{}}
 	}
 	return r.models
 }
 
-func (r *readAPIStub) TakeoverSurface(mode string) (appapi.TakeoverSurface, error) {
+func (r *readAPIStub) TakeoverSurface() (TakeoverSurface, error) {
 	if r.takeover != nil {
-		return r.takeover(mode)
+		return r.takeover()
 	}
-	return appapi.TakeoverSurface{Clients: []appapi.TakeoverClient{}}, nil
+	return TakeoverSurface{Clients: []TakeoverClient{}}, nil
 }
 
-func (r *readAPIStub) PreviewTakeover(req appapi.TakeoverRunRequest, managedOnly bool) (appapi.TakeoverPreview, error) {
+func (r *readAPIStub) PreviewTakeover(req TakeoverRunRequest, managedOnly bool) (TakeoverPreview, error) {
 	if r.takeoverPreview != nil {
 		return r.takeoverPreview(req, managedOnly)
 	}
-	return appapi.TakeoverPreview{Writes: []appapi.TakeoverPreviewWrite{}}, nil
-}
-
-func (r *readAPIStub) TakeoverTemplate(name string) (appapi.TakeoverTemplateDoc, error) {
-	if r.takeoverTemplate != nil {
-		return r.takeoverTemplate(name)
-	}
-	return appapi.TakeoverTemplateDoc{}, appapi.NewHTTPError(http.StatusNotFound, "unknown takeover template: "+name)
-}
-
-// TestSecurityBlocksAndAdjudications covers the guard AI-adjudication
-// surfaces: the blocks list, the recent-verdict ring, and the DELETE unblock
-// route (404 for an unknown session, 200 + cleared state for a blocked one).
-func TestSecurityBlocksAndAdjudications(t *testing.T) {
-	reads := &readAPIStub{}
-	commands := &commandFake{}
-	s := newReadServerWithCommands(t, reads, commands)
-
-	ok := serveRead(t, s, http.MethodGet, "/api/security/adjudications")
-	var adj struct {
-		Adjudications []appapi.SecurityAdjudication    `json:"adjudications"`
-		Stats         appapi.SecurityAdjudicationStats `json:"stats"`
-	}
-	decodeReadJSON(t, ok, &adj)
-	if ok.Code != http.StatusOK || len(adj.Adjudications) != 0 {
-		t.Fatalf("adjudications = (%d, %+v), want 200 + empty list", ok.Code, adj.Adjudications)
-	}
-	if adj.Stats.Calls != 0 {
-		t.Fatalf("stats = %+v, want zero-valued when no port data", adj.Stats)
-	}
-	// The LLM usage stats ride the same payload.
-	reads.adjudicationStats = appapi.SecurityAdjudicationStats{Calls: 9, InputTokens: 100, OutputTokens: 5}
-	ok = serveRead(t, s, http.MethodGet, "/api/security/adjudications")
-	decodeReadJSON(t, ok, &adj)
-	if ok.Code != http.StatusOK || adj.Stats.Calls != 9 || adj.Stats.InputTokens != 100 || adj.Stats.OutputTokens != 5 {
-		t.Fatalf("stats passthrough = (%d, %+v)", ok.Code, adj.Stats)
-	}
-
-	// DELETE on a session the fake does not know → the admin 404 error maps
-	// through writePortErr (HTTPError status).
-	commands.unblock = func(sid string) error {
-		return &appapi.HTTPError{Status: http.StatusNotFound, Message: "session " + sid + " is not blocked"}
-	}
-	missing := serveRead(t, s, http.MethodDelete, "/api/security/blocks/nope")
-	if missing.Code != http.StatusNotFound {
-		t.Fatalf("unknown unblock status = %d, want 404", missing.Code)
-	}
-
-	// A blocked session lists and unblocks. (Field assignment instead of a
-	// composite literal: SecurityBlock embeds adjudicate.Block, and promoted
-	// fields are not allowed in literals.)
-	blocked := appapi.SecurityBlock{SessionID: "s-1"}
-	blocked.Kind, blocked.Rule, blocked.Ts = "secret", "jwt", 7
-	reads.blocks = []appapi.SecurityBlock{blocked}
-	commands.unblock = func(sid string) error {
-		if sid != "s-1" {
-			t.Errorf("unblock session = %q, want s-1", sid)
-		}
-		reads.blocks = nil
-		return nil
-	}
-	ok = serveRead(t, s, http.MethodGet, "/api/security/blocks")
-	var list struct {
-		Blocks []appapi.SecurityBlock `json:"blocks"`
-	}
-	decodeReadJSON(t, ok, &list)
-	if ok.Code != http.StatusOK || len(list.Blocks) != 1 || list.Blocks[0].SessionID != "s-1" {
-		t.Fatalf("blocks = (%d, %+v)", ok.Code, list.Blocks)
-	}
-	ok = serveRead(t, s, http.MethodDelete, "/api/security/blocks/s-1")
-	var unblocked struct {
-		Status string `json:"status"`
-	}
-	decodeReadJSON(t, ok, &unblocked)
-	if ok.Code != http.StatusOK || unblocked.Status != "unblocked" {
-		t.Fatalf("unblock = (%d, %q)", ok.Code, unblocked.Status)
-	}
-	if len(reads.blocks) != 0 {
-		t.Fatalf("unblock did not clear the table: %+v", reads.blocks)
-	}
-	// Empty session id in the path is a client error, not a port call.
-	if bad := serveRead(t, s, http.MethodDelete, "/api/security/blocks/"); bad.Code != http.StatusBadRequest {
-		t.Fatalf("empty-id unblock status = %d, want 400", bad.Code)
-	}
-}
-
-// TestHandleSecurityAllowedNilSerializesAsEmptyArray: the read port may return
-// nil for an empty allow-list; the handler must serialize it as {allowed: []},
-// never {allowed: null}.
-func TestHandleSecurityAllowedNilSerializesAsEmptyArray(t *testing.T) {
-	s := newReadServer(t, &readAPIStub{})
-	rec := serveRead(t, s, http.MethodGet, "/api/security/allowed")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
-	}
-	var out struct {
-		Allowed []appapi.SecurityAllowed `json:"allowed"`
-	}
-	decodeReadJSON(t, rec, &out)
-	if out.Allowed == nil {
-		t.Fatalf("allowed serialized as null: %s", rec.Body.String())
-	}
-	if len(out.Allowed) != 0 {
-		t.Fatalf("allowed = %+v, want empty", out.Allowed)
-	}
+	return TakeoverPreview{Writes: []TakeoverPreviewWrite{}}, nil
 }
 
 // TestReadAnalyticsYearHeatmapAndAgentFacet pins the /api/analytics
@@ -1799,20 +1413,20 @@ func TestHandleSecurityAllowedNilSerializesAsEmptyArray(t *testing.T) {
 // per-model pricing, and a heatmap read failure fails the whole request.
 func TestReadAnalyticsYearHeatmapAndAgentFacet(t *testing.T) {
 	const day = int64(1700000000)
-	var yearQuery appapi.AnalyticsQuery
+	var yearQuery AnalyticsQuery
 	reads := &readAPIStub{
-		analytics: func(q appapi.AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
+		analytics: func(q AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
 			if q.Granularity == "day" {
 				yearQuery = q
 				return []observestats.AnalyticsBucket{
-					{Provider: "p", Model: "priced", Bucket: day, Requests: 2, Input: 10, Output: 5, DurationSum: 4000},
+					{Provider: "p", Model: "priced", Bucket: day, Requests: 2, Input: 10, Output: 5, DurationSum: 4000, GenSum: 4000},
 					{Provider: "p", Model: "unknown", Bucket: day, Requests: 1, Input: 7},
 				}, nil
 			}
 			return []observestats.AnalyticsBucket{}, nil
 		},
-		analyticsAgents: func(appapi.AnalyticsQuery) []string { return []string{"codex", "pi"} },
-		pricing:         appapi.PricingSnapshot{Catalog: &pricing.Catalog{ByModel: map[string]pricing.Entry{"priced": {Prompt: .001, Completion: .002}}}},
+		analyticsAgents: func(AnalyticsQuery) []string { return []string{"codex", "pi"} },
+		pricing:         PricingSnapshot{Catalog: &catalog.PriceCatalog{ByModel: map[string]catalog.PriceEntry{"priced": {Prompt: .001, Completion: .002}}}},
 	}
 	s := newReadServer(t, reads)
 	before := time.Now()
@@ -1846,10 +1460,11 @@ func TestReadAnalyticsYearHeatmapAndAgentFacet(t *testing.T) {
 	}
 	// The heatmap window is the FIXED trailing year (server-local midnight
 	// 364 days back through now), independent of the toolbar's from/to.
-	if !yearWindowBounds(before).contains(out.Heatmap.From) {
+	after := time.Now()
+	if !yearWindowBoundsRange(before, after).contains(out.Heatmap.From) {
 		t.Fatalf("heatmap from = %d, want the 1st of the month 12 months back", out.Heatmap.From)
 	}
-	if out.Heatmap.To < before.Unix() || out.Heatmap.To > time.Now().Unix() {
+	if out.Heatmap.To < before.Unix() || out.Heatmap.To > after.Unix() {
 		t.Fatalf("heatmap to = %d, want ~now", out.Heatmap.To)
 	}
 	if yearQuery.Agent != "codex" || yearQuery.By != "model" || yearQuery.Granularity != "day" {
@@ -1865,7 +1480,7 @@ func TestReadAnalyticsYearHeatmapAndAgentFacet(t *testing.T) {
 		t.Fatalf("cell = %+v", c)
 	}
 
-	reads.analytics = func(q appapi.AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
+	reads.analytics = func(q AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
 		if q.Granularity == "day" {
 			return nil, errors.New("heatmap down")
 		}
@@ -1892,7 +1507,7 @@ func TestReadAnalyticsAllTimeClampsToEarliestBucket(t *testing.T) {
 	var windows []int64
 	reads := &readAPIStub{
 		statsSince: earliest,
-		analytics: func(q appapi.AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
+		analytics: func(q AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
 			windows = append(windows, q.From)
 			return []observestats.AnalyticsBucket{}, nil
 		},
@@ -1923,13 +1538,13 @@ func TestReadAnalyticsAllTimeClampsToEarliestBucket(t *testing.T) {
 // TestHandleMCPSurface serves the configured servers/routes projection with
 // live gauges; TestHandleMCPTest covers the probe command path.
 func TestHandleMCPSurface(t *testing.T) {
-	s := newReadServer(t, &readAPIStub{mcpSurface: appapi.MCPSurface{
-		Servers: []appapi.MCPServerInfo{
+	s := newReadServer(t, &readAPIStub{mcpSurface: MCPSurface{
+		Servers: []MCPServerInfo{
 			{Name: "zhipu-search", Enabled: true, Transport: "streamable", Auth: "provider", Provider: "zhipu", URL: "https://open.bigmodel.cn/api/mcp/web_search_prime/mcp", Accounts: 2, Sessions: 3},
 			{Name: "exa", Enabled: true, Transport: "streamable", Auth: "none", URL: "https://mcp.exa.ai/mcp"},
 		},
-		Routes: []appapi.MCPRouteInfo{
-			{Name: "web-search", Enabled: true, Sessions: 1, Targets: []appapi.MCPRouteTargetInfo{{Server: "zhipu-search", Tools: 1}, {Server: "exa", Tools: 1}}},
+		Routes: []MCPRouteInfo{
+			{Name: "web-search", Enabled: true, Sessions: 1, Targets: []MCPRouteTargetInfo{{Server: "zhipu-search", Tools: 1}, {Server: "exa", Tools: 1}}},
 		},
 	}})
 	req := httptest.NewRequest(http.MethodGet, "/api/mcp", nil)
@@ -1938,7 +1553,7 @@ func TestHandleMCPSurface(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body)
 	}
-	var out appapi.MCPSurface
+	var out MCPSurface
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
@@ -1953,10 +1568,10 @@ func TestHandleMCPSurface(t *testing.T) {
 func TestHandleMCPTest(t *testing.T) {
 	var gotName string
 	s := newReadServerWithCommands(t, &readAPIStub{}, &commandFake{
-		probeMCP: func(_ context.Context, name string) (appapi.MCPProbeResult, error) {
+		probeMCP: func(_ context.Context, name string) (MCPProbeResult, error) {
 			gotName = name
-			return appapi.MCPProbeResult{OK: true, ServerName: "fake-mcp", Protocol: "2025-03-26", Tools: []string{"search", "read"},
-				ToolDetails: []appapi.MCPToolDetail{{Name: "search", Description: "Search the web"}, {Name: "read"}}, LatencyMs: 42}, nil
+			return MCPProbeResult{OK: true, ServerName: "fake-mcp", Protocol: "2025-03-26", Tools: []string{"search", "read"},
+				ToolDetails: []MCPToolDetail{{Name: "search", Description: "Search the web"}, {Name: "read"}}, LatencyMs: 42}, nil
 		},
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/mcp/test", strings.NewReader(`{"name":"zhipu-search"}`))
@@ -1968,7 +1583,7 @@ func TestHandleMCPTest(t *testing.T) {
 	if gotName != "zhipu-search" {
 		t.Fatalf("probe name = %q", gotName)
 	}
-	var out appapi.MCPProbeResult
+	var out MCPProbeResult
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
@@ -1989,8 +1604,8 @@ func TestHandleMCPTest(t *testing.T) {
 	}
 	// Error from ProbeMCP maps through writePortErr with the same shape.
 	s = newReadServerWithCommands(t, &readAPIStub{}, &commandFake{
-		probeMCP: func(_ context.Context, name string) (appapi.MCPProbeResult, error) {
-			return appapi.MCPProbeResult{}, appapi.NewHTTPError(http.StatusNotFound, "no such server: "+name)
+		probeMCP: func(_ context.Context, name string) (MCPProbeResult, error) {
+			return MCPProbeResult{}, NewHTTPError(http.StatusNotFound, "no such server: "+name)
 		},
 	})
 	req = httptest.NewRequest(http.MethodPost, "/api/mcp/test", strings.NewReader(`{"name":"missing"}`))
@@ -2013,33 +1628,33 @@ func TestHandleMCPTest(t *testing.T) {
 // dimension, name/tool passthrough, invalid granularity 400s, and store
 // errors surfaced as fail-closed 500s.
 func TestHandleMCPAnalytics(t *testing.T) {
-	var gotQuery appapi.MCPAnalyticsQuery
+	var gotQuery MCPAnalyticsQuery
 	fixed := time.Date(2026, 9, 20, 0, 0, 0, 0, time.Local).Unix()
 	reads := &readAPIStub{
 		statsSince: 1700000000,
-		mcpAnalytics: func(q appapi.MCPAnalyticsQuery) (appapi.MCPAnalyticsResult, error) {
+		mcpAnalytics: func(q MCPAnalyticsQuery) (MCPAnalyticsResult, error) {
 			gotQuery = q
-			return appapi.MCPAnalyticsResult{
+			return MCPAnalyticsResult{
 				Granularity: q.Granularity,
 				From:        q.From,
 				To:          q.To,
-				Series: []appapi.MCPAnalyticsSeries{
+				Series: []MCPAnalyticsSeries{
 					{
 						Name: "web-search",
-						Points: []appapi.MCPAnalyticsPoint{
+						Points: []MCPAnalyticsPoint{
 							{Ts: fixed, Calls: 5, Errors: 1, AvgLatencyMs: 640},
 						},
-						Totals: appapi.MCPAnalyticsTotals{Calls: 9, Errors: 2, AvgLatencyMs: 700, LastCallAt: fixed},
+						Totals: MCPAnalyticsTotals{Calls: 9, Errors: 2, AvgLatencyMs: 700, LastCallAt: fixed},
 					},
 				},
-				ToolSeries: []appapi.MCPToolAnalyticsSeries{
+				ToolSeries: []MCPToolAnalyticsSeries{
 					{
 						Name: "web-search",
 						Tool: "search",
-						Points: []appapi.MCPAnalyticsPoint{
+						Points: []MCPAnalyticsPoint{
 							{Ts: fixed, Calls: 4, Errors: 0, AvgLatencyMs: 500},
 						},
-						Totals: appapi.MCPAnalyticsTotals{Calls: 4, Errors: 0, AvgLatencyMs: 500, LastCallAt: fixed},
+						Totals: MCPAnalyticsTotals{Calls: 4, Errors: 0, AvgLatencyMs: 500, LastCallAt: fixed},
 					},
 				},
 			}, nil
@@ -2048,12 +1663,12 @@ func TestHandleMCPAnalytics(t *testing.T) {
 	s := newReadServer(t, reads)
 
 	rec := serveRead(t, s, http.MethodGet, "/api/mcp/analytics?from=100&to=200&granularity=day&name=web-search&tool=search")
-	var out appapi.MCPAnalyticsResult
+	var out MCPAnalyticsResult
 	decodeReadJSON(t, rec, &out)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
 	}
-	if gotQuery != (appapi.MCPAnalyticsQuery{From: 100, To: 200, Granularity: "day", Name: "web-search", Tool: "search"}) {
+	if gotQuery != (MCPAnalyticsQuery{From: 100, To: 200, Granularity: "day", Name: "web-search", Tool: "search"}) {
 		t.Fatalf("query = %+v, want from=100 to=200 granularity=day name=web-search tool=search", gotQuery)
 	}
 	if out.Granularity != "day" || out.From != 100 || out.To != 200 {
@@ -2086,8 +1701,9 @@ func TestHandleMCPAnalytics(t *testing.T) {
 	}
 
 	// Defaults: granularity=day, window=[now-30d, now].
-	now := time.Now()
+	before := time.Now()
 	defaultRec := serveRead(t, s, http.MethodGet, "/api/mcp/analytics")
+	after := time.Now()
 	decodeReadJSON(t, defaultRec, &out)
 	if defaultRec.Code != http.StatusOK {
 		t.Fatalf("default status = %d, want 200; body=%s", defaultRec.Code, defaultRec.Body.String())
@@ -2095,9 +1711,10 @@ func TestHandleMCPAnalytics(t *testing.T) {
 	if gotQuery.Granularity != "day" {
 		t.Fatalf("default granularity = %q, want day", gotQuery.Granularity)
 	}
-	wantFrom := now.Add(-30 * 24 * time.Hour).Unix()
-	if gotQuery.From < wantFrom-2 || gotQuery.From > wantFrom+2 || gotQuery.To < now.Add(-2*time.Second).Unix() || gotQuery.To > now.Add(2*time.Second).Unix() {
-		t.Fatalf("default window = %d..%d, want around %d..%d", gotQuery.From, gotQuery.To, wantFrom, now.Unix())
+	wantFromMin := before.Add(-30*24*time.Hour).Unix() - 1
+	wantFromMax := after.Add(-30*24*time.Hour).Unix() + 1
+	if gotQuery.From < wantFromMin || gotQuery.From > wantFromMax || gotQuery.To < before.Unix()-1 || gotQuery.To > after.Unix()+1 {
+		t.Fatalf("default window = %d..%d, want within [%d..%d]..[%d..%d]", gotQuery.From, gotQuery.To, wantFromMin, wantFromMax, before.Unix()-1, after.Unix()+1)
 	}
 
 	var errOut struct {
@@ -2128,12 +1745,424 @@ func TestHandleMCPAnalytics(t *testing.T) {
 		t.Fatalf("inverted range = (%d, %q)", inverted.Code, errOut.Error)
 	}
 
-	reads.mcpAnalytics = func(appapi.MCPAnalyticsQuery) (appapi.MCPAnalyticsResult, error) {
-		return appapi.MCPAnalyticsResult{}, errors.New("store down")
+	reads.mcpAnalytics = func(MCPAnalyticsQuery) (MCPAnalyticsResult, error) {
+		return MCPAnalyticsResult{}, errors.New("store down")
 	}
 	failed := serveRead(t, s, http.MethodGet, "/api/mcp/analytics?from=1&to=2")
 	decodeReadJSON(t, failed, &errOut)
 	if failed.Code != http.StatusInternalServerError || errOut.Error != "mcp analytics query: store down" {
 		t.Fatalf("store error = (%d, %q)", failed.Code, errOut.Error)
+	}
+}
+
+// TestReadStatusQuotaExhaustionEta: /api/status serializes quota snapshots
+// verbatim (PascalCase), so the tracker-computed QuotaSnapshot.ExhaustionEta
+// must reach the Web UI as "ExhaustionEta" — the quota card's burn-rate
+// prediction ("exhausts in ~40m at current rate") reads exactly this field.
+func TestReadStatusQuotaExhaustionEta(t *testing.T) {
+	eta := time.Date(2026, 8, 16, 12, 40, 0, 0, time.UTC)
+	reads := &readAPIStub{dashboard: Dashboard{
+		Quota: map[string]any{"p": &provider.QuotaSnapshot{
+			Billing: provider.BillingPlan, RemainingPct: 0.2,
+			Windows: []provider.QuotaWindow{{
+				Label: "Weekly tokens", Kind: "tokens", Used: 800, Total: 1000,
+				RemainingPct: 0.2, Ultimate: true,
+			}},
+			ExhaustionEta: eta,
+		}},
+	}}
+	s := newReadServer(t, reads)
+	resp := serveRead(t, s, http.MethodGet, "/api/status")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.Code)
+	}
+	if !strings.Contains(resp.Body.String(), `"ExhaustionEta":"2026-08-16T12:40:00Z"`) {
+		t.Errorf("quota snapshot lost ExhaustionEta in /api/status:\n%s", resp.Body.String())
+	}
+}
+
+// sessionsReadAPI overrides just the request-log query port; everything else
+// stays the zero stub.
+type sessionsReadAPI struct {
+	readAPIStub
+	dir string
+}
+
+func (a sessionsReadAPI) RequestLogQueries() RequestLogQueries {
+	return dirRequestLogQueries{a.dir}
+}
+func (a sessionsReadAPI) Pricing() PricingSnapshot {
+	return PricingSnapshot{
+		Overrides: map[string]catalog.PriceOverride{
+			// $2/M input, $6/M output — easy mental math.
+			"glm-4.7": {Input: 2, Output: 6},
+		},
+		Catalog: &catalog.PriceCatalog{},
+	}
+}
+
+// TestHandleSessions serves per-session aggregates off a real (temp) request
+// log and prices them through the same Resolve/ComputeCost path as analytics.
+func TestHandleSessions(t *testing.T) {
+	dir := t.TempDir()
+	record := map[string]any{
+		"ts":         time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+		"request_id": "1", "session_id": "s1", "exposed": "glm",
+		"called_model": "glm", "upstream_model": "glm-4.7", "provider": "zhipu",
+		"status": 200, "latency_ms": 10,
+		"usage":         map[string]any{"input": 1000000, "output": 500000},
+		"response_body": `{"usage":{"input_tokens":1000000,"output_tokens":500000}}`,
+	}
+	line, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "requests-20260824-100000.log"), append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	server, err := New(Options{reads: &sessionsReadAPI{dir: dir}, commands: &commandFake{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	serveWebRequest(server, rec, httptest.NewRequest(http.MethodGet, "/api/sessions", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body)
+	}
+	var payload struct {
+		Enabled  bool `json:"enabled"`
+		Sessions []struct {
+			SessionID string  `json:"session_id"`
+			Requests  int     `json:"requests"`
+			CostUSD   float64 `json:"cost_usd"`
+		} `json:"sessions"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.Enabled || len(payload.Sessions) != 1 {
+		t.Fatalf("payload = %+v", payload)
+	}
+	s := payload.Sessions[0]
+	if s.SessionID != "s1" || s.Requests != 1 {
+		t.Fatalf("session = %+v", s)
+	}
+	// 1M input × $2/M + 0.5M output × $6/M = $5.
+	if s.CostUSD != 5 {
+		t.Fatalf("cost = %v, want 5", s.CostUSD)
+	}
+
+	// Disabled request log → enabled:false, not an error.
+	rec2 := httptest.NewRecorder()
+	server2, err := New(Options{Service: NewAdminService(Ports{})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveWebRequest(server2, rec2, httptest.NewRequest(http.MethodGet, "/api/sessions", nil))
+	if rec2.Code != http.StatusOK || !bytes.Contains(rec2.Body.Bytes(), []byte(`"enabled":false`)) {
+		t.Fatalf("disabled status = %d body = %s", rec2.Code, rec2.Body)
+	}
+	// Disabled must serialize a NON-NULL empty array — `null` would break the
+	// UI's iteration contract the same way as on /api/requests.
+	if body := rec2.Body.String(); !strings.Contains(body, `"sessions":[]`) {
+		t.Fatalf("disabled sessions body must carry sessions:[] — got %s", body)
+	}
+}
+
+// TestHandleSessionsErrorNotLeaked points the request-log directory at a
+// non-directory: the underlying error (an os PathError embedding the local
+// path) must be logged server-side and NOT echoed to the client.
+func TestHandleSessionsErrorNotLeaked(t *testing.T) {
+	notDir := filepath.Join(t.TempDir(), "requests.log")
+	if err := os.WriteFile(notDir, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server, err := New(Options{reads: &sessionsReadAPI{dir: notDir}, commands: &commandFake{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	serveWebRequest(server, rec, httptest.NewRequest(http.MethodGet, "/api/sessions", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body)
+	}
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Error != "failed to list sessions" {
+		t.Fatalf("error message = %q, want generic failed to list sessions", payload.Error)
+	}
+	if strings.Contains(rec.Body.String(), notDir) {
+		t.Fatalf("response leaks local path: %s", rec.Body)
+	}
+}
+
+const (
+	r6BadFrom = "from must be unix seconds or RFC3339"
+	r6BadTo   = "to must be unix seconds or RFC3339"
+)
+
+// r6WindowProbe records what each time-window endpoint handed to the read
+// port, and how many times the port was called.
+type r6WindowProbe struct {
+	calls     int
+	stats     StatsQuery
+	agents    AgentStatsQuery
+	analytics []AnalyticsQuery
+}
+
+// r6WindowServer builds the named endpoint's server over a recording read
+// port and returns the stub too, so a test can adjust its other fields.
+func r6WindowServer(t *testing.T, name string, probe *r6WindowProbe) (*Server, *readAPIStub) {
+	t.Helper()
+	reads := &readAPIStub{}
+	switch name {
+	case "stats":
+		reads.stats = func(q StatsQuery) ([]observestats.Bucket, error) {
+			probe.calls++
+			probe.stats = q
+			return nil, nil
+		}
+	case "agents":
+		reads.agents = func(q AgentStatsQuery) ([]observestats.AgentBucket, error) {
+			probe.calls++
+			probe.agents = q
+			return nil, nil
+		}
+	case "analytics":
+		reads.analytics = func(q AnalyticsQuery) ([]observestats.AnalyticsBucket, error) {
+			probe.calls++
+			probe.analytics = append(probe.analytics, q)
+			return nil, nil
+		}
+	default:
+		t.Fatalf("unknown time-window endpoint %q", name)
+	}
+	return newReadServer(t, reads), reads
+}
+
+var r6WindowNames = []string{"stats", "agents", "analytics"}
+
+// TestR6TimeWindowEndpointsRejectUnparseableBounds: each endpoint answers 400
+// {"error": …} — the /api/tokens shape — for a bound that is neither unix
+// seconds nor RFC3339, and the read port is never called.
+func TestR6TimeWindowEndpointsRejectUnparseableBounds(t *testing.T) {
+	for _, name := range r6WindowNames {
+		for _, bad := range []struct{ name, query, wantErr string }{
+			{"from", "from=garbage", r6BadFrom},
+			{"to", "to=tomorrow", r6BadTo},
+			{"from reported before to", "from=garbage&to=tomorrow", r6BadFrom},
+		} {
+			t.Run(name+"/"+bad.name, func(t *testing.T) {
+				probe := &r6WindowProbe{}
+				server, _ := r6WindowServer(t, name, probe)
+				recorder := serveRead(t, server, http.MethodGet, "/api/"+name+"?"+bad.query)
+				if probe.calls != 0 {
+					t.Errorf("unparseable bound still reached the read port %d time(s)", probe.calls)
+				}
+				requireCommandResponse(t, recorder, http.StatusBadRequest, map[string]any{"error": bad.wantErr})
+			})
+		}
+	}
+}
+
+// TestR6TokensRejectUnparseableBounds pins the exact 400 body of /api/tokens —
+// the message every time-bound endpoint shares. The five endpoints above and
+// /api/mcp/analytics (handlers_read_test.go) are already pinned by exact
+// body; this closes the family so one shared message cannot drift unnoticed.
+func TestR6TokensRejectUnparseableBounds(t *testing.T) {
+	server := newReadServer(t, &readAPIStub{})
+	for _, tc := range []struct{ name, query, wantErr string }{
+		{"from", "from=soon", r6BadFrom},
+		{"to", "to=tomorrow", r6BadTo},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := serveRead(t, server, http.MethodGet, "/api/tokens?"+tc.query)
+			requireCommandResponse(t, recorder, http.StatusBadRequest, map[string]any{"error": tc.wantErr})
+		})
+	}
+}
+
+// TestR6TimeWindowEndpointsKeepValidBounds: unix seconds and RFC3339 bounds
+// still reach each read port as the exact window (sibling filters untouched),
+// and each endpoint's default window or sentinel keeps working.
+func TestR6TimeWindowEndpointsKeepValidBounds(t *testing.T) {
+	from := time.Date(2026, 7, 29, 11, 59, 0, 0, time.UTC)
+	to := time.Date(2026, 7, 29, 12, 2, 0, 0, time.UTC)
+	unix := func(at time.Time) string { return strconv.FormatInt(at.Unix(), 10) }
+	forms := []struct{ name, from, to string }{
+		{"unix seconds", unix(from), unix(to)},
+		{"RFC3339", from.Format(time.RFC3339), to.Format(time.RFC3339)},
+	}
+
+	t.Run("stats", func(t *testing.T) {
+		for _, form := range forms {
+			probe := &r6WindowProbe{}
+			server, _ := r6WindowServer(t, "stats", probe)
+			recorder := serveRead(t, server, http.MethodGet, "/api/stats?from="+form.from+"&to="+form.to+"&provider=p&model=m&bucket=61s")
+			want := StatsQuery{From: from.Unix(), To: to.Unix(), Provider: "p", Model: "m", BucketSecs: 120}
+			var got struct {
+				From   int64 `json:"from"`
+				To     int64 `json:"to"`
+				Bucket int64 `json:"bucket"`
+			}
+			decodeReadJSON(t, recorder, &got)
+			if recorder.Code != http.StatusOK || probe.calls != 1 || probe.stats != want {
+				t.Errorf("%s: stats = (%d, query %+v), want 200 with %+v", form.name, recorder.Code, probe.stats, want)
+			}
+			if got.From != from.Unix() || got.To != to.Unix() || got.Bucket != 120 {
+				t.Errorf("%s: stats echo = %+v, want the requested window and bucket", form.name, got)
+			}
+		}
+		// No bound: the default window is still the last hour.
+		before := time.Now().Add(-time.Hour).Unix()
+		probe := &r6WindowProbe{}
+		server, _ := r6WindowServer(t, "stats", probe)
+		if recorder := serveRead(t, server, http.MethodGet, "/api/stats"); recorder.Code != http.StatusOK {
+			t.Fatalf("default stats window = %d, want 200", recorder.Code)
+		}
+		after := time.Now().Unix()
+		if probe.calls != 1 || probe.stats.From < before || probe.stats.To > after+3600 || probe.stats.To-probe.stats.From != 3600 {
+			t.Errorf("default stats window = %+v, want the hour ending now", probe.stats)
+		}
+	})
+
+	t.Run("agents", func(t *testing.T) {
+		for _, form := range forms {
+			probe := &r6WindowProbe{}
+			server, _ := r6WindowServer(t, "agents", probe)
+			recorder := serveRead(t, server, http.MethodGet, "/api/agents?from="+form.from+"&to="+form.to+"&agent=a&provider=p&model=m&bucket=2m")
+			want := AgentStatsQuery{From: from.Unix(), To: to.Unix(), Agent: "a", Provider: "p", Model: "m", BucketSecs: 120}
+			if recorder.Code != http.StatusOK || probe.calls != 1 || probe.agents != want {
+				t.Errorf("%s: agents = (%d, query %+v), want 200 with %+v", form.name, recorder.Code, probe.agents, want)
+			}
+		}
+	})
+
+	t.Run("analytics", func(t *testing.T) {
+		for _, form := range forms {
+			probe := &r6WindowProbe{}
+			server, _ := r6WindowServer(t, "analytics", probe)
+			recorder := serveRead(t, server, http.MethodGet, "/api/analytics?from="+form.from+"&to="+form.to+"&provider=p&model=m&granularity=week")
+			want := AnalyticsQuery{From: from.Unix(), To: to.Unix(), Provider: "p", Model: "m", Granularity: "week", By: "model"}
+			var got struct {
+				Granularity string `json:"granularity"`
+				From        int64  `json:"from"`
+				To          int64  `json:"to"`
+			}
+			decodeReadJSON(t, recorder, &got)
+			if recorder.Code != http.StatusOK || len(probe.analytics) == 0 || probe.analytics[0] != want {
+				t.Errorf("%s: analytics = (%d, queries %+v), want the main query %+v", form.name, recorder.Code, probe.analytics, want)
+			}
+			if got.Granularity != "week" || got.From != from.Unix() || got.To != to.Unix() {
+				t.Errorf("%s: analytics echo = %+v, want the requested window", form.name, got)
+			}
+		}
+		// from=0 stays the all-time sentinel: clamped to the oldest bucket.
+		probe := &r6WindowProbe{}
+		server, reads := r6WindowServer(t, "analytics", probe)
+		reads.statsSince = 1700000000
+		recorder := serveRead(t, server, http.MethodGet, "/api/analytics?from=0&granularity=week")
+		if recorder.Code != http.StatusOK || len(probe.analytics) == 0 || probe.analytics[0].From != 1700000000 {
+			t.Errorf("all-time analytics = (%d, first query %+v), want from clamped to 1700000000", recorder.Code, probe.analytics)
+		}
+	})
+}
+
+// r6RecordingQueries is the directory-scan query port with the list filter
+// recorded, so a test can see both what window reached the scan and how many
+// scans ran.
+type r6RecordingQueries struct {
+	dirRequestLogQueries
+	calls []requestlog.Filter
+}
+
+func (q *r6RecordingQueries) SummariesWithFacets(f requestlog.Filter) ([]requestlog.Summary, requestlog.Facets, error) {
+	q.calls = append(q.calls, f)
+	return q.dirRequestLogQueries.SummariesWithFacets(f)
+}
+
+// TestR6RequestsListRejectsUnparseableWindow: a from/to that is neither unix
+// seconds nor RFC3339 answers 400 and never reaches the query port; valid
+// bounds keep narrowing the window exactly as before.
+func TestR6RequestsListRejectsUnparseableWindow(t *testing.T) {
+	tmp := t.TempDir()
+	writeReadLog(t, tmp,
+		requestlog.Record{Ts: "2026-07-29T12:00:00Z", RequestID: "old", CalledModel: "m", Provider: "p", Status: 200},
+		requestlog.Record{Ts: "2026-07-29T12:01:00Z", RequestID: "wanted", CalledModel: "m", Provider: "p", Status: 200},
+	)
+	queries := &r6RecordingQueries{dirRequestLogQueries: dirRequestLogQueries{tmp}}
+	reads := &readAPIStub{queries: queries}
+	s := newReadServer(t, reads)
+
+	for _, tc := range []struct{ name, query, wantErr string }{
+		{"from", "from=garbage", "from must be unix seconds or RFC3339"},
+		{"to", "to=tomorrow", "to must be unix seconds or RFC3339"},
+		{"from is reported before to", "from=garbage&to=tomorrow", "from must be unix seconds or RFC3339"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queries.calls = nil
+			recorder := serveRead(t, s, http.MethodGet, "/api/requests?"+tc.query)
+			if len(queries.calls) != 0 {
+				t.Errorf("unparseable window still ran %d list scan(s) with an unbounded From: %v",
+					len(queries.calls), queries.calls[0].From.IsZero())
+			}
+			requireCommandResponse(t, recorder, http.StatusBadRequest, map[string]any{"error": tc.wantErr})
+		})
+	}
+
+	// Valid bounds narrow the scan window to exactly the requested seconds:
+	// unix seconds (what the minute picker sends) and RFC3339 alike, with the
+	// other filters riding along unchanged.
+	from := time.Date(2026, 7, 29, 12, 0, 30, 0, time.UTC)
+	to := time.Date(2026, 7, 29, 12, 2, 0, 0, time.UTC)
+	unix := func(at time.Time) string { return strconv.FormatInt(at.Unix(), 10) }
+	for _, tc := range []struct {
+		query    string
+		provider string
+		limit    int
+	}{
+		{"from=" + unix(from) + "&to=" + unix(to) + "&provider=p&limit=7", "p", 7},
+		{"from=" + from.Format(time.RFC3339) + "&to=" + to.Format(time.RFC3339), "", 100},
+	} {
+		queries.calls = nil
+		recorder := serveRead(t, s, http.MethodGet, "/api/requests?"+tc.query)
+		if len(queries.calls) != 1 {
+			t.Fatalf("%s: list scans = %d, want 1", tc.query, len(queries.calls))
+		}
+		if got := queries.calls[0]; !got.From.Equal(from) || !got.To.Equal(to) || got.Provider != tc.provider || got.Limit != tc.limit || !got.UsageOnly {
+			t.Errorf("%s: scan filter = %+v, want window [%s, %s]", tc.query, got, from, to)
+		}
+		var got struct {
+			Enabled bool                 `json:"enabled"`
+			Records []requestlog.Summary `json:"records"`
+		}
+		decodeReadJSON(t, recorder, &got)
+		if recorder.Code != http.StatusOK || !got.Enabled || len(got.Records) != 1 || got.Records[0].RequestID != "wanted" {
+			t.Errorf("%s: list = (%d, %d records), want 200 with only %q", tc.query, recorder.Code, len(got.Records), "wanted")
+		}
+	}
+	// Keyset pagination sends only to=<oldest loaded second>; a lone bound
+	// stays valid.
+	queries.calls = nil
+	recorder := serveRead(t, s, http.MethodGet, "/api/requests?to="+unix(from))
+	if len(queries.calls) != 1 || !queries.calls[0].From.IsZero() || !queries.calls[0].To.Equal(from) || recorder.Code != http.StatusOK {
+		t.Errorf("to-only window = (%d, filter %+v), want 200 with From unbounded", recorder.Code, queries.calls)
+	}
+
+	// No query port (request logging off) keeps its disabled shape: there is
+	// no scan to bound, so the selector is not validated.
+	reads.queries = nil
+	recorder = serveRead(t, s, http.MethodGet, "/api/requests?from=garbage")
+	var got struct {
+		Enabled bool `json:"enabled"`
+	}
+	decodeReadJSON(t, recorder, &got)
+	if recorder.Code != http.StatusOK || got.Enabled {
+		t.Errorf("logging off + unparseable from = (%d, enabled %v), want 200 disabled shape", recorder.Code, got.Enabled)
 	}
 }

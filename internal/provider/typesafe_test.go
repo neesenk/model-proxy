@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -51,7 +52,7 @@ func TestTypeSafe_FetchModels_UsesDecisionsBase(t *testing.T) {
 		OpenAIBaseURL:    "http://openai-base.invalid",
 		DecisionsBaseURL: srv.URL + "/v1",
 	})
-	ids, err := p.FetchModels()
+	ids, err := p.FetchModels(context.Background())
 	if err != nil {
 		t.Fatalf("FetchModels: %v", err)
 	}
@@ -72,7 +73,7 @@ func TestTypeSafe_FetchModels_OpenAIBaseFallback(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := newTypeSafeForTest(t, &Config{OpenAIBaseURL: srv.URL + "/api/v1"})
-	ids, err := p.FetchModels()
+	ids, err := p.FetchModels(context.Background())
 	if err != nil {
 		t.Fatalf("FetchModels: %v", err)
 	}
@@ -88,7 +89,7 @@ func TestTypeSafe_FetchModels_ErrorOnNon200(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := newTypeSafeForTest(t, &Config{DecisionsBaseURL: srv.URL})
-	if _, err := p.FetchModels(); err == nil || !strings.Contains(err.Error(), "401") {
+	if _, err := p.FetchModels(context.Background()); err == nil || !strings.Contains(err.Error(), "401") {
 		t.Errorf("err = %v, want 401 surfaced", err)
 	}
 }
@@ -137,15 +138,15 @@ func TestTypeSafe_Quota_BillingUnknown(t *testing.T) {
 	}
 }
 
-// A pooled (bound) virtual must never touch the auth file: Logout/Refresh are
-// no-ops and the bound key is the only credential used.
+// A pooled (bound) virtual must never touch the auth file: Refresh is a
+// no-op and the bound key is the only credential used.
 func TestTypeSafe_BoundKeyIsolation(t *testing.T) {
 	p := newTypeSafeForTest(t, &Config{BoundAPIKey: "sk-ts-bound", DecisionsBaseURL: "http://x"})
-	if err := p.Logout(); err != nil {
-		t.Fatalf("Logout (bound no-op): %v", err)
+	if err := p.Refresh(); err != nil {
+		t.Fatalf("Refresh (bound no-op): %v", err)
 	}
 	key, err := p.LoadKey()
 	if err != nil || key != "sk-ts-bound" {
-		t.Fatalf("LoadKey = %q, %v after bound logout", key, err)
+		t.Fatalf("LoadKey = %q, %v", key, err)
 	}
 }

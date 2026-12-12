@@ -10,7 +10,6 @@ import (
 
 	"model-proxy/internal/catalog"
 	configdomain "model-proxy/internal/config"
-	"model-proxy/internal/pricing"
 	"model-proxy/internal/provider"
 	"model-proxy/internal/providerbuild"
 )
@@ -38,7 +37,7 @@ const pricingRetryBackoff = time.Minute
 // the source synchronously: with the source unreachable each of them waited
 // out the fetch timeout (2026-11-27, measured 5s per request in a sandbox
 // without a route to the pricing source; up to the 10s client timeout).
-func (p *Proxy) pricingSnapshot() *pricing.Catalog {
+func (p *Proxy) pricingSnapshot() *catalog.PriceCatalog {
 	if p == nil {
 		return nil
 	}
@@ -48,20 +47,20 @@ func (p *Proxy) pricingSnapshot() *pricing.Catalog {
 	}
 	p.refreshPricingIfDue(pricingRefreshOptions(cfg), false)
 	p.pricingMu.Lock()
-	catalog := p.pricing
+	priceCat := p.pricing
 	p.pricingMu.Unlock()
-	if catalog == nil {
-		return pricing.Empty()
+	if priceCat == nil {
+		return catalog.EmptyPricing()
 	}
-	return catalog
+	return priceCat
 }
 
 // pricingRefreshOptions describes one config generation's pricing source.
-func pricingRefreshOptions(cfg *configdomain.Config) pricing.RefreshOptions {
-	return pricing.RefreshOptions{
-		CacheFile: pricing.CachePath(accounts.HomeDir()),
+func pricingRefreshOptions(cfg *configdomain.Config) catalog.RefreshOptions {
+	return catalog.RefreshOptions{
+		CacheFile: catalog.PricingCachePath(accounts.HomeDir()),
 		Endpoint:  cfg.Pricing.ResolvedSourceURL(),
-		Fetch:     pricing.FetchHTTP,
+		Fetch:     catalog.FetchHTTP,
 		TTL:       cfg.Pricing.TTLDuration(),
 		Warnings:  os.Stderr,
 	}
@@ -77,7 +76,7 @@ func (p *Proxy) initPricing() {
 		return
 	}
 	options := pricingRefreshOptions(cfg)
-	if cached, _ := pricing.LoadCached(options.CacheFile); cached != nil {
+	if cached, _ := catalog.LoadCachedPricing(options.CacheFile); cached != nil {
 		p.pricingMu.Lock()
 		if p.pricing == nil || cached.FetchedAt.After(p.pricing.FetchedAt) {
 			p.pricing = cached
@@ -92,7 +91,7 @@ func (p *Proxy) initPricing() {
 // or fruitless refresh it waits for the backoff so an unreachable source is
 // not hammered. A reload that changed the source, the cache file or the TTL
 // re-evaluates from scratch (the backoff of the old source is dropped).
-func (p *Proxy) refreshPricingIfDue(options pricing.RefreshOptions, force bool) {
+func (p *Proxy) refreshPricingIfDue(options catalog.RefreshOptions, force bool) {
 	if p.pricingLoader == nil {
 		return
 	}
@@ -125,7 +124,7 @@ func (p *Proxy) refreshPricingIfDue(options pricing.RefreshOptions, force bool) 
 
 // pricingFetchUntilStop is the refresh's fetch: it aborts as soon as stop
 // closes, so shutdown never waits out the pricing source's timeout.
-func pricingFetchUntilStop(stop <-chan struct{}) pricing.FetchFunc {
+func pricingFetchUntilStop(stop <-chan struct{}) catalog.FetchFunc {
 	return func(endpoint, etag string) (int, []byte, string, error) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -136,7 +135,7 @@ func pricingFetchUntilStop(stop <-chan struct{}) pricing.FetchFunc {
 			case <-ctx.Done():
 			}
 		}()
-		return pricing.FetchHTTPContext(ctx, endpoint, etag)
+		return catalog.FetchHTTPContext(ctx, endpoint, etag)
 	}
 }
 
@@ -144,7 +143,7 @@ func pricingFetchUntilStop(stop <-chan struct{}) pricing.FetchFunc {
 // records whether the source answered. EnsureFresh reports a stale cache
 // served after a failed fetch as a success — so staleness, not the error
 // alone, decides the backoff.
-func (p *Proxy) refreshPricing(options pricing.RefreshOptions) {
+func (p *Proxy) refreshPricing(options catalog.RefreshOptions) {
 	catalog, err := p.pricingLoader(options)
 	p.pricingMu.Lock()
 	defer p.pricingMu.Unlock()
@@ -171,7 +170,7 @@ func (p *Proxy) priceOverrides() map[string]configdomain.PriceConfig {
 }
 
 // pricingAliases returns the provider alias index for price fallback:
-// pricing.AliasKey(provider, upstreamModel) → exposed name, from each
+// catalog.PriceAliasKey(provider, upstreamModel) → exposed name, from each
 // provider's config `alias:` map. Same cfgSnapshot discipline as
 // priceOverrides (brief RLock, no live-map escape: the result is rebuilt).
 func (p *Proxy) pricingAliases() map[string]string {
@@ -188,7 +187,7 @@ func (p *Proxy) pricingAliases() map[string]string {
 			if out == nil {
 				out = map[string]string{}
 			}
-			out[pricing.AliasKey(name, model)] = alias
+			out[catalog.PriceAliasKey(name, model)] = alias
 		}
 	}
 	return out
@@ -197,16 +196,16 @@ func (p *Proxy) pricingAliases() map[string]string {
 // detachedPricing returns the current pricing catalog plus a detached COPY of
 // the configured price overrides (config `prices:` values are generation-
 // immutable, but callers must never receive the live map). Shared by the
-// admin ports so the PriceConfig → pricing.Override conversion has exactly one
+// admin ports so the PriceConfig → catalog.PriceOverride conversion has exactly one
 // owner.
-func (p *Proxy) detachedPricing() (map[string]pricing.Override, *pricing.Catalog, map[string]string) {
-	catalog := p.pricingSnapshot()
+func (p *Proxy) detachedPricing() (map[string]catalog.PriceOverride, *catalog.PriceCatalog, map[string]string) {
+	priceCat := p.pricingSnapshot()
 	overrides := p.priceOverrides()
-	var detached map[string]pricing.Override
+	var detached map[string]catalog.PriceOverride
 	if overrides != nil {
-		detached = make(map[string]pricing.Override, len(overrides))
+		detached = make(map[string]catalog.PriceOverride, len(overrides))
 		for model, price := range overrides {
-			detached[model] = pricing.Override{
+			detached[model] = catalog.PriceOverride{
 				Input:      price.Input,
 				Output:     price.Output,
 				CacheRead:  price.CacheRead,
@@ -214,7 +213,7 @@ func (p *Proxy) detachedPricing() (map[string]pricing.Override, *pricing.Catalog
 			}
 		}
 	}
-	return detached, catalog, p.pricingAliases()
+	return detached, priceCat, p.pricingAliases()
 }
 
 // snapshotConfig returns a shallow copy of the current config under a brief
@@ -354,7 +353,6 @@ func (p *Proxy) snapshotPersistedState() runtimestate.PersistedFullSnapshot {
 		Health:     RuntimeSnapshot.Health,
 		HealthFP:   healthConfigFingerprint(p.cfg),
 		Generation: RuntimeSnapshot.Generation,
-		WireCaps:   p.wireCapsSnapshot(),
 	}
 	p.mu.RUnlock()
 	return s

@@ -32,7 +32,7 @@
     串行。temp+rename 原子写只保证文件不损坏，不阻止后写者的 rename 静默丢弃先写者
     的变更（lost update；CLI 与 daemon 是不同进程，进程内互斥不够）。锁文件是
     `<config>.lock`（advisory flock，Windows 用 LockFileEx），只阻塞其他写者、从不阻塞读。
-13. 新顶层配置字段必须六步同步：`internal/config.Config` → `rawConfig` → 拷贝段 → validate → 该包的 YAML 加载测试（yaml.v3 会静默忽略未知键，不能只直接构造 Config）→ 示例与文档（`config.yaml` 模板/README）。根包不承载字段或默认值逻辑（`config_compat.go` 已删除）。
+13. 新顶层配置字段必须四步同步：`internal/config.Config`（`rawConfig` 通过 `yaml:",inline"` 直接嵌入，无需镜像拷贝；仅当需要特殊解码或默认非零值时再改 `parseConfigBytes`）→ validate → 该包的 YAML 加载测试（yaml.v3 会静默忽略未知键，不能只直接构造 Config）→ 示例与文档（`config.yaml` 模板/README）。根包不承载字段或默认值逻辑（`config_compat.go` 已删除）。
 14. duration 字段必须在加载期经 `internal/config` 的 `durationChecks` 校验（写错单位如 `"3d"` 一律拒绝加载）；只有该表标了 `allowZero` 的字段接受 `"0"`，零值语义写在各字段契约里：`scheduling.circuit_persist: "0"`（关闭 streak 持续门槛）、`scheduling.retry_wait: "0"`（关闭冷却等待重试）、`scheduling.stream_keepalive: "0"`（关闭 SSE 心跳）、`stats.retention: "0"` 与 `request_log.retention: "0"`（永久保留）、`request_log.hot_retention: "0"`（关闭冷层归档）。新增 duration 字段必须进该表并明确 `allowZero`。
 15. `BillingClass` iota 不是调度顺序，必须通过独立 `schedulingTier` 映射 `plan < unknown < payg`。
 43. config 引用「随二进制内置的 stdio 子命令」（`command: [<path>/model-proxy, mcp-server,
@@ -49,9 +49,9 @@
 17. 后台 goroutine 必须有 owner、stop、wait 和 final flush。测试创建 owner 后必须注册 cleanup。
 18. 原子文件写不能在多个实例/进程间共享固定 `.tmp` 名：daemon 的 Web 配置编辑器
     与 CLI 是不同进程，可并发写同一 config.yaml——共享 `.tmp` 名会让一个进程把另一个
-    进程写了一半的文件 rename 走。现行实现：`internal/configedit.AtomicWrite` 用
+    进程写了一半的文件 rename 走。现行实现：`internal/config.AtomicWrite` 用
     `os.CreateTemp` 生成唯一 `.<base>.tmp-*` 临时名（fsync + chmod 0644 + rename），
-    credstore 的凭据写同模式；provider/persist.go 旧 `atomicWriteFile` 已删除，勿恢复
+    `internal/accounts` 的凭据写同模式；provider/persist.go 旧 `atomicWriteFile` 已删除，勿恢复
     固定名写法。
 19. reload 中 config generation 与运行态 snapshot/fingerprint 必须一致。
 19b. reload 不得把「后端同步状态」当 config 派生态清空：quota snapshot 是同步
@@ -65,7 +65,7 @@
     `ReplaceGeneration(generation, liveQuotaKeys)` 同一临界区内存活 cache、剪枝
     死 key；`quotaSyncFailedKeepsExisting` 守卫提交侧。新增后端同步状态
     （模型能力、配额、账号信息）时必须套同一模式，不得退回“先置默认再同步切回”。
-20. `internal/cli/serve/supervisor.go` 的 supervisor `SpawnWorker` 可能返回 nil，调用方必须检查。
+20. `internal/cli/supervisor.go` 的 supervisor `SpawnWorker` 可能返回 nil，调用方必须检查。
 21. Proxy 级 goroutine 必须经 `Lifecycle.Run` 接纳；serve process 只能通过
     `applicationRuntime` 调用 `StartRuntimeServices`/`Proxy.Close`。不得绕过它分散
     启动或 final flush。
@@ -81,9 +81,9 @@
     `serveAssembly` 拥有 serve 与前台/worker signal、HTTP 生命周期；
     `applicationRuntime` 构造/关闭 Proxy，启动运行时服务，装配 mux/Web，投影 reload
     并交出 transport task。daemon/supervisor signal 与 pid/probe 归
-    `internal/cli/serve/supervisor.go`，平台 companion（`internal/cli/serve/detach_unix.go` /
-    `internal/cli/serve/detach_windows.go`）只提供 child detach 属性，HTTP drain primitive
-    留在 `internal/cli/serve/shutdown.go`；不要恢复第二个顶层分发器。
+    `internal/cli/supervisor.go`，平台 companion（`internal/cli/detach_unix.go` /
+    `internal/cli/detach_windows.go`）只提供 child detach 属性，HTTP drain primitive
+    留在 `internal/cli/shutdown.go`；不要恢复第二个顶层分发器。
 24b. 重启运行中的 `model-proxy serve` 时，停与启必须在**同一条 shell 命令内原子完成**
     （`scripts/restart_serve.sh` 已封装：`serve stop`（pidfile 属主——daemon supervisor
     或占 pidfile 的前台 serve，优雅→SIGKILL）→ 端口残留 SIGINT→SIGKILL → 轮询等端口
@@ -107,12 +107,12 @@
 24. 文件日志禁用 ANSI color。
 25. request log list/report 不得在 metadata 查询中持有完整 body。
 26. 运行态按名字落盘必须经过 config fingerprint；测试不得写真实 `~/.model-proxy`。
-26b. takeover 相关测试必须 `t.Setenv("HOME", t.TempDir())` **整户隔离** HOME：预设模板的
-    `file:`~展开走 `os.UserHomeDir()`，`takeover all`（含 admin/Web 面的
+26b. takeover 相关测试必须 `t.Setenv("HOME", t.TempDir())` **整户隔离** HOME：内置客户端的
+    文件路径`~`展开走 `os.UserHomeDir()`，`takeover all`（含 Web 面的
     `RunTakeover("all")`）在真实 HOME 下会把**真实客户端配置**（`~/.claude/settings.json`、
     `~/.pi/agent/models.json` 等）改写进备份目录指到临时路径的状态——备份随 `t.TempDir()`
-    清理即不可恢复。只替换 `HomeDir` 端口/templatesDir 不够（模板 file 展开不看它们）；
-    `internal/takeover` 与 `internal/admin` 的 takeover 测试都以 `t.Setenv("HOME", …)` 为准。
+    清理即不可恢复。只替换 `HomeDir` 端口不够（客户端路径展开不看它们）；
+    `internal/takeover` 与 `internal/web` 的 takeover 测试都以 `t.Setenv("HOME", …)` 为准。
 27. quota snapshot 超过 `3×poll_interval` 或带错误时只能视为 unknown。
 28. Go 标准库行为：取消一个**带请求 body** 的外发 `http.Client.Do` 不会立刻
     关闭到上游的连接（不带 body 的会）。客户端在响应头阶段断开后，代理与上游
@@ -130,16 +130,10 @@
     会话键过 `protocol.HeaderSessionID` 的可打印 ASCII 卫生、route 名是 config 模型名，两者都
     不可能含该字符；改动任一侧的键卫生时要保住这一点。
 31. 条目保留：`budgets:` 月度预算告警及其 watcher 已移除，旧配置在加载时明确报错。
-32. **会话身份三轨**：调度粘滞键（`forward.AffinityKey`：可信头 → body 会话级字段 → 允许列表其他头 →
+32. **会话身份双轨**：调度粘滞键（`forward.AffinityKey`：可信头 → body 会话级字段 → 允许列表其他头 →
     `metadata.user_id`，见 `docs/architecture/routing-and-failure.md`「会话键的取法」）之外，观测面（request log / live events / `/api/sessions`）的
     `session_id` 来自 `request_log.session_headers` 允许列表（`requestlog.SessionID`，
-    有序取第一个非空头），而 guard 域（session_scan 分片检测、
-    `guard.adjudicate` 会话拉黑，见 `internal/forward/forward.go`）硬编码
-    `x-claude-code-session-id`。operator 把允许列表配成其它头时，两套会话维度
-    对不上：拉黑/分片检测拿不到会话键（不拉黑、不跨请求重组），但 Live/Requests
-    页照常按会话聚合——排查"为什么没拉黑"先查客户端发的是不是 claude-code 头。
-    统一成单一解析点是长期方向；短期改动 guard 域会话键时必须同步
-    `docs/architecture/guard.md`「会话身份」的"无头不拉黑"约束。
+    有序取第一个非空头）。（原第三轨 guard 域随 Guard 子系统一并移除。）
 33. `model_caps.json` 有**两个无协调的写进程**（CLI `models refresh` 与 daemon 的
     async persist，各自原子 rename）：CLI 写文件 → SIGHUP 的窗口内，daemon 一个早先
     触发的 async persist 若抢在 reload 重读前执行，会用较旧的内存快照覆盖 CLI 的结论。
@@ -160,7 +154,7 @@
     几乎永不踩中，CI（2 vCPU + race/coverage 插桩拖慢 handler 收尾）窗口被
     放大，同一竞态会在不同步骤轮流挂不同的测试。断言这类状态必须轮询等待
     （`internal/app` 的 `awaitCommitMetrics`/`waitUntil`），不得赌调度顺序；
-    断言 commit 前效应（failures/failovers/guard 命中）或用
+    断言 commit 前效应（failures/failovers）或用
     `httptest.ResponseRecorder` 同步驱动 handler 的测试不受影响。注意 fake
     upstream 一次性 `Write` 的 "SSE" 同样带 Content-Length，不享流式豁免。
     轮询的谓词必须是该次 commit **最后**写入的计数：各计数各自原子、合起来
@@ -173,8 +167,7 @@
     `TestCommittedPublishesRequestCountLast` 钉住，新增的计数写入必须排在
     这两个请求计数之前。
 35. 覆盖率口径以 CI 工具链为准：CI 经 `go-version-file: go.mod` 用 go1.27.2，
-    本机更高版本的语句计数不同（实测 `internal/cli/models` 本地 63.4% vs CI
-    60.3%，足以跌破 floor）。floor/baseline 验证用
+    本机更高版本的语句计数不同（实测 `internal/cli` 本地与 CI 存在微小差异）。floor/baseline 验证用
     `GOTOOLCHAIN=go1.27.2 scripts/cover.sh`；`go test` 结果缓存会掩盖重测，
     本地压测与复跑一律 `-count=1`。cover.sh 在本地工具链与 go.mod 不一致时
     会打印漂移警告（不 fail，CI 口径仍是权威）。go 指令升级（如 1.27.1→1.27.2
@@ -226,9 +219,8 @@
     来源生命周期**（池、回调参数、复用 buffer）。
     同批修复：wirecap 404 运行时纠正补 expected-fingerprint 门（旧代 404
     不得翻转新代模型裁决，模型级 no 无 TTL）；MCP stdio initialize 与
-    LRU 逐出竞态的丢 put 必须 kill 子进程（否则泄漏到进程关闭）；adjudicate
-    Unblock 先拆拦截面后删 block（防并发缓存命中把刚解封的会话悄悄复原）；
-    logfile Run 退出后 Enqueue 计入 Dropped（stopMu 序列化 closed 检查与
+    LRU 逐出竞态的丢 put 必须 kill 子进程（否则泄漏到进程关闭）；
+    `requestlog.Logger.Run` 退出后 Enqueue 计入 Dropped（stopMu 序列化 closed 检查与
     close+drain）。
 
 42. **usage 账本有两条独立解析路径，必须逐字段同口径**（热路径 UsageScanner →
@@ -263,10 +255,10 @@
 44. **多写者共享继承 fd 的日志文件只能 copy+truncate 轮转，不能 rename**：
     serve.log 由 supervisor/worker 经 exec 继承的同一个 O_APPEND fd 写入（前台镜像
     再开一个），rename 轮转会把后续写入留在旧 inode——所有写者继续写"归档"、
-    新建的活跃文件永远为空。`internal/cli/serve/logrotate.go` 用快照副本 + 原文件
+    新建的活跃文件永远为空。`internal/cli/logrotate.go` 用快照副本 + 原文件
     truncate 归零（inode 不变，O_APPEND 自动续写新末尾），代价是 copy 与 truncate
     之间写入的行丢失（copytruncate 标准语义，面向人的运行日志可接受；无损轮转属于
-    单写者的 logfile sink，见 observe.md）。同理，时龄 retention 防不住
+    单写者的 requestlog sink，见 observe.md）。同理，时龄 retention 防不住
     突发写满盘——2026-11-12 单日 94.5GB 的 request-log 证明 30d 窗口在突发速率下
     只是慢动作溢出；`request_log.disk_guard`（缺省 enabled/50GiB/95%）在每小时
     sweep 上按最旧优先删轮转文件至卷空闲恢复，活动文件与 index.db 永不删
@@ -275,15 +267,15 @@
 45. **夹在连接与 executor 之间的 `http.ResponseWriter` wrapper 必须实现 `Unwrap()`**：
     executor 用 `http.ResponseController` 在连接上设客户端写 deadline——不读取的对端
     不得把 handler 占过 `upstream_timeout`（规则见 `docs/architecture/routing-and-failure.md`「客户端写入上限」）。
-    控制器只穿过实现了 `Unwrap` 的 wrapper：`forward.countingResponseWriter` 与
-    `targetexec.timingResponseWriter` 任一丢掉它，deadline 就设不到连接上、上限静默失效，
-    而两个包各自的单元测试全绿——只有穿过组合根的集成测试（`internal/app` 的
-    `TestForward_ClientStopsReadingIsBoundedByUpstreamTimeout`）能抓到。二者还实现
+    控制器只穿过实现了 `Unwrap` 的 wrapper：`forward.timingResponseWriter`
+    （或新增中间 wrapper）任一丢掉它，deadline 就设不到连接上、上限静默失效，
+    而各自单元测试全绿——只有穿过组合根的集成测试（`internal/app` 的
+    `TestForward_ClientStopsReadingIsBoundedByUpstreamTimeout`）能抓到。它还实现
     `FlushError()`：小写入先落 bufio，超时失败发生在 flush，而 `http.Flusher.Flush` 报不出错误。
     在这条链上新增中间层 wrapper 时同此。
 
 46. **请求路径上不要同步做带超时的网络刷新**：`Proxy.pricingSnapshot` 曾在 `pricingMu` 下同步调
-    `pricing.EnsureFresh`——缓存陈旧且源不可达时，每个 `/api/sessions`、`/api/analytics` 请求都等完
+    `catalog.EnsureFreshPricing`——缓存陈旧且源不可达时，每个 `/api/sessions`、`/api/analytics` 请求都等完
     fetch 超时（5s/请求），而且失败不做负缓存，请求越多撞得越多。现状：读内存快照、后台单飞刷新、
     失败退避、启动/reload 预热（`docs/web-api.md`「价格」）。**症状识别**：某个只读端点延迟恒等于一个
     整数秒（像超时）而其它端点几毫秒——先量端点延迟，别先怀疑用例。另一面是**测试夹具里的隐式外网
@@ -299,9 +291,9 @@
     或离线 `mcp test` 的握手不走 `mcp.<name>.proxy_url`/所属 provider 的代理。
     单元测试抓不到：测试机的自动链本来就能直连。三类调用各有既定入口：daemon 内按 provider 的调用用 `Proxy.transportFor`
     （与转发同一解析与连接池）、provider 维护调用用 `upstreamproxy.ProviderTransport(proxy_url)`、
-    离线 CLI 用 `cli/framework.ProviderClient`（自带覆盖层的调用——如 MCP server 自己的 `proxy_url`——用
-    `cli/framework.ProxyClient`）；`AutoTransport()` 只给不带 provider override 的
-    进程级调用（login、pricing、models.dev）。新增出站 client 先归类再选入口；回归用例让代理自己
+    离线 CLI 用 `internal/cli` `ProviderClient`（自带覆盖层的调用——如 MCP server 自己的 `proxy_url`——用
+    `internal/cli` `ProxyClient`）；`AutoTransport()` 只给不带 provider override 的
+    进程级调用（login、catalog〔pricing / models.dev〕）。新增出站 client 先归类再选入口；回归用例让代理自己
     计数（`TestModelRefreshRuntimeClientHonorsProviderProxy`、`TestWireCap_ProbeProvidersHonorsProviderProxy`、
     `TestModelCaps_ProbePassHonorsProviderProxy`、`TestListArkAgentPlanModelIDs_HonorsProviderProxy`、`TestMCPTestHonorsProxyURL`）。
 48. **请求日志索引与 stats 分钟桶的归桶口径不同，别拿索引逐分钟去「修正」账本**：索引只有完成秒
@@ -325,7 +317,7 @@
     （2026-12-04 架构巡检；修复前回归 `TestStdioConn_CloseIsBoundedWhenAGrandchildHoldsThePipes` 7 秒不返回）。新增任何
     子进程 owner 时同样要给回收加上界；契约与取舍见 `docs/architecture/mcp.md`「回收有界」（决策 70）。
 
-50. **厂商的错误措辞不进公共词表：加词前先问，已有先例不等于方向认可**（2026-12-07，12-06 日检，用户裁定）：`internal/targetexec` 的公共词表（`quotaExhaustedMarkers` 等）靠 substring 认措辞，
+50. **厂商的错误措辞不进公共词表：加词前先问，已有先例不等于方向认可**（2026-12-07，12-06 日检，用户裁定）：`internal/provider` 的公共词表（`quotaExhaustedMarkers` 等）靠 substring 认措辞，
     夹具又只钉了臆测的 body——step-plan 把额度耗尽换成 402 `insufficient_credit` 后，没有任何翻译者，
     1,487 笔拒绝被原样提交（决策 74）。第一版修法是照 aqp 的先例把词补进公共表，被否决：别的
     provider 不会有这种行为。**做法**：措辞进该厂商的 `provider.ErrorTranslator`
@@ -333,7 +325,7 @@
     （`docs/architecture/routing-and-failure.md`「错误翻译协议」）；词表是只缩不涨的白名单。
     遇到词表认不出的新形态，先查它属于哪家，再给那家补翻译器和它的边界测试。
     **公共词表只能减少、不能增加**（用户同日复核时定）：冻结守卫覆盖规则文件里的表、正则与内联比较，以及
-    `internal/targetexec` 其他文件里的表——往公共层加措辞会直接红；它管不到别的文件函数体里直接写死的比较，
+    公共规则文件里的表——往公共层加措辞会直接红；它管不到别的文件函数体里直接写死的比较，
     那种靠评审。
 
 51. **往子进程管道写帧是阻塞调用：不得握着状态锁写，ctx 也管不到阻塞的 `Write`**（2026-12-08 架构巡检）：

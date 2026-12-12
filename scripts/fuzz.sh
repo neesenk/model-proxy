@@ -30,9 +30,5 @@ run ./internal/protocol FuzzSanitizeToolUseID
 run ./internal/protocol FuzzParseWireSSE
 run ./internal/protocol FuzzExtractModelDifferential
 run ./internal/protocol FuzzRequestWantsStreamDifferential
-# Guard secret scanning: detection, redaction, credential red line.
-run ./internal/guard FuzzScanSecretsAndPaths
 # Quota window parsing (structural contract).
 run ./internal/provider FuzzParseVolcengineQuota
-# Takeover config editor (hostile-YAML round-trip).
-run ./internal/takeover FuzzYAMLSetGetRoundTrip

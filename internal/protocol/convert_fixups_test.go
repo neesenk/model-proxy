@@ -26,7 +26,7 @@ func TestConvertFixup_PlaceholderReasoningContent(t *testing.T) {
 		`{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"},` +
 		`{"type":"function_call_output","call_id":"c1","output":"ok"},` +
 		`{"type":"function_call","call_id":"c2","name":"read","arguments":"{}"}]}`
-	out, err := convertResponsesRequestToOpenAIFor([]byte(in), convertReqOpts{ReasoningDialect: ReasoningThinking, ImageOK: true})
+	out, err := convertResponsesRequestToOpenAIFor([]byte(in), RequestOptions{ReasoningDialect: ReasoningThinking, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestConvertFixup_PlaceholderReasoningContent(t *testing.T) {
 	}
 
 	// Non-thinking dialect: no injection.
-	out2, err := convertResponsesRequestToOpenAIFor([]byte(in), convertReqOpts{ReasoningDialect: ReasoningEffort, ImageOK: true})
+	out2, err := convertResponsesRequestToOpenAIFor([]byte(in), RequestOptions{ReasoningDialect: ReasoningEffort, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestConvertFixup_VisionGateConversion(t *testing.T) {
 	// r→chat (parts-array output).
 	out3, err := convertResponsesRequestToOpenAIFor([]byte(
 		`{"model":"g","input":[{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"plot:"},{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}]}]}`),
-		convertReqOpts{ImageOK: false})
+		RequestOptions{ImageOK: false})
 	if err != nil {
 		t.Fatal(err)
 	}

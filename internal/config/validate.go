@@ -60,11 +60,6 @@ func validateYAML(data []byte, external map[string]Provider) []ValidationIssue {
 			line, message := splitLinePrefix(entry)
 			issues = append(issues, ValidationIssue{Line: line, Message: message})
 		}
-		// LoadConfigFromBytes appends a fix hint for known opaque errors (e.g.
-		// the old map-form models: block); keep it on the first issue.
-		if hint := hintSuffix(err.Error()); hint != "" {
-			issues[0].Message += "\n" + hint
-		}
 		return issues
 	}
 	message := err.Error()
@@ -94,15 +89,6 @@ func splitLinePrefix(message string) (int, string) {
 		return n, message
 	}
 	return 0, message
-}
-
-// hintSuffix returns the "\nhint: ..." guidance LoadConfigFromBytes appends to
-// opaque yaml errors, if present.
-func hintSuffix(message string) string {
-	if index := strings.Index(message, "\nhint:"); index >= 0 {
-		return strings.TrimPrefix(message[index:], "\n")
-	}
-	return ""
 }
 
 var (
@@ -166,12 +152,10 @@ func locateIssueLine(doc *yaml.Node, message string) int {
 			return line
 		}
 	}
-	// Bare top-level keys reported by name: "listen ...", "shadow_sample_rate ...".
-	for _, key := range []string{"listen", "shadow_sample_rate", "shadow_max_concurrent"} {
-		if strings.HasPrefix(message, key) {
-			if line := keyPathLine(root, []string{key}); line > 0 {
-				return line
-			}
+	// Bare top-level key reported by name: "listen ...".
+	if strings.HasPrefix(message, "listen") {
+		if line := keyPathLine(root, []string{"listen"}); line > 0 {
+			return line
 		}
 	}
 	return 0

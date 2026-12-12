@@ -25,7 +25,7 @@ scripts/static.sh
 scripts/cover.sh
 ```
 
-并发密集 package（per-request snapshot、reload swap、SSE fan-out、后台 flusher 所在的 `internal/app`、`internal/runtime/...`、`internal/targetexec`、`internal/guard`、`internal/accounts`、`internal/observe/...`）的快速 race 门禁由以下命令执行，适合提交前快速验证；全量 `go test -race ./...` 仍是权威门禁，不可被它替代：
+并发密集 package（per-request snapshot、reload swap、SSE fan-out、后台 flusher 所在的 `internal/app`、`internal/runtime/...`、`internal/forward`、`internal/accounts`、`internal/observe/...`）的快速 race 门禁由以下命令执行，适合提交前快速验证；全量 `go test -race ./...` 仍是权威门禁，不可被它替代：
 
 ```bash
 scripts/race.sh
@@ -45,7 +45,7 @@ scripts/static.sh
 
 - **staticcheck**（bug 模式 SA\*、简化 S\*、重复导入 ST1019、死代码 U1000，含 `_test.go`）：发现即修复；确属有意行为才在精确位置 `//lint:ignore <CheckID> <reason>` 压制（如 ST1005：面向用户的 config 错误文案以 `:` 结尾复述 YAML 键名、带句号的完整句引导）。现有压制点集中在 `internal/config`、`internal/login`、`internal/providerbuild`，新增压制必须逐点带理由。U1000 是删除死代码的信号，不是静音检查的理由。
 - **errcheck**（未检查的错误返回）：只查生产代码（`-ignoretests`——测试桩的写入/解码由后续断言自证）；有意的忽略必须在调用点写成显式 `_ =` / `_, _ =`（drain 拷贝、best-effort 清理删除、fire-and-forget 通知）；约定俗成无可操作的符号集（deferred Body/Rows/Stmt/DB Close、handler 写已断连客户端、CLI 显示流 `io.Writer` 的 fmt 打印等）收在 `scripts/errcheck-excludes.txt`，逐符号带理由注释，极少扩充。errcheck 默认排除（Builder/Buffer 写、fmt 到 os.Stdout/stderr 字面量等）仍然生效。
-- **dupl**（copy/paste 重复，threshold 120 token）：ratchet 门禁——克隆组数不得超过 `scripts/dupl-baseline.txt`，去重落地后同提交降基线（同 coverage floor 契约）；刻意新增重复必须升基线并说明理由。已知生产克隆候选（后续专门去重，不顺手做；以 `go tool dupl -threshold 120 ./internal ./scripts` 的当前输出为准）：`internal/provider` kimi_code vs opencode_go 的配额窗口解析，以及四处包内成对分支——`internal/observe/stats/flusher.go`、`internal/adjudicate/state.go`、`internal/app/guard_adjudication.go`、`internal/protocol/convert_responses_stream.go`；其余 22 组都在测试文件里（多为 per-provider 夹具孪生）。
+- **dupl**（copy/paste 重复，threshold 120 token）：ratchet 门禁——克隆组数不得超过 `scripts/dupl-baseline.txt`（当前 0/0），去重落地后同提交降基线（同 coverage floor 契约）；刻意新增重复必须升基线并说明理由。
 - **govulncheck**（符号级依赖漏洞扫描——本项目是应用不是库，只对自身代码可达的漏洞生效）：每次运行从 vuln.go.dev 拉取漏洞库。
 
 升级版本（`go get -tool <path>@<version>`）新增的检查必须与对应修复同一提交落地，不引入 baseline 文件之外的豁免或 check 级开关。
@@ -127,7 +127,7 @@ forward 测试至少断言：
 ### 结果顺序与用例顺序
 
 按位置断言前，先确认接口保证的顺序，避免依赖 map 遍历或存储层偶然的返回顺序。
-例如按秒倒序时，构造跨秒记录和两条身份不同的同秒记录，交换同秒记录的插入顺序再测（仓内范例：`internal/observe/requestlog/query_same_second_test.go`，请求日志两条读引擎的同秒等价）。
+例如按秒倒序时，构造跨秒记录和两条身份不同的同秒记录，交换同秒记录的插入顺序再测（仓内范例：`internal/observe/requestlog/index_test.go` 的同秒分页/排序用例）。
 直接检查返回序列的秒值非递增，并核对同秒组的成员及各自出现次数。契约另有次排序键或承诺保留输入顺序时，才断言组内先后。
 若实现违反顺序承诺，用该样本复现缺陷。用 `Sleep` 错开样本，或先对返回结果重排再验证顺序，都会掩盖错误。
 
@@ -147,7 +147,7 @@ race-clean 只是必要条件。并发测试还必须断言功能不变量，例
 ### 模块归属
 
 叶子包的纯行为测试与实现放在同一模块目录；composition root 只保留跨模块行为和
-HTTP/CLI 生命周期集成测试。例如 `internal/observe/events/hub_test.go` 精确断言
+HTTP/CLI 生命周期集成测试。例如 `internal/observe/counters/hub_test.go` 精确断言
 ring cap、detached snapshot、取消订阅、慢消费者丢弃和终态查询；`internal/app` 只验证
 forward 事件发布语义及 `/api/events` SSE 契约。测试不得为读取内部状态
 而恢复根包 type alias、访问模块互斥锁或暴露 test-only 生产接口。
@@ -202,34 +202,30 @@ HTTP/CLI、reload-generation、shutdown order 和并发行为测试。
 
 Web transport 的 HTTP routing、JSON presentation、asset serving、login session
 store 和 task owner 测试归 `internal/web/*_test.go`；`internal/app` 只保留真实应用
-`ReadAPI` / `CommandAPI` 适配、mux composition 及 Web 与 daemon/Proxy lifecycle
+`AdminService` / `Ports` 适配、mux composition 及 Web 与 daemon/Proxy lifecycle
 的集成行为。测试通过端口和 HTTP 结果断言，不得让 `internal/web` import root 或为
 读取 session/task 内部状态恢复 root-private hook。
 
 协议转换后的客户端字节、client cancel、reload generation 与 live event
-集成测试归 `internal/app` 和 `internal/targetexec` 各自的行为边界。
+集成测试归 `internal/app` 和 `internal/forward` 各自的行为边界。
 
-请求日志分两层。落盘 sink 的 writer rotation/权限、异步 drain/drop、retention/磁盘护栏/prune 与
-zstd 冷层归档单测归 `internal/observe/logfile/*_test.go`；其上的 Logger 包装（入队丢弃、
-关停排空、热窗透传）、Record 构造、header allowlist、top-K 查询、Summary 脱敏与查询
-聚合单测归 `internal/observe/requestlog/*_test.go`；通用有界流捕获归
-`internal/transport/bodycapture/reader_test.go`。`QueryIndexedMetadata` 的索引过滤、usage
-投影、diagnostics/routing 保留与 body/header 剥离由 `index_query_test.go` 覆盖；CLI
-`routing report` 只保留报告聚合测试，`internal/archtest` 禁止 `internal/cli/diag` 直接
-import SQLite。`internal/app` 只保留原始请求体与上游改写
+请求日志由 `internal/observe/requestlog/*_test.go` 统一拥有：`logger_test.go` 覆盖
+队列与关停排空、不改名轮转、同日续写、聚合落盘、retention/磁盘护栏/prune 与
+zstd 冷层归档；`index_test.go` 覆盖直写 SQLite 索引、损坏自愈、`user_version`
+重建、截断重同步、failover 折叠、facets、Detail seek 与 ENOENT 清理、
+Sessions、KeyUsage 及 MCP 拆分前缀；通用有界流捕获归
+`internal/forward/bodycapture_test.go`。`internal/app` 只保留原始请求体与上游改写
 body 的映射、协议转换后客户端字节、HTTP list/detail 脱敏、replay 拒绝截断、
-历史 Shadow 记录兼容以及 shutdown drain 顺序的集成测试。列表测试必须同时断言
+历史记录兼容以及 shutdown drain 顺序的集成测试。列表测试必须同时断言
 request body、response body、response headers 均不出现，不能只检查其中一项。
 
-route selector 的请求画像构造归 `internal/forward/selector_test.go`。
+请求画像构造归 `internal/routing/request_test.go`。
 `internal/app` 只保留真实 resolver/target plan、reload generation、target
 policy、stream/client response、metrics/events/request log 和 lifecycle drain 集成。
 
-SQLite stats 的 schema/additive migration、legacy import、minute/agent upsert、
+SQLite stats 的 schema/additive migration、minute/agent upsert、
 retention、raw/wide/calendar 查询与 query plan 测试归
-`internal/observe/stats/*_test.go`；账本重建 SQL 与请求日志索引 schema 的契约由
-`r6_ledger_rebuild_index_contract_test.go`（`stats_test`，用真实 `requestlog.Indexer` 建库跑一次
-重建）钉住，迷你夹具只服务行为分支。`internal/app` 只保留 metrics/tokens/agents → flusher
+`internal/observe/stats/*_test.go`。`internal/app` 只保留 metrics/tokens/agents → flusher
 投影、失败分钟批次重试、reset-vs-flush、Proxy final flush/Store close、HTTP JSON
 shape 和 CLI 显示集成。宽 bucket 必须逐字段断言所有 additive counter、
 `MAX(last_request_at)`、平均值与 bucket floor；shutdown 测试需重开数据库证明
@@ -245,8 +241,8 @@ HTTP 测试必须覆盖筛选参数接线、nil Store 空数组与 Store 错误 
 （Accept/BodyLimit、`/v1/messages` 的 anthropic-version 预置）、
 max_completion_tokens 改名重试、`ProbeModelProtocols` 的三腿 base/body 规则
 （未配置 base 的腿不探、impl 方言 body 优先、按腿重试）、`ProbeModels` 的
-批量 fan-out（输入顺序保持、模型级并发上限）与 `PickModel` 的
-选取顺序。wire capability 的 verdict JSON、freshness、provider 级与模型级
+批量 fan-out（输入顺序保持、模型级并发上限）与 `LegsSummary` 的
+摘要渲染。wire capability 的 verdict JSON、freshness、provider 级与模型级
 HTTP status 分类（`ClassifyStatus`/`ClassifyModelStatus` 表驱动）、两级协议
 选择矩阵（`Resolve`/`ResolveModel`）、detached snapshot、404 纠正、按当前
 provider/base URL 恢复，以及 ModelStore 与 model_caps.json 文件 round trip
@@ -258,20 +254,18 @@ runtime 404 纠正（provider 级与模型粒度）与持久化 round trip 的�
 恢复测试必须覆盖“未知 parent + 空 base URL”不得被缺省 map lookup 误接纳。
 CLI 侧的矩阵探测保留/丢弃判定、PROTOCOLS 列渲染与 model_caps.json 只读
 投影（fingerprint 门控、畸形文件静默降级）测试归
-`internal/cli/models/*_test.go`。daemon 孪生 `POST /api/models/refresh`
-的 legacy 同步端口（fetch+探测+写 config+reload+缓存替换、全失败/impl 缺失的
+`internal/cli/models_*_test.go`。daemon 孪生 `POST /api/models/refresh`
+的同步端口（fetch+探测+写 config+reload+缓存替换、全失败/impl 缺失的
 unvalidated 安全网、reload 失败恢复 .bak、并发 provider 编辑冲突）测试归
-`internal/admin/models_refresh_test.go`；生产走的异步 job——同步阶段先出 diff、known-dropped
-默认跳过与 `force`、transient 新模型不入 config、已配置 transient 的重试轮——归
-`internal/admin/models_refresh_async_test.go`，HTTP 接收与关停期接收失败（503）归
-`internal/web/handlers_command_async_test.go`，transport context
+`internal/web/models_refresh_test.go`（含同步阶段先出 diff、known-dropped
+默认跳过与 `force`、transient 新模型不入 config、已配置 transient 的重试轮），HTTP 接收、关停期接收失败（503）与 transport context
 接线归 `internal/web/handlers_command_test.go`，ModelRefreshRuntime/ModelCapsReplace
 端口装配与 reload 前 fingerprint 拒绝归 `internal/app/proxy_read_view_test.go`。
 
-配置锁等待取消归 `internal/configedit/lock_test.go`，
+配置锁等待取消归 `internal/config/edit_lock_test.go`，
 Provider 模型列表 HTTP 取消归 `internal/provider/models_context_test.go`。
 
-generation-scoped health、sticky、pin、model lock、paramBlock、spread、quota、
+generation-scoped health、sticky、pin、model lock、spread、quota、
 schedule、persist/dashboard snapshot 的纯状态机测试归
 `internal/runtime/manager*_test.go`。必须精确断言 generation 替换清理集合与 pin
 保留、旧 generation mutation 拒绝、half-open 生命周期、429 horizon/kind、
@@ -318,8 +312,7 @@ helper 在被触及时顺手替换。九个模式（每条带本仓真实范例�
 - **P2 channel 交棒**：started/release/gate 门制造确定性交错，不睡出巧合。
   范例：`blockingQuotaProv`、wirecap serialization 的 `wireProbePending` 轮询。
 - **P3 happens-before 断言**：等"完成信号物"落地（如 ring 的 `Cached` 条目、
-  end 事件）之后，非发生断言才被同一同步边结算。范例：adjudicate 三处
-  cached-replay 用例、`TestEmpty200_ClientCancelNoLock` 的 end 事件交棒。
+  end 事件）之后，非发生断言才被同一同步边结算。范例：`TestEmpty200_ClientCancelNoLock` 的 end 事件交棒。
 - **P4 决策相对窗口**：时间输入锚定在决策时刻（fake 返回 `now.Add(w)`），
   分支在构造上为真，与在途轮次耗时解耦。范例：forward harness 的
   `earliestIn`（pitfalls #36 之后的修正形态）。
@@ -405,14 +398,14 @@ helper 在被触及时顺手替换。九个模式（每条带本仓真实范例�
 
 协议转换（`internal/protocol/convert*.go`）在普通单测之外有三层补充覆盖，修改转换器时按需运行：
 
-1. **黄金文件回放**（`internal/protocol/convert_golden_test.go` + `testdata/wire/<proto>_<provider|场景>.sse`）：目录下每个原始 SSE 流（按文件名前缀选源协议）喂给所有以该协议为源的转换器，断言不变量而非精确输出——不 panic、输出可解析为 SSE 帧、终态事件恰好一个、responses 目标 `output_item.added/done` 按 id+type 配对（failed 终态豁免）、无空 data 帧；以及**场景存活与语义断言**——输入流真实携带 tool call 或 reasoning 时，输出必须保留目标协议的对应形状；输入含非空正文或 reasoning 文本时，目标协议必须逐字保留；输入含正数 terminal usage 时，按各协议的 inclusive input/cache 口径归一后 input/output 必须精确相等，不允许按转换方向整体豁免。形状断言在压缩空白后匹配（zhipu 的 SSE JSON 带空格），标记精确化以防 `server_tool_use`、空 `tool_calls:[]` 误伤。种子为手写高保真流；真实上游流用 `model-proxy wire record <provider>` 录制进同一目录（每端点 text/_tool/_thinking 三场景；凭据来自 login，提交前人工审查脱敏，见 CLI.md §17）。
+1. **黄金文件回放**（`internal/protocol/convert_golden_test.go` + `testdata/wire/<proto>_<provider|场景>.sse`）：目录下每个原始 SSE 流（按文件名前缀选源协议）喂给所有以该协议为源的转换器，断言不变量而非精确输出——不 panic、输出可解析为 SSE 帧、终态事件恰好一个、responses 目标 `output_item.added/done` 按 id+type 配对（failed 终态豁免）、无空 data 帧；以及**场景存活与语义断言**——输入流真实携带 tool call 或 reasoning 时，输出必须保留目标协议的对应形状；输入含非空正文或 reasoning 文本时，目标协议必须逐字保留；输入含正数 terminal usage 时，按各协议的 inclusive input/cache 口径归一后 input/output 必须精确相等，不允许按转换方向整体豁免。形状断言在压缩空白后匹配（zhipu 的 SSE JSON 带空格），标记精确化以防 `server_tool_use`、空 `tool_calls:[]` 误伤。种子为手写高保真流；真实上游流（每端点 text/_tool/_thinking 三场景；凭据来自 login，提交前人工审查脱敏）保存在同一目录。
 2. **Fuzz**（`internal/protocol/convert_fuzz_test.go` + `internal/protocol/testdata/fuzz/`）：`FuzzConvertRequest`（12 个请求/响应 converter 不 panic）、`FuzzConvertSSE`（6 个流式 transformer 不 panic、输出有界 `128×len+16KiB`，且终态唯一、clean/error 不混发、Responses added/done 配对）、`FuzzParseToolArgs`（确定性）、`FuzzSanitizeToolUseID`（确定性 + 字符集 `^[a-zA-Z0-9_-]+$`；空 id 的计数器占位是设计例外）。普通 `go test` 跑种子语料；真 fuzz 见「Fuzz 目标清单」。
 
 3. **差分测试**（`internal/protocol/convert_differential_test.go` + `internal/protocol/testdata/differential/`）：输入流逐字取自 opencodex 测试（fixture 顶部注释注明来源文件），断言语义等价；有意分歧处（决策 10、11，索引见 `docs/decisions/intentional-behaviors.md`）按本仓语义断言并引用条目编号。
 
 Fuzz 语料补充规则：`FuzzConvertSSE` 的 seed 阶段会从协议包读取模块根
 `testdata/wire/*.sse`（≤64KiB）并全部加入语料；目录不可读或没有 `.sse` 时测试
-必须失败，不能静默假绿。每次 `wire record` 录制的真实流自动成为 fuzz 输入，
+必须失败，不能静默假绿。新增真实流样本即自动成为 fuzz 输入，
 无需手工同步。`internal/protocol/convert_golden_test.go` 还必须消费全部 `*.err`：
 识别的 JSON error envelope 在每个跨协议目标下校验结构，HTML/空/未知 body
 必须降级合成目标协议 envelope（携带截断原文），不得使转换失败（见下方 e2e 契约表）。
@@ -431,15 +424,13 @@ Fuzz 语料补充规则：`FuzzConvertSSE` 的 seed 阶段会从协议包读取�
 | `FuzzParseWireSSE`（protocol） | wire 帧解析：错误⇒零事件、确定性、event 名与单行 data 必须逐字来自输入（recover 只切分不改写） |
 | `FuzzExtractModelDifferential`（protocol） | sonic 流式快路径 == encoding/json 全量解析（有效且无重复 model 键的 body；重复键双方允许分歧） |
 | `FuzzRequestWantsStreamDifferential`（protocol） | 同上，`stream` 仅字面 true 计真 |
-| `FuzzScanSecretsAndPaths`（guard） | 任意字节不 panic、确定性、**任何报告通道与 redact 结果绝不携带已植入秘密**（凭据红线）、明文秘密必被 `known_secret` 检出并脱敏；探索跑同时充当 ReDoS 姿势检查（灾难回溯表现为 fuzz 超时而非断言失败） |
 | `FuzzParseVolcengineQuota`（provider） | 恒四窗、固定序、恰一 Ultimate/Short、remaining 有限且 ∈ {-1} ∪ [0,∞)、快照基数 == Ultimate 窗（首跑即抓到 ±Inf 溢出，已修） |
-| `FuzzYAMLSetGetRoundTrip`（takeover） | 敌意客户端配置：set→encode→reload 必须取回所设值、必可重载、顶层键零丢失 |
 
 kimi/zhipu 的配额解析内嵌在带 I/O 的 `Usage()` 里尚未纯函数化，暂未入列；如需覆盖先重构出纯解析函数。
 
 ## 转发管线端到端契约（forward e2e，app 包）
 
-走完整 `proxy.Handler → forward → targetexec` 链路的端到端契约。命名一律
+走完整 `proxy.Handler → forward` 链路的端到端契约。命名一律
 `…E2E` 后缀；下表是这些行为的**权威清单**——修改行为必须同步更新本表、
 实现注释、决策文档对应条目的索引行及其指向的专题，并保持锁定
 测试绿；新增同类行为时必须同时新增 E2E 用例并登记本表。
@@ -452,11 +443,11 @@ kimi/zhipu 的配额解析内嵌在带 I/O 的 `Usage()` 里尚未纯函数化�
 | 模型拒绝新措辞边界 | retcode 40403 措辞计入模型拒绝（锁模型+failover）；相邻套餐层 "not supported" 措辞不锁 | `TestForward_ModelDeniedNewWordingE2E` |
 | 上游 403 归因 | 账号停用码（`error.code` 为 `account_disabled`/`account_suspended`）：换下一候选并给该账号记一次熔断失败，末候选终态 502；标准 nginx 系（nginx / openresty / tengine）拦截页：非末候选换目标且零记账，末候选保留原始 403；通用 HTML 403 原样 commit | `TestForward_Upstream403AttributionE2E` |
 | 套餐订阅失效归因 | 上游 400 的 `error.message` 明说账号无有效订阅（step-plan `you have no active step plan subscription`）：换下一候选并给该账号记一次熔断失败（零 failure metric、不锁模型），末候选终态 502；两种终态下该跳都以 400 + 上游错误体落腿；轮转池（load_balance 三账号、中间一个失效）无请求吸收该 400 | `TestForward_LapsedPlanSubscriptionFailsOverE2E` |
-| 转发路径的凭据拒绝上页面 | 账号归因三类（订阅失效 400 / 刷新后仍 401 / 账号停用 403）经真实 admin 端口同时出现在三处：`credential_alerts`（key、类别、上游证据）、该账号 quota 条目的 `denial`、Schedule 节点 `credential` 徽标；健康兄弟账号三处皆无；账号下一次 2xx 后三处一起消失 | `TestForward_CredentialDenialSurfacesInStatusE2E` |
+| 转发路径的凭据拒绝上页面 | 账号归因三类（订阅失效 400 / 刷新后仍 401 / 账号停用 403）经真实 web 端口同时出现在三处：`credential_alerts`（key、类别、上游证据）、该账号 quota 条目的 `denial`、Schedule 节点 `credential` 徽标；健康兄弟账号三处皆无；账号下一次 2xx 后三处一起消失 | `TestForward_CredentialDenialSurfacesInStatusE2E` |
 | 全链失败终态落行 | 所有候选失败（代理回 502）时请求落一行终态行（`provider="(failover)"`，status 与 body 是客户端实际收到的，请求体保留），每一跳都有 attempt_only 腿，列表折叠为一行终态 + `failed_hops`，终态行不贡献 token | `TestForward_AllTargetsFailedFoldsLegsIntoTerminalRow` |
 | 请求感知改道留痕 | 图片请求裁掉无图像能力的首选目标：响应头 `x-mp-reroute` 与已提交请求日志行的 `schedule.note` 是同一条 fit 判词；全程不改道的请求两者皆无 | `TestForward_RequestAwareRerouteLogsScheduleNote` |
 | 腿行描述自己的跳 | 每条 attempt_only 腿带该跳的墙钟延迟（真实上游往返 ≥ 夹具保证的下限、派发前门禁跳过低于它）与上游模型；`failed_hops[].latency_ms` 端到端带出真实跳的延迟 | `internal/forward` 的 `TestServeLegCarriesHopLatencyAndUpstreamModel`、`internal/app` 的 `TestForward_AllTargetsFailedFoldsLegsIntoTerminalRow` |
-| 并发型 429 学上限、不冷却 | 上游明说 `limit: N` → 上限 N（权威）；未明说而派发时另有 K 个在途 → 推断上限降到 K；没有同伴 → 仍是 transient 冷却；带重置提示/Retry-After → 时间 horizon 优先 | `internal/targetexec` 的 `TestParseRateLimitConcurrency`、`TestExecutorConcurrency429TeachesLimitInsteadOfCooldown` |
+| 并发型 429 学上限、不冷却 | 上游明说 `limit: N` → 上限 N（权威）；未明说而派发时另有 K 个在途 → 推断上限降到 K；没有同伴 → 仍是 transient 冷却；带重置提示/Retry-After → 时间 horizon 优先 | `internal/forward` 的 `TestParseRateLimitConcurrency`、`TestExecutorConcurrency429TeachesLimitInsteadOfCooldown` |
 | 账本与门禁（管理器） | 占位/释放配对且拒绝的占位也计数、明说上限权威、推断只降不升与满载上调、饱和离开调度但 MCP 选号不受影响、冷却判定按限频类无 horizon、unfreeze 清上限留在途、reload 剪枝、释放出空位即唤醒（无关账号的释放不结束等待；清除上限与移除账号同样唤醒） | `internal/runtime` 的 `manager_concurrency_test.go` |
 | 预览与真实调度同判饱和 | 饱和账号在 `PreviewOrder` 与 `DecideOrder` 里同样被剔除；调度状态把它列进 `skipped` 并给出独立原因 `concurrency-saturated` | `internal/runtime` 的 `TestPreviewOrderDropsSaturatedAccountLikeDecideOrder`、`internal/app` 的 `TestScheduleStatus_SaturatedAccountIsSkippedWithItsReason` |
 | 饱和账号不派发 | 真实 429 学到上限后，占满的账号不再被联系（请求直达兄弟账号），空位腾出后恢复 | `internal/app` 的 `TestForward_SaturatedAccountIsSkippedWithoutUpstreamCall` |
@@ -467,40 +458,21 @@ kimi/zhipu 的配额解析内嵌在带 I/O 的 `Usage()` 里尚未纯函数化�
 | 全链失败的收口行 | serve.log 恰好一行 `all targets failed — <hops> hop(s) tried across <passes> pass(es); answering <status> to the client`（Warn）：跳数 = 该链的 hop 行数 = 终态请求行的 attempt 序号，pass 数跨轮累计（等冷却后重试的链 3 跳 3 轮；调度器丢掉全部饱和候选 0 跳 3 轮，上游零接触；等空位抢输的 pass 只计 pass 数、不计跳数），状态 = 客户端拿到的 502/429；request log 关闭时照落、按 warn 过滤仍可见 | `internal/forward` 的 `TestServeAllTargetsFailedClosesTheChainInServeLog`、`TestServeFailedPassesAddUpInTheClosingLine`、`TestServeAllTargetsSkippedClosesTheChainInServeLog`，`internal/app` 的 `TestForward_AllTargetsFailedClosesTheChainInServeLogE2E`、`TestForward_SaturatedRouteExhaustionClosesTheChainInServeLogE2E` |
 | pin 命中饱和账号 | 照常派发到被 pin 的账号，不改道，派发前不等空位 | `internal/app` 的 `TestForward_PinDispatchesIntoASaturatedAccount` |
 | 被 pin 的那一跳失败后 | 「pin 不等待」只管派发之前：被 pin 的账号仍饱和时，失败的 pinned 请求照常等空位（时间预算 `2 × retry_wait`），醒来后仍派给被 pin 的账号，绝不落到兄弟账号 | `internal/app` 的 `TestForward_PinnedHopFailureWaitsForASlotLikeAnyOtherRequest` |
-| 无判词的占位不动上探 streak | 抢空位落选（派发前被并发门禁或半开门禁拒绝）、发送前的鉴权失败、客户端取消的占位，释放时报告无判词——既不计入满载成功，也不清零推断上限的上探 streak；派发后未获 2xx 才清零。形态：每次空位释放都让排队请求一起抢，落选者不清零，20 次满载成功后上限照常 +1 | `internal/runtime` 的 `TestReleaseInflightSlotNoVerdictLeavesProbeStreak`，`internal/targetexec` 的 `TestExecutorReleasesInflightOnEveryExit`（每个出口的结局）、`TestExecutorSkipsSaturatedAccountBeforeDispatch`，`internal/forward` 的 `TestServeRouteSelectorSkippedWhenAccountSaturated`、`TestServeLostSlotRaceReleasesNoVerdict`（两个请求都被调度器交给同一个空位，落选者的释放必须是无判词），`internal/app` 的 `TestInflightOutcomeMapsOntoTheLedger`（端口结局经 app 闸门原样到达账本） |
-| 非执行器 seam 占位 | decisions selector leg 与 guard 判定 exchange 占在途位、走同一分类入口；饱和的 selector 账号不被调用；被门禁拒绝的 guard 判定派发（pin 到饱和账号）原样释放占位——该账号的在途数不因一次拒绝而永久 +1 | `internal/forward` 的 `TestServeRouteSelectorConcurrency429TeachesLimit`、`TestServeRouteSelectorSkippedWhenAccountSaturated`，`internal/app` 的 `TestGuardAdjudication_Concurrency429CapsJudgeAccount`、`TestScheduledExchange_SaturatedRefusalReleasesInflightSlot`，`internal/archtest` 的 `TestRateLimitPolicyArchitecture` |
-| 厂商措辞只在所属厂商生效 | 同一份上游字节：在带该厂商真实翻译器的 provider 上 → 冷却/failover/账号归因；在不翻译的 provider 上 → 普通应答原样提交、零记账。策略只按翻译出的公共语义选（假翻译器逐一验证每种语义：限频四类预算、账号拒绝两种、模型拒绝、内容拒绝、网关拒绝、三条学习重试、上下文溢出） | `internal/targetexec` 的 `TestClassifyFailureVendorWordingIsTheVendorsOwn`、`TestExecutorPolicyIsKeyedByTheTranslatedFault`、`TestExecutorTranslatedRequestShapeLessonsRetryInPlace`，`internal/provider` 的 `TestStepPlanTranslateError`、`TestDeveloperRoleTranslateError`、`TestSpentBudgetTranslateError`（余额 / 配额 / 模型拒绝各家的在案措辞与互不认领），`internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`（真实翻译器端到端 + 收窄）；白名单与接线由 `internal/archtest` 的 `TestCommonVocabularyIsAFrozenAllowlist`、`TestCommonFailureVocabularyNamesNoVendor`、`TestVendorErrorTranslatorsAreWired`、`TestCommonRulesCarryNoInlineWording`、`TestTargetexecDeclaresNoVocabularyOutsideTheRuleFiles` 钉住 |
+| 无判词的占位不动上探 streak | 抢空位落选（派发前被并发门禁或半开门禁拒绝）、发送前的鉴权失败、客户端取消的占位，释放时报告无判词——既不计入满载成功，也不清零推断上限的上探 streak；派发后未获 2xx 才清零。形态：每次空位释放都让排队请求一起抢，落选者不清零，20 次满载成功后上限照常 +1 | `internal/runtime` 的 `TestReleaseInflightSlotNoVerdictLeavesProbeStreak`，`internal/forward` 的 `TestExecutorReleasesInflightOnEveryExit`（每个出口的结局）、`TestExecutorSkipsSaturatedAccountBeforeDispatch`，`internal/forward` 的 `TestServeRouteSelectorSkippedWhenAccountSaturated`、`TestServeLostSlotRaceReleasesNoVerdict`（两个请求都被调度器交给同一个空位，落选者的释放必须是无判词），`internal/app` 的 `TestInflightOutcomeMapsOntoTheLedger`（端口结局经 app 闸门原样到达账本） |
+| 厂商措辞只在所属厂商生效 | 同一份上游字节：在带该厂商真实翻译器的 provider 上 → 冷却/failover/账号归因；在不翻译的 provider 上 → 普通应答原样提交、零记账。策略只按翻译出的公共语义选（假翻译器逐一验证每种语义：限频四类预算、账号拒绝两种、模型拒绝、内容拒绝、网关拒绝、两条方言改写重试、上下文溢出） | `internal/forward` 的 `TestClassifyFailureVendorWordingIsTheVendorsOwn`、`TestExecutorPolicyIsKeyedByTheTranslatedFault`、`TestExecutorTranslatedRequestShapeLessonsRetryInPlace`，`internal/provider` 的 `TestStepPlanTranslateError`、`TestDeveloperRoleTranslateError`、`TestSpentBudgetTranslateError`（余额 / 配额 / 模型拒绝各家的在案措辞与互不认领），`internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`（真实翻译器端到端 + 收窄）；白名单与接线由 `internal/archtest` 的 `TestCommonVocabularyIsAFrozenAllowlist`、`TestCommonFailureVocabularyNamesNoVendor`、`TestVendorErrorTranslatorsAreWired` 钉住 |
 | 腿选择（unknown 优先于死腿） | 模型级当前腿 no 且存在 probed-yes/unknown 替代腿 → 请求实际打到替代腿的 wire 路径；全 no 维持原协议让错误浮现 | `TestModelCaps_Forward_UnknownLegBeatsDeadLegE2E` |
 | 响应 model 归一化（alias） | alias 路由请求体 model 改写为上游名；响应 model 在 buffered 与 SSE 客户端路径上归一回 calledModel，上游名不泄漏 | `TestForward_AliasResponseModelNormalizationE2E` |
 | 跨层一致性 | forward 与 takeover 在全部 verdict 叉积上都不使用 probed-no 腿（all-no 例外见条目 31） | `internal/takeover` 的 `TestProtocolLayersNeverPassThroughProbedNoLegs` |
-| 零字节 2xx 流 fail-closed | 同协议透传的上游回了 200 流式响应头却在首个 data 行前结束：调用方仍连着时客户端收到代理合成的协议原生错误终帧（不是「200 + 空 body」）；该终帧不是首 token——不进 `first_byte_count`、TTFT 与调度质量分，请求日志 `ttft_ms = 0`；模型锁照记（决策 72） | `TestForward_ZeroByteStreamDeliversErrorTerminal`、`TestForward_ZeroByteStreamDoesNotRecordFirstByteOrQualitySample` |
-| `empty_ok` 按上游字节计 | 上一行的零字节应答在 route 的 escalation 监听 `empty_ok` 时照记坏运行（代理终帧不算应答内容），不被记成清零计数的好运行 | `TestForward_ZeroByteStreamCountsAsEmptyOKBadRun` |
-| 流被上游读断时归因行带上读错误 | 已提交的流因上游 body 读失败而结束：合成终态已送达的 Warn 行与 watcher 放弃判定后的 `nothing synthesized` 行都以 ` (upstream read error: <读错误>)` 结尾——连接被断（`unexpected EOF`）与 HTTP/2 流被重置各带原文，文本单行有界（≤200 字节）；干净 EOF（上游自己收尾了 body）时没有这个子句、行文逐字不变；调度超时与对端离开的行不带它；普通与 keepalive 两条拷贝路径都把读错误带出 | `internal/targetexec` 的 `TestExecutorStreamCutLogsTheUpstreamReadError`、`TestReadErrorTextIsOneBoundedLine`、`TestFlushCopyHeartbeatReturnsTheReadError` |
+| 零字节 2xx 流 fail-closed | 同协议透传的上游回了 200 流式响应头却在首个 data 行前结束：调用方仍连着时客户端收到代理合成的协议原生错误终帧（不是「200 + 空 body」）；该终帧不是首 token——不进 `first_byte_count` 与 TTFT，请求日志 `ttft_ms = 0`；模型锁照记（决策 72） | `TestForward_ZeroByteStreamDeliversErrorTerminal`、`TestForward_ZeroByteStreamDoesNotRecordFirstByteSample` |
+| 流被上游读断时归因行带上读错误 | 已提交的流因上游 body 读失败而结束：合成终态已送达的 Warn 行与 watcher 放弃判定后的 `nothing synthesized` 行都以 ` (upstream read error: <读错误>)` 结尾——连接被断（`unexpected EOF`）与 HTTP/2 流被重置各带原文，文本单行有界（≤200 字节）；干净 EOF（上游自己收尾了 body）时没有这个子句、行文逐字不变；调度超时与对端离开的行不带它；普通与 keepalive 两条拷贝路径都把读错误带出 | `internal/forward` 的 `TestExecutorStreamCutLogsTheUpstreamReadError`、`TestReadErrorTextIsOneBoundedLine`、`TestFlushCopyHeartbeatReturnsTheReadError` |
 
 真实上游维度的对应验证由 `tools/agenttest` 承担（`sweep.mjs` 参数矩阵、
 `codews.mjs` 编码工程、`compare.mjs` 原生/转换对比），发现的上游措辞回归
 按上表沉淀为 E2E 用例。
 
-## guard 端到端套件（`scripts/e2eguard`，手动运行，打真实环境）
-
-`go run ./scripts/e2eguard -base-url http://127.0.0.1:15722 -model glm-5.3-flash`
-是对**运行中的代理**做 guard/判定/关联全链路验证的端到端套件：13 个场景覆盖
-干净请求、low 忽略档（ring-only、不落库、不拉黑）、判定缓存回放（不二次计费）、
-high 判定→会话拉黑→unblock 留痕（kind=unblock 记录 + 原请求标注 + 复通）、
-高危内容 repeat 拦截（同步 400、不再判定）、单请求多规则（逐规则标注）、
-weak 路径忽略、无头请求判定、详情 guard 关联与用量记账。fixture 全部合成
-（自标注 dummy key / 每次运行随机生成的 sk-proj- 形态替身 / 凭据**路径**而非
-凭据值）；known-secret 精确匹配与跨请求分片通道刻意不在线上驱动（需要把真
-凭据写进请求体，落请求日志违红线）——两者由 hermetic 集成测试覆盖。verdict
-来自真实判定模型：fixture 措辞按判定 prompt 的分档语义工程化（dummy→low、
-production key→high），判定漂移时场景 FAIL 并跳过依赖链（high 链路按构造依赖
-high）。`-only a,b` 选子集，`-token`/`MP_ADMIN_TOKEN` 过 admin auth。套件自身
-hermetic：`main_test.go` 用脚本化 fake daemon（guard 语义参考模型）+ httptest
-wire-shape + 错误注入三套测试覆盖 harness。
-
 ## 模型覆盖度 triage（coding agent 契约，规则之外的托底层）
 
-确定性门禁只知道数字，不知道哪条单见证分支是承重的。这一层**不写代码**：数据管道复用确定性工具，语义判断由 coding agent 按本契约执行（开发期模型调用走指令契约；产品运行时的模型调用——guard 判定、decisions selector——才进代码并受 fail-closed 契约约束，这是两类模型使用的分界线）。执行步骤：
+确定性门禁只知道数字，不知道哪条单见证分支是承重的。这一层**不写代码**：数据管道复用确定性工具，语义判断由 coding agent 按本契约执行（开发期模型调用走指令契约；产品运行时通过 `/v1/decisions` 协议的调用归代码并受 fail-closed 契约约束，这是两类模型使用的分界线）。执行步骤：
 
 1. 读取 `scripts/cover.sh` 已产出的 `cov.out` 与单路径块清单（count==1 覆盖块，按文件聚合排序）。需要生成或更新清单时按[验证时机](#验证时机)执行。
 2. 取清单 top 文件（默认 8 个），逐文件提取弱块精确位置（cov.out 路径带 `model-proxy/` 前缀，按文件名过滤）：
@@ -519,19 +491,6 @@ wire-shape + 错误注入三套测试覆盖 harness。
 5. 对高价值项可按本文件的断言与回归红规则补第二个独立测试。用目标用例验证行为，再用收尾覆盖率门禁的结果核对相应的单路径块是否减少。
 
 边界：**advisory，绝不进 CI/门禁**——模型判断不阻塞构建；评审深度可随会话波动，但输入清单与 rubric 固定。
-
-## soak 压测工具（`scripts/soak`，手动运行）
-
-`go run ./scripts/soak` 是对**运行中的代理**做闭环稳态压测的工具（borrow 自
-Switchyard soak 的场景思路）：7 个可复现场景（short 非流式、stream SSE 到 EOF、
-longctx ≈48KiB 上下文、tools 工具流量、prefix 字节相同重复、errors 未知模型 502
-风暴、cancel 200ms 客户端中途断开），`-scenario mix` 全跑，输出每场景
-ok/err/错误率/p50/p95/p99/流式 TTFT/状态码分布，`-max-error-rate` 超阈退出非零
-（error/cancel 场景按预期结果反转不计错）。场景截止时刻在途的请求标记 `aborted`
-并剔除统计。它发送**真实请求**——`-model` 解析到的路由会消耗真实上游配额，长跑
-前先指向 mock/dev 后端。工具自身的场景构造器与 harness 循环由
-`scripts/soak/main_test.go` 用本地 httptest stub 验证（hermetic，不碰网络），属于
-`go test ./...` 常规矩阵；race gate 覆盖其并发汇总。
 
 ## live e2e（真实上游，默认跳过）
 
@@ -569,16 +528,15 @@ CDP 驱动（`cdp.mjs`：Node 内置 WebSocket + 本地 Chromium/Chrome，发现
 playwright 缓存 → 系统安装）加载真实 `/ui/`。
 
 - `uie2e.test.mjs`（行为流）：① shell 启动且零 JS 错误（预注入 error hook + CDP
-  `exceptionThrown`/`console.error` 双通道收集）；② 九个 tab 点击后全部渲染非空面板；
+  `exceptionThrown`/`console.error` 双通道收集）；② 八个顶级 tab 点击后全部渲染非空面板；
   ③ 真实代理请求出现在 Requests UI——先断言 `/api/requests` 的服务端事实
   （`called_model`），再驱动 `#req-refresh` 等表格行出现；④ **交互场景，按模式族覆盖全
-  UI**——点击展开族（Requests 行内详情开合、Config editor 折叠组、Security 命中行
-  analyze〔含 guard 红线断言：完整秘密值绝不进 UI、掩码片段可见〕）、浮层族（combobox
+  UI**——点击展开族（Requests 行内详情开合、Config editor 折叠组）、浮层族（combobox
   `data-popup` 开选关、Status Live 详情 dialog 开关、Token Usage 日历 popover 开选关）、
   下拉表单族（facet 填充的原生 select 过滤与还原）、懒加载族（Requests 虚拟滚动更旧页、
   chat 历史 “N earlier turns” 首次展开才解析渲染）、点击族（Accounts provider 导航）、
   **mutation 族**（Takeover 页真实 takeover/restore 闭环〔沙箱 HOME 里的伪 claude 配置被
-  改写并逐字节恢复〕、模板编辑器 preset 查看→覆盖→校验拒绝→删除恢复、Requests 详情
+  改写并逐字节恢复〕与确认对话框范围/子集预览、Requests 详情
   replay 条一次性 force-provider 重答、Schedule 卡 route test 逐 target 探测、Models 区
   catalog refresh 打进程内 stub 的 models.dev）、渲染族（各 tab 空态）、**并发门禁族**（对
   `/api/status` 打桩注入带上限的 health 条目：饱和目标在 Schedule 卡是 `route-node busy` 且
@@ -629,5 +587,4 @@ reparent、不随测试退出（restartserve 按端口注册 cleanup，断言失
 - 引用的每个文件路径真实存在（相对链接逐个点开）；
 - 每个事实只有一个权威定义，其余位置是指针而非拷贝（根 `AGENTS.md` 工作规则「一个事实只保留一个权威定义」）；
 - 不引入 `file.go:123` 式行号引用——行号必然腐烂，引用符号名/配置键/命令名；
-- `docs/superpowers/` 的内容不得当作现状引用（历史档案，见其目录 AGENTS.md）；
 - 新增专题前，确认现有权威文档确实无法承载；目录级 `AGENTS.md` 只写本目录独有的约束。

@@ -168,13 +168,6 @@ func TestSeedRestore(t *testing.T) {
 	}
 }
 
-// TestLegacyTokensPath sanity-checks the migration source path convention.
-func TestLegacyTokensPath(t *testing.T) {
-	if got := LegacyTokensPath("/home/u"); got != "/home/u/.model-proxy/token_usage.json" {
-		t.Errorf("LegacyTokensPath = %q, want /home/u/.model-proxy/token_usage.json", got)
-	}
-}
-
 // TestStatsFlushEmptyIsNoop verifies a flush with no activity writes nothing and
 // reports false (the idle-proxy path).
 func TestStatsFlushEmptyIsNoop(t *testing.T) {
@@ -895,11 +888,16 @@ func TestPendingCountsContext(t *testing.T) {
 		t.Errorf("pending = %d/%d, want 0/0 after successful flush", provider, agent)
 	}
 
-	// A cancelled context must report locked=false rather than blocking.
+	// A cancelled context must report locked=false rather than blocking when
+	// the flusher lock is already held by another caller.
+	f.mu.Lock()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, _, locked = f.PendingCountsContext(ctx)
-	_ = locked // may still win the TryLock race; only assert no deadlock
+	f.mu.Unlock()
+	if locked {
+		t.Fatal("PendingCountsContext with cancelled context reported locked=true while lock was held")
+	}
 }
 
 // failOnceSink wraps a Store and fails the next FlushContext once — the
@@ -1128,5 +1126,100 @@ func TestFlusherMCPToolPath(t *testing.T) {
 	}
 	if len(mcp.RawToolSnapshot()) != 0 {
 		t.Error("runtime tool counters must be empty after Reset")
+	}
+}
+
+// Regression test for R1.10: enqueueMCP and enqueueMCPTool must preserve Name,
+// Tool, and Kind for items appearing only in queue[1] when coalescing.
+func TestStatsMCPCoalescingPreservesKeysForQueue1OnlyItems(t *testing.T) {
+	store := newTestStore(t, 0)
+	flusher := NewFlusher(
+		store,
+		obscounters.NewMetricsStore(),
+		obscounters.NewTokenCounter(),
+		obscounters.NewAgentCounter(),
+		nil, nil,
+	)
+
+	for index := 0; index < MaxPendingStatsBatches; index++ {
+		minute := int64(index+1) * 60
+		mcpDeltas := []MCPBucketDelta{
+			{Name: "srv-old", Kind: MCPKindServer, Calls: 1, LatencyMsSum: 10, LastCallAt: minute},
+		}
+		toolDeltas := []MCPToolBucketDelta{
+			{Name: "srv-old", Tool: "tool-old", Kind: MCPKindServer, Calls: 1, LatencyMsSum: 10, LastCallAt: minute},
+		}
+		if index == 1 {
+			// Introduce brand-new items appearing ONLY in queue[1].
+			mcpDeltas = append(mcpDeltas, MCPBucketDelta{
+				Name: "srv-new", Kind: MCPKindRoute, Calls: 4, Errors: 1, LatencyMsSum: 80, LastCallAt: minute,
+			})
+			toolDeltas = append(toolDeltas, MCPToolBucketDelta{
+				Name: "srv-new", Tool: "tool-new", Kind: MCPKindRoute, Calls: 4, Errors: 1, LatencyMsSum: 80, LastCallAt: minute,
+			})
+		}
+		flusher.enqueueMCP(MCPBatch{minute: minute, deltas: mcpDeltas})
+		flusher.enqueueMCPTool(MCPToolBatch{minute: minute, deltas: toolDeltas})
+	}
+
+	// Trigger one overflow fold (queue[0] + queue[1]).
+	overflowMinute := int64(MaxPendingStatsBatches+1) * 60
+	flusher.enqueueMCP(MCPBatch{minute: overflowMinute, deltas: []MCPBucketDelta{
+		{Name: "srv-old", Kind: MCPKindServer, Calls: 1, LatencyMsSum: 10, LastCallAt: overflowMinute},
+	}})
+	flusher.enqueueMCPTool(MCPToolBatch{minute: overflowMinute, deltas: []MCPToolBucketDelta{
+		{Name: "srv-old", Tool: "tool-old", Kind: MCPKindServer, Calls: 1, LatencyMsSum: 10, LastCallAt: overflowMinute},
+	}})
+
+	for _, d := range flusher.mcpQueue[0].deltas {
+		if d.Name == "" || d.Kind == "" {
+			t.Fatalf("coalesced mcp delta has empty key/kind: %+v", d)
+		}
+	}
+	gotNew := mcpQueueDelta(flusher.mcpQueue[0].deltas, "srv-new")
+	if gotNew == nil || gotNew.Kind != MCPKindRoute || gotNew.Calls != 4 || gotNew.Errors != 1 || gotNew.LatencyMsSum != 80 {
+		t.Fatalf("coalesced queue[1]-only mcp delta = %+v, want srv-new/route calls=4", gotNew)
+	}
+
+	for _, d := range flusher.mcpToolQueue[0].deltas {
+		if d.Name == "" || d.Tool == "" || d.Kind == "" {
+			t.Fatalf("coalesced mcp tool delta has empty key/kind: %+v", d)
+		}
+	}
+	gotNewTool := mcpToolQueueDelta(flusher.mcpToolQueue[0].deltas, "srv-new", "tool-new")
+	if gotNewTool == nil || gotNewTool.Kind != MCPKindRoute || gotNewTool.Calls != 4 || gotNewTool.Errors != 1 || gotNewTool.LatencyMsSum != 80 {
+		t.Fatalf("coalesced queue[1]-only mcp tool delta = %+v, want srv-new/tool-new/route calls=4", gotNewTool)
+	}
+
+	// Drain all queued batches to SQLite and verify persisted rows have non-empty keys.
+	for flusher.flushPendingMCP(context.Background(), MaxPendingStatsBatches) {
+	}
+	for flusher.flushPendingMCPTools(context.Background(), MaxPendingStatsBatches) {
+	}
+	mcpRows, err := store.QueryMCPBuckets(60, 60, "minute")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundMCP := false
+	for _, r := range mcpRows {
+		if r.Name == "srv-new" && r.Kind == "route" && r.Calls == 4 {
+			foundMCP = true
+		}
+	}
+	if !foundMCP {
+		t.Fatalf("persisted minute-60 mcp rows missing srv-new: %+v", mcpRows)
+	}
+	toolRows, err := store.QueryMCPToolBuckets(60, 60, "minute")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundTool := false
+	for _, r := range toolRows {
+		if r.Name == "srv-new" && r.Tool == "tool-new" && r.Kind == "route" && r.Calls == 4 {
+			foundTool = true
+		}
+	}
+	if !foundTool {
+		t.Fatalf("persisted minute-60 mcp tool rows missing srv-new/tool-new: %+v", toolRows)
 	}
 }

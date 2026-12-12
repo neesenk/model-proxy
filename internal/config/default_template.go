@@ -38,21 +38,12 @@ log_level: info            # debug | info | warn | error
 # proxy: http://127.0.0.1:7890
 
 # credentials: file         # file (default) | keychain — where credential secret
-#                           # VALUES live, for BOTH apikey pools and codex/aqp OAuth
-#                           # stores. keychain moves api_key/access_key/secret_key
-#                           # into the OS keychain (macOS Keychain / Windows Credential
-#                           # Manager / Linux Secret Service) per entry — the pool file
-#                           # then keeps metadata only — and stores each OAuth blob as a
-#                           # whole keychain entry. Plaintext pools/OAuth files migrate
-#                           # lazily on first read. Keychain mode is fail-closed: an
-#                           # unreachable backend errors instead of silently reading
-#                           # plaintext files. Switching back to file restores pool
-#                           # secrets from the keychain (accounts missing their entry
-#                           # keep metadata and need a re-login); OAuth blobs are not
-#                           # restored — re-login after switching them back. env
-#                           # MP_CRED_STORE (file|keychain|auto) remains an explicit
-#                           # override on the OAuth side only; 'config check' flags it
-#                           # when it diverges from this setting.
+#                           # VALUES live, for all account pools (apikey and OAuth).
+#                           # keychain stores secrets in the OS keychain (macOS
+#                           # Keychain / Windows Credential Manager / Linux Secret
+#                           # Service) and keeps only metadata in the pool JSON.
+#                           # Keychain mode is fail-closed: an unreachable backend
+#                           # errors instead of silently falling back to plaintext.
 
 # Providers — upstream backends. Token files are auto-managed by login/logout
 # at ~/.model-proxy/<provider_name>_<suffix>.json (no config needed).
@@ -243,34 +234,6 @@ providers:
       - step-3.5-flash-2603
       - step-router-v1
 
-  # Xiaomi MiMo (小米 MiMo 开放平台), PAY-AS-YOU-GO only. API key via
-  # 'login mimo' (from https://platform.xiaomimimo.com — Console → API Keys).
-  # One key serves both protocols; the two endpoints are per-protocol:
-  # openai_base_url = the OpenAI-compatible base (/v1), anthropic_base_url =
-  # the Anthropic-compatible base (no /v1; proxy keeps the client
-  # /v1/messages path). No usage_url: MiMo's balance endpoint is gated on the
-  # console's browser SSO cookie, NOT the API key (verified 2026-09), so the
-  # key is validated against openai_base_url/models and quota stays
-  # console-only (BillingUnknown + console URL, like qwen-plan).
-  # billing: pay-as-you-go is METADATA (the upstream's payment method) — it
-  # gates nothing: quota polling follows the provider implementation (a
-  # configured usage_url, else its own console-only snapshot). Scheduling
-  # reads the measured snapshot first; only WITHOUT a measurement does this
-  # label fill the tier (it never overrides one). Token Plan subscriptions
-  # are NOT supported. Poolable (repeat 'login').
-  mimo:
-    openai_base_url: https://api.xiaomimimo.com/v1
-    anthropic_base_url: https://api.xiaomimimo.com/anthropic
-    provider_id: mimo
-    priority: 3
-    billing: pay-as-you-go
-    models:
-      - mimo-v2.6-flash
-      - mimo-v2.6-pro
-      - mimo-v2.6-pro-ultraspeed
-      - mimo-v2.5-pro
-      - mimo-v2.5
-
   # OpenRouter (https://openrouter.ai — aggregated model gateway, prepaid
   # credits). API key via 'login openrouter' (openrouter.ai/settings/keys).
   # One key (Authorization: Bearer) serves both protocols: openai_base_url =
@@ -394,51 +357,6 @@ providers:
 #   glm-5.2: [zhipu/glm-5.2, aqp/glm-5.2]
 #   gpt-5.5: [{provider: codex, model: gpt-5.5, protocol: openai}]
 
-# route_policy: per-route tier policy. Bands pick a preferred target (or, with
-# grades, a preferred grade) from the request profile — estimated_tokens_min/max,
-# follow_up (the body already carries an assistant turn), has_tools, has_image;
-# listed conditions AND together. Bands are evaluated in order and the FIRST
-# match moves its target/grade to the FRONT of the scheduled order, every other
-# target staying as failover. No match, no policy, or a hard selection
-# (pin / x-mp-force-provider) leaves the order untouched. The band target must
-# be one the route already serves — otherwise the band can never match (startup
-# route_policy:
-#   glm-5.2:
-#     # grades: split the route targets into named groups. Each grade is filtered
-#     # independently for capability/context; the selected grade goes first and
-#     # fallback controls which remaining grades are appended. A target may
-#     # belong to only ONE grade (config validation rejects cross-grade
-#     # duplicates). Bands may use grade: <name> or a target that resolves
-#     # unambiguously to one grade.
-#     # fallback: any (default) | next_grade | strict.
-#     grades:
-#       fast: [zhipu/glm-5.2]
-#       strong: [aqp/glm-5.2]
-#     fallback: any
-#     bands:
-#       - when: {follow_up: true, estimated_tokens_max: 8000}
-#         grade: fast
-#       - when: {estimated_tokens_min: 60000}
-#         grade: strong
-#     # escalation: session-level latch to a stronger target/grade after
-#     # consecutive bad signals. BadSignals is the closed set
-#     # {upstream_error, empty_ok, repeat_turn}; default is [upstream_error].
-#     # Use grade: <name> for graded policies, target: otherwise.
-#     escalation:
-#       bad_signals: [upstream_error]
-#       consecutive: 2
-#       grade: strong
-#       dwell: 30m
-#     # selector: per-request decisions-model routing. shadow (default) records
-#     # only; enforce moves the chosen target/grade to the front when confidence
-#     # ≥ threshold. With grades the candidates are grade-level (g0..gn); without
-#     # grades they are target-level (c0..cn). Route-level selector must declare
-#     # protocol: decisions.
-#     selector:
-#       target: {provider: typesafe, model: jev-1.13, protocol: decisions}
-#       mode: shadow
-#       confidence: 0.55
-#       timeout: 800ms
 # Scheduling: failover health (circuit breaker, rate-limit skip) + sticky routing.
 # Every field has a code default (owned by internal/config), so this entire
 # block can be omitted - the values below are listed commented-out for reference.
@@ -459,20 +377,6 @@ providers:
 #   load_balance_dwell: 30m     # (default 30m) load_balance routes only: idle time a session keeps its rotation slot; expiry rotates to the next slot
 #   quota_poll_interval: 5m     # (default 5m)  background quota poll cadence
 #   quota_switch_margin: 15     # (default 15)  switch sticky provider, and limit quota-pool rotation to accounts within this many pct points of the best score
-#   quality_error_weight: 100   # (default 100) penalty per unit error-rate EWMA (2m half-life), subtracted from surplus; 0 disables
-#   quality_ttft_weight: 20     # (default 20)  penalty per unit normalized TTFT EWMA (10s reference, streamed answers only); 0 disables
-
-# takeover: client targets come from templates — embedded presets
-# (see 'model-proxy takeover list': claude/opencode/opencode-openai/opencode-responses/pi/pi-openai/
-# pi-responses/stepcode/stepcode-openai/stepcode-responses/zcode/zcode-openai/zcode-responses/
-# hermes/hermes-openai/hermes-responses/codex/kimi/gemini-cli/workbuddy) or your own YAML in
-# ~/.model-proxy/takeover-templates/<name>.yaml (same name overrides a preset).
-# Template fields: file (client config path), create (take over even when the
-# file is absent — restore deletes it again; stepcode's optional models.json),
-# format (json|toml|env),
-# base_url (bare|v1), provider_id, proxy_url, json.set / toml.top_keys+sections /
-# env.set with {{base_url}}/{{token}}/{{provider_id}} placeholders, and an
-# optional models: block (per-exposed-model metadata shapes).
 
 # Per-request access log: writes the full request + response body of each
 # committed upstream call as one JSONL line to a rotating file under dir, for
@@ -544,54 +448,4 @@ providers:
 # Per-model price overrides (USD per 1M tokens) for models the catalog misses:
 # prices:
 #   glm-5.2: {input: 0.60, output: 2.20, cache_read: 0.11}
-
-# Outbound secret guard (DLP-lite): scans the raw request body BEFORE
-# forwarding upstream (request bodies only, never responses) for:
-#   - high-confidence secret patterns (PEM private-key headers, AWS/OpenAI/
-#     Anthropic/GitHub/Google tokens, plus the built-in rules table),
-#   - the exact credential values the proxy itself manages (known_secrets;
-#     pool API keys + OAuth tokens, matched in memory only — never written
-#     to disk or logs),
-#   - base64/hex/url-encoded forms of those patterns (decode),
-#   - high-confidence sensitive paths (~/.ssh, ~/.aws/credentials, .env, ...).
-# Hits are reported by pattern type name / path category only (live event +
-# stats counter + audit log) — matched secret content is never logged.
-# guard:
-#   secrets: log      # log (default: allow + live event + counter) | redact
-#                     # (forward with matches replaced by [REDACTED]) | block
-#                     # (reject with 400) | off (no scan)
-#   known_secrets: true   # default true; also match the proxy's own credentials
-#   decode: true          # default true; catch base64/hex/url-encoded forms
-#   paths: log            # log (default) | block | off — sensitive-path signal;
-#                         # redact intentionally unsupported (rewriting a path
-#                         # would corrupt legitimate coding work)
-#   audit: true           # default true; persist security events to the audit log
-#   session_scan: true    # default true; detect a known credential split into
-#                         # fragments across requests of one session
-#                         # (x-claude-code-session-id; bounded in-memory windows,
-#                         # reported as known_secret_fragmented — intercepted like
-#                         # every exact-match hit: 400 + session block regardless of
-#                         # the secrets action; only secrets=off disables it)
-#   audit_path: ""        # optional absolute path; default ~/.model-proxy/log/security/security.log
-#   extra_patterns:       # user secret formats (gitleaks extend-style)
-#     - {name: myvendor_key, regex: '\bmv-[A-Za-z0-9]{32,}', literal: 'mv-'}
-#                         # name: ^[a-z0-9_]{1,32}$; literal (optional) must be a
-#                         # guaranteed substring of every regex match (pre-filter)
-#   extra_paths:          # user sensitive paths, literal body match (~ kept literal)
-#     - ~/.company/secrets
-#   adjudicate:           # AI second opinion for pattern hits (default off).
-#                         # When on, the matched span plus masked context is
-#                         # sent (async, cached by content hash) to a model you
-#                         # designate, which returns high (real leak: audit
-#                         # record + optional session block) or low (benign
-#                         # fixture/doc/example: suppressed). Queue overflow,
-#                         # the per-request cap, model errors and timeouts fail
-#                         # OPEN to the classic immediate record. Enabling opts
-#                         # in to sending the matched snippet to that model.
-#     enabled: false
-#     model: ""           # required when enabled: exposed route name of the
-#                         # judging model; its provider needs anthropic_base_url
-#     block_session: true # high verdict blocks the session until unblocked
-#                         # ('model-proxy guard unblock' or the WebUI)
-
 `

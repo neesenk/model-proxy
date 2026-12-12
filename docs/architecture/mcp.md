@@ -3,10 +3,9 @@
 ## 适用范围
 
 修改 config `mcp:` / `mcp_routes:` 节、`internal/mcp`、`internal/app/proxy_mcp*.go`、
-`internal/cli/mcp`、`internal/cli/mcpserver`（内置 stdio 子服务器）、request log 的
+`internal/cli`（`mcp.go` / `deepseek.go`，含内置 stdio 子服务器 `mcp-server`）、request log 的
 `kind` 字段、`/mcp/` 端点行为、takeover 的 mcp
-模板块或 Web MCP 面时必读。设计背景与实测结论见
-`docs/research/design-mcp-gateway.md`；Web 字段契约见 `docs/web-api.md`。
+模板块或 Web MCP 面时必读。Web 字段契约见 `docs/web-api.md`。
 
 ## 功能
 
@@ -50,7 +49,7 @@ MCP-Protocol-Version + 改写后的 Mcp-Session-Id），凭据与 hop-by-hop 永
 ## 会话与账号
 
 - 会话表归 `internal/mcp.SessionTable`：进程级跨代 LRU（512 会话、30 分钟空闲 TTL、
-  **惰性回收**——无后台 goroutine，不进 lifecycle；先例 `internal/guard/session`）。
+  **惰性回收**——无后台 goroutine，不进 lifecycle）。
   本地 session id 由 proxy 铸造（crypto/rand 128-bit hex），永不序列化/落盘。
 - 上游 `initialize` 响应带回 `Mcp-Session-Id` 时建立绑定
   `local → (server, account, upstream id)` 并改写响应头；后续请求按本地 id 粘到
@@ -60,7 +59,7 @@ MCP-Protocol-Version + 改写后的 Mcp-Session-Id），凭据与 hop-by-hop 永
 - 会话绑定 server：拿着 A server 的会话访问 B server 按未知会话 404（pinned HTTP、stdio、聚合路由三面
   同一归属规则，路由面的 `DELETE` 也校验——见「聚合路由」的 `DELETE` 条）。
 - 无会话请求：**可调度账号**（freeze/限速/熔断排除后）内 round-robin（进程级计数器）；
-  **401 时一次**账号轮换重试（镜像 `BufferedLeg` 的一次 401 语义，轮换候选同样只取
+  **401 时一次**账号轮换重试（轮换候选同样只取
   可调度账号），不写健康状态、不引入完整 failover。带会话的 401 不轮换（换账号上游
   会话必失效），原样回客户端。池非空但无可调度账号 → 503，报文点名 frozen/cooldown
   （区别于「未登录账号」的 503）。
@@ -86,7 +85,7 @@ LLM 记录一致。MCP 交换进入 live events（`protocol="mcp"`，end 事件�
 的 `mcp-YYYYMMDD.log` 流（`mcp_dir`，默认 `~/.model-proxy/log/mcp`，策略值与
 request_log 块共享；写入侧 `mcpLogTarget` 选流，截断 cap 取所选流的
 `MaxBodyBytes`）。requests- 流与尾随索引回到 LLM-only，`/api/requests?kind=mcp`
-经 admin 适配层改读拆分流（目录扫描，无索引），`Detail` 双流 fallthrough——语义
+经 web 适配层（`internal/app/web_adapter.go`）改读拆分流（直写索引 `mcp-index.db`，无索引时回退目录扫描），`Detail` 双流 fallthrough——语义
 细节见 `docs/architecture/observe.md` 的 Request log 节。客户端每
 thread 全量重握手（Codex 每 `thread/start` 对全部服务器 initialize +
 notifications/initialized + tools/list）是常态，拆分流让这类探测噪音不再混入
@@ -246,7 +245,7 @@ SIGKILL，无界等待等于跳过全部 final flush（红线 2）。**取舍**�
 http 专属旋钮（url/headers/auth_header/proxy_url）对 stdio 一律校验拒绝；反之
 `command`/`env` 只对 stdio 有效，出现在 streamable/sse 服务器上时校验失败。
 
-**内置子服务器（`internal/cli/mcpserver`）**：二进制自带 `mcp-server <name>`
+**内置子服务器（`internal/cli` `deepseek.go`）**：二进制自带 `mcp-server <name>`
 子命令，按同一 stdio 契约在 stdin/stdout 上服务 MCP——config 用
 `command: [<已部署 model-proxy 路径>, mcp-server, <name>]` 引用**同一份二进制**，
 不引入 npx/node 外部运行时，普通重建即随车更新。它是唯一合法的流式直绑 CLI 命令
@@ -258,11 +257,8 @@ http 专属旋钮（url/headers/auth_header/proxy_url）对 stdio 一律校验�
 `isError:true` 的正常 tools/call 结果，路由 failover（只认传输层故障）不会重试
 已到达 DeepSeek 的计费调用。契约细节见 `CLI.md` §13c。
 
-### 出站扫描与静态头
+### 静态头
 
-- `guard.mcp_secrets`（log|redact|block|off，**默认 off**，与 LLM 面 secrets=log 不同）：
-  pinned/route/stdio 的 POST body 在转发前过当代 Scanner 的秘密规则一次；审计只记模式名
-  （kind=secret, protocol=mcp），命中内容永不入记录。
 - `mcp.<name>.headers`：静态头只允许 `env:VAR` 间接引用（发送时解析，未设置即 fail-closed
   报错），字面量在校验期拒绝——第三方 keyed 服务（Tavily 等）的凭据永远不进 config。
 
@@ -275,7 +271,7 @@ http 专属旋钮（url/headers/auth_header/proxy_url）对 stdio 一律校验�
   （账号不在当代 / 被 operator 冻结）与「会话 id 属于别的 server」的 404 属于协议层终态，
   记录；网关自有应答的 5xx 失败（含 stdio 每 server 子进程数达上限 503）经 `mcpFail`
   三面留证并记录。**不记录** HTTP 层预检拒绝：未知名称 404、方法不支持 405、body 超限 413、
-  出站 guard 拦截 400，以及进入协议层之前的账号准入失败 503（无可调度账号）。
+  以及进入协议层之前的账号准入失败 503（无可调度账号）。
   可见影响：MCP 面板的 errors 从此包含 session-required 400、unknown-session 404、410
   这类会话终态（此前在 Requests 页与统计里不可见）。计数再经分钟 flusher 持久化到 `stats.db` 的 `mcp_buckets`
   表（`name, kind, minute, calls, errors, latency_ms_sum, last_call_at`）。
@@ -347,7 +343,7 @@ server 子进程上限、握手期会话过期、路由全部后端失败。被*
   与 route 面 tools/call 等的 JSON-RPC 错误应答（随 HTTP 200 发出、带应答体，按 200 记录；无会话 400 与
   未知/过期会话 404 见上）和 route 面自答的 initialize/ping/notifications。
 - **HTTP 层预检拒绝与进入协议层之前的准入失败不落**：405（方法不支持）、413（请求体过大或不可读）、
-  outbound guard 400、未知 server 名称的 404、无可用账号或无可派发账号的准入 503——原因只在
+  未知 server 名称的 404、无可用账号或无可派发账号的准入 503——原因只在
   HTTP 应答里。
 
 **调用方终止的交换**（2026-12-02，12-01 日检；决策 65）：后端尚未应答时调用方的请求 ctx 被取消
@@ -388,20 +384,20 @@ serve.log 是因为 MCP 握手噪音大（客户端每 thread 对全部 server �
 途径，写进本机 serve.log 不是升格；曾否决加载期对 stdio `command` 做 `LookPath` 校验：一个
 可选 server 缺可执行文件不该让整份 config 的 reload 失败。锁定测试：
 `internal/app` 的 `TestMCPGateway_FailureLeavesEvidence`、`internal/mcp` 的
-`TestStdioConn_ExitErrorCarriesStatusAndRedactedStderr`、`internal/cli/mcp` 的
+`TestStdioConn_ExitErrorCarriesStatusAndRedactedStderr`、`internal/cli` 的
 `TestMCPTestStdioChildDiesReportsRedactedStderr`。
 
 ### Web 与 takeover
 
 - `GET /api/mcp`（servers+routes+活会话 gauge）与 `POST /api/mcp/test`（握手探测，daemon
-  版 `mcp test`）经 `ReadAPI.MCPSurface` / `CommandAPI.ProbeMCP`；admin 不 import
+  版 `mcp test`）经 `ReadAPI.MCPSurface` / `CommandAPI.ProbeMCP`；`internal/web` 不 import
   internal/mcp，探测由组合根全权实现。Web MCP tab 复用 card/table/badge 既有模式：
   Servers/Routes 卡片与 Test 按钮为用户触发；Analytics 子标签对 live 窗口（1h/today 预设）
   有 30s 自动刷新 tick（切出子标签停止，tick 盘点见 `docs/frontend.md`）。
-- takeover `mcp:` 模板块（`json_path`+`json_entry` / `toml_section`+`toml_body`）把网关面
-  写成客户端 MCP 配置：**默认面 = 全部 route + 未被聚合的 server**（被聚合成员不重复
-  投影，`include_routed_members: true` 恢复全量；禁用面不投影）；合并语义——指向本代理
-  `/mcp/` 的陈旧条目先清（JSON 按 url 前缀、TOML 按段名前缀+URL 内容），用户自有条目
-  保留；网关面无条目时不动客户端配置。预设：
-  `claude`（~/.claude.json mcpServers，独立备份单元 `claude-mcp`）、opencode 三变体（`mcp` 节）、codex
-  （`[mcp_servers."<name>"]` 段）。
+- `internal/takeover` 的内置客户端 MCP 渲染函数把网关面写成客户端 MCP 配置：**默认面 = 全部
+  启用 route + 未被聚合的启用 server**（禁用面不投影）；合并语义——指向本代理
+  `/mcp/` 的陈旧条目（包括已禁用或已删除的代理 MCP 条目）在重接管时先按 URL 前缀清理，
+  用户自有条目保留。覆盖 `claude`（`~/.claude.json` `mcpServers`，独立备份单元
+  `claude-mcp` / 首次新建记 `claude-mcp.created`）、`codex`（`~/.codex/config.toml`
+  `[mcp_servers."<name>"]` 段）、`kimi`（`~/.kimi-code/mcp.json`）、`opencode`
+  （`opencode.json` `mcp` 节）、`pi`（`~/.pi/agent/mcp.json`）。

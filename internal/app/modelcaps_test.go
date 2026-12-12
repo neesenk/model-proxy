@@ -107,7 +107,7 @@ func TestModelCaps_ProbePass(t *testing.T) {
 		if !ok {
 			t.Fatalf("model %s not probed", m)
 		}
-		if mp.Chat != triYes || mp.Responses != triNo || mp.Anthropic != triYes {
+		if mp.Chat != runtimewire.Yes || mp.Responses != runtimewire.No || mp.Anthropic != runtimewire.Yes {
 			t.Errorf("%s matrix = chat:%s anthropic:%s responses:%s, want yes/yes/no",
 				m, mp.Chat, mp.Anthropic, mp.Responses)
 		}
@@ -173,10 +173,10 @@ func TestModelCaps_FingerprintChangeReprobes(t *testing.T) {
 
 	// Pre-seed a verdict under a DIFFERENT fingerprint (stale config).
 	p.modelCaps.Put("p", "stale-fp", "m1",
-		runtimewire.ModelProtocols{Chat: triNo, Anthropic: triNo, Responses: triNo}, time.Now())
+		runtimewire.ModelProtocols{Chat: runtimewire.No, Anthropic: runtimewire.No, Responses: runtimewire.No}, time.Now())
 	p.probeAllModelCaps(context.Background())
 	mp, ok := p.modelCaps.Get("p", "m1")
-	if !ok || mp.Chat != triYes {
+	if !ok || mp.Chat != runtimewire.Yes {
 		t.Errorf("after re-probe = %+v (ok=%v), want chat:yes from the new endpoint", mp, ok)
 	}
 }
@@ -208,7 +208,7 @@ func TestModelCaps_UnknownLegsReprobed(t *testing.T) {
 	p.providers["p"] = &testProv{key: "k"}
 
 	p.probeAllModelCaps(context.Background())
-	if mp, _ := p.modelCaps.Get("p", "m1"); mp.Chat != triUnknown {
+	if mp, _ := p.modelCaps.Get("p", "m1"); mp.Chat != runtimewire.Unknown {
 		t.Fatalf("chat leg = %s, want unknown after 5xx", mp.Chat)
 	}
 	flaky500 = false
@@ -216,7 +216,7 @@ func TestModelCaps_UnknownLegsReprobed(t *testing.T) {
 	if chatHits != 2 {
 		t.Errorf("chat leg hits = %d, want 2 (unknown leg re-probed)", chatHits)
 	}
-	if mp, _ := p.modelCaps.Get("p", "m1"); mp.Chat != triYes {
+	if mp, _ := p.modelCaps.Get("p", "m1"); mp.Chat != runtimewire.Yes {
 		t.Errorf("chat leg after re-probe = %s, want yes", mp.Chat)
 	}
 }
@@ -240,9 +240,9 @@ func TestModelCaps_StaleModelsPruned(t *testing.T) {
 	// configured) + stale (removed from models: since the last pass).
 	fp := providerbuild.ProtocolConfigFingerprint(cfg.Providers["p"])
 	p.modelCaps.Put("p", fp, "m1",
-		runtimewire.ModelProtocols{Chat: triYes, Anthropic: triNo, Responses: triNo}, time.Now())
+		runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.No}, time.Now())
 	p.modelCaps.Put("p", fp, "stale",
-		runtimewire.ModelProtocols{Chat: triYes, Anthropic: triNo, Responses: triNo}, time.Now())
+		runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.No}, time.Now())
 
 	p.probeAllModelCaps(context.Background())
 
@@ -281,71 +281,64 @@ func TestModelCaps_ProtocolHintSynthesized(t *testing.T) {
 		t.Errorf("hint-covered provider probed (%d hits), want 0", hits)
 	}
 	mp, ok := p.modelCaps.Get("cdx", "gpt-x")
-	if !ok || mp.Responses != triYes || mp.Chat != triNo || mp.Anthropic != triNo {
+	if !ok || mp.Responses != runtimewire.Yes || mp.Chat != runtimewire.No || mp.Anthropic != runtimewire.No {
 		t.Errorf("synthesized matrix = %+v (ok=%v), want responses-only", mp, ok)
 	}
 }
 
-// TestModelCaps_Forward_ModelLevelResponsesVerdict: the model-level matrix
-// drives protocol selection when the provider-level verdict is absent —
-// anthropic client → responses conversion for a responses-capable model.
-func TestModelCaps_Forward_ModelLevelResponsesVerdict(t *testing.T) {
-	var gotPath string
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		w.Header().Set("content-type", "application/json")
-		w.Write([]byte(`{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":1,"output_tokens":1}}`))
-	}))
-	defer up.Close()
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"oai": {OpenAIBaseURL: up.URL, Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"claude-x": {{Provider: "oai", Model: "gpt-x"}}},
+// TestModelCaps_Forward_ModelLevelProtocolSelection pins model-level protocol
+// matrix selection for an anthropic client: responses-capable selects
+// /responses, while chat-only selects /chat/completions.
+func TestModelCaps_Forward_ModelLevelProtocolSelection(t *testing.T) {
+	cases := []struct {
+		name     string
+		model    string
+		caps     runtimewire.ModelProtocols
+		reply    string
+		wantPath string
+	}{
+		{
+			name:     "responses verdict",
+			model:    "gpt-x",
+			caps:     runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.Yes},
+			reply:    `{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":1,"output_tokens":1}}`,
+			wantPath: "/responses",
+		},
+		{
+			name:     "chat only",
+			model:    "old-m",
+			caps:     runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.No},
+			reply:    `{"id":"c1","choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`,
+			wantPath: "/chat/completions",
+		},
 	}
-	p := newTestProxy(t, cfg)
-	p.providers["oai"] = &testProv{key: "k"}
-	p.modelCaps.Put("oai", providerbuild.ProtocolConfigFingerprint(cfg.Providers["oai"]), "gpt-x",
-		runtimewire.ModelProtocols{Chat: triYes, Anthropic: triNo, Responses: triYes}, time.Now())
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath string
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				w.Header().Set("content-type", "application/json")
+				w.Write([]byte(tc.reply))
+			}))
+			defer up.Close()
+			cfg := &configdomain.Config{
+				Providers: map[string]configdomain.Provider{"oai": {OpenAIBaseURL: up.URL, Provider: testProviderID}},
+				Routes:    map[string][]configdomain.RouteTarget{"claude-x": {{Provider: "oai", Model: tc.model}}},
+			}
+			p := newTestProxy(t, cfg)
+			p.providers["oai"] = &testProv{key: "k"}
+			p.modelCaps.Put("oai", providerbuild.ProtocolConfigFingerprint(cfg.Providers["oai"]), tc.model, tc.caps, time.Now())
+			px := httptest.NewServer(http.HandlerFunc(p.Handler))
+			defer px.Close()
 
-	code, body := post(t, px.URL+"/v1/messages", `{"model":"claude-x","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != http.StatusOK {
-		t.Fatalf("client status = %d: %s", code, body)
-	}
-	if gotPath != "/responses" {
-		t.Errorf("upstream path = %q, want /responses (model-level verdict)", gotPath)
-	}
-}
-
-// TestModelCaps_Forward_ModelLevelChatOnly: a chat-only model behind an
-// anthropic client is converted to chat even when the provider-level verdict
-// says responses=yes (the model-level matrix wins).
-func TestModelCaps_Forward_ModelLevelChatOnly(t *testing.T) {
-	var gotPath string
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		w.Header().Set("content-type", "application/json")
-		w.Write([]byte(`{"id":"c1","choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
-	}))
-	defer up.Close()
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"oai": {OpenAIBaseURL: up.URL, Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"claude-x": {{Provider: "oai", Model: "old-m"}}},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["oai"] = &testProv{key: "k"}
-	p.setWireCaps("oai", wireCaps{BaseURL: up.URL, Responses: triYes, Chat: triYes, ProbedAt: time.Now()})
-	p.modelCaps.Put("oai", providerbuild.ProtocolConfigFingerprint(cfg.Providers["oai"]), "old-m",
-		runtimewire.ModelProtocols{Chat: triYes, Anthropic: triNo, Responses: triNo}, time.Now())
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	code, body := post(t, px.URL+"/v1/messages", `{"model":"claude-x","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != http.StatusOK {
-		t.Fatalf("client status = %d: %s", code, body)
-	}
-	if gotPath != "/chat/completions" {
-		t.Errorf("upstream path = %q, want /chat/completions (model-level no beats provider-level yes)", gotPath)
+			code, body := post(t, px.URL+"/v1/messages", `{"model":"claude-x","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
+			if code != http.StatusOK {
+				t.Fatalf("client status = %d: %s", code, body)
+			}
+			if gotPath != tc.wantPath {
+				t.Errorf("upstream path = %q, want %q", gotPath, tc.wantPath)
+			}
+		})
 	}
 }
 
@@ -372,7 +365,7 @@ func TestModelCaps_Forward_404CorrectionModelLevel(t *testing.T) {
 	p := newTestProxy(t, cfg)
 	p.providers["oai"] = &testProv{key: "k"}
 	p.modelCaps.Put("oai", providerbuild.ProtocolConfigFingerprint(cfg.Providers["oai"]), "gpt-x",
-		runtimewire.ModelProtocols{Chat: triYes, Anthropic: triNo, Responses: triYes}, time.Now())
+		runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.Yes}, time.Now())
 	px := httptest.NewServer(http.HandlerFunc(p.Handler))
 	defer px.Close()
 
@@ -381,11 +374,8 @@ func TestModelCaps_Forward_404CorrectionModelLevel(t *testing.T) {
 	}
 
 	mp, _ := p.modelCaps.Get("oai", "gpt-x")
-	if mp.Responses != triNo {
+	if mp.Responses != runtimewire.No {
 		t.Errorf("model verdict responses = %s, want no after 404 correction", mp.Responses)
-	}
-	if _, ok := p.wireVerdict("oai"); ok {
-		t.Error("provider-level verdict must stay untouched by a model-level correction")
 	}
 	locks := 0
 	for _, entries := range p.runtimeState.Dashboard(time.Now()).ModelLocks {
@@ -436,7 +426,7 @@ func TestModelCaps_PersistRoundTrip(t *testing.T) {
 	// Boot a second proxy on the same file + config: restored without probing.
 	p2 := newTestProxyAt(t, mkCfg(up.URL), statePath)
 	mp, ok := p2.modelCaps.Get("p", "m1")
-	if !ok || mp.Chat != triYes {
+	if !ok || mp.Chat != runtimewire.Yes {
 		t.Errorf("restored matrix = %+v (ok=%v), want chat:yes", mp, ok)
 	}
 
@@ -474,47 +464,34 @@ func TestModelCaps_Forward_UnknownLegBeatsDeadLegE2E(t *testing.T) {
 		return post(t, px.URL+"/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"ping"}]}`)
 	}
 
-	t.Run("anthropic yes beats dead chat leg", func(t *testing.T) {
-		var paths []string
-		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			paths = append(paths, r.URL.Path)
-			w.Header().Set("content-type", "application/json")
-			w.Write([]byte(`{"id":"m1","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
-		}))
-		defer up.Close()
-		_, px := makeProxy(t, up, runtimewire.ModelProtocols{Chat: triNo, Anthropic: triYes, Responses: triNo})
-		code, body := fire(t, px)
-		if len(paths) != 1 || paths[0] != "/v1/messages" {
-			t.Errorf("upstream paths = %v, want one /v1/messages (converted off the dead chat leg)", paths)
-		}
-		if code != 200 {
-			t.Errorf("client status = %d body=%s, want 200 (converted leg must serve the client)", code, body)
-		}
-		if !strings.Contains(body, "pong") {
-			t.Errorf("client body = %s, want the converted response text", body)
-		}
-	})
-
-	t.Run("anthropic unknown beats dead chat leg", func(t *testing.T) {
-		var paths []string
-		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			paths = append(paths, r.URL.Path)
-			w.Header().Set("content-type", "application/json")
-			w.Write([]byte(`{"id":"m1","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
-		}))
-		defer up.Close()
-		_, px := makeProxy(t, up, runtimewire.ModelProtocols{Chat: triNo, Anthropic: triUnknown, Responses: triNo})
-		code, body := fire(t, px)
-		if len(paths) != 1 || paths[0] != "/v1/messages" {
-			t.Errorf("upstream paths = %v, want one /v1/messages (unknown leg tried before the dead one)", paths)
-		}
-		if code != 200 {
-			t.Errorf("client status = %d body=%s, want 200 (unknown leg must serve the client)", code, body)
-		}
-		if !strings.Contains(body, "pong") {
-			t.Errorf("client body = %s, want the converted response text", body)
-		}
-	})
+	for _, tc := range []struct {
+		name      string
+		anthropic runtimewire.Verdict
+	}{
+		{"anthropic yes beats dead chat leg", runtimewire.Yes},
+		{"anthropic unknown beats dead chat leg", runtimewire.Unknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				w.Header().Set("content-type", "application/json")
+				w.Write([]byte(`{"id":"m1","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
+			}))
+			defer up.Close()
+			_, px := makeProxy(t, up, runtimewire.ModelProtocols{Chat: runtimewire.No, Anthropic: tc.anthropic, Responses: runtimewire.No})
+			code, body := fire(t, px)
+			if len(paths) != 1 || paths[0] != "/v1/messages" {
+				t.Errorf("upstream paths = %v, want one /v1/messages (anthropic=%v beats dead chat leg)", paths, tc.anthropic)
+			}
+			if code != 200 {
+				t.Errorf("client status = %d body=%s, want 200", code, body)
+			}
+			if !strings.Contains(body, "pong") {
+				t.Errorf("client body = %s, want the converted response text", body)
+			}
+		})
+	}
 
 	t.Run("all no rides chat so the error surfaces", func(t *testing.T) {
 		var paths []string
@@ -524,7 +501,7 @@ func TestModelCaps_Forward_UnknownLegBeatsDeadLegE2E(t *testing.T) {
 			w.Write([]byte(`{"retcode":40403,"message":"Model not supported by this endpoint"}`))
 		}))
 		defer up.Close()
-		_, px := makeProxy(t, up, runtimewire.ModelProtocols{Chat: triNo, Anthropic: triNo, Responses: triNo})
+		_, px := makeProxy(t, up, runtimewire.ModelProtocols{Chat: runtimewire.No, Anthropic: runtimewire.No, Responses: runtimewire.No})
 		code, body := fire(t, px)
 		if len(paths) != 1 || paths[0] != "/chat/completions" {
 			t.Errorf("upstream paths = %v, want one /chat/completions (error surfaced, no leg-hopping)", paths)
@@ -578,7 +555,7 @@ func TestModelCaps_TransientFailureDoesNotFlapConcludedVerdict(t *testing.T) {
 
 	// Pass 1: m1 concludes chat/anthropic yes, responses unknown (5xx).
 	p.probeAllModelCaps(context.Background())
-	if mp, _ := p.modelCaps.Get("p", "m1"); mp.Chat != triYes || mp.Anthropic != triYes || mp.Responses != triUnknown {
+	if mp, _ := p.modelCaps.Get("p", "m1"); mp.Chat != runtimewire.Yes || mp.Anthropic != runtimewire.Yes || mp.Responses != runtimewire.Unknown {
 		t.Fatalf("pass 1 m1 = %+v, want yes/yes/unknown", mp)
 	}
 
@@ -592,20 +569,20 @@ func TestModelCaps_TransientFailureDoesNotFlapConcludedVerdict(t *testing.T) {
 
 	// m1 keeps its concluded legs despite the 429s (merge-on-unknown); the
 	// unconcluded responses leg stays unknown; m2 lands all-unknown.
-	if mp, _ := p.modelCaps.Get("p", "m1"); mp.Chat != triYes || mp.Anthropic != triYes || mp.Responses != triUnknown {
+	if mp, _ := p.modelCaps.Get("p", "m1"); mp.Chat != runtimewire.Yes || mp.Anthropic != runtimewire.Yes || mp.Responses != runtimewire.Unknown {
 		t.Errorf("m1 after throttled pass = %+v, want prior yes/yes retained + responses unknown (no flap)", mp)
 	}
-	if mp, _ := p.modelCaps.Get("p", "m2"); mp.Chat != triUnknown || mp.Responses != triUnknown {
+	if mp, _ := p.modelCaps.Get("p", "m2"); mp.Chat != runtimewire.Unknown || mp.Responses != runtimewire.Unknown {
 		t.Errorf("m2 after throttled pass = %+v, want unknown (transient, no prior verdict)", mp)
 	}
 
 	// Recovery: the throttle lifts and the next pass concludes everything.
 	phase.Store(2)
 	p.probeAllModelCaps(context.Background())
-	if mp, _ := p.modelCaps.Get("p", "m2"); mp.Chat != triYes {
+	if mp, _ := p.modelCaps.Get("p", "m2"); mp.Chat != runtimewire.Yes {
 		t.Errorf("m2 after recovery = %+v, want chat yes", mp)
 	}
-	if mp, _ := p.modelCaps.Get("p", "m1"); mp != (runtimewire.ModelProtocols{Chat: triYes, Anthropic: triYes, Responses: triYes}) {
+	if mp, _ := p.modelCaps.Get("p", "m1"); mp != (runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.Yes, Responses: runtimewire.Yes}) {
 		t.Errorf("m1 after recovery = %+v, want yes/yes/yes", mp)
 	}
 }
@@ -695,7 +672,7 @@ func TestModelCaps_ReloadRereadsFileFromDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := p.Reload(cfgFile); err != nil {
+	if err := reloadWithFixtures(t, p, cfgFile); err != nil {
 		t.Fatal(err)
 	}
 	if mp, ok := p.modelCaps.Get("p", "m1"); !ok || mp.Chat != runtimewire.Yes || mp.Anthropic != runtimewire.Yes {
@@ -768,10 +745,10 @@ func TestModelCaps_DisabledModelsNotProbed(t *testing.T) {
 	if got := hits.Load(); got != 3 {
 		t.Errorf("upstream hits = %d, want 3 (m1's legs only; disabled m2/q1 not probed)", got)
 	}
-	if mp, ok := p.modelCaps.Get("p", "m1"); !ok || mp.Chat != triYes {
+	if mp, ok := p.modelCaps.Get("p", "m1"); !ok || mp.Chat != runtimewire.Yes {
 		t.Errorf("m1 = %+v (ok=%v), want probed chat yes", mp, ok)
 	}
-	if mp, ok := p.modelCaps.Get("p", "m2"); !ok || mp.Chat != triYes || mp.Anthropic != triNo {
+	if mp, ok := p.modelCaps.Get("p", "m2"); !ok || mp.Chat != runtimewire.Yes || mp.Anthropic != runtimewire.No {
 		t.Errorf("m2 = %+v (ok=%v), want frozen verdict preserved verbatim", mp, ok)
 	}
 }
@@ -897,7 +874,7 @@ func TestModelCaps_PersistProceedsAfterReloadBaseline(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Reload(cfgFile); err != nil {
+	if err := reloadWithFixtures(t, p, cfgFile); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1018,7 +995,7 @@ func TestModelCaps_PoolVirtualDisabledNotProbed(t *testing.T) {
 	if got := hits.Load(); got != 3 {
 		t.Errorf("upstream hits = %d, want 3 (m1's legs only; virtual-disabled m2 not probed)", got)
 	}
-	if mp, ok := p.modelCaps.Get("zhipu", "m1"); !ok || mp.Chat != triYes {
+	if mp, ok := p.modelCaps.Get("zhipu", "m1"); !ok || mp.Chat != runtimewire.Yes {
 		t.Errorf("m1 = %+v (ok=%v), want probed chat yes", mp, ok)
 	}
 	if _, ok := p.modelCaps.Get("zhipu", "m2"); ok {
@@ -1044,7 +1021,7 @@ func TestModelCaps_ConcurrentPersistNeverRollsBackPuts(t *testing.T) {
 	}
 	p := newTestProxy(t, cfg)
 	now := time.Now()
-	yes := runtimewire.ModelProtocols{Chat: triYes, Anthropic: triYes, Responses: triYes}
+	yes := runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.Yes, Responses: runtimewire.Yes}
 
 	// 40 rounds × 4 concurrent persists: each round lands a probe verdict,
 	// races the persist dispatch, and lands a second verdict mid-flight —
@@ -1068,7 +1045,7 @@ func TestModelCaps_ConcurrentPersistNeverRollsBackPuts(t *testing.T) {
 		wg.Wait()
 
 		for _, m := range []string{model, model + "-mid"} {
-			if mp, ok := p.modelCaps.Get("p", m); !ok || mp.Chat != triYes {
+			if mp, ok := p.modelCaps.Get("p", m); !ok || mp.Chat != runtimewire.Yes {
 				t.Fatalf("round %d: verdict for %s lost after concurrent persists (ok=%v mp=%+v) — a persist adopted the daemon's own earlier file and rolled back in-memory verdicts", r, m, ok, mp)
 			}
 		}

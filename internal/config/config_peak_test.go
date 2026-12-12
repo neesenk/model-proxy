@@ -83,6 +83,7 @@ func TestPeakMultiplier_MalformedSkipped(t *testing.T) {
 
 func timeAt(t *testing.T, hour, min int) time.Time {
 	t.Helper()
-	now := time.Now()
-	return time.Date(now.Year(), now.Month(), now.Day(), hour, min, 0, 0, now.Location())
+	// Fixed non-DST date so local spring-forward/fall-back transitions never
+	// shift wall-clock boundary hours like 02:00.
+	return time.Date(2026, time.January, 15, hour, min, 0, 0, time.Local)
 }

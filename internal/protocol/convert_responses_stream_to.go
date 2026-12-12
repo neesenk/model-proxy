@@ -9,9 +9,91 @@ import (
 	"encoding/json"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// responsesSSEWriter holds the shared Responses SSE frame writer state and
+// lifecycle helpers used by both *→responses streaming converters.
+type responsesSSEWriter struct {
+	sseConverterCore
+	model, id  string
+	started    bool
+	nextOutIdx int
+	doneItems  []map[string]any // completed output items (for response.completed.output)
+	seq        int              // response.* frame sequence_number (real upstreams number every frame)
+	r2c        r2cCtx
+}
+
+func newResponsesSSEWriter(r io.Reader, model string, r2c r2cCtx) responsesSSEWriter {
+	return responsesSSEWriter{sseConverterCore: newSSEConverterCore(r, true), model: model, id: "resp_conv", r2c: r2c}
+}
+
+func (w *responsesSSEWriter) emit(event string, payload map[string]any) {
+	// Real Responses upstreams put an incrementing sequence_number on every
+	// frame (verified 5/5 live); codex CLI validates it.
+	payload["sequence_number"] = w.seq
+	w.seq++
+	sseEmit(&w.out, event, payload)
+}
+
+func (w *responsesSSEWriter) ensureCreated() {
+	if w.started {
+		return
+	}
+	w.started = true
+	w.emit("response.created", map[string]any{
+		"type": "response.created",
+		"response": map[string]any{
+			"id": w.id, "object": "response", "status": "in_progress",
+			"model": w.model, "output": []any{},
+		},
+	})
+}
+
+func (w *responsesSSEWriter) emitFailedCode(code, message string) {
+	w.ensureCreated()
+	w.emit("response.failed", map[string]any{
+		"type": "response.failed",
+		"response": map[string]any{
+			"id": w.id, "object": "response", "status": "failed",
+			"error": map[string]any{"code": code, "message": message},
+		},
+	})
+}
+
+func (w *responsesSSEWriter) emitFailed(message string) {
+	w.emitFailedCode("api_error", message)
+}
+
+func (w *responsesSSEWriter) emitReasoningSummaryDone(outIdx int, id, text string) {
+	w.emit("response.reasoning_summary_text.done", map[string]any{
+		"type": "response.reasoning_summary_text.done", "output_index": outIdx, "summary_index": 0,
+		"item_id": id, "text": text,
+	})
+	w.emit("response.reasoning_summary_part.done", map[string]any{
+		"type": "response.reasoning_summary_part.done", "output_index": outIdx, "summary_index": 0,
+		"item_id": id,
+		"part":    map[string]any{"type": "summary_text", "text": text},
+	})
+}
+
+func (w *responsesSSEWriter) emitTerminal(status, incReason string, usage map[string]any) {
+	resp := map[string]any{
+		"id": w.id, "object": "response", "status": status, "model": w.model, "output": doneItemsOutput(w.doneItems),
+		"created_at": time.Now().Unix(),
+		"usage":      usage,
+	}
+	event := "response.completed"
+	if status == "incomplete" {
+		event = "response.incomplete"
+		if incReason != "" {
+			resp["incomplete_details"] = map[string]any{"reason": incReason}
+		}
+	}
+	w.emit(event, map[string]any{"type": event, "response": resp})
+}
 
 // rsRevBlock tracks one anthropic content block → a Responses output item.
 type rsRevBlock struct {
@@ -27,63 +109,19 @@ type rsRevBlock struct {
 }
 
 type anthropicSSEToResponsesSSE struct {
-	sseConverterCore
-	model, id   string
-	started     bool
-	nextOutIdx  int
+	responsesSSEWriter
 	blocks      map[int]*rsRevBlock
-	doneItems   []map[string]any // completed output items (for response.completed.output)
 	inTok       int
 	outTok      int
 	cacheRead   int
 	cacheCreate int
 	stopRsn     string // raw anthropic stop_reason
-	seq         int    // response.* frame sequence_number (real upstreams number every frame)
-	r2c         r2cCtx
-}
-
-func newAnthropicToResponsesSSE(r io.Reader, model string) *anthropicSSEToResponsesSSE {
-	return newAnthropicToResponsesSSENS(r, model, r2cCtx{})
 }
 
 func newAnthropicToResponsesSSENS(r io.Reader, model string, r2c r2cCtx) *anthropicSSEToResponsesSSE {
-	t := &anthropicSSEToResponsesSSE{sseConverterCore: newSSEConverterCore(r, true), model: model, id: "resp_conv", blocks: map[int]*rsRevBlock{}, r2c: r2c}
+	t := &anthropicSSEToResponsesSSE{responsesSSEWriter: newResponsesSSEWriter(r, model, r2c), blocks: map[int]*rsRevBlock{}}
 	t.self = t
 	return t
-}
-
-func (t *anthropicSSEToResponsesSSE) emit(event string, payload map[string]any) {
-	// Real Responses upstreams put an incrementing sequence_number on every
-	// frame (verified 5/5 live); codex CLI validates it.
-	payload["sequence_number"] = t.seq
-	t.seq++
-	sseEmit(&t.out, event, payload)
-}
-
-func (t *anthropicSSEToResponsesSSE) ensureCreated() {
-	if t.started {
-		return
-	}
-	t.started = true
-	t.emit("response.created", map[string]any{
-		"type": "response.created",
-		"response": map[string]any{
-			"id": t.id, "object": "response", "status": "in_progress",
-			"model": t.model, "output": []any{},
-		},
-	})
-}
-
-// emitFailed emits the terminal response.failed event.
-func (t *anthropicSSEToResponsesSSE) emitFailed(message string) {
-	t.ensureCreated()
-	t.emit("response.failed", map[string]any{
-		"type": "response.failed",
-		"response": map[string]any{
-			"id": t.id, "object": "response", "status": "failed",
-			"error": map[string]any{"code": "api_error", "message": message},
-		},
-	})
 }
 
 func (t *anthropicSSEToResponsesSSE) scanError(err error) {
@@ -317,15 +355,7 @@ func (t *anthropicSSEToResponsesSSE) handle(event string, data map[string]any) {
 			// Real upstreams pair reasoning_summary_text.delta with a .done
 			// carrying the full text, and summary_part.added/done carry the
 			// PART (not the item).
-			t.emit("response.reasoning_summary_text.done", map[string]any{
-				"type": "response.reasoning_summary_text.done", "output_index": b.outIdx, "summary_index": 0,
-				"item_id": b.itemID, "text": b.acc,
-			})
-			t.emit("response.reasoning_summary_part.done", map[string]any{
-				"type": "response.reasoning_summary_part.done", "output_index": b.outIdx, "summary_index": 0,
-				"item_id": b.itemID,
-				"part":    map[string]any{"type": "summary_text", "text": b.acc},
-			})
+			t.emitReasoningSummaryDone(b.outIdx, b.itemID, b.acc)
 		case "redacted_thinking":
 			doneItem = map[string]any{"type": "reasoning", "id": b.itemID, "status": "completed", "summary": []any{}}
 			if b.signature != "" {
@@ -395,11 +425,7 @@ func (t *anthropicSSEToResponsesSSE) handle(event string, data map[string]any) {
 			emsg = strOf(e["message"])
 			etype = firstNonEmpty(strOpt(e["type"]), "api_error")
 		}
-		t.ensureCreated()
-		t.emit("response.failed", map[string]any{
-			"type":     "response.failed",
-			"response": map[string]any{"id": t.id, "object": "response", "status": "failed", "error": map[string]any{"code": etype, "message": emsg}},
-		})
+		t.emitFailedCode(etype, emsg)
 		t.done = true
 	default:
 		convertWarn("ignoring unknown anthropic SSE event (a→r): " + event)
@@ -446,34 +472,7 @@ func (t *anthropicSSEToResponsesSSE) finish() {
 	status, incReason := anthropicStopToResponsesDetail(t.stopRsn)
 	// responses input_tokens is inclusive of cache traffic (same convention as
 	// anthropic→chat prompt_tokens).
-	input := t.inTok + t.cacheRead + t.cacheCreate
-	usage := map[string]any{"input_tokens": input, "output_tokens": t.outTok, "total_tokens": input + t.outTok}
-	// Both cache shares ride inside the inclusive input_tokens; the details
-	// spelling surfaces them so the usage scanners can split the buckets back
-	// out (cache_write_tokens is the converter emission convention).
-	details := map[string]any{}
-	if t.cacheRead > 0 {
-		details["cached_tokens"] = t.cacheRead
-	}
-	if t.cacheCreate > 0 {
-		details["cache_write_tokens"] = t.cacheCreate
-	}
-	if len(details) > 0 {
-		usage["input_tokens_details"] = details
-	}
-	resp := map[string]any{
-		"id": t.id, "object": "response", "status": status, "model": t.model, "output": doneItemsOutput(t.doneItems),
-		"created_at": time.Now().Unix(),
-		"usage":      usage,
-	}
-	event := "response.completed"
-	if status == "incomplete" {
-		event = "response.incomplete"
-		if incReason != "" {
-			resp["incomplete_details"] = map[string]any{"reason": incReason}
-		}
-	}
-	t.emit(event, map[string]any{"type": event, "response": resp})
+	t.emitTerminal(status, incReason, responsesUsageMap(t.inTok+t.cacheRead+t.cacheCreate, t.outTok, t.cacheRead, t.cacheCreate, 0))
 }
 
 // doneItemsOutput renders the completed-items list as a non-nil []any for
@@ -511,28 +510,7 @@ func anthropicKindToResponsesItem(kind string) string {
 	}
 }
 
-// itoa is a strconv-free int→string (avoids an extra import here).
-func itoa(i int) string {
-	if i == 0 {
-		return "0"
-	}
-	neg := i < 0
-	if neg {
-		i = -i
-	}
-	var b [20]byte
-	pos := len(b)
-	for i > 0 {
-		pos--
-		b[pos] = byte('0' + i%10)
-		i /= 10
-	}
-	if neg {
-		pos--
-		b[pos] = '-'
-	}
-	return string(b[pos:])
-}
+func itoa(i int) string { return strconv.Itoa(i) }
 
 // ===========================================================================
 // openai-chat → responses (chat client reaching a Responses backend is forward;
@@ -540,10 +518,7 @@ func itoa(i int) string {
 // ===========================================================================
 
 type openaiSSEToResponsesSSE struct {
-	sseConverterCore
-	model, id       string
-	started         bool
-	nextOutIdx      int
+	responsesSSEWriter
 	textOut         int // output_index of the open message/text item (-1 none)
 	msgOpened       bool
 	msgParts        int // content parts added to the message item (next content_index)
@@ -556,17 +531,15 @@ type openaiSSEToResponsesSSE struct {
 	refAcc          string // accumulated refusal text
 	rsOut           int    // output_index of the open reasoning item (-1 none)
 	rsOpened        bool
-	rsAcc           string           // accumulated reasoning text
-	toolOut         map[int]int      // chat tool_calls index → responses output_index
-	toolIDs         map[int]string   // chat tool_calls index → call id
-	toolNames       map[int]string   // chat tool_calls index → function name (may arrive in a LATER chunk)
-	toolAcc         map[int]string   // chat tool_calls index → accumulated arguments
-	toolAdded       map[int]bool     // output_item.added emitted (delayed until the name is known)
-	toolDelta       map[int]int      // bytes of toolAcc already streamed as arguments.delta
-	toolCustom      map[int]bool     // chat tool index → custom/freeform call (unwrap {"input":...})
-	toolInSent      map[int]int      // bytes of the UNWRAPPED custom input already streamed
-	r2c             r2cCtx           // responses→chat context (namespace restore + custom set; zero = no-op)
-	doneItems       []map[string]any // completed output items (for response.completed.output)
+	rsAcc           string         // accumulated reasoning text
+	toolOut         map[int]int    // chat tool_calls index → responses output_index
+	toolIDs         map[int]string // chat tool_calls index → call id
+	toolNames       map[int]string // chat tool_calls index → function name (may arrive in a LATER chunk)
+	toolAcc         map[int]string // chat tool_calls index → accumulated arguments
+	toolAdded       map[int]bool   // output_item.added emitted (delayed until the name is known)
+	toolDelta       map[int]int    // bytes of toolAcc already streamed as arguments.delta
+	toolCustom      map[int]bool   // chat tool index → custom/freeform call (unwrap {"input":...})
+	toolInSent      map[int]int    // bytes of the UNWRAPPED custom input already streamed
 	inTok           int
 	outTok          int
 	cachedTok       int    // prompt_tokens_details.cached_tokens from the usage chunk
@@ -576,42 +549,18 @@ type openaiSSEToResponsesSSE struct {
 	hasToolUse      bool
 	thinkMode       int    // inline <think> splitter: thinkDetecting | thinkReasoning | thinkText
 	thinkBuf        string // buffer while thinkMode != thinkText
-	seq             int    // response.* frame sequence_number (real upstreams number every frame)
-}
-
-func newOpenAIToResponsesSSE(r io.Reader, model string) *openaiSSEToResponsesSSE {
-	return newOpenAIToResponsesSSENS(r, model, r2cCtx{})
 }
 
 // newOpenAIToResponsesSSENS wires the responses→chat context (MCP namespace
 // restore + custom/freeform tool set, rebuilt from the original responses
 // request); zero value = no-op.
 func newOpenAIToResponsesSSENS(r io.Reader, model string, r2c r2cCtx) *openaiSSEToResponsesSSE {
-	t := &openaiSSEToResponsesSSE{sseConverterCore: newSSEConverterCore(r, true), model: model, id: "resp_conv", textOut: -1, rsOut: -1,
+	t := &openaiSSEToResponsesSSE{responsesSSEWriter: newResponsesSSEWriter(r, model, r2c), textOut: -1, rsOut: -1,
 		toolOut: map[int]int{}, toolIDs: map[int]string{}, toolNames: map[int]string{},
 		toolAcc: map[int]string{}, toolAdded: map[int]bool{}, toolDelta: map[int]int{},
-		toolCustom: map[int]bool{}, toolInSent: map[int]int{}, r2c: r2c}
+		toolCustom: map[int]bool{}, toolInSent: map[int]int{}}
 	t.self = t
 	return t
-}
-
-func (t *openaiSSEToResponsesSSE) emit(event string, payload map[string]any) {
-	// Real Responses upstreams put an incrementing sequence_number on every
-	// frame (verified 5/5 live); codex CLI validates it.
-	payload["sequence_number"] = t.seq
-	t.seq++
-	sseEmit(&t.out, event, payload)
-}
-
-func (t *openaiSSEToResponsesSSE) ensureCreated() {
-	if t.started {
-		return
-	}
-	t.started = true
-	t.emit("response.created", map[string]any{
-		"type":     "response.created",
-		"response": map[string]any{"id": t.id, "object": "response", "status": "in_progress", "model": t.model, "output": []any{}},
-	})
 }
 
 // msgItemID returns the message item's synthesized id (empty-safe: only
@@ -693,34 +642,6 @@ func (t *openaiSSEToResponsesSSE) openReasoning() {
 		"type": "response.reasoning_summary_part.added", "output_index": t.rsOut, "summary_index": 0,
 		"item_id": t.rsItemID(),
 		"part":    map[string]any{"type": "summary_text", "text": ""},
-	})
-}
-
-func (t *openaiSSEToResponsesSSE) Read(p []byte) (int, error) {
-	if pumpSSEFrames(t, t.sc, &t.bomStripped, true) {
-		return 0, io.EOF
-	}
-	n := copy(p, t.out)
-	t.out = t.out[n:]
-	return n, nil
-}
-
-func (t *openaiSSEToResponsesSSE) hasOutput() bool { return len(t.out) > 0 }
-func (t *openaiSSEToResponsesSSE) isDone() bool    { return t.done }
-
-func (t *openaiSSEToResponsesSSE) drainDone() (eof bool) {
-	return len(t.out) == 0
-}
-
-// emitFailed emits the terminal response.failed event.
-func (t *openaiSSEToResponsesSSE) emitFailed(message string) {
-	t.ensureCreated()
-	t.emit("response.failed", map[string]any{
-		"type": "response.failed",
-		"response": map[string]any{
-			"id": t.id, "object": "response", "status": "failed",
-			"error": map[string]any{"code": "api_error", "message": message},
-		},
 	})
 }
 
@@ -1103,14 +1024,7 @@ func (t *openaiSSEToResponsesSSE) finish() {
 		}
 		if !json.Valid([]byte(args)) {
 			t.done = true
-			t.ensureCreated()
-			t.emit("response.failed", map[string]any{
-				"type": "response.failed",
-				"response": map[string]any{
-					"id": t.id, "object": "response", "status": "failed",
-					"error": map[string]any{"code": "api_error", "message": "upstream stream ended with incomplete tool arguments"},
-				},
-			})
+			t.emitFailed("upstream stream ended with incomplete tool arguments")
 			return
 		}
 	}
@@ -1119,33 +1033,7 @@ func (t *openaiSSEToResponsesSSE) finish() {
 	t.flushInlineThink()
 	t.closeItems()
 	status, incReason := openAIFinishToResponsesDetail(t.finishRsn)
-	usage := map[string]any{"input_tokens": t.inTok, "output_tokens": t.outTok, "total_tokens": t.inTok + t.outTok}
-	details := map[string]any{}
-	if t.cachedTok > 0 {
-		details["cached_tokens"] = t.cachedTok
-	}
-	if t.createTok > 0 {
-		details["cache_write_tokens"] = t.createTok
-	}
-	if len(details) > 0 {
-		usage["input_tokens_details"] = details
-	}
-	if t.rsTok > 0 {
-		usage["output_tokens_details"] = map[string]any{"reasoning_tokens": t.rsTok}
-	}
-	resp := map[string]any{
-		"id": t.id, "object": "response", "status": status, "model": t.model, "output": doneItemsOutput(t.doneItems),
-		"created_at": time.Now().Unix(),
-		"usage":      usage,
-	}
-	event := "response.completed"
-	if status == "incomplete" {
-		event = "response.incomplete"
-		if incReason != "" {
-			resp["incomplete_details"] = map[string]any{"reason": incReason}
-		}
-	}
-	t.emit(event, map[string]any{"type": event, "response": resp})
+	t.emitTerminal(status, incReason, responsesUsageMap(t.inTok, t.outTok, t.cachedTok, t.createTok, t.rsTok))
 }
 
 // closeItems emits the *.done + response.output_item.done frames for every
@@ -1226,15 +1114,7 @@ func (t *openaiSSEToResponsesSSE) closeItems() {
 			// Real upstreams pair reasoning_summary_text.delta with a .done
 			// carrying the full text, and summary_part.added/done carry the
 			// PART (not the item).
-			t.emit("response.reasoning_summary_text.done", map[string]any{
-				"type": "response.reasoning_summary_text.done", "output_index": it.outIdx, "summary_index": 0,
-				"item_id": id, "text": t.rsAcc,
-			})
-			t.emit("response.reasoning_summary_part.done", map[string]any{
-				"type": "response.reasoning_summary_part.done", "output_index": it.outIdx, "summary_index": 0,
-				"item_id": id,
-				"part":    map[string]any{"type": "summary_text", "text": t.rsAcc},
-			})
+			t.emitReasoningSummaryDone(it.outIdx, id, t.rsAcc)
 			t.doneItems = append(t.doneItems, doneItem)
 			t.emit("response.output_item.done", map[string]any{
 				"type": "response.output_item.done", "output_index": it.outIdx,

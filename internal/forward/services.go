@@ -7,51 +7,38 @@ import (
 	"net/http"
 	"time"
 
-	guardsession "model-proxy/internal/guard/session"
 	"model-proxy/internal/observe/counters"
-	observeevents "model-proxy/internal/observe/events"
 	"model-proxy/internal/observe/requestlog"
 	"model-proxy/internal/protocol"
-	"model-proxy/internal/routing"
-	"model-proxy/internal/targetexec"
 )
 
 // Services bundles the process-lifetime dependencies the request pipeline
 // needs. internal/app assembles it from Proxy's process services; every field
 // is a stable pointer or port that survives reload. Generation-owned values
-// (config, providers, routes, guard) never appear here — they ride the
-// per-request Snapshot.
+// (config, providers, routes) never appear here — they ride the per-request
+// Snapshot.
 type Services struct {
-	Client         targetexec.Doer               // upstream HTTP client (default / fallback)
+	Client         Doer                          // upstream HTTP client (default / fallback)
 	Metrics        *counters.MetricsStore        // request counters; nil only in degenerate setups
 	Tokens         *counters.TokenCounter        // SSE-scanned token usage; nil only in degenerate setups
 	Agents         *counters.AgentCounter        // per-agent (UA) counters; nil only in degenerate setups
-	Events         *observeevents.Hub            // live request monitor fan-out hub
-	SessionScan    *guardsession.Store           // split-exfiltration session windows; nil = off
+	Events         *counters.Hub                 // live request monitor fan-out hub
 	ResponsesState *protocol.ResponsesStateStore // previous_response_id replay; nil = off
 	ReqLog         *requestlog.Logger            // per-request access log; nil = disabled
-	// Adjudicator is the process-lifetime AI second-opinion port for guard
-	// pattern hits (nil = channel absent; the config gate lives in the
-	// request snapshot's GuardConfig). Also enforces persisted high-verdict
-	// session blocks.
-	Adjudicator Adjudicator
 	// ClientFor resolves the upstream client for one route target from the
 	// request snapshot's config (app: Proxy.clientFor — per-provider proxy_url
 	// → global proxy → env → system → direct). Nil falls back to Client.
-	ClientFor func(cfg *Config, parentOf map[string]string, provider string) targetexec.Doer
+	ClientFor func(cfg *Config, parentOf map[string]string, provider string) Doer
 
-	// NewHealthGate binds the app-owned health/circuit adapter
-	// (targetexec.HealthGate) to the request snapshot's pool-virtual→parent
-	// projection, so the wire-verdict 404 correction records under the
-	// request's own generation parent.
-	NewHealthGate func(Snapshot) targetexec.HealthGate
+	// NewState binds the app-owned mutable health/circuit/concurrency adapter
+	// (State) to one request snapshot and its frozen Runtime (scheduling +
+	// generation).
+	NewState func(Snapshot, Runtime) State
 	// NewEffects binds app-owned observation (metrics, request log, live
 	// events, tokens, agents, attempt quality) to one runtime generation:
 	// the samples that are generation-gated (quality, error rate) are
-	// recorded under the request's own generation. Nothing the effects do is
-	// derived from config today — the day something is, it arrives here the
-	// same way Schedule's config does, never read from reload-owned state.
-	NewEffects func(generation uint64) targetexec.Effects
+	// recorded under the request's own generation.
+	NewEffects func(generation uint64) Effects
 
 	// Schedule is the quota-aware scheduler (app: Proxy.schedule). The
 	// generation argument binds the sticky/round-robin mutation to the
@@ -63,15 +50,22 @@ type Services struct {
 	// when it wrote no binding — what the pipeline re-stamps through
 	// RouteState.RefreshSticky when the request ends.
 	Schedule func(cfg *Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []RouteTarget, routeKeys map[string]bool, generation uint64) ([]RouteTarget, string, string)
-	// ResolverState is the pool health/spread view routing.NewResolver needs
-	// (app: Proxy). Used by decisions legs to pick a runnable virtual
-	// out of a pooled parent.
-	ResolverState routing.ResolverState
 
 	// Now is the clock of the request's slot-wait time budget; nil = time.Now.
 	// It is the one duration the pipeline adds up across its own waits, so it
 	// is the one place a test hands in a clock it advances itself.
 	Now func() time.Time
+}
+
+// WaitState is the single-snapshot availability view of a route's targets for
+// the post-pass wait-retry decision: cooldown status, slot-waitable targets,
+// and TOCTOU untried recovery evaluated atomically under one lock.
+type WaitState struct {
+	AllDown          bool
+	AllRateLimited   bool
+	Earliest         time.Time
+	Waitable         []RouteTarget
+	RecoveredUntried bool
 }
 
 // RouteState is the consumer-owned pin/cooldown query surface the pipeline
@@ -88,19 +82,9 @@ type RouteState interface {
 	// disable covers every account. The returned slice shares no state with
 	// the runtime; when nothing is disabled the input slice is returned as-is.
 	FilterDisabledTargets(targets []RouteTarget, parentOf map[string]string) []RouteTarget
-	// CooldownState inspects the targets' health/quota for the wait-retry
-	// decision: allDown = every target unavailable; allRateLimited = every
-	// down reason is rate-limit/quota class; earliest = soonest recovery.
-	CooldownState(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) (allDown, allRateLimited bool, earliest time.Time)
-	// HasRecoveredUntried reports the TOCTOU case: a target is available now
-	// but was NOT tried in the failed pass — answer with an immediate re-pass.
-	HasRecoveredUntried(targets []RouteTarget, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) bool
-	// SlotWaitTargets reports which of the targets are unavailable solely
-	// because their concurrency slots are full — each becomes schedulable the
-	// moment one of its requests completes. A route with one is worth a
-	// bounded wait rather than an immediate error, and the wait parks on
-	// exactly these.
-	SlotWaitTargets(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) []RouteTarget
+	// EvaluateWaitState inspects targets' health, quota, concurrency slots,
+	// and TOCTOU recovery for the wait-retry decision in one atomic snapshot.
+	EvaluateWaitState(targets []RouteTarget, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) WaitState
 	// WaitInflightSlot parks until one of the targets frees a concurrency
 	// slot, max elapses, or the context ends — which is the only outcome the
 	// caller tells apart: canceled. Whether a slot actually freed is not
@@ -112,21 +96,6 @@ type RouteState interface {
 	// QuotaFreshnessMaxAge is the quota-snapshot freshness window shared by
 	// the scheduling skip and the failure classification.
 	QuotaFreshnessMaxAge(cfg *Config) time.Duration
-	// LatchValue reads the current latch for (sessionKey, route), if any. The
-	// caller (forward) decides whether the latch has expired.
-	LatchValue(sessionKey, route string) (Latch, bool)
-	// RecordLatchOutcome atomically applies one request outcome to the
-	// (sessionKey, route) latch, generation-gated: the runtime Manager performs
-	// the expiry check, the bad-run streak increment/reset and the escalation
-	// in a single critical section, so concurrent requests of the same session
-	// cannot lose updates. Returns true when the write was accepted.
-	RecordLatchOutcome(outcome LatchOutcome, generation uint64) bool
-	// CheckRepeatTurn reports whether the same conversational turn (turnKey)
-	// was recently observed for this session and route, and records the current
-	// observation. The window is caller-supplied (typically escalation.dwell).
-	// The method is generation-gated and bounded; it returns false on generation
-	// mismatch or missing keys.
-	CheckRepeatTurn(sessionKey, route, turnKey string, now time.Time, window time.Duration, generation uint64) bool
 	// RefreshSticky re-stamps the (sessionKey, route) binding the scheduler
 	// wrote at scheduledAt with now — the time the request ended — so a
 	// binding's dwell is idle time since the last response, not since the
@@ -154,47 +123,13 @@ func (p pipeline) schedule(cfg *Config, parentOf map[string]string, exposed, ses
 
 // clientFor resolves the per-target upstream client, falling back to the
 // bundle-wide default when no resolver is installed.
-func (p pipeline) clientFor(cfg *Config, parentOf map[string]string, provider string) targetexec.Doer {
+func (p pipeline) clientFor(cfg *Config, parentOf map[string]string, provider string) Doer {
 	if p.svc.ClientFor != nil {
 		if client := p.svc.ClientFor(cfg, parentOf, provider); client != nil {
 			return client
 		}
 	}
 	return p.svc.Client
-}
-
-// pinForces reports whether an active pin for `exposed` is in effect over the
-// given ordered targets. When true, the route is pinned-exclusive:
-// request-aware routing is skipped (no reroute away from the pin) and the
-// attempt bypasses the circuit.
-func (p pipeline) pinForces(exposed string, ordered []RouteTarget, parentOf map[string]string) bool {
-	return p.state.PinForces(exposed, ordered, parentOf)
-}
-
-// filterDisabledTargets drops operator-disabled targets from a route's
-// candidate list (see RouteState.FilterDisabledTargets).
-func (p pipeline) filterDisabledTargets(targets []RouteTarget, parentOf map[string]string) []RouteTarget {
-	return p.state.FilterDisabledTargets(targets, parentOf)
-}
-
-func (p pipeline) cooldownState(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) (allDown, allRateLimited bool, earliest time.Time) {
-	return p.state.CooldownState(targets, now, quotaMaxAge)
-}
-
-func (p pipeline) hasRecoveredUntried(targets []RouteTarget, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) bool {
-	return p.state.HasRecoveredUntried(targets, tried, now, quotaMaxAge)
-}
-
-func (p pipeline) slotWaitTargets(targets []RouteTarget, now time.Time, quotaMaxAge time.Duration) []RouteTarget {
-	return p.state.SlotWaitTargets(targets, now, quotaMaxAge)
-}
-
-func (p pipeline) waitInflightSlot(targets []RouteTarget, quotaMaxAge, max time.Duration, ctx context.Context) bool {
-	return p.state.WaitInflightSlot(targets, quotaMaxAge, max, ctx)
-}
-
-func (p pipeline) quotaFreshnessMaxAge(cfg *Config) time.Duration {
-	return p.state.QuotaFreshnessMaxAge(cfg)
 }
 
 // publishTerminalEvent emits a live "end" event for a request that ends before

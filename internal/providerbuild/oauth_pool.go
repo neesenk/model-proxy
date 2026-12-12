@@ -4,11 +4,9 @@
 package providerbuild
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"model-proxy/internal/accounts"
-	"model-proxy/internal/provider"
 )
 
 // poolOAuthStore adapts one OAuth pool account's credential slot to
@@ -73,36 +71,4 @@ func (s poolOAuthStore) Save(blob []byte) error {
 // keychain cleanup).
 func (s poolOAuthStore) Delete() error {
 	return s.store.RemoveAccount(s.name, s.providerID, s.id)
-}
-
-// oauthAccountSecrets projects one pooled OAuth account's blob into guard
-// known-secret values. Parsing mirrors the provider package's own shapes
-// (best-effort: an unreadable blob contributes nothing, like the legacy-file
-// collector). Labels carry the virtual id — the operator-facing identity
-// without credential material.
-func oauthAccountSecrets(vid, providerID string, blob []byte) []Secret {
-	if len(blob) == 0 {
-		return nil
-	}
-	switch providerID {
-	case "codex":
-		var af provider.CodexAuthFile
-		if err := json.Unmarshal(blob, &af); err != nil {
-			return nil
-		}
-		var out []Secret
-		for _, tok := range []string{af.Tokens.AccessToken, af.Tokens.RefreshToken, af.Tokens.IDToken} {
-			if tok != "" {
-				out = append(out, Secret{Value: tok, Label: "oauth:" + vid})
-			}
-		}
-		return out
-	case "aqp":
-		var a provider.AqpAccountData
-		if err := json.Unmarshal(blob, &a); err != nil || a.SSOSessionCookie == "" {
-			return nil
-		}
-		return []Secret{{Value: a.SSOSessionCookie, Label: "oauth:" + vid}}
-	}
-	return nil
 }

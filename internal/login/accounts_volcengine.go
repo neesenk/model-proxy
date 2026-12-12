@@ -25,7 +25,7 @@ var VolcengineAKSKValidator = provider.ValidateVolcengineAKSK
 // the lock (a slow probe must not hold the cross-process lock). AK/SK are
 // optional — chat-only accounts skip that check. replace=false on an existing id
 // returns "login cancelled" without modifying the pool.
-func AddVolcengineAccount(cfg *configdomain.Config, name string, prov configdomain.Provider, cred accountCred, label string, replace bool) (string, error) {
+func AddVolcengineAccount(cfg *configdomain.Config, name string, prov configdomain.Provider, cred accounts.Credentials, label string, replace bool) (string, error) {
 	apiKey := strings.TrimSpace(cred.APIKey)
 	ak := strings.TrimSpace(cred.AccessKey)
 	sk := strings.TrimSpace(cred.SecretKey)
@@ -51,8 +51,8 @@ func AddVolcengineAccount(cfg *configdomain.Config, name string, prov configdoma
 			return "", fmt.Errorf("validation failed: %w", err)
 		}
 	}
-	id := accounts.AccountID(prov.Provider, accountCred{APIKey: apiKey, AccessKey: ak})
-	return id, upsertPoolAccount(name, prov, id, label, replace, func(a *poolAccount) {
+	id := accounts.AccountID(prov.Provider, accounts.Credentials{APIKey: apiKey, AccessKey: ak})
+	return id, upsertPoolAccount(name, prov, id, label, replace, func(a *accounts.Account) {
 		a.APIKey = apiKey
 		a.AccessKey = ak
 		a.SecretKey = sk

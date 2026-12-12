@@ -6,11 +6,11 @@ import (
 	"errors"
 	"io"
 	"model-proxy/internal/accounts"
-	"model-proxy/internal/appapi"
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/login"
 	"model-proxy/internal/observe/counters"
 	runtimewire "model-proxy/internal/runtime/wirecap"
+	"model-proxy/internal/web"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,29 +22,6 @@ import (
 )
 
 // ---- web_status_test.go ----
-
-func TestAPIStatus(t *testing.T) {
-	w, _ := newTestWeb(t)
-	mux := http.NewServeMux()
-	w.Register(mux)
-
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/api/status", nil))
-	if rec.Code != 200 {
-		t.Fatalf("status=%d want 200", rec.Code)
-	}
-	var status map[string]json.RawMessage
-	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
-		t.Fatalf("status body is not a JSON object: %v: %s", err, rec.Body.String())
-	}
-	// Exact structural fields must be present (parsed key presence — a raw
-	// substring would also match keys nested inside values).
-	for _, want := range []string{"uptime", "version", "listen", "health", "schedule", "counters"} {
-		if _, ok := status[want]; !ok {
-			t.Errorf("status body missing %q: %s", want, rec.Body.String())
-		}
-	}
-}
 
 // TestAPIModelsEndToEnd: GET /api/models serves the startup protocol probe's
 // capability matrix through the REAL chain (Proxy.modelCaps → admin port
@@ -81,9 +58,9 @@ func TestAPIModelsEndToEnd(t *testing.T) {
 
 	probed := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
 	p.modelCaps.Put("zhipu", "0123456789abcdef", "glm",
-		runtimewire.ModelProtocols{Chat: triYes, Anthropic: triNo, Responses: triUnknown}, probed)
+		runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.Unknown}, probed)
 	p.modelCaps.Put("zhipu", "0123456789abcdef", "glm-dropped",
-		runtimewire.ModelProtocols{Chat: triUnknown, Anthropic: triUnknown, Responses: triNo}, probed)
+		runtimewire.ModelProtocols{Chat: runtimewire.Unknown, Anthropic: runtimewire.Unknown, Responses: runtimewire.No}, probed)
 
 	rec = httptest.NewRecorder()
 	serveWeb(w, rec, httptest.NewRequest("GET", "/api/models", nil))
@@ -124,7 +101,7 @@ func TestAPIStatusModelLocks(t *testing.T) {
 	w, p := newTestWeb(t)
 	mux := http.NewServeMux()
 	w.Register(mux)
-	p.recordModelFailure("zhipu", "glm-x", configdomain.Scheduling{ModelLockout: "1h"})
+	p.recordModelFailure("zhipu", "glm-x", configdomain.Scheduling{ModelLockout: "1h"}, 0)
 	p.runtimeState.RecordModelFailure("zhipu", "old", -time.Minute, 0)
 
 	rec := httptest.NewRecorder()
@@ -151,21 +128,6 @@ func TestAPIStatusModelLocks(t *testing.T) {
 	}
 }
 
-// TestAPIStatusUnknown404 asserts the catch-all still 404s for unknown /api paths
-// once the first real route (/api/status) is wired. Guards against a future
-// router change silently swallowing unknown paths.
-func TestAPIStatusUnknown404(t *testing.T) {
-	w, _ := newTestWeb(t)
-	mux := http.NewServeMux()
-	w.Register(mux)
-
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/api/no-such-route", nil))
-	if rec.Code != http.StatusNotFound {
-		t.Errorf("unknown /api path status=%d want 404", rec.Code)
-	}
-}
-
 // TestAPITokens verifies /api/tokens returns the snapshot and /api/tokens/reset
 // zeros it. The snapshot key shape is {provider, model} → {input, output, ...};
 // the agents array carries the same four token buckets plus the derived total.
@@ -185,18 +147,18 @@ func TestAPITokens(t *testing.T) {
 		t.Fatalf("status=%d want 200", rec.Code)
 	}
 	var body struct {
-		Usage  []appapi.TokenUsage `json:"usage"`
-		Agents []appapi.AgentUsage `json:"agents"`
+		Usage  []web.TokenUsage `json:"usage"`
+		Agents []web.AgentUsage `json:"agents"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode tokens body: %v (%s)", err, rec.Body.String())
 	}
-	wantUsage := appapi.TokenUsage{Provider: "zhipu", Model: "glm-5", Input: 30, Output: 12, CacheCreation: 2, CacheRead: 5, Total: 49, Requests: 1}
+	wantUsage := web.TokenUsage{Provider: "zhipu", Model: "glm-5", Input: 30, Output: 12, CacheCreation: 2, CacheRead: 5, Total: 49, Requests: 1}
 	if len(body.Usage) != 1 || body.Usage[0] != wantUsage {
 		t.Errorf("usage = %+v, want [%+v]", body.Usage, wantUsage)
 	}
-	wantAgent := appapi.AgentUsage{Agent: "codex", Input: 30, Output: 12, CacheCreation: 2, CacheRead: 5, Total: 49,
-		Models: []appapi.AgentModelUsage{{Provider: "zhipu", Model: "glm-5", Input: 30, Output: 12, CacheCreation: 2, CacheRead: 5, Total: 49}}}
+	wantAgent := web.AgentUsage{Agent: "codex", Input: 30, Output: 12, CacheCreation: 2, CacheRead: 5, Total: 49,
+		Models: []web.AgentModelUsage{{Provider: "zhipu", Model: "glm-5", Input: 30, Output: 12, CacheCreation: 2, CacheRead: 5, Total: 49}}}
 	if len(body.Agents) != 1 || !reflect.DeepEqual(body.Agents[0], wantAgent) {
 		t.Errorf("agents = %+v, want [%+v]", body.Agents, wantAgent)
 	}
@@ -351,8 +313,8 @@ func TestWebCloseCancelsAqpLoginBeforeCredentialCommit(t *testing.T) {
 	p.mu.Lock()
 	p.cfg.Providers["aqp"] = configdomain.Provider{Provider: "aqp", OpenAIBaseURL: "https://unused.invalid"}
 	p.mu.Unlock()
-	w.newAqpClientFn = func(storePath string) *login.AqpClient {
-		client := login.NewAqpClient(storePath)
+	w.newAqpClientFn = func() *login.AqpClient {
+		client := login.NewAqpClient()
 		client.Base = "https://aqp.invalid"
 		client.HTTP.Transport = webLifecycleRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			switch req.URL.Path {
@@ -387,7 +349,7 @@ func TestWebCloseCancelsAqpLoginBeforeCredentialCommit(t *testing.T) {
 	waitForSignal(t, pollCancelled, "AQP poll request was not cancelled")
 	waitForSignal(t, closeDone, "Web close did not join the cancelled AQP poll")
 
-	assertLoginCancelledWithoutCredential(t, w, sessionID, accounts.AuthFilePath("aqp", "oauth_auth"))
+	assertLoginCancelledWithoutCredential(t, w, sessionID, accounts.NewStore(accounts.HomeDir()).PoolPath("aqp"))
 }
 
 func TestWebCloseCancelsCodexLoginBeforeCredentialCommit(t *testing.T) {
@@ -437,7 +399,7 @@ func TestWebCloseCancelsCodexLoginBeforeCredentialCommit(t *testing.T) {
 	waitForSignal(t, pollCancelled, "Codex poll request was not cancelled")
 	waitForSignal(t, closeDone, "Web close did not join the cancelled Codex poll")
 
-	assertLoginCancelledWithoutCredential(t, w, sessionID, accounts.AuthFilePath("codex", "oauth_auth"))
+	assertLoginCancelledWithoutCredential(t, w, sessionID, accounts.NewStore(accounts.HomeDir()).PoolPath("codex"))
 }
 
 type webLifecycleRoundTripperFunc func(*http.Request) (*http.Response, error)

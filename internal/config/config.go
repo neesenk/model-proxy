@@ -6,15 +6,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
-	"model-proxy/internal/pricing"
-	"model-proxy/internal/protocol/wire"
+	"model-proxy/internal/catalog"
 	"model-proxy/internal/upstreamproxy"
 
 	"gopkg.in/yaml.v3"
@@ -33,7 +31,7 @@ type Config struct {
 	// absent key defaults to DefaultLogRotateKeep at parse time.
 	LogRotateKeep int                      `yaml:"-"`
 	Providers     map[string]Provider      `yaml:"providers"`
-	Routes        map[string][]RouteTarget `yaml:"routes"`
+	Routes        map[string][]RouteTarget `yaml:"-"`
 	// RouteStrategies holds per-route scheduling strategies declared inline
 	// in the routes: block (the map form `{strategy: <name>, targets: [...]}`),
 	// keyed by exposed route name. Absent entry = RouteStrategyQuota (the
@@ -41,11 +39,6 @@ type Config struct {
 	// same routes: block — never parsed from a separate YAML key, so a
 	// strategy can never reference a route that does not carry its targets.
 	RouteStrategies map[string]string `yaml:"-"`
-	// RoutePolicies holds the per-route tier policies (the top-level
-	// route_policy: block), keyed by exposed route name: declarative bands map
-	// request-profile signals to a preferred target. A route without an entry
-	// keeps the static scheduled order (zero behavior change).
-	RoutePolicies map[string]RoutePolicy `yaml:"route_policy"`
 	// Proxy is the global upstream proxy default (http/https/socks5 URL, or
 	// "off" to force direct). Empty = automatic chain: environment variables
 	// (HTTPS_PROXY/HTTP_PROXY/NO_PROXY) → OS system proxy → direct. A
@@ -57,13 +50,11 @@ type Config struct {
 	RequestLog RequestLogConfig       `yaml:"request_log"`
 	Pricing    PricingConfig          `yaml:"pricing"`
 	Prices     map[string]PriceConfig `yaml:"prices"`
-	// Guard configures the outbound request-body secret scan (DLP-lite).
-	Guard GuardConfig `yaml:"guard"`
 	// MCP declares remote MCP (Model Context Protocol) backends exposed by
 	// the gateway at /mcp/<name>: provider-backed servers reuse the
 	// provider's credential pool, `auth: none` servers are anonymous public
 	// endpoints. Empty/missing = the /mcp/ surface is off. See
-	// docs/research/design-mcp-gateway.md.
+	// docs/architecture/mcp.md.
 	MCP map[string]MCPServer `yaml:"mcp"`
 	// MCPRoutes declares aggregated MCP routes (mcp_routes:): one canonical
 	// tool surface over several mcp: servers with tools/call failover. Shares
@@ -74,20 +65,13 @@ type Config struct {
 	// request memory (the body is fully buffered for routing/conversion).
 	MaxRequestBodyBytes int64 `yaml:"max_request_body_bytes"`
 	// Credentials selects where credential secret VALUES live: "file"
-	// (default — apikey pools keep secrets inline in the 0600 pool JSON, the
-	// historical layout; OAuth stores stay 0600 plaintext files) or "keychain"
-	// (apikey-pool secrets go to the OS keychain per entry via
-	// internal/credstore and the pool file keeps metadata only; codex/aqp
-	// OAuth blobs are stored as whole keychain entries). One config drives
-	// BOTH stores; env MP_CRED_STORE survives as an explicit override on the
-	// OAuth side only (empty env > config > default file), and a divergence
-	// is surfaced by `config check` / startup logs. Keychain mode is
-	// fail-closed: an unreachable backend errors instead of silently serving
-	// plaintext files. Switching keychain→file restores apikey-pool secrets
-	// from the keychain per entry (partial restore keeps metadata and asks
-	// for re-login of the missing accounts); OAuth blobs are NOT restored —
-	// switching them back to file requires a fresh login, same as the
-	// historical env-switch behavior.
+	// (default — pools keep secrets inline in the 0600 pool JSON) or
+	// "keychain" (pool secret values go to the OS keychain per entry via
+	// internal/accounts and the pool file keeps metadata only; oversized OAuth
+	// blobs fall back inline). Keychain mode is fail-closed: an unreachable
+	// backend errors instead of silently serving plaintext files. Switching
+	// keychain→file restores pool secrets from the keychain per entry (partial
+	// restore keeps metadata and asks for re-login of missing accounts).
 	Credentials string `yaml:"credentials"`
 	// Conversion tunes protocol-conversion behavior.
 	Conversion ConversionConfig `yaml:"conversion"`
@@ -125,371 +109,10 @@ func (c Config) CredentialsMode() string {
 	return mode
 }
 
-// GuardConfig configures the outbound secret scan applied to the raw client
-// request body before forwarding. secrets selects the action on a hit:
-// "log" (default — allow + live event + counter), "redact" (replace the match
-// with [REDACTED] and forward), "block" (reject with 400), "off" (no scan).
-// known_secrets (default true) additionally matches the exact credential
-// values the proxy itself manages (pool API keys + OAuth tokens, in memory
-// only — never written to disk or logs). decode (default true) also catches
-// encoded forms: base64/hex variants of the embedded rule-table patterns,
-// and base64/hex/url-encoded variants of known secrets (the url form applies
-// to the known-secret channel only). paths selects the
-// action for high-confidence sensitive-path literals (~/.ssh, .env, ...):
-// "log" (default) | "block" | "off" — "redact" is intentionally unsupported
-// (rewriting a path would corrupt legitimate coding work). session_scan
-// (default true) additionally detects a known credential fragmented across
-// multiple requests of one session (bounded in-memory tail windows, keyed by
-// x-claude-code-session-id; reported as known_secret_fragmented — intercepted
-// like every exact-match hit regardless of the secrets action).
-// audit (default
-// true) persists security events to the audit log at audit_path (default
-// ~/.model-proxy/log/security/security.log, resolved by the caller via
-// AuditPathValue).
-// extra_patterns / extra_paths extend the built-in tables (gitleaks
-// [extend]-style). Hits are reported by pattern type name / path category
-// only — matched secret content is never logged.
-type GuardConfig struct {
-	Secrets string `yaml:"secrets"`
-	// KnownSecrets/Decode/Audit/SessionScan default to true; the defaults are
-	// applied at load time (rawConfig literal, same pattern as web.enabled).
-	KnownSecrets bool   `yaml:"known_secrets"`
-	Decode       bool   `yaml:"decode"`
-	Paths        string `yaml:"paths"`
-	Audit        bool   `yaml:"audit"`
-	// SessionScan (default true) enables split-exfiltration detection: known
-	// credentials fragmented across multiple requests of one session
-	// (x-claude-code-session-id) are reassembled from a bounded in-memory
-	// window and reported as known_secret_fragmented.
-	SessionScan bool `yaml:"session_scan"`
-	// AuditPath is an optional absolute path for the security audit log;
-	// empty = AuditPathValue derives <home>/.model-proxy/log/security/security.log.
-	AuditPath     string         `yaml:"audit_path"`
-	ExtraPatterns []ExtraPattern `yaml:"extra_patterns"`
-	// ExtraPaths are literal sensitive-path strings matched against the
-	// request body (NOT filesystem paths — "~" is matched literally, never
-	// expanded).
-	ExtraPaths []string `yaml:"extra_paths"`
-	// Adjudicate configures the async AI second-opinion channel for guard
-	// pattern hits (rule-table/custom secret patterns and strong
-	// sensitive-path hits). Default off; see AdjudicateConfig.
-	Adjudicate AdjudicateConfig `yaml:"adjudicate"`
-	// MCPSecrets gates the outbound secret scan on MCP gateway request bodies
-	// (tools/call arguments can carry pasted credentials toward third-party
-	// MCP servers). Same action set as secrets (log|redact|block|off) but
-	// DEFAULT OFF: MCP is opt-in surface, scanning every tool call has a
-	// cost, and provider-backed servers already hold the credential.
-	MCPSecrets string `yaml:"mcp_secrets"`
-}
-
-// AdjudicateConfig is the guard.adjudicate block: instead of recording a
-// pattern-table hit immediately, a designated model judges asynchronously
-// whether it is a real leak (verdict high: recorded, optionally blocks the
-// session) or benign code/docs content (verdict low: suppressed). The
-// matched span plus bounded context leaves the machine toward the configured
-// model ONLY — an explicit, default-off exception to the credential red
-// line (docs/decisions/intentional-behaviors.md).
-type AdjudicateConfig struct {
-	Enabled bool `yaml:"enabled"`
-	// Model is the exposed route name of the adjudication model; required
-	// when enabled. Calls go provider-direct through the shared scheduling
-	// seam (same Manager ordering + cooldown skip + health recording as
-	// forward traffic, per-attempt budget slices; transport probe.Do), never
-	// through the forward transport layer: no guard re-scan (the judged span
-	// would self-trigger), no cache, no request log, no forward stats.
-	Model string `yaml:"model"`
-	// BlockSession (default true, applied at load): a high verdict blocks
-	// subsequent requests of the same client session (x-claude-code-session-id)
-	// until unblocked via CLI/WebUI. Persisted across restarts.
-	BlockSession bool `yaml:"block_session"`
-	// Timeout is the per-call budget as a duration string (default "20s").
-	Timeout string `yaml:"timeout"`
-	// Workers is the adjudication worker count (default 2, clamped 1..8);
-	// fixed at process start — changing it needs a restart.
-	Workers int `yaml:"workers"`
-	// MaxQueue bounds pending jobs (default 256); overflow fails open to the
-	// immediate-record behavior (verdict "skipped").
-	MaxQueue int `yaml:"max_queue"`
-	// ContextBytes is the context window each side of the hit sent for
-	// judgment (default 256); other secret hits inside the window are masked.
-	ContextBytes int `yaml:"context_bytes"`
-	// CacheMax is the persisted verdict LRU capacity (default 4096).
-	CacheMax int `yaml:"cache_max"`
-}
-
-// TimeoutDuration parses Timeout (default 20s; malformed values are a
-// validate-time error, this accessor never fails).
-func (a AdjudicateConfig) TimeoutDuration() time.Duration {
-	if d, err := time.ParseDuration(a.Timeout); err == nil && d > 0 {
-		return d
-	}
-	return 20 * time.Second
-}
-
-// WorkerCount returns the clamped worker count (default 2, 1..8).
-func (a AdjudicateConfig) WorkerCount() int {
-	if a.Workers <= 0 {
-		return 2
-	}
-	if a.Workers > 8 {
-		return 8
-	}
-	return a.Workers
-}
-
-// QueueCap returns the pending-job bound (default 256).
-func (a AdjudicateConfig) QueueCap() int {
-	if a.MaxQueue <= 0 {
-		return 256
-	}
-	return a.MaxQueue
-}
-
-// ContextWindow returns the per-side context bytes (default 256).
-func (a AdjudicateConfig) ContextWindow() int {
-	if a.ContextBytes <= 0 {
-		return 256
-	}
-	return a.ContextBytes
-}
-
-// CacheCapacity returns the verdict-cache LRU capacity (default 4096).
-func (a AdjudicateConfig) CacheCapacity() int {
-	if a.CacheMax <= 0 {
-		return 4096
-	}
-	return a.CacheMax
-}
-
-// AdjudicateEnabled reports whether the AI second-opinion channel is on.
-func (g GuardConfig) AdjudicateEnabled() bool { return g.Adjudicate.Enabled }
-
-// ExtraPattern is one user-declared secret pattern (gitleaks extend-style).
-// Literal is an optional pre-filter: when set it must be a guaranteed
-// substring of every possible match of Regex, or the rule silently never
-// fires (validate rejects literals the regex itself doesn't match).
-type ExtraPattern struct {
-	Name    string `yaml:"name"`
-	Regex   string `yaml:"regex"`
-	Literal string `yaml:"literal"`
-}
-
-// extraPatternNameRE restricts user-declared pattern names to a log-safe
-// token (the name is what lands in counters, live events, and audit logs).
-var extraPatternNameRE = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
-
-// literalConsistentWithRegex is a weak sanity check that literal can occur
-// inside some match of re: a literal pre-filter is typically a fixed
-// prefix/infix of the match (e.g. "mv-" for `\bmv-[A-Za-z0-9]{32,}`), so it
-// tries the literal itself and the literal padded on either side (and on both
-// sides, for infix literals like "mv-" inside `[0-9]mv-[0-9]`) with runs of
-// common token characters. It cannot prove the "guaranteed substring of
-// every match" invariant — it only rejects obvious typos where no padded
-// candidate matches at all.
-func literalConsistentWithRegex(re *regexp.Regexp, literal string) bool {
-	if re.MatchString(literal) {
-		return true
-	}
-	for _, ch := range []string{"a", "A", "0", "_", "-", "/", "+", "=", ".", ":"} {
-		fill := strings.Repeat(ch, 64)
-		if re.MatchString(literal+fill) || re.MatchString(fill+literal) || re.MatchString(fill+literal+fill) {
-			return true
-		}
-	}
-	return false
-}
-
-// SecretsAction returns the effective action, defaulting to "log".
-func (g GuardConfig) SecretsAction() string {
-	if g.Secrets == "" {
-		return "log"
-	}
-	return g.Secrets
-}
-
-// MCPSecretsAction returns the effective MCP-body secret action, defaulting
-// to "off" (unlike the LLM-path secrets default log — see MCPSecrets).
-func (g GuardConfig) MCPSecretsAction() string {
-	if g.MCPSecrets == "" {
-		return "off"
-	}
-	return g.MCPSecrets
-}
-
-// KnownSecretsEnabled reports whether exact-value matching of proxy-managed
-// credentials is active (default true, applied at load).
-func (g GuardConfig) KnownSecretsEnabled() bool { return g.KnownSecrets }
-
-// DecodeEnabled reports whether encoded-form detection is active (default
-// true, applied at load): base64/hex variants of the embedded rule-table
-// patterns, plus base64/hex/url variants of known secrets.
-func (g GuardConfig) DecodeEnabled() bool { return g.Decode }
-
-// PathsAction returns the effective sensitive-path action, defaulting to
-// "log".
-func (g GuardConfig) PathsAction() string {
-	if g.Paths == "" {
-		return "log"
-	}
-	return g.Paths
-}
-
-// AuditEnabled reports whether security events are persisted to the audit
-// log (default true, applied at load).
-func (g GuardConfig) AuditEnabled() bool { return g.Audit }
-
-// SessionScanEnabled reports whether split-exfiltration (fragmented
-// known-secret) detection is active (default true, applied at load).
-func (g GuardConfig) SessionScanEnabled() bool { return g.SessionScan }
-
-// LogDir returns the root directory that holds all rotating JSONL logs, one
-// subdirectory per log kind (requests/, security/).
+// LogDir returns the root directory that holds all rotating JSONL logs.
 func LogDir(home string) string {
 	return filepath.Join(home, ".model-proxy", "log")
 }
-
-// AuditPathValue returns the configured audit log path, or the default
-// <home>/.model-proxy/log/security/security.log when unset (the log directory
-// is its parent).
-func (g GuardConfig) AuditPathValue(home string) string {
-	if g.AuditPath != "" {
-		return g.AuditPath
-	}
-	return filepath.Join(LogDir(home), "security", "security.log")
-}
-
-// SelectorConfig tunes a route policy's decisions-model routing pass. The
-// target must be a decisions-protocol provider/model (e.g. typesafe/jev-1.13);
-// its credentials, proxy, circuit breaker, request log and metrics are the
-// ordinary provider machinery's, so no key ever appears in this block.
-type SelectorConfig struct {
-	Target RouteTarget `yaml:"target"`
-	// Mode: "shadow" (default — decide and record, routing unchanged) or
-	// "enforce" (act on confident decisions).
-	Mode string `yaml:"mode"`
-	// Confidence is the enforce-mode action threshold [0,1] (default 0.55).
-	Confidence float64 `yaml:"confidence"`
-	// Timeout is the per-decision budget as a duration string (default "800ms").
-	Timeout string `yaml:"timeout"`
-	// Instruction overrides the default choice-question instructions.
-	// DifficultyInstruction does the same for the difficulty score question.
-	Instruction           string `yaml:"instruction"`
-	DifficultyInstruction string `yaml:"difficulty_instruction"`
-}
-
-// SelectorMode returns the effective mode (default shadow).
-func (s SelectorConfig) SelectorMode() string {
-	if s.Mode == "" {
-		return "shadow"
-	}
-	return s.Mode
-}
-
-// ConfidenceThreshold returns the enforce-mode action threshold (default 0.55).
-func (s SelectorConfig) ConfidenceThreshold() float64 {
-	if s.Confidence <= 0 {
-		return 0.55
-	}
-	return s.Confidence
-}
-
-// RoutePolicy is the per-route tier policy declared under the top-level
-// route_policy: block, keyed by exposed route name. Bands are declarative
-// request-profile → preferred-target rules: the first band whose conditions all
-// hold selects a grade (or, for legacy ungraded routes, moves a target to the
-// front). Selector makes a per-request decisions-model choice among the route's
-// grades when grades are configured, otherwise among its targets.
-// A route without a policy keeps the static order — zero behavior change. See
-// docs/architecture/request-routing.md.
-type RoutePolicy struct {
-	Bands      []RouteBand              `yaml:"bands"`
-	Escalation *EscalationConfig        `yaml:"escalation,omitempty"`
-	Selector   *SelectorConfig          `yaml:"selector,omitempty"`
-	Grades     map[string][]RouteTarget `yaml:"grades,omitempty"`
-	Fallback   string                   `yaml:"fallback,omitempty"`
-	// Tombstone: reject the removed L2 eval block instead of silently ignoring it.
-	Eval *struct{} `yaml:"eval,omitempty"`
-}
-
-// HasGrades reports whether this policy configures grade-based routing.
-func (p RoutePolicy) HasGrades() bool { return len(p.Grades) > 0 }
-
-// FallbackMode returns the validated fallback behavior for a graded route.
-// The empty string and "any" both mean "append remaining grades in route order";
-// "next_grade" appends only the next grade; "strict" appends none.
-func (p RoutePolicy) FallbackMode() string {
-	if p.Fallback == "" || p.Fallback == "any" {
-		return "any"
-	}
-	return p.Fallback
-}
-
-// RouteBand is one declarative preference rule. Exactly one of Target or Grade
-// must be set. Target is a normal route target ("provider/model" or the map
-// form) and resolves to the grade containing that target for graded policies.
-// Grade is the name of a grade declared in policy.Grades. A band naming a
-// target/grade the route does not serve never matches at runtime.
-type RouteBand struct {
-	When   BandWhen    `yaml:"when"`
-	Target RouteTarget `yaml:"target"`
-	Grade  string      `yaml:"grade"`
-}
-
-// BandWhen is one band's condition set: nil means "don't care", every non-nil
-// field must hold (AND). At least one field must be set — an empty when is a
-// validate error. Signals come from the single per-request routing.Profile
-// scan; follow_up mirrors "the body already carries an assistant turn".
-type BandWhen struct {
-	EstimatedTokensMin *int64 `yaml:"estimated_tokens_min"`
-	EstimatedTokensMax *int64 `yaml:"estimated_tokens_max"`
-	FollowUp           *bool  `yaml:"follow_up"`
-	HasTools           *bool  `yaml:"has_tools"`
-	HasImage           *bool  `yaml:"has_image"`
-}
-
-// Empty reports whether no condition is set (an always-matching band would
-// silently override scheduling for every request).
-func (w BandWhen) Empty() bool {
-	return w.EstimatedTokensMin == nil && w.EstimatedTokensMax == nil &&
-		w.FollowUp == nil && w.HasTools == nil && w.HasImage == nil
-}
-
-// EscalationConfig configures session-level route-tier escalation: after a
-// run of bad upstream outcomes the session is latched to Target/Grade for Dwell.
-// Exactly one of Target or Grade must be set; Grade names a grade declared in
-// policy.Grades. BadSignals is the closed set {upstream_error, empty_ok,
-// repeat_turn}; unknown values are rejected at validate time.
-type EscalationConfig struct {
-	BadSignals  []string    `yaml:"bad_signals"`
-	Consecutive int         `yaml:"consecutive"`
-	Target      RouteTarget `yaml:"target"`
-	Grade       string      `yaml:"grade"`
-	Dwell       string      `yaml:"dwell"`
-}
-
-// DwellDuration parses Dwell (default 30m). Malformed values are rejected at
-// validate time; the accessor returns the default only when the field is empty.
-func (e EscalationConfig) DwellDuration() time.Duration {
-	if e.Dwell == "" {
-		return 30 * time.Minute
-	}
-	if d, err := time.ParseDuration(e.Dwell); err == nil && d > 0 {
-		return d
-	}
-	return 30 * time.Minute
-}
-
-// TimeoutDuration parses Timeout (default 800ms; malformed values are a
-// validation error upstream, so any parse failure here also gets the default).
-func (s SelectorConfig) TimeoutDuration() time.Duration {
-	if d, err := time.ParseDuration(s.Timeout); err == nil && d > 0 {
-		return d
-	}
-	return 800 * time.Millisecond
-}
-
-// selectorInstructionMaxRunes caps custom selector prompts.
-const selectorInstructionMaxRunes = 4000
 
 // WebAuthConfig configures the optional S2 auth layer. Both surfaces stay
 // UNauthenticated when unset (the loopback-trust default). Setting a file
@@ -548,18 +171,18 @@ type PricingConfig struct {
 func (p PricingConfig) IsEnabled() bool { return p.Enabled }
 
 // TTLDuration returns the catalog cache TTL, defaulting to 24h. A TTL that
-// parses to zero or less means the default too — the rule pricing.EnsureFresh
+// parses to zero or less means the default too — the rule catalog.EnsureFreshPricing
 // applies — never "always stale": the request path decides freshness with
 // this value, and a non-positive one would judge every refresh it starts
 // stale on arrival and start another after each backoff.
 func (p PricingConfig) TTLDuration() time.Duration {
 	if p.TTL == "" {
-		return pricing.DefaultTTL
+		return catalog.DefaultTTL
 	}
 	if d, err := time.ParseDuration(p.TTL); err == nil && d > 0 {
 		return d
 	}
-	return pricing.DefaultTTL
+	return catalog.DefaultTTL
 }
 
 // ResolvedSourceURL returns the pricing endpoint. Precedence: config `source_url` >
@@ -576,7 +199,7 @@ func pricingEndpoint() string {
 	if value := os.Getenv("MP_PRICING_URL"); value != "" {
 		return value
 	}
-	return pricing.DefaultEndpoint
+	return catalog.DefaultPricingEndpoint
 }
 
 // PriceConfig is a per-model price override in USD per MILLION tokens (human
@@ -777,13 +400,6 @@ type Scheduling struct {
 	LoadBalanceDwell  string `yaml:"load_balance_dwell"`  // load_balance routes: idle time a session keeps its rotation slot before re-rotating (default 30m)
 	QuotaPollInterval string `yaml:"quota_poll_interval"` // background poll cadence (default 5m)
 	QuotaSwitchMargin int    `yaml:"quota_switch_margin"` // switch if another plan provider's effective remaining beats current by ≥ this many pct points (default 15)
-	// Quality scoring: per-provider error-rate / TTFT EWMAs (2m half-life,
-	// code constant) are subtracted from the quota surplus as an ordering
-	// penalty — degrading providers sink and sticky accounts escape through the
-	// same switch-margin gate. Percent-style weights; pointers so an explicit
-	// 0 DISABLES the signal while unset keeps the default.
-	QualityErrorWeight *int `yaml:"quality_error_weight"` // penalty per unit error-rate EWMA (default 100 = 1.0)
-	QualityTTFTWeight  *int `yaml:"quality_ttft_weight"`  // penalty per unit normalized TTFT EWMA, 10s reference, streamed answers only (default 20 = 0.2)
 }
 
 func (s Scheduling) Threshold() int {
@@ -792,60 +408,38 @@ func (s Scheduling) Threshold() int {
 	}
 	return 3
 }
-func (s Scheduling) Cooldown() time.Duration {
-	if d, err := time.ParseDuration(s.CircuitCooldown); err == nil {
+func parseDurationOrDefault(raw string, def time.Duration) time.Duration {
+	if d, err := time.ParseDuration(raw); err == nil {
 		return d
 	}
-	return 10 * time.Minute
+	return def
+}
+
+func (s Scheduling) Cooldown() time.Duration {
+	return parseDurationOrDefault(s.CircuitCooldown, 10*time.Minute)
 }
 func (s Scheduling) Persist() time.Duration {
-	if d, err := time.ParseDuration(s.CircuitPersist); err == nil {
-		return d
-	}
-	return 6 * time.Second
+	return parseDurationOrDefault(s.CircuitPersist, 6*time.Second)
 }
 func (s Scheduling) RateBackoff() time.Duration {
-	if d, err := time.ParseDuration(s.RateLimitBackoff); err == nil {
-		return d
-	}
-	return 60 * time.Second
+	return parseDurationOrDefault(s.RateLimitBackoff, 60*time.Second)
 }
 func (s Scheduling) QuotaCooldownDuration() time.Duration {
-	if d, err := time.ParseDuration(s.QuotaCooldown); err == nil {
-		return d
-	}
-	return time.Hour
+	return parseDurationOrDefault(s.QuotaCooldown, time.Hour)
 }
 func (s Scheduling) ModelLockoutDuration() time.Duration {
-	if d, err := time.ParseDuration(s.ModelLockout); err == nil {
-		return d
-	}
-	return 10 * time.Minute
+	return parseDurationOrDefault(s.ModelLockout, 10*time.Minute)
 }
 func (s Scheduling) RetryWaitDuration() time.Duration {
-	if d, err := time.ParseDuration(s.RetryWait); err == nil {
-		return d // "0" disables the cooldown wait-retry
-	}
-	return 10 * time.Second
-}
+	return parseDurationOrDefault(s.RetryWait, 10*time.Second)
+} // "0" disables the cooldown wait-retry
 func (s Scheduling) Timeout() time.Duration {
-	if d, err := time.ParseDuration(s.UpstreamTimeout); err == nil {
-		return d
-	}
-	return 1800 * time.Second
+	return parseDurationOrDefault(s.UpstreamTimeout, 1800*time.Second)
 }
 func (s Scheduling) Keepalive() time.Duration {
-	if d, err := time.ParseDuration(s.StreamKeepalive); err == nil {
-		return d // "0" disables the stream heartbeat
-	}
-	return 15 * time.Second
-}
-func (s Scheduling) Dwell() time.Duration {
-	if d, err := time.ParseDuration(s.StickyDwell); err == nil {
-		return d
-	}
-	return time.Minute
-}
+	return parseDurationOrDefault(s.StreamKeepalive, 15*time.Second)
+}                                         // "0" disables the stream heartbeat
+func (s Scheduling) Dwell() time.Duration { return parseDurationOrDefault(s.StickyDwell, time.Minute) }
 
 // LoadBalanceDwellDuration is how long an idle session keeps its rotation
 // slot on a load_balance route. It is a dwell of its own because expiry means
@@ -854,10 +448,7 @@ func (s Scheduling) Dwell() time.Duration {
 // rotates to the NEXT slot — a short window would bounce a conversation
 // across targets on every pause.
 func (s Scheduling) LoadBalanceDwellDuration() time.Duration {
-	if d, err := time.ParseDuration(s.LoadBalanceDwell); err == nil {
-		return d
-	}
-	return 30 * time.Minute
+	return parseDurationOrDefault(s.LoadBalanceDwell, 30*time.Minute)
 }
 
 // DwellFor resolves the idle horizon of a (session, route) binding from its
@@ -871,31 +462,13 @@ func (s Scheduling) DwellFor(strategy string) time.Duration {
 	return s.Dwell()
 }
 func (s Scheduling) PollInterval() time.Duration {
-	if d, err := time.ParseDuration(s.QuotaPollInterval); err == nil {
-		return d
-	}
-	return 5 * time.Minute
+	return parseDurationOrDefault(s.QuotaPollInterval, 5*time.Minute)
 }
 func (s Scheduling) SwitchMargin() float64 {
 	if s.QuotaSwitchMargin > 0 {
 		return float64(s.QuotaSwitchMargin) / 100.0
 	}
 	return 0.15
-}
-
-// QualityErrorWeightValue / QualityTTFTWeightValue return the surplus-penalty
-// weights: nil (unset) keeps the default, an explicit 0 disables the signal.
-func (s Scheduling) QualityErrorWeightValue() float64 {
-	if s.QualityErrorWeight == nil {
-		return 1.0
-	}
-	return float64(*s.QualityErrorWeight) / 100.0
-}
-func (s Scheduling) QualityTTFTWeightValue() float64 {
-	if s.QualityTTFTWeight == nil {
-		return 0.2
-	}
-	return float64(*s.QualityTTFTWeight) / 100.0
 }
 
 type Provider struct {
@@ -1204,10 +777,6 @@ type RouteTarget struct {
 	// Set it only when the target requires cross-protocol conversion; the exact
 	// conversion contract belongs to internal/protocol.
 	Protocol string `yaml:"protocol"`
-	// Rubric is an optional one-line capability/cost description of this
-	// target, consumed by route selectors (it becomes the candidate criterion
-	// in the decisions question). Empty = "provider/model".
-	Rubric string `yaml:"rubric,omitempty"`
 }
 
 // UnmarshalYAML accepts the compact scalar form "provider/model" (model may
@@ -1327,111 +896,36 @@ func LoadConfigFromBytes(_ string, data []byte) (*Config, error) {
 // LoadConfigFromBytes and LoadConfigEffective (which swaps in the store's
 // provider set before validating).
 func parseConfigBytes(data []byte) (*Config, error) {
-	cfg := &Config{}
+	// Embed Config inline so new top-level Config fields are decoded directly
+	// without a parallel field mirror. Only fields needing custom YAML decoding
+	// (pointer-vs-zero rotation keys, dual-shape routes, and removed-feature
+	// tombstones) live on the wrapper struct.
 	type rawConfig struct {
-		Listen   string `yaml:"listen"`
-		LogLevel string `yaml:"log_level"`
-		LogFile  string `yaml:"log_file"`
+		Config `yaml:",inline"`
 		// Pointers distinguish an absent rotate key (default applies) from an
 		// explicit 0 (rotation off) — the same values would collapse in a
 		// plain int64.
 		LogRotateMaxSize *int64                     `yaml:"log_rotate_max_size"`
 		LogRotateKeep    *int                       `yaml:"log_rotate_keep"`
-		Providers        map[string]Provider        `yaml:"providers"`
 		Routes           map[string]routeDefinition `yaml:"routes"`
-		// Must mirror Config.RoutePolicies; otherwise route_policy would be
-		// silently dropped during the raw-to-domain projection.
-		RoutePolicies map[string]RoutePolicy `yaml:"route_policy"`
-		// Must mirror Config.Proxy (same silent-drop trap).
-		Proxy      string     `yaml:"proxy"`
-		Scheduling Scheduling `yaml:"scheduling"`
-		// Tombstone: claude_mapping was removed (anthropic aliases are plain
-		// explicit routes now, or set the model client-side). Keeping the raw
-		// key lets load fail with a migration hint instead of silently
-		// dropping the mapping (the classic silent-drop trap).
-		ClaudeMapping map[string]string `yaml:"claude_mapping"`
-		// Tombstone: the takeover: block was removed — client targets come from
-		// templates now (internal/takeover presets + user overrides in
-		// ~/.model-proxy/takeover-templates). Same silent-drop rationale.
-		Takeover   map[string]any   `yaml:"takeover"`
-		Web        WebConfig        `yaml:"web"`
-		Stats      StatsConfig      `yaml:"stats"`
-		RequestLog RequestLogConfig `yaml:"request_log"`
-		// Tombstones: removed optional blocks must fail loudly, not become no-ops.
-		Cache               *struct{}              `yaml:"cache"`
-		Shadow              *struct{}              `yaml:"shadow"`
-		ShadowSampleRate    *float64               `yaml:"shadow_sample_rate"`
-		ShadowMaxConcurrent *int                   `yaml:"shadow_max_concurrent"`
-		Fusion              *struct{}              `yaml:"fusion"`
-		Pricing             PricingConfig          `yaml:"pricing"`
-		Prices              map[string]PriceConfig `yaml:"prices"`
-		Guard               GuardConfig            `yaml:"guard"`
-		Budgets             *struct{}              `yaml:"budgets"` // tombstone: monthly cost alerts removed
-		// Must mirror Config.MCP (same silent-drop trap).
-		MCP map[string]MCPServer `yaml:"mcp"`
-		// Must mirror Config.MCPRoutes.
-		MCPRoutes map[string]MCPRoute `yaml:"mcp_routes"`
-		// Must mirror Config.MaxRequestBodyBytes (same silent-drop trap as the
-		// silent-drop trap above).
-		MaxRequestBodyBytes int64            `yaml:"max_request_body_bytes"`
-		Credentials         string           `yaml:"credentials"`
-		Conversion          ConversionConfig `yaml:"conversion"`
 	}
 	raw := rawConfig{
-		Listen:   "127.0.0.1:15721",
-		LogLevel: "info",
-		Web:      WebConfig{Enabled: true},
-		Pricing:  PricingConfig{Enabled: true},
-		RequestLog: RequestLogConfig{DiskGuard: DiskGuardConfig{
-			Enabled:        true,
-			MinFreeBytes:   DefaultDiskGuardMinFreeBytes,
-			MaxUsedPercent: DefaultDiskGuardMaxUsedPercent,
-		}},
-		// Guard bools default to true; yaml only overwrites fields present in
-		// the file, so an unset field keeps the default while an explicit
-		// false is honored (same pattern as Web.Enabled above). Adjudicate
-		// carries its own sub-defaults (BlockSession true; the numeric/duration
-		// defaults live in the AdjudicateConfig accessors).
-		Guard: GuardConfig{KnownSecrets: true, Decode: true, Audit: true, SessionScan: true,
-			Adjudicate: AdjudicateConfig{BlockSession: true}},
+		Config: Config{
+			Listen:   "127.0.0.1:15721",
+			LogLevel: "info",
+			Web:      WebConfig{Enabled: true},
+			Pricing:  PricingConfig{Enabled: true},
+			RequestLog: RequestLogConfig{DiskGuard: DiskGuardConfig{
+				Enabled:        true,
+				MinFreeBytes:   DefaultDiskGuardMinFreeBytes,
+				MaxUsedPercent: DefaultDiskGuardMaxUsedPercent,
+			}},
+		},
 	}
 	if err := yaml.Unmarshal(data, &raw); err != nil {
-		// The most common breakage: a providers' `models:` block still in the
-		// old map form (glm-5.2: {context, output, modalities}) after the switch
-		// to a name list. The raw yaml error ("cannot unmarshal !!map into
-		// []string") is opaque — add a hint pointing at the fix.
-		if strings.Contains(err.Error(), "!!map") && strings.Contains(err.Error(), "[]string") {
-			return nil, fmt.Errorf("parse yaml: %w\nhint: a 'models:' block must be a list of model names, e.g.\n  models:\n    - glm-5.2\n    - glm-4.6\nThe old map form (name: {context, output, modalities}) is no longer supported — metadata is now auto-sourced from models.dev at runtime", err)
-		}
 		return nil, fmt.Errorf("parse yaml: %w", err)
 	}
-	if len(raw.ClaudeMapping) > 0 {
-		return nil, fmt.Errorf("claude_mapping is no longer supported: map a claude-* alias with an explicit routes: entry (e.g. `routes: {claude-haiku-4-5: [<P>/<M>]}`), or set the target model in the client config instead")
-	}
-	if len(raw.Takeover) > 0 {
-		return nil, fmt.Errorf("the takeover: block is no longer supported: client targets now come from templates — embedded presets (see `model-proxy takeover list`) or your own YAML in ~/.model-proxy/takeover-templates/<name>.yaml (override a preset by reusing its name; set file/provider_id/proxy_url there)")
-	}
-	if raw.Cache != nil {
-		return nil, fmt.Errorf("the cache: block is no longer supported: exact response caching has been removed; delete the cache: block")
-	}
-	if raw.Fusion != nil {
-		return nil, fmt.Errorf("the fusion: block is no longer supported: multi-model orchestration has been removed; delete the fusion: block and replace any fusion route targets with concrete providers")
-	}
-	if raw.Budgets != nil {
-		return nil, fmt.Errorf("the budgets: block is no longer supported: monthly cost alerts have been removed; delete the budgets: block")
-	}
-	if raw.Shadow != nil {
-		return nil, fmt.Errorf("the shadow: block is no longer supported: detached shadow forwarding has been removed; delete the shadow: block")
-	}
-	if raw.ShadowSampleRate != nil {
-		return nil, fmt.Errorf("shadow_sample_rate is no longer supported: detached shadow forwarding has been removed; delete this key")
-	}
-	if raw.ShadowMaxConcurrent != nil {
-		return nil, fmt.Errorf("shadow_max_concurrent is no longer supported: detached shadow forwarding has been removed; delete this key")
-	}
-	cfg.Listen = raw.Listen
-	cfg.LogLevel = raw.LogLevel
-	cfg.LogFile = raw.LogFile
+	cfg := &raw.Config
 	// Rotation keys: absent -> built-in default, explicit 0 max -> rotation
 	// off, negative -> configuration error naming the key.
 	if raw.LogRotateMaxSize != nil {
@@ -1450,7 +944,6 @@ func parseConfigBytes(data []byte) (*Config, error) {
 	} else {
 		cfg.LogRotateKeep = DefaultLogRotateKeep
 	}
-	cfg.Providers = raw.Providers
 	// Normalize the routes block: both the historical list form and the map
 	// form ({strategy, targets}) land in the same two projections — targets
 	// for every consumer, strategies for the scheduling seam only.
@@ -1464,36 +957,8 @@ func parseConfigBytes(data []byte) (*Config, error) {
 	}
 	cfg.Routes = routes
 	cfg.RouteStrategies = strategies
-	cfg.RoutePolicies = raw.RoutePolicies
-	cfg.Proxy = raw.Proxy
-	cfg.Scheduling = raw.Scheduling
-	cfg.Web = raw.Web
 	cfg.Web.Auth.AdminTokenFile = ExpandPath(cfg.Web.Auth.AdminTokenFile)
 	cfg.Web.Auth.APIKeysFile = ExpandPath(cfg.Web.Auth.APIKeysFile)
-	cfg.Stats = raw.Stats
-	cfg.RequestLog = raw.RequestLog
-	cfg.Pricing = raw.Pricing
-	cfg.Prices = raw.Prices
-	cfg.Guard = raw.Guard
-	cfg.MCP = raw.MCP
-	cfg.MCPRoutes = raw.MCPRoutes
-	// Normalize guard.extra_paths: drop exact duplicates (blank entries are a
-	// validation error in validate, not silently dropped).
-	if len(cfg.Guard.ExtraPaths) > 1 {
-		seen := make(map[string]bool, len(cfg.Guard.ExtraPaths))
-		paths := cfg.Guard.ExtraPaths[:0]
-		for _, p := range cfg.Guard.ExtraPaths {
-			if seen[p] {
-				continue
-			}
-			seen[p] = true
-			paths = append(paths, p)
-		}
-		cfg.Guard.ExtraPaths = paths
-	}
-	cfg.MaxRequestBodyBytes = raw.MaxRequestBodyBytes
-	cfg.Credentials = raw.Credentials
-	cfg.Conversion = raw.Conversion
 	cfg.LogFile = ExpandPath(cfg.LogFile)
 	return cfg, nil
 }
@@ -1517,23 +982,6 @@ func LoadConfigEffective(_ string, data []byte, external map[string]Provider) (*
 		return nil, err
 	}
 	return cfg, nil
-}
-
-// requireLoopbackListen rejects non-loopback listen addresses. /api/* and /ui/
-// are unauthenticated, so binding to anything but loopback exposes config
-// editing and account management to the whole network.
-func requireLoopbackListen(listen string) error {
-	host, _, err := net.SplitHostPort(listen)
-	if err != nil {
-		return fmt.Errorf("listen %q is invalid (%v) — use 127.0.0.1:PORT", listen, err)
-	}
-	if strings.EqualFold(host, "localhost") {
-		return nil
-	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		return nil
-	}
-	return fmt.Errorf("listen %q is not loopback — /api/* and /ui/ have no auth, refusing to expose them; use 127.0.0.1:PORT", listen)
 }
 
 // isLoopbackListen reports whether the listen address binds to loopback only.
@@ -1578,10 +1026,8 @@ func (c *Config) validate() error {
 	if c.Listen == "" {
 		return fmt.Errorf("listen is empty — set `listen: 127.0.0.1:PORT` in config")
 	}
-	if err := requireLoopbackListen(c.Listen); err != nil {
-		if err2 := requireAuthForNonLoopback(c); err2 != nil {
-			return err2 // non-loopback without the S2 auth layer: report the actionable gate
-		}
+	if err := requireAuthForNonLoopback(c); err != nil {
+		return err
 	}
 	// credentials: closed backend set (default file).
 	if mode := c.CredentialsMode(); mode != "file" && mode != "keychain" {
@@ -1625,14 +1071,8 @@ func ValidateProviders(providers map[string]Provider) error {
 		if p.Provider == "" {
 			return fmt.Errorf("provider %q: provider_id is empty — set `provider_id:` (e.g. zhipu, aqp, codex, deepseek, openrouter, opencode-go)", name)
 		}
-		// Check for known provider_id typos. apikey is a credential *category*
-		// (zhipu/deepseek/volcengine/kimi-code), not a registered provider_id;
-		// static's login eligibility comes from its API-key pool. The generic
-		// `headers` map is applied later as an override, but cannot make an
-		// uncredentialed static provider runnable.
-		known := map[string]bool{"aqp": true, "codex": true, "zhipu": true, "deepseek": true, "volcengine": true, "kimi-code": true, "static": true, "qwen-plan": true, "step-plan": true, "typesafe": true, "mimo": true, "openrouter": true, "opencode-go": true}
-		if !known[p.Provider] {
-			return fmt.Errorf("provider %q: unknown provider_id %q — valid: aqp, codex, zhipu, deepseek, volcengine, kimi-code, static, qwen-plan, step-plan, typesafe, mimo, openrouter, opencode-go", name, p.Provider)
+		if !knownProviderIDs[p.Provider] {
+			return fmt.Errorf("provider %q: unknown provider_id %q — valid: aqp, codex, zhipu, deepseek, volcengine, kimi-code, static, qwen-plan, step-plan, typesafe, openrouter, opencode-go", name, p.Provider)
 		}
 		// anthropic_base_url should NOT end with /v1 (proxy keeps client's /v1 for anthropic).
 		if p.AnthropicBaseURL != "" && (strings.HasSuffix(p.AnthropicBaseURL, "/v1") || strings.HasSuffix(p.AnthropicBaseURL, "/v1/")) {
@@ -1709,14 +1149,7 @@ func ValidateProviders(providers map[string]Provider) error {
 			if exposed == "" {
 				return fmt.Errorf("provider %q: alias[%q] is empty — set it to the exposed model name or drop the entry", name, model)
 			}
-			inModels := false
-			for _, m := range p.Models {
-				if m == model {
-					inModels = true
-					break
-				}
-			}
-			if !inModels {
+			if !slices.Contains(p.Models, model) {
 				return fmt.Errorf("provider %q: alias key %q is not in its models: list — likely a typo; add the model to models: or fix the key", name, model)
 			}
 		}
@@ -1724,14 +1157,7 @@ func ValidateProviders(providers map[string]Provider) error {
 		// almost certainly a typo that would silently never match); values must
 		// be known capability names.
 		for model, caps := range p.Capabilities {
-			inModels := false
-			for _, m := range p.Models {
-				if m == model {
-					inModels = true
-					break
-				}
-			}
-			if !inModels {
+			if !slices.Contains(p.Models, model) {
 				return fmt.Errorf("provider %q: capabilities key %q is not in its models: list — likely a typo; add the model to models: or fix the key", name, model)
 			}
 			for _, c := range caps {
@@ -1746,14 +1172,7 @@ func ValidateProviders(providers map[string]Provider) error {
 			if catalogID == "" {
 				return fmt.Errorf("provider %q: catalog_alias[%q] is empty — set it to the models.dev catalog id or drop the entry", name, model)
 			}
-			inModels := false
-			for _, m := range p.Models {
-				if m == model {
-					inModels = true
-					break
-				}
-			}
-			if !inModels {
+			if !slices.Contains(p.Models, model) {
 				return fmt.Errorf("provider %q: catalog_alias key %q is not in its models: list — likely a typo; add the model to models: or fix the key", name, model)
 			}
 		}
@@ -1801,108 +1220,6 @@ func (c *Config) validateRouting() error {
 			}
 		}
 	}
-	routeNames := c.RouteExposedNames()
-	// Route-policy validation: keys must be callable route names; every band
-	// carries at least one condition plus a defined provider/recipe and a
-	// servable protocol. Whether a band's target is actually served by that
-	// route is a cross-layer question (internal/routing owns derivation and
-	// imports this package, not the other way round) — routing emits a
-	// ConfigRoutingWarnings entry instead of failing load here.
-	for route, policy := range c.RoutePolicies {
-		if !routeNames[route] {
-			return fmt.Errorf("route_policy %q: route not found in routes: — add a route named %q or remove the entry", route, route)
-		}
-		if len(policy.Bands) == 0 {
-			return fmt.Errorf("route_policy %q: no bands — add at least one {when, target} band or remove the entry", route)
-		}
-		if err := c.validateRoutePolicyGrades(route, policy); err != nil {
-			return err
-		}
-		for i, band := range policy.Bands {
-			what := fmt.Sprintf("route_policy %q band %d", route, i)
-			if band.When.Empty() {
-				return fmt.Errorf("%s: when has no conditions — narrow the request with estimated_tokens_min/max, follow_up, has_tools or has_image", what)
-			}
-			if band.When.EstimatedTokensMin != nil && *band.When.EstimatedTokensMin < 0 {
-				return fmt.Errorf("%s: estimated_tokens_min %d out of range (>= 0)", what, *band.When.EstimatedTokensMin)
-			}
-			if band.When.EstimatedTokensMax != nil && *band.When.EstimatedTokensMax < 0 {
-				return fmt.Errorf("%s: estimated_tokens_max %d out of range (>= 0)", what, *band.When.EstimatedTokensMax)
-			}
-			if band.When.EstimatedTokensMin != nil && band.When.EstimatedTokensMax != nil &&
-				*band.When.EstimatedTokensMin > *band.When.EstimatedTokensMax {
-				return fmt.Errorf("%s: estimated_tokens_min %d exceeds estimated_tokens_max %d — the band can never match",
-					what, *band.When.EstimatedTokensMin, *band.When.EstimatedTokensMax)
-			}
-			if err := c.validateRoutePolicyBandTarget(route, what, policy, band); err != nil {
-				return err
-			}
-		}
-		if policy.Escalation != nil {
-			esc := policy.Escalation
-			if len(esc.BadSignals) == 0 {
-				return fmt.Errorf("route_policy %q escalation: bad_signals must contain at least one signal", route)
-			}
-			for _, sig := range esc.BadSignals {
-				switch sig {
-				case "upstream_error", "empty_ok", "repeat_turn":
-				default:
-					return fmt.Errorf("route_policy %q escalation: bad_signals %q is not supported (must be one of upstream_error, empty_ok, repeat_turn)", route, sig)
-				}
-			}
-			if esc.Consecutive < 1 {
-				return fmt.Errorf("route_policy %q escalation: consecutive %d must be >= 1", route, esc.Consecutive)
-			}
-			if err := c.validateRoutePolicyEscalationTarget(route, policy, esc); err != nil {
-				return err
-			}
-			if esc.Dwell != "" {
-				if _, err := time.ParseDuration(esc.Dwell); err != nil {
-					return fmt.Errorf("route_policy %q escalation: dwell %q is not a valid duration", route, esc.Dwell)
-				}
-			}
-		}
-		if policy.Selector != nil {
-			sel := policy.Selector
-			what := fmt.Sprintf("route_policy %q selector", route)
-			if sel.Target.Provider == "" || sel.Target.Model == "" {
-				return fmt.Errorf("%s: target must name a provider and a model", what)
-			}
-			prov, ok := c.Providers[sel.Target.Provider]
-			if !ok {
-				//lint:ignore ST1005 trailing ':' echoes the YAML key providers: in this user-facing config error
-				return fmt.Errorf("%s: provider %q not defined under providers:", what, sel.Target.Provider)
-			}
-			if sel.Target.Protocol != "decisions" {
-				return fmt.Errorf("%s: target must declare protocol: decisions (got %q) — only decisions-protocol models can judge routing", what, sel.Target.Protocol)
-			}
-			if err := checkTargetProtocol(what, sel.Target, prov); err != nil {
-				return err
-			}
-			switch sel.Mode {
-			case "", "shadow", "enforce":
-			default:
-				return fmt.Errorf("%s: mode %q invalid — use shadow or enforce", what, sel.Mode)
-			}
-			if sel.Confidence < 0 || sel.Confidence > 1 {
-				return fmt.Errorf("%s: confidence %v out of range [0, 1]", what, sel.Confidence)
-			}
-			if sel.Timeout != "" {
-				if _, err := time.ParseDuration(sel.Timeout); err != nil {
-					return fmt.Errorf("%s: timeout %q is not a valid duration", what, sel.Timeout)
-				}
-			}
-			if utf8.RuneCountInString(sel.Instruction) > selectorInstructionMaxRunes {
-				return fmt.Errorf("%s: instruction is %d runes, max %d", what, utf8.RuneCountInString(sel.Instruction), selectorInstructionMaxRunes)
-			}
-			if utf8.RuneCountInString(sel.DifficultyInstruction) > selectorInstructionMaxRunes {
-				return fmt.Errorf("%s: difficulty_instruction is %d runes, max %d", what, utf8.RuneCountInString(sel.DifficultyInstruction), selectorInstructionMaxRunes)
-			}
-		}
-		if policy.Eval != nil {
-			return fmt.Errorf("route_policy %q eval: L2 pairwise evaluation is no longer supported; delete the eval: block", route)
-		}
-	}
 	// mcp: gateway server declarations (names, urls, auth combinations,
 	// provider references, custom auth headers).
 	if err := c.validateMCP(); err != nil {
@@ -1911,31 +1228,6 @@ func (c *Config) validateRouting() error {
 	// mcp_routes: aggregated tool surfaces over mcp: servers.
 	if err := c.validateMCPRoutes(); err != nil {
 		return err
-	}
-	// guard.secrets: closed action set (default log).
-	switch c.Guard.SecretsAction() {
-	case "log", "redact", "block", "off":
-	default:
-		return fmt.Errorf("guard.secrets %q invalid — use log, redact, block, or off", c.Guard.Secrets)
-	}
-	// guard.paths: closed action set (default log). "redact" is deliberately
-	// excluded — rewriting a file path inside a request body would corrupt
-	// legitimate coding work.
-	switch c.Guard.PathsAction() {
-	case "log", "block", "off":
-	default:
-		return fmt.Errorf("guard.paths %q invalid — use log, block, or off (redact is not supported for paths: rewriting a path would corrupt legitimate coding work)", c.Guard.Paths)
-	}
-	// guard.mcp_secrets: closed action set (default off).
-	switch c.Guard.MCPSecretsAction() {
-	case "log", "redact", "block", "off":
-	default:
-		return fmt.Errorf("guard.mcp_secrets %q invalid — use log, redact, block, or off", c.Guard.MCPSecrets)
-	}
-	// guard.audit_path: when set it must be absolute (unset = the caller
-	// derives the default from the home dir, see AuditPathValue).
-	if c.Guard.AuditPath != "" && !filepath.IsAbs(c.Guard.AuditPath) {
-		return fmt.Errorf("guard.audit_path %q must be an absolute path (or unset for the default ~/.model-proxy/log/security/security.log)", c.Guard.AuditPath)
 	}
 	// Explicit data locations must be absolute after ~ / env: expansion (unset
 	// = the home-derived defaults, see ResolvedDir / ResolvedMCPDir /
@@ -1950,56 +1242,6 @@ func (c *Config) validateRouting() error {
 	} {
 		if dataPath.value != "" && !filepath.IsAbs(ExpandPath(dataPath.value)) {
 			return fmt.Errorf("%s %q must be an absolute path (or unset for the default %s) — the daemon may start from any working directory, so a relative path would write to a CWD-dependent location", dataPath.field, dataPath.value, dataPath.def)
-		}
-	}
-	// guard.extra_patterns: a bad rule must fail at load, not silently never
-	// fire — name restricted to a log-safe token, regex must compile, and a
-	// literal pre-filter must be a guaranteed substring of every match.
-	// Duplicate names are rejected too: the scanner constructor refuses them,
-	// so without this check a "valid" config would lose ALL extra_patterns to
-	// the startup degrade path while reloads fail outright.
-	seenPatternNames := map[string]int{}
-	for i, p := range c.Guard.ExtraPatterns {
-		where := fmt.Sprintf("guard.extra_patterns[%d]", i)
-		if !extraPatternNameRE.MatchString(p.Name) {
-			return fmt.Errorf("%s: name %q invalid — must match ^[a-z0-9_]{1,32}$", where, p.Name)
-		}
-		if prev, ok := seenPatternNames[p.Name]; ok {
-			return fmt.Errorf("%s: name %q duplicates guard.extra_patterns[%d] — pattern names must be unique (the scanner rejects duplicates, which would drop every extra_patterns rule)", where, p.Name, prev)
-		}
-		seenPatternNames[p.Name] = i
-		if p.Regex == "" {
-			return fmt.Errorf("%s (%s): regex must not be empty", where, p.Name)
-		}
-		re, err := regexp.Compile(p.Regex)
-		if err != nil {
-			return fmt.Errorf("%s (%s): regex does not compile: %w", where, p.Name, err)
-		}
-		if p.Literal != "" && !literalConsistentWithRegex(re, p.Literal) {
-			return fmt.Errorf("%s (%s): literal %q can never appear in a match of the regex — the literal must be a guaranteed substring of every possible match, otherwise the pre-filter silently disables the rule (check for typos)", where, p.Name, p.Literal)
-		}
-	}
-	// guard.adjudicate: the designated model is required when the channel is
-	// on, the timeout string must parse, and the worker count must stay in
-	// the clamped range (workers are fixed at process start).
-	if c.Guard.Adjudicate.Enabled {
-		if strings.TrimSpace(c.Guard.Adjudicate.Model) == "" {
-			return fmt.Errorf("guard.adjudicate.model must be set when guard.adjudicate.enabled is true — the exposed route name of the model that judges guard hits")
-		}
-	}
-	if c.Guard.Adjudicate.Timeout != "" {
-		if d, err := time.ParseDuration(c.Guard.Adjudicate.Timeout); err != nil || d <= 0 {
-			return fmt.Errorf("guard.adjudicate.timeout %q invalid — use a positive duration like \"20s\"", c.Guard.Adjudicate.Timeout)
-		}
-	}
-	if c.Guard.Adjudicate.Workers < 0 || c.Guard.Adjudicate.Workers > 8 {
-		return fmt.Errorf("guard.adjudicate.workers %d out of range — use 1..8 (default 2)", c.Guard.Adjudicate.Workers)
-	}
-	// guard.extra_paths: literal body-match strings; blank entries are config
-	// errors (duplicates are already deduped at load).
-	for i, p := range c.Guard.ExtraPaths {
-		if strings.TrimSpace(p) == "" {
-			return fmt.Errorf("guard.extra_paths[%d]: empty entry — remove it (entries are literal body-match strings, not filesystem paths)", i)
 		}
 	}
 	// NOTE: duplicate priorities within a route are intentionally allowed. The
@@ -2096,23 +1338,21 @@ func checkTargetProtocol(what string, t RouteTarget, prov Provider) error {
 	if t.Protocol == "" {
 		return nil
 	}
-	wireProtocol, ok := wire.Parse(t.Protocol)
-	if !ok {
-		return fmt.Errorf("%s: protocol %q is not \"anthropic\", \"openai\", \"responses\", or \"decisions\"", what, t.Protocol)
-	}
-	switch wireProtocol {
-	case wire.Anthropic:
+	switch t.Protocol {
+	case "anthropic":
 		if prov.AnthropicBaseURL == "" {
 			return fmt.Errorf("%s: protocol:anthropic but provider %q has no anthropic_base_url — conversion needs it", what, t.Provider)
 		}
-	case wire.Decisions:
-		if prov.DecisionsBaseURL == "" && prov.OpenAIBaseURL == "" {
-			return fmt.Errorf("%s: protocol:decisions but provider %q has neither decisions_base_url nor openai_base_url (fallback) — conversion needs one", what, t.Provider)
-		}
-	case wire.OpenAI, wire.Responses:
+	case "openai", "responses":
 		if prov.OpenAIBaseURL == "" {
 			return fmt.Errorf("%s: protocol:%s but provider %q has no openai_base_url — conversion needs it", what, t.Protocol, t.Provider)
 		}
+	case "decisions":
+		if prov.DecisionsBaseURL == "" && prov.OpenAIBaseURL == "" {
+			return fmt.Errorf("%s: protocol:decisions but provider %q has no decisions_base_url (or openai_base_url fallback)", what, t.Provider)
+		}
+	default:
+		return fmt.Errorf("%s: protocol %q is not \"anthropic\", \"openai\", \"responses\", or \"decisions\"", what, t.Protocol)
 	}
 	return nil
 }
@@ -2129,171 +1369,4 @@ func ProviderConfig(cfg *Config, parentOf map[string]string, name string) (Provi
 	}
 	p, ok := cfg.Providers[name]
 	return p, ok
-}
-
-// validateRoutePolicyGrades validates the grade declarations for a route_policy.
-// When grades are configured, every grade must be non-empty, name a non-empty
-// target list, contain only targets that belong to the route, and no target
-// may appear in more than one grade — gradeOfTarget/GradeForTarget resolve
-// multi-grade membership nondeterministically (map iteration order), which
-// would make grade grouping, next_grade fallback and eval pairing unstable
-// per request.
-func (c *Config) validateRoutePolicyGrades(route string, policy RoutePolicy) error {
-	if len(policy.Grades) == 0 {
-		return nil
-	}
-	routeTargets := c.routeTargetKeySet(route)
-	gradeOf := make(map[string]string) // "provider/model" -> first grade declaring it
-	for name, targets := range policy.Grades {
-		if name == "" {
-			return fmt.Errorf("route_policy %q grades: grade name must not be empty", route)
-		}
-		if len(targets) == 0 {
-			return fmt.Errorf("route_policy %q grades: grade %q must contain at least one target", route, name)
-		}
-		for i, t := range targets {
-			if t.Provider == "" || t.Model == "" {
-				return fmt.Errorf("route_policy %q grades: grade %q target %d must name a provider and a model", route, name, i)
-			}
-			if _, ok := c.Providers[t.Provider]; !ok {
-				//lint:ignore ST1005 trailing ':' echoes the YAML key providers: in this user-facing config error
-				return fmt.Errorf("route_policy %q grades: grade %q target %d: provider %q not defined under providers:", route, name, i, t.Provider)
-			}
-			if len(routeTargets) > 0 && !routeTargets[t.Provider+"/"+t.Model] {
-				return fmt.Errorf("route_policy %q grades: grade %q target %s/%s is not a target of route %q", route, name, t.Provider, t.Model, route)
-			}
-			key := t.Provider + "/" + t.Model
-			if first, dup := gradeOf[key]; dup && first != name {
-				return fmt.Errorf("route_policy %q grades: target %s appears in multiple grades (%q and %q) — a target must belong to exactly one grade", route, key, first, name)
-			}
-			gradeOf[key] = name
-		}
-	}
-	switch policy.Fallback {
-	case "", "any", "next_grade", "strict":
-	default:
-		return fmt.Errorf("route_policy %q fallback %q invalid — use any, next_grade, or strict", route, policy.Fallback)
-	}
-	return nil
-}
-
-// routeTargetKeySet returns the config-level targets for a route as a lookup
-// set keyed by "provider/model". For explicit routes this is the declared
-// target list; for derived routes it is computed from provider model lists and
-// aliases so grade membership can be checked without importing the routing
-// package.
-func (c *Config) routeTargetKeySet(route string) map[string]bool {
-	if targets, ok := c.Routes[route]; ok && len(targets) > 0 {
-		set := make(map[string]bool, len(targets))
-		for _, t := range targets {
-			set[t.Provider+"/"+t.Model] = true
-		}
-		return set
-	}
-	set := make(map[string]bool)
-	for provName, prov := range c.Providers {
-		for _, m := range prov.Models {
-			if prov.ExposedModelName(m) == route {
-				set[provName+"/"+m] = true
-			}
-		}
-	}
-	return set
-}
-
-// validateRoutePolicyBandTarget validates a band's grade/target reference.
-func (c *Config) validateRoutePolicyBandTarget(route, what string, policy RoutePolicy, band RouteBand) error {
-	if band.Grade != "" && (band.Target.Provider != "" || band.Target.Model != "") {
-		return fmt.Errorf("%s: set either grade or target, not both", what)
-	}
-	if policy.HasGrades() {
-		if band.Grade != "" {
-			if _, ok := policy.Grades[band.Grade]; !ok {
-				return fmt.Errorf("%s: grade %q not declared in grades", what, band.Grade)
-			}
-			return nil
-		}
-		if band.Target.Provider == "" || band.Target.Model == "" {
-			return fmt.Errorf("%s: graded policy requires either grade or target", what)
-		}
-		grade, ambiguous := gradeForTarget(band.Target, policy.Grades)
-		if ambiguous {
-			return fmt.Errorf("%s: target %s/%s is ambiguous (appears in multiple grades); use grade: <name>", what, band.Target.Provider, band.Target.Model)
-		}
-		if grade == "" {
-			return fmt.Errorf("%s: target %s/%s does not belong to any grade", what, band.Target.Provider, band.Target.Model)
-		}
-		return nil
-	}
-	if band.Grade != "" {
-		return fmt.Errorf("%s: grade used but route_policy %q has no grades declared", what, route)
-	}
-	if band.Target.Provider == "" || band.Target.Model == "" {
-		return fmt.Errorf("%s: target must name a provider and a model (\"provider/model\")", what)
-	}
-	if band.Target.Protocol != "" {
-		return fmt.Errorf("%s: band targets select an existing route target — declare protocol: on the route target instead of the band", what)
-	}
-	if _, ok := c.Providers[band.Target.Provider]; !ok {
-		return fmt.Errorf("%s: provider %q not defined under providers: — check spelling or add the provider", what, band.Target.Provider)
-	}
-	return nil
-}
-
-// validateRoutePolicyEscalationTarget validates an escalation's grade/target reference.
-func (c *Config) validateRoutePolicyEscalationTarget(route string, policy RoutePolicy, esc *EscalationConfig) error {
-	if esc.Grade != "" && (esc.Target.Provider != "" || esc.Target.Model != "") {
-		return fmt.Errorf("route_policy %q escalation: set either grade or target, not both", route)
-	}
-	if policy.HasGrades() {
-		if esc.Grade != "" {
-			if _, ok := policy.Grades[esc.Grade]; !ok {
-				return fmt.Errorf("route_policy %q escalation: grade %q not declared in grades", route, esc.Grade)
-			}
-			return nil
-		}
-		if esc.Target.Provider == "" || esc.Target.Model == "" {
-			return fmt.Errorf("route_policy %q escalation: graded policy requires either grade or target", route)
-		}
-		grade, ambiguous := gradeForTarget(esc.Target, policy.Grades)
-		if ambiguous {
-			return fmt.Errorf("route_policy %q escalation: target %s/%s is ambiguous (appears in multiple grades); use grade: <name>", route, esc.Target.Provider, esc.Target.Model)
-		}
-		if grade == "" {
-			return fmt.Errorf("route_policy %q escalation: target %s/%s does not belong to any grade", route, esc.Target.Provider, esc.Target.Model)
-		}
-		return nil
-	}
-	if esc.Grade != "" {
-		return fmt.Errorf("route_policy %q escalation: grade used but route_policy has no grades declared", route)
-	}
-	if esc.Target.Provider == "" || esc.Target.Model == "" {
-		return fmt.Errorf("route_policy %q escalation: target must name a provider and a model", route)
-	}
-	if esc.Target.Protocol != "" {
-		return fmt.Errorf("route_policy %q escalation: target selects an existing route target — declare protocol: on the route target instead of the escalation target", route)
-	}
-	if _, ok := c.Providers[esc.Target.Provider]; !ok {
-		return fmt.Errorf("route_policy %q escalation: provider %q not defined under providers: — check spelling or add the provider", route, esc.Target.Provider)
-	}
-	return nil
-}
-
-// gradeForTarget returns the unique grade containing target, and whether it is
-// ambiguous (appears in more than one grade). Returns ("", false) when the
-// target belongs to no grade.
-func gradeForTarget(target RouteTarget, grades map[string][]RouteTarget) (string, bool) {
-	var found string
-	for name, targets := range grades {
-		for _, t := range targets {
-			if t.Provider == target.Provider && t.Model == target.Model {
-				if found != "" && found != name {
-					return "", true
-				}
-				found = name
-				break
-			}
-		}
-	}
-	return found, false
 }

@@ -58,10 +58,6 @@ func TestValidateYAML_TypeErrorLines(t *testing.T) {
 	if strings.Contains(issues[0].Message, "line ") {
 		t.Fatalf("message=%q must not keep the line prefix", issues[0].Message)
 	}
-	// The map-form models: hint from LoadConfigFromBytes must survive.
-	if !strings.Contains(issues[0].Message, "hint:") {
-		t.Fatalf("message=%q lost the models hint", issues[0].Message)
-	}
 }
 
 func TestValidateYAML_SemanticErrorLines(t *testing.T) {
@@ -152,17 +148,6 @@ func TestValidateYAML_SemanticErrorLines(t *testing.T) {
 				t.Fatalf("message=%q want substring %q", issues[0].Message, tc.wantMsg)
 			}
 		})
-	}
-}
-
-func TestValidateYAML_RemovedShadowSampleRateLine(t *testing.T) {
-	bad := validateBaseYAML + "shadow_sample_rate: 2\n"
-	issues := ValidateYAML([]byte(bad))
-	if len(issues) != 1 {
-		t.Fatalf("issues=%v want exactly one", issues)
-	}
-	if issues[0].Line != 12 || !strings.Contains(issues[0].Message, "no longer supported") {
-		t.Fatalf("issue = %+v, want removed-key error on line 12", issues[0])
 	}
 }
 

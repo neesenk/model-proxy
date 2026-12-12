@@ -71,7 +71,7 @@ const routeToolsRefresh = time.Minute
 // process-lifetime state that survives config reloads (sessions fail closed
 // later if their account disappears from a new generation). Expiry and
 // eviction are LAZY — evaluated on access, so the table owns no goroutine and
-// needs no lifecycle admission (precedent: internal/guard/session).
+// needs no lifecycle admission (precedent: internal/guard.SessionStore).
 //
 // Every removal (expiry, explicit delete, LRU eviction) is reported through
 // the optional OnEvict callback, fired OUTSIDE the table lock — the app uses

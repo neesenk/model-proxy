@@ -1,12 +1,11 @@
 package provider
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,8 +25,8 @@ func (errAuth) Refresh() error             { return nil }
 // --- aqp ---
 
 func TestAqpUsage_NotLoggedIn(t *testing.T) {
-	// No store file at OAuthAuthFile -> LoadAqpAccount returns nil -> "Not logged in".
-	p := &AqpProvider{cfg: &Config{OAuthAuthFile: filepath.Join(t.TempDir(), "nope.json")}}
+	// Empty OAuthStore -> loadAccount returns nil -> "Not logged in".
+	p := &AqpProvider{cfg: &Config{OAuthStore: &memOAuthStore{}}}
 	out := captureStdoutProvider(func() { _ = p.Usage() })
 	if !contains(out, "Not logged in") || !contains(out, "aqp") {
 		t.Errorf("aqp usage not-logged-in missing marker:\n%s", out)
@@ -35,10 +34,8 @@ func TestAqpUsage_NotLoggedIn(t *testing.T) {
 }
 
 func TestAqpUsage_AccountError(t *testing.T) {
-	// Store file exists but isn't valid JSON -> LoadAqpAccount errors -> "Error:".
-	store := filepath.Join(t.TempDir(), "aqp_oauth_auth.json")
-	os.WriteFile(store, []byte(`not-json`), 0o600)
-	p := &AqpProvider{cfg: &Config{OAuthAuthFile: store}}
+	// Store returns invalid JSON -> loadAccount errors -> "Error:".
+	p := &AqpProvider{cfg: &Config{OAuthStore: &memOAuthStore{blob: []byte(`not-json`)}}}
 	out := captureStdoutProvider(func() { _ = p.Usage() })
 	if !contains(out, "Error:") {
 		t.Errorf("aqp usage account-error missing 'Error:':\n%s", out)
@@ -50,9 +47,7 @@ func TestAqpUsage_Parsed(t *testing.T) {
 		w.Write([]byte(`{"retcode":0,"data":{"project_id":"proj-1","selected_year":2026,"selected_month":7,"total_amount":250,"usage":141.93,"balance":108.07,"plan":"cqp"}}`))
 	}))
 	defer srv.Close()
-	store := filepath.Join(t.TempDir(), "aqp_oauth_auth.json")
-	writeAqpStore(t, store, "proj-1")
-	p := &AqpProvider{cfg: &Config{OAuthAuthFile: store, AqpBaseURL: srv.URL}}
+	p := &AqpProvider{cfg: &Config{OAuthStore: aqpMemStore("proj-1"), AqpBaseURL: srv.URL}}
 	out := captureStdoutProvider(func() { _ = p.Usage() })
 	for _, want := range []string{"aqp", "a@b.com", "proj-1", "56.8% used", "$141.93", "cqp", "2026-07"} {
 		if !contains(out, want) {
@@ -64,9 +59,7 @@ func TestAqpUsage_Parsed(t *testing.T) {
 func TestAqpUsage_MonthlyError(t *testing.T) {
 	// Store present but project_id empty -> fetchMonthlyUsage returns
 	// "no project_id" (no network call) -> "(unavailable: ...)".
-	store := filepath.Join(t.TempDir(), "aqp_oauth_auth.json")
-	writeAqpStore(t, store, "")
-	p := &AqpProvider{cfg: &Config{OAuthAuthFile: store}}
+	p := &AqpProvider{cfg: &Config{OAuthStore: aqpMemStore("")}}
 	out := captureStdoutProvider(func() { _ = p.Usage() })
 	if !contains(out, "unavailable") || !contains(out, "no project_id") {
 		t.Errorf("aqp usage monthly-error missing marker:\n%s", out)
@@ -83,22 +76,7 @@ const codexUsageBody = `{"email":"a@b.com","plan_type":"pro",` +
 	`"spend_control":{"reached":false,"individual_limit":{"used":"5","limit":"20","remaining":"15","used_percent":25,"reset_after_seconds":2500000}}}`
 
 func TestCodexUsage_Parsed(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/wham/usage" {
-			t.Errorf("codex path=%q want /wham/usage", r.URL.Path)
-		}
-		if got := r.Header.Get("Authorization"); got != "Bearer quota-token" {
-			t.Errorf("Authorization=%q want %q", got, "Bearer quota-token")
-		}
-		if got := r.Header.Get("originator"); got != "codex_cli_rs" {
-			t.Errorf("originator=%q want %q", got, "codex_cli_rs")
-		}
-		if got := r.Header.Get("ChatGPT-Account-Id"); got != "acct-quota" {
-			t.Errorf("ChatGPT-Account-Id=%q want %q", got, "acct-quota")
-		}
-		w.Write([]byte(codexUsageBody))
-	}))
-	defer srv.Close()
+	srv := newCodexWhamUsageServer(t, codexUsageBody)
 	p := &CodexProvider{cfg: &Config{OpenAIBaseURL: srv.URL + "/codex"}, auth: codexRequestAuth{}}
 	out := captureStdoutProvider(func() { _ = p.Usage() })
 	for _, want := range []string{"codex", "a@b.com", "pro", "has credits", "Rate Limit:", "25.0% used", "5 / 20 credits"} {
@@ -195,8 +173,80 @@ func TestZhipuUsage_NotLoggedIn(t *testing.T) {
 	}
 }
 
+func assertUsageHTTPAndParseErrors(t *testing.T, label string, makeProv func(url string) Provider, cases []struct {
+	name string
+	body string
+	code int
+	want string
+}) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.code)
+				w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			p := makeProv(srv.URL)
+			out := captureStdoutProvider(func() { _ = PrintUsage(p) })
+			if !contains(out, tc.want) {
+				t.Errorf("%s usage %s missing %q:\n%s", label, tc.name, tc.want, out)
+			}
+		})
+	}
+}
+
+func assertFetchModelsList(t *testing.T, wantBearer string, payload string, want []string, makeProv func(url string) Provider) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			t.Errorf("path = %q, want /models", r.URL.Path)
+		}
+		if wantBearer != "" {
+			if got := r.Header.Get("Authorization"); got != "Bearer "+wantBearer {
+				t.Errorf("Authorization = %q, want Bearer <key>", got)
+			}
+		}
+		w.Write([]byte(payload))
+	}))
+	defer srv.Close()
+	p := makeProv(srv.URL)
+	ids, err := p.FetchModels(context.Background())
+	if err != nil {
+		t.Fatalf("FetchModels: %v", err)
+	}
+	if len(ids) != len(want) {
+		t.Fatalf("FetchModels = %v, want %v", ids, want)
+	}
+	for i := range want {
+		if ids[i] != want[i] {
+			t.Errorf("FetchModels[%d] = %q, want %q", i, ids[i], want[i])
+		}
+	}
+}
+
+func assertDualAuthHeaders(t *testing.T, p Provider, key string, legs []struct{ name, url string }) {
+	t.Helper()
+	for _, tc := range legs {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest("POST", tc.url, nil)
+			if err := p.AuthHeaders(req); err != nil {
+				t.Fatalf("AuthHeaders: %v", err)
+			}
+			if got := req.Header.Get("Authorization"); got != "Bearer "+key {
+				t.Errorf("Authorization: got %q, want %q", got, "Bearer "+key)
+			}
+			if got := req.Header.Get("x-api-key"); got != key {
+				t.Errorf("x-api-key: got %q, want %q", got, key)
+			}
+		})
+	}
+}
+
 func TestZhipuUsage_HTTPAndParseErrors(t *testing.T) {
-	for _, tc := range []struct {
+	assertUsageHTTPAndParseErrors(t, "zhipu", func(url string) Provider {
+		return &ZhipuProvider{ApiKeyBase: NewApiKeyBaseWithKey("zhipu", "k"), cfg: &Config{UsageURL: url}, providerName: "zhipu"}
+	}, []struct {
 		name string
 		body string
 		code int
@@ -204,20 +254,7 @@ func TestZhipuUsage_HTTPAndParseErrors(t *testing.T) {
 	}{
 		{name: "http", code: http.StatusBadGateway, body: "quota unavailable", want: "Error: HTTP 502: quota unavailable"},
 		{name: "parse", code: http.StatusOK, body: "not-json", want: "Error: parse usage response:"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(tc.code)
-				w.Write([]byte(tc.body))
-			}))
-			defer srv.Close()
-			p := &ZhipuProvider{ApiKeyBase: NewApiKeyBaseWithKey("zhipu", "k"), cfg: &Config{UsageURL: srv.URL}, providerName: "zhipu"}
-			out := captureStdoutProvider(func() { _ = p.Usage() })
-			if !contains(out, tc.want) {
-				t.Errorf("zhipu usage %s missing %q:\n%s", tc.name, tc.want, out)
-			}
-		})
-	}
+	})
 }
 
 // --- deepseek ---
@@ -258,7 +295,9 @@ func TestDeepseekUsage_NotLoggedIn(t *testing.T) {
 }
 
 func TestDeepseekUsage_HTTPAndParseErrors(t *testing.T) {
-	for _, tc := range []struct {
+	assertUsageHTTPAndParseErrors(t, "deepseek", func(url string) Provider {
+		return &DeepSeekProvider{ApiKeyBase: NewApiKeyBaseWithKey("deepseek", "k"), cfg: &Config{UsageURL: url, ProviderName: "deepseek"}}
+	}, []struct {
 		name string
 		body string
 		code int
@@ -266,20 +305,7 @@ func TestDeepseekUsage_HTTPAndParseErrors(t *testing.T) {
 	}{
 		{name: "http", code: http.StatusServiceUnavailable, body: "maintenance", want: "Error: HTTP 503: maintenance"},
 		{name: "parse", code: http.StatusOK, body: "not-json", want: "Error: parse usage response:"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(tc.code)
-				w.Write([]byte(tc.body))
-			}))
-			defer srv.Close()
-			p := &DeepSeekProvider{ApiKeyBase: NewApiKeyBaseWithKey("deepseek", "k"), cfg: &Config{UsageURL: srv.URL, ProviderName: "deepseek"}}
-			out := captureStdoutProvider(func() { _ = p.Usage() })
-			if !contains(out, tc.want) {
-				t.Errorf("deepseek usage %s missing %q:\n%s", tc.name, tc.want, out)
-			}
-		})
-	}
+	})
 }
 
 // --- volcengine ---

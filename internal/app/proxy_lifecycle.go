@@ -2,8 +2,6 @@
 package app
 
 import (
-	"time"
-
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/observe/logx"
 	observestats "model-proxy/internal/observe/stats"
@@ -22,22 +20,12 @@ func (p *Proxy) StartRuntimeServices(cfg *configdomain.Config) {
 		p.reqLogStarted = p.lifecycle.Run(func(<-chan struct{}) {
 			p.reqLog.Run()
 		})
-		if p.reqLogIndex != nil {
-			p.reqLogIndexStarted = p.lifecycle.Run(func(<-chan struct{}) {
-				p.reqLogIndex.Run()
-			})
-		}
 	}
 	if p.mcpReqLog != nil {
 		p.mcpReqLogStarted = p.lifecycle.Run(func(<-chan struct{}) {
 			p.mcpReqLog.Run()
 		})
 	}
-
-	// Security audit log (guard.audit): reload-owned. The boot generation
-	// reconciles here; Reload reconciles again per generation (audit off→on
-	// starts it, on→off drains+stops it, audit_path changes swap the file).
-	p.reconcileSecLog(cfg)
 
 	// The catalog serves from its disk cache at once and refreshes in the
 	// background; only a process with no cache loads it before this returns
@@ -70,38 +58,23 @@ func (p *Proxy) closeRuntimeServices() {
 	if p.mcpStdio != nil {
 		p.mcpStdio.killAll()
 	}
-	// Stop the AI adjudication workers BEFORE the audit logger drains:
-	// verdict-side audit records must not enqueue into a drained logger
-	// (jobs past the drain deadline are the documented shutdown-loss window,
-	// same direction as the seclog swap window).
-	if p.adjudication != nil {
-		p.adjudication.Close(5 * time.Second)
-	}
-	// Drain the security audit log before the request log: both must finish
-	// writing before Close returns, and no producer may outlive either. Only
-	// the CURRENT generation's logger is drained here — reconcileSecLog already
-	// drained+stopped every swapped-out one.
-	p.mu.RLock()
-	secLog, secLogRunning := p.secLog, p.secLogRunning
-	p.mu.RUnlock()
-	if secLogRunning && secLog != nil {
-		secLog.Shutdown()
-	}
 	if p.reqLogStarted {
 		p.reqLog.Shutdown()
 	}
-	// The split MCP stream drains alongside the main log (same restart-only
-	// lifecycle; no indexer follows it, so no ordering constraint).
 	if p.mcpReqLogStarted {
 		p.mcpReqLog.Shutdown()
 	}
-	// Drain order matters: the indexer's Shutdown runs one final reconcile
-	// after the log writer drained, so the last committed records are indexed
-	// before the database closes.
-	if p.reqLogIndexStarted {
-		p.reqLogIndex.Shutdown()
-	}
 	p.lifecycle.Wait()
+	if p.reqLogIndex != nil {
+		if err := p.reqLogIndex.Close(); err != nil {
+			logx.Warnf("[request_log] index close failed: %v", err)
+		}
+	}
+	if p.mcpReqLogIndex != nil {
+		if err := p.mcpReqLogIndex.Close(); err != nil {
+			logx.Warnf("[request_log] mcp index close failed: %v", err)
+		}
+	}
 
 	if p.flusher != nil {
 		p.flusher.FlushForShutdown(observestats.StatsShutdownFlushTimeout)

@@ -58,20 +58,24 @@ func LoadModelCapsFile(path string) (map[string]ProviderModelCaps, error) {
 	return f.Providers, nil
 }
 
-// SaveModelCapsFile persists the model capabilities atomically: unique temp
-// file in the target directory + fsync + rename + parent-dir fsync (the
-// quota_tracker pattern — no fixed .tmp name, so concurrent processes never
-// clobber each other).
+// SaveModelCapsFile persists the model capabilities atomically.
 func SaveModelCapsFile(path string, providers map[string]ProviderModelCaps) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	data, err := json.Marshal(modelCapsFile{Version: ModelCapsFileVersion, Providers: providers})
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".model_caps-*.tmp")
+	return WriteFileAtomic(path, ".model_caps-*.tmp", data, 0o644)
+}
+
+// WriteFileAtomic persists data to path via a unique sibling temp file +
+// optional chmod + fsync + rename + best-effort parent-dir fsync. Shared by
+// model_caps.json, disabled_models.json, and quota_state.json.
+func WriteFileAtomic(path, tmpPattern string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, tmpPattern)
 	if err != nil {
 		return err
 	}
@@ -84,8 +88,10 @@ func SaveModelCapsFile(path string, providers map[string]ProviderModelCaps) erro
 	if _, err := tmp.Write(data); err != nil {
 		return cleanup(err)
 	}
-	if err := tmp.Chmod(0o644); err != nil {
-		return cleanup(err)
+	if mode != 0 {
+		if err := tmp.Chmod(mode); err != nil {
+			return cleanup(err)
+		}
 	}
 	if err := tmp.Sync(); err != nil {
 		return cleanup(err)
@@ -97,11 +103,11 @@ func SaveModelCapsFile(path string, providers map[string]ProviderModelCaps) erro
 		_ = os.Remove(tmpName)
 		return err
 	}
-	SyncParentDir(dir)
+	syncParentDir(dir)
 	return nil
 }
 
-// SyncParentDir fsyncs a directory after an atomic rename inside it, so the
+// syncParentDir fsyncs a directory after an atomic rename inside it, so the
 // directory entry itself is durable — without it a crash+reboot can
 // acknowledge the file's data fsync yet lose the rename. Callers pass the
 // directory that holds the renamed file (filepath.Dir(path)); that directory
@@ -110,7 +116,7 @@ func SaveModelCapsFile(path string, providers map[string]ProviderModelCaps) erro
 // best-effort: directory fsync is not meaningful on every platform (Windows
 // rejects Sync on a directory handle), and the rename has already landed
 // either way, so errors are ignored.
-func SyncParentDir(dir string) {
+func syncParentDir(dir string) {
 	d, err := os.Open(dir)
 	if err != nil {
 		return

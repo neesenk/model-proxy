@@ -40,7 +40,7 @@ func TestAgentRestoreOnBoot(t *testing.T) {
 	m2 := obscounters.NewMetricsStore()
 	tc2 := obscounters.NewTokenCounter()
 	agents2 := obscounters.NewAgentCounter()
-	res := Bootstrap(path, 0, t.TempDir(), m2, tc2, agents2, nil, "")
+	res := Bootstrap(path, 0, m2, tc2, agents2)
 	if res.Store == nil || res.Flusher == nil {
 		t.Fatal("bootstrap failed to open store")
 	}
@@ -76,19 +76,20 @@ func TestAgentRestoreOnBoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var totalReq uint64
+	var totalReq, totalTTFT, totalFirstByte, totalDur uint64
 	for _, r := range rows {
 		totalReq += r.Requests
+		totalTTFT += r.TTFTSum
+		totalFirstByte += r.FirstByteCount
+		totalDur += r.DurationSum
 	}
 	if totalReq != 2 {
 		t.Fatalf("persisted agent requests = %d, want 2 (1 historical + 1 new, no re-count)", totalReq)
 	}
-	// The post-reboot TTFT delta must flush as the NEW traffic's value, not
-	// clamp to zero against the un-seeded counter (the pre-fix symptom:
-	// agent ttft/tok-s metrics read zero after every restart).
-	snap2 := agents2.Snapshot()[obscounters.AgentKey{Agent: "pi", Provider: "zhipu", Model: "glm"}]
-	if snap2.TTFTSum != 120+200 || snap2.FirstByteCount != 2 || snap2.DurationSum != 900+1300 {
-		t.Fatalf("post-reboot agent counter ttft=%d samples=%d dur=%d, want 320/2/2200 (baseline + new traffic)", snap2.TTFTSum, snap2.FirstByteCount, snap2.DurationSum)
+	// The post-reboot TTFT/duration delta must flush into SQLite as the NEW
+	// traffic's value, not clamp to zero against an un-seeded baseline.
+	if totalTTFT != 120+200 || totalFirstByte != 2 || totalDur != 900+1300 {
+		t.Fatalf("persisted agent ttft=%d samples=%d dur=%d, want 320/2/2200 (baseline + new traffic)", totalTTFT, totalFirstByte, totalDur)
 	}
 }
 

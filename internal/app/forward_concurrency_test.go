@@ -43,26 +43,38 @@ func captureServeLog(t *testing.T) *serveLog {
 	return sink
 }
 
-// postUnstuck sends one request with the per-request sticky opt-out, so every
-// request is scheduled from scratch by priority.
-func postUnstuck(t *testing.T, url, body string) (int, string, http.Header) {
-	t.Helper()
+// postUnstuckErr sends one request with the per-request sticky opt-out and
+// returns transport/read errors instead of calling t.Fatal, making it safe to
+// invoke from child goroutines.
+func postUnstuckErr(url, body string) (int, string, http.Header, error) {
 	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
 	if err != nil {
-		t.Fatal(err)
+		return 0, "", nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-mp-sticky", "off")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		return 0, "", nil, err
 	}
 	got, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
+	if err != nil {
+		return 0, "", nil, err
+	}
+	return resp.StatusCode, string(got), resp.Header, nil
+}
+
+// postUnstuck sends one request with the per-request sticky opt-out, so every
+// request is scheduled from scratch by priority. Must only be called on the
+// test goroutine.
+func postUnstuck(t *testing.T, url, body string) (int, string, http.Header) {
+	t.Helper()
+	status, got, header, err := postUnstuckErr(url, body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return resp.StatusCode, string(got), resp.Header
+	return status, got, header
 }
 
 // concurrencyRoute is a two-provider route — a first by priority, b the
@@ -156,7 +168,10 @@ func TestForward_SaturatedAccountIsSkippedWithoutUpstreamCall(t *testing.T) {
 	// One request takes the single slot and stays there.
 	holderDone := make(chan int, 1)
 	go func() {
-		status, _, _ := postUnstuck(t, url, concurrencyChatBody)
+		status, _, _, err := postUnstuckErr(url, concurrencyChatBody)
+		if err != nil {
+			t.Errorf("holder postUnstuck: %v", err)
+		}
 		holderDone <- status
 	}()
 	<-held.arrived
@@ -201,7 +216,10 @@ func TestForward_PinDispatchesIntoASaturatedAccount(t *testing.T) {
 
 	holderDone := make(chan int, 1)
 	go func() {
-		status, _, _ := postUnstuck(t, url, concurrencyChatBody)
+		status, _, _, err := postUnstuckErr(url, concurrencyChatBody)
+		if err != nil {
+			t.Errorf("holder postUnstuck: %v", err)
+		}
 		holderDone <- status
 	}()
 	<-held.arrived
@@ -240,15 +258,20 @@ func TestForward_AllTargetsSaturatedWaitsForASlot(t *testing.T) {
 
 	holderDone := make(chan int, 1)
 	go func() {
-		status, _, _ := postUnstuck(t, url, concurrencyChatBody)
+		status, _, _, err := postUnstuckErr(url, concurrencyChatBody)
+		if err != nil {
+			t.Errorf("holder postUnstuck: %v", err)
+		}
 		holderDone <- status
 	}()
 	<-held.arrived
 
 	second := make(chan int, 1)
 	go func() {
-		status, body, _ := postUnstuck(t, url, concurrencyChatBody)
-		if !strings.Contains(body, "after-slot") {
+		status, body, _, err := postUnstuckErr(url, concurrencyChatBody)
+		if err != nil {
+			t.Errorf("second postUnstuck: %v", err)
+		} else if !strings.Contains(body, "after-slot") {
 			status = http.StatusTeapot
 		}
 		second <- status
@@ -290,7 +313,10 @@ func TestForward_AllTargetsSaturatedAnswers429AfterTheWaits(t *testing.T) {
 
 	holderDone := make(chan int, 1)
 	go func() {
-		status, _, _ := postUnstuck(t, url, concurrencyChatBody)
+		status, _, _, err := postUnstuckErr(url, concurrencyChatBody)
+		if err != nil {
+			t.Errorf("holder postUnstuck: %v", err)
+		}
 		holderDone <- status
 	}()
 	<-held.arrived
@@ -338,14 +364,20 @@ func TestForward_PinnedHopFailureWaitsForASlotLikeAnyOtherRequest(t *testing.T) 
 
 	holderDone := make(chan int, 1)
 	go func() {
-		status, _, _ := postUnstuck(t, url, concurrencyChatBody)
+		status, _, _, err := postUnstuckErr(url, concurrencyChatBody)
+		if err != nil {
+			t.Errorf("holder postUnstuck: %v", err)
+		}
 		holderDone <- status
 	}()
 	<-held.arrived
 
 	pinned := make(chan int, 1)
 	go func() {
-		status, _, _ := postUnstuck(t, url, concurrencyChatBody)
+		status, _, _, err := postUnstuckErr(url, concurrencyChatBody)
+		if err != nil {
+			t.Errorf("pinned postUnstuck: %v", err)
+		}
 		pinned <- status
 	}()
 	// The pinned hop is dispatched at once (into the saturated account), gets
@@ -363,5 +395,203 @@ func TestForward_PinnedHopFailureWaitsForASlotLikeAnyOtherRequest(t *testing.T) 
 	}
 	if a.hits() != 3 || b.hits() != 0 {
 		t.Errorf("hits a/b = %d/%d, want 3/0 (holder, the refused hop, the retried hop — all on the pin)", a.hits(), b.hits())
+	}
+}
+
+// The 2026-12-07 all-targets-failed burst (277 terminal 502s): the head
+// account failed (aqp: EOF on every in-flight request at once) while the only
+// sibling was at its concurrency limit (step-plan: saturated). The scheduler
+// leaves a saturated account out of the chain, so the pass ran on the head
+// alone — and the wait layer, which only looked at the chain a pass ran on,
+// never saw the saturated sibling: no slot wait, an immediate 502.
+//
+// Both tests hold the sibling's slot by hand (TakeInflightSlot on the runtime
+// Manager): the state a long in-flight request leaves behind, without a
+// network holder whose release could race the assertion.
+
+// reqAnswer is one request's terminal answer as the client saw it.
+type reqAnswer struct {
+	status int
+	body   string
+}
+
+// TestForward_FailedHeadWaitsForSaturatedSiblingSlot: a head that fails while
+// its sibling is saturated parks the request for that sibling's slot — the
+// way an all-saturated route always has — and is served by the sibling once
+// the slot frees. Before the fix the request was answered 502 at once.
+func TestForward_FailedHeadWaitsForSaturatedSiblingSlot(t *testing.T) {
+	logs := captureServeLog(t)
+	a := newFakeUpstream(t, staticResponder(http.StatusServiceUnavailable, `{"error":"upstream unavailable"}`))
+	b := newFakeUpstream(t, staticResponder(http.StatusOK, `{"ok":"after-slot"}`))
+	proxy, server := concurrencyRoute(t, a, b)
+	url := server.URL + "/v1/chat/completions"
+	proxy.runtimeState.NoteConcurrencyLimit("b", 1, 0, proxy.runtimeState.Generation())
+	slot, _ := proxy.runtimeState.TakeInflightSlot("b") // b's only slot is taken
+
+	answer := make(chan reqAnswer, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		status, body, _, err := postUnstuckErr(url, concurrencyChatBody)
+		if err != nil {
+			t.Errorf("postUnstuckErr: %v", err)
+		}
+		answer <- reqAnswer{status: status, body: body}
+	}()
+	// The request either parks on the saturated sibling or is answered at once
+	// (the answer itself stays in `second` for the assertion below).
+	testsyn.WaitUntil(t, "the request to park or be answered", func() bool {
+		if strings.Contains(logs.text(), "waiting up to") {
+			return true
+		}
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	})
+	if _, raised := proxy.runtimeState.ReleaseInflightSlot(slot, runtimestate.InflightNoVerdict); raised {
+		t.Fatal("releasing the held slot raised the stated cap")
+	}
+
+	if got := <-answer; got.status != http.StatusOK || !strings.Contains(got.body, "after-slot") {
+		t.Fatalf("request whose head failed beside a saturated sibling = %d %s, want the sibling's 200 once it freed a slot\nserve.log:\n%s", got.status, got.body, logs.text())
+	}
+	if !strings.Contains(logs.text(), "the tried target(s) failed and every remaining target is at its concurrency limit — waiting up to") {
+		t.Errorf("serve.log does not report the slot wait:\n%s", logs.text())
+	}
+	// The woken pass goes straight for the sibling's slot: the head failed just
+	// before the park and is not run again (a lost race for the slot would
+	// otherwise drag the head through every wake — 12-09 19:08).
+	if a.hits() != 1 || b.hits() != 1 {
+		t.Errorf("hits a/b = %d/%d, want 1/1 (a fails in the pass that opens the wait, b serves the woken request)", a.hits(), b.hits())
+	}
+}
+
+// TestForward_FailedPassTakesSiblingThatFreedItsSlotMidPass: the slow shape of
+// the same day (245 of the 277) — the head took 100–180 s to fail, and by
+// then the sibling had a free slot, but the chain had been scheduled minutes
+// earlier without it. A sibling that recovered while the pass ran is the
+// ordinary recovered-untried case: it is re-scheduled at once, no wait.
+func TestForward_FailedPassTakesSiblingThatFreedItsSlotMidPass(t *testing.T) {
+	logs := captureServeLog(t)
+	aArrived, releaseA := make(chan struct{}, 4), make(chan struct{})
+	var releaseOnce sync.Once
+	freeA := func() { releaseOnce.Do(func() { close(releaseA) }) }
+	a := newFakeUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		aArrived <- struct{}{}
+		select {
+		case <-releaseA:
+		case <-r.Context().Done():
+			return
+		}
+		staticResponder(http.StatusServiceUnavailable, `{"error":"upstream unavailable"}`)(w, r)
+	})
+	// Registered AFTER newFakeUpstream's t.Cleanup(a.srv.Close) so LIFO unblocks first.
+	t.Cleanup(freeA)
+	b := newFakeUpstream(t, staticResponder(http.StatusOK, `{"ok":"recovered-sibling"}`))
+	proxy, server := concurrencyRoute(t, a, b)
+	url := server.URL + "/v1/chat/completions"
+	proxy.runtimeState.NoteConcurrencyLimit("b", 1, 0, proxy.runtimeState.Generation())
+	slot, _ := proxy.runtimeState.TakeInflightSlot("b") // saturated when the chain is scheduled
+
+	answer := make(chan reqAnswer, 1)
+	go func() {
+		status, body, _, err := postUnstuckErr(url, concurrencyChatBody)
+		if err != nil {
+			t.Errorf("postUnstuckErr: %v", err)
+		}
+		answer <- reqAnswer{status: status, body: body}
+	}()
+	<-aArrived // the chain is [a]: b was saturated when it was scheduled
+	// b's slot frees while a is still hanging; only then does a fail.
+	if _, raised := proxy.runtimeState.ReleaseInflightSlot(slot, runtimestate.InflightNoVerdict); raised {
+		t.Fatal("releasing the held slot raised the stated cap")
+	}
+	freeA()
+
+	if got := <-answer; got.status != http.StatusOK || !strings.Contains(got.body, "recovered-sibling") {
+		t.Fatalf("request whose sibling freed its slot mid-pass = %d %s, want the re-scheduled sibling's 200", got.status, got.body)
+	}
+	if a.hits() != 2 || b.hits() != 1 {
+		t.Errorf("hits a/b = %d/%d, want 2/1 (a fails in both passes, b serves the re-scheduled request)", a.hits(), b.hits())
+	}
+	if strings.Contains(logs.text(), "waiting up to") {
+		t.Errorf("a recovered sibling is re-scheduled without a wait; serve.log:\n%s", logs.text())
+	}
+}
+
+// An all-targets-failed chain used to leave no trace of its ending in
+// serve.log: each hop logged "… failed (status N); trying next", and then the
+// client was answered 502/429 with nothing more — on 2026-12-07 a status scan
+// of serve.log showed 0×502 while 277 requests had been answered 502 (the
+// request-log rows and the stats counter held the only record). The chain now
+// closes with one Warn line, the way a chain the caller abandons closes with
+// "failover abandoned after N failed hop(s)".
+
+// terminalLines returns the serve.log lines that close a failover chain,
+// without their timestamp prefix.
+func terminalLines(log string) []string {
+	var out []string
+	for _, line := range strings.Split(log, "\n") {
+		if strings.Contains(line, "all targets failed — ") {
+			out = append(out, strings.TrimPrefix(line[strings.Index(line, "[proto="):], "[proto=openai "))
+		}
+	}
+	return out
+}
+
+// TestForward_AllTargetsFailedClosesTheChainInServeLogE2E: hard failures end the
+// chain at the end of the first pass — two hops, one answer, one closing line.
+func TestForward_AllTargetsFailedClosesTheChainInServeLogE2E(t *testing.T) {
+	logs := captureServeLog(t)
+	a := newFakeUpstream(t, staticResponder(http.StatusServiceUnavailable, `{"error":"unavailable"}`))
+	b := newFakeUpstream(t, staticResponder(http.StatusServiceUnavailable, `{"error":"unavailable"}`))
+	_, server := concurrencyRoute(t, a, b)
+
+	status, _, _ := postUnstuck(t, server.URL+"/v1/chat/completions", concurrencyChatBody)
+	if status != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", status)
+	}
+	got := terminalLines(logs.text())
+	if len(got) != 1 || got[0] != `model=m1] all targets failed — 2 hop(s) tried across 1 pass(es); answering 502 to the client` {
+		t.Fatalf("closing lines = %q, want exactly one naming two hops, one pass and the 502;\nserve.log:\n%s", got, logs.text())
+	}
+	if hops := strings.Count(logs.text(), "; trying next"); hops != 2 {
+		t.Errorf("hop lines = %d, want 2 — the closing line's hop count must be the chain's", hops)
+	}
+}
+
+// TestForward_SaturatedRouteExhaustionClosesTheChainInServeLogE2E: a route that
+// stays saturated spends its whole round budget without one dispatch — three
+// passes, zero hops — and the 429 it ends in is the line's status.
+func TestForward_SaturatedRouteExhaustionClosesTheChainInServeLogE2E(t *testing.T) {
+	logs := captureServeLog(t)
+	a := newFakeUpstream(t, staticResponder(http.StatusOK, `{"ok":"never"}`))
+	proxy, _, _ := newReqLogProxy(t, &configdomain.Config{
+		Providers:  map[string]configdomain.Provider{"a": {OpenAIBaseURL: a.srv.URL, Provider: testProviderID}},
+		Routes:     map[string][]configdomain.RouteTarget{"m1": {{Provider: "a", Model: "m1"}}},
+		Scheduling: configdomain.Scheduling{RetryWait: "20ms"},
+	})
+	proxy.providers["a"] = &testProv{key: "a"}
+	proxy.runtimeState.NoteConcurrencyLimit("a", 1, 0, proxy.runtimeState.Generation())
+	slot, _ := proxy.runtimeState.TakeInflightSlot("a") // the account's only slot stays taken
+	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
+	t.Cleanup(server.Close)
+
+	status, _, header := postUnstuck(t, server.URL+"/v1/chat/completions", concurrencyChatBody)
+	if _, raised := proxy.runtimeState.ReleaseInflightSlot(slot, runtimestate.InflightNoVerdict); raised {
+		t.Fatal("releasing the held slot raised the stated cap")
+	}
+	if status != http.StatusTooManyRequests || header.Get("Retry-After") != "1" {
+		t.Fatalf("status = %d Retry-After %q, want 429 with Retry-After 1", status, header.Get("Retry-After"))
+	}
+	got := terminalLines(logs.text())
+	if len(got) != 1 || got[0] != `model=m1] all targets failed — 0 hop(s) tried across 3 pass(es); answering 429 to the client` {
+		t.Fatalf("closing lines = %q, want exactly one naming zero hops, three passes and the 429;\nserve.log:\n%s", got, logs.text())
+	}
+	if a.hits() != 0 {
+		t.Errorf("upstream a hits = %d, want 0 (a saturated account is never contacted)", a.hits())
 	}
 }

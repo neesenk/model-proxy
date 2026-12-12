@@ -1,6 +1,7 @@
 package login
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -26,7 +27,7 @@ func TestRequestUserCode(t *testing.T) {
 	}))
 	defer srv.Close()
 	opts := &CodexLoginServerOptions{UsercodeURL: srv.URL, HTTPClient: &http.Client{Timeout: 5 * time.Second}}
-	uc, err := RequestUserCode(opts, provider.CodexOAuthClientID)
+	uc, err := RequestUserCodeContext(context.Background(), opts, provider.CodexOAuthClientID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,17 +60,28 @@ func TestPollForToken_PendingThenSuccess(t *testing.T) {
 		fmt.Fprint(w, `{"authorization_code":"authcode-1","code_challenge":"cc","code_verifier":"cv-1"}`)
 	}))
 	defer srv.Close()
-	opts := &CodexLoginServerOptions{DeviceTokURL: srv.URL, HTTPClient: &http.Client{Timeout: 5 * time.Second}}
-	cs, err := PollForToken(opts, "daid", "uc", 0) // interval=0 → defaults to 5
+	var waits []time.Duration
+	opts := &CodexLoginServerOptions{
+		DeviceTokURL: srv.URL,
+		HTTPClient:   &http.Client{Timeout: 5 * time.Second},
+		pollWait: func(ctx context.Context, d time.Duration) error {
+			waits = append(waits, d)
+			return ctx.Err()
+		},
+	}
+	cs, err := PollForTokenContext(context.Background(), opts, "daid", "uc", 0) // interval=0 → defaults to 5s
 	if err != nil {
 		t.Fatalf("poll: %v", err)
 	}
 	if cs.AuthorizationCode != "authcode-1" || cs.CodeVerifier != "cv-1" {
 		t.Errorf("got %+v", cs)
 	}
+	if len(waits) != 2 || waits[0] != 5*time.Second || waits[1] != 5*time.Second {
+		t.Errorf("pending poll waits = %v, want [5s 5s]", waits)
+	}
 }
 
-// TestPollForToken_SlowDownIncreasesInterval verifies slow_down bumps interval.
+// TestPollForToken_SlowDownThenSuccess verifies slow_down bumps interval by +5s.
 func TestPollForToken_SlowDownThenSuccess(t *testing.T) {
 	var n int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -82,10 +94,24 @@ func TestPollForToken_SlowDownThenSuccess(t *testing.T) {
 		fmt.Fprint(w, `{"authorization_code":"a","code_verifier":"v"}`)
 	}))
 	defer srv.Close()
-	opts := &CodexLoginServerOptions{DeviceTokURL: srv.URL, HTTPClient: &http.Client{Timeout: 5 * time.Second}}
-	_, err := PollForToken(opts, "d", "u", 0)
+	var waits []time.Duration
+	opts := &CodexLoginServerOptions{
+		DeviceTokURL: srv.URL,
+		HTTPClient:   &http.Client{Timeout: 5 * time.Second},
+		pollWait: func(ctx context.Context, d time.Duration) error {
+			waits = append(waits, d)
+			return ctx.Err()
+		},
+	}
+	cs, err := PollForTokenContext(context.Background(), opts, "d", "u", 0)
 	if err != nil {
 		t.Fatalf("poll: %v", err)
+	}
+	if cs.AuthorizationCode != "a" || cs.CodeVerifier != "v" {
+		t.Errorf("got %+v", cs)
+	}
+	if len(waits) != 1 || waits[0] != 10*time.Second {
+		t.Errorf("slow_down poll waits = %v, want [10s] (default 5s + 5s slow_down)", waits)
 	}
 }
 
@@ -99,7 +125,7 @@ func TestPollForToken_AccessDenied(t *testing.T) {
 	}))
 	defer srv.Close()
 	opts := &CodexLoginServerOptions{DeviceTokURL: srv.URL, HTTPClient: &http.Client{Timeout: 5 * time.Second}}
-	_, err := PollForToken(opts, "d", "u", 0)
+	_, err := PollForTokenContext(context.Background(), opts, "d", "u", 0)
 	if err == nil || !strings.Contains(err.Error(), "denied") {
 		t.Fatalf("expected denial error, got %v", err)
 	}
@@ -116,7 +142,7 @@ func TestExchangeCodeForTokens(t *testing.T) {
 	}))
 	defer srv.Close()
 	opts := &CodexLoginServerOptions{TokenURL: srv.URL, HTTPClient: &http.Client{Timeout: 5 * time.Second}}
-	af, err := ExchangeCodeForTokens(opts, provider.CodexOAuthClientID, "authcode", "verifier")
+	af, err := ExchangeCodeForTokensContext(context.Background(), opts, provider.CodexOAuthClientID, "authcode", "verifier")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +165,7 @@ func TestRequestUserCode_MissingFieldsNoBodyEcho(t *testing.T) {
 	}))
 	defer srv.Close()
 	opts := &CodexLoginServerOptions{UsercodeURL: srv.URL, HTTPClient: &http.Client{Timeout: 5 * time.Second}}
-	_, err := RequestUserCode(opts, provider.CodexOAuthClientID)
+	_, err := RequestUserCodeContext(context.Background(), opts, provider.CodexOAuthClientID)
 	if err == nil {
 		t.Fatal("missing fields: want error, got nil")
 	}
@@ -165,7 +191,7 @@ func TestExchangeCodeForTokens_MissingAccessTokenNoBodyEcho(t *testing.T) {
 	}))
 	defer srv.Close()
 	opts := &CodexLoginServerOptions{TokenURL: srv.URL, HTTPClient: &http.Client{Timeout: 5 * time.Second}}
-	_, err := ExchangeCodeForTokens(opts, provider.CodexOAuthClientID, "authcode", "verifier")
+	_, err := ExchangeCodeForTokensContext(context.Background(), opts, provider.CodexOAuthClientID, "authcode", "verifier")
 	if err == nil {
 		t.Fatal("missing access_token: want error, got nil")
 	}
@@ -187,7 +213,7 @@ func TestExchangeCodeForTokens_Non200KeepsBodyEcho(t *testing.T) {
 	}))
 	defer srv.Close()
 	opts := &CodexLoginServerOptions{TokenURL: srv.URL, HTTPClient: &http.Client{Timeout: 5 * time.Second}}
-	_, err := ExchangeCodeForTokens(opts, provider.CodexOAuthClientID, "authcode", "verifier")
+	_, err := ExchangeCodeForTokensContext(context.Background(), opts, provider.CodexOAuthClientID, "authcode", "verifier")
 	if err == nil || !strings.Contains(err.Error(), "upstream auth broker broken") {
 		t.Errorf("non-200 error must keep the body echo, got %v", err)
 	}

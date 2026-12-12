@@ -37,7 +37,7 @@ func mkResponsesReasoningReq(effort string) string {
 // reasoning_effort is emitted alongside it.
 func TestEffortProfile_ThinkingDialectWithEnum(t *testing.T) {
 	out, err := convertResponsesRequestToOpenAIFor([]byte(mkResponsesReasoningReq("medium")),
-		convertReqOpts{ReasoningDialect: ReasoningThinking, ReasoningEffortEnum: testDeepseekEnum, ImageOK: true})
+		RequestOptions{ReasoningDialect: ReasoningThinking, ReasoningEffortEnum: testDeepseekEnum, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestEffortProfile_ThinkingDialectWithEnum(t *testing.T) {
 	// With an enum, minimal is a real low level — the switch stays ENABLED
 	// (legacy none/minimal→disabled applies only without an enum).
 	out, err = convertResponsesRequestToOpenAIFor([]byte(mkResponsesReasoningReq("minimal")),
-		convertReqOpts{ReasoningDialect: ReasoningThinking, ReasoningEffortEnum: testDeepseekEnum, ImageOK: true})
+		RequestOptions{ReasoningDialect: ReasoningThinking, ReasoningEffortEnum: testDeepseekEnum, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestEffortProfile_ThinkingDialectWithEnum(t *testing.T) {
 	// none still disables the switch; deepseek's enum has no "none" entry, so
 	// no reasoning_effort is emitted.
 	out, err = convertResponsesRequestToOpenAIFor([]byte(mkResponsesReasoningReq("none")),
-		convertReqOpts{ReasoningDialect: ReasoningThinking, ReasoningEffortEnum: testDeepseekEnum, ImageOK: true})
+		RequestOptions{ReasoningDialect: ReasoningThinking, ReasoningEffortEnum: testDeepseekEnum, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestEffortProfile_ThinkingDialectWithEnum(t *testing.T) {
 // thinking+reasoning_effort together). "off" is expressed as the low enum.
 func TestEffortProfile_EnumOnlyReplacesSwitch(t *testing.T) {
 	out, err := convertResponsesRequestToOpenAIFor([]byte(mkResponsesReasoningReq("high")),
-		convertReqOpts{ReasoningDialect: ReasoningThinking, ReasoningEffortEnum: testKimiK3Enum, ReasoningEffortOnly: true, ImageOK: true})
+		RequestOptions{ReasoningDialect: ReasoningThinking, ReasoningEffortEnum: testKimiK3Enum, ReasoningEffortOnly: true, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestEffortProfile_EnumOnlyReplacesSwitch(t *testing.T) {
 	}
 
 	out, err = convertResponsesRequestToOpenAIFor([]byte(mkResponsesReasoningReq("none")),
-		convertReqOpts{ReasoningDialect: ReasoningThinking, ReasoningEffortEnum: testKimiK3Enum, ReasoningEffortOnly: true, ImageOK: true})
+		RequestOptions{ReasoningDialect: ReasoningThinking, ReasoningEffortEnum: testKimiK3Enum, ReasoningEffortOnly: true, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestEffortProfile_EnumOnlyReplacesSwitch(t *testing.T) {
 // enable_thinking dialect + enum (qwen3.8): switch plus mapped enum value.
 func TestEffortProfile_EnableThinkingDialectWithEnum(t *testing.T) {
 	out, err := convertResponsesRequestToOpenAIFor([]byte(mkResponsesReasoningReq("high")),
-		convertReqOpts{ReasoningDialect: ReasoningEnableThinking, ReasoningEffortEnum: testQwen38Enum, ImageOK: true})
+		RequestOptions{ReasoningDialect: ReasoningEnableThinking, ReasoningEffortEnum: testQwen38Enum, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestEffortProfile_EnableThinkingDialectWithEnum(t *testing.T) {
 
 	// none disables the switch and emits no enum value.
 	out, err = convertResponsesRequestToOpenAIFor([]byte(mkResponsesReasoningReq("none")),
-		convertReqOpts{ReasoningDialect: ReasoningEnableThinking, ReasoningEffortEnum: testQwen38Enum, ImageOK: true})
+		RequestOptions{ReasoningDialect: ReasoningEnableThinking, ReasoningEffortEnum: testQwen38Enum, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestEffortProfile_UnknownEffortClampsToHigh(t *testing.T) {
 	// r→chat, default dialect.
 	d := NewDiagnostics()
 	out, err := convertResponsesRequestToOpenAIFor([]byte(mkResponsesReasoningReq("persistent")),
-		convertReqOpts{ReasoningDialect: ReasoningEffort, Diag: d, ImageOK: true})
+		RequestOptions{ReasoningDialect: ReasoningEffort, Diag: d, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestEffortProfile_UnknownEffortClampsToHigh(t *testing.T) {
 	// r→chat, thinking dialect with enum: the clamped high hits the enum.
 	d = NewDiagnostics()
 	out, err = convertResponsesRequestToOpenAIFor([]byte(mkResponsesReasoningReq("persistent")),
-		convertReqOpts{ReasoningDialect: ReasoningThinking, ReasoningEffortEnum: testDeepseekEnum, Diag: d, ImageOK: true})
+		RequestOptions{ReasoningDialect: ReasoningThinking, ReasoningEffortEnum: testDeepseekEnum, Diag: d, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ func TestEffortProfile_UnknownEffortClampsToHigh(t *testing.T) {
 // reasoning_effort key in thinking mode, legacy none/minimal→disabled).
 func TestEffortProfile_NilEnumUnchanged(t *testing.T) {
 	out, err := convertResponsesRequestToOpenAIFor([]byte(mkResponsesReasoningReq("minimal")),
-		convertReqOpts{ReasoningDialect: ReasoningThinking, ImageOK: true})
+		RequestOptions{ReasoningDialect: ReasoningThinking, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ func TestEffortProfile_ReasoningEffortDialectWithEnum(t *testing.T) {
 		{"none", "low"}, // off maps to low — no disabled switch exists
 	} {
 		out, err := convertResponsesRequestToOpenAIFor([]byte(mkResponsesReasoningReq(tc.in)),
-			convertReqOpts{ReasoningDialect: ReasoningEffort, ReasoningEffortEnum: testStepPlanEnum, ImageOK: true})
+			RequestOptions{ReasoningDialect: ReasoningEffort, ReasoningEffortEnum: testStepPlanEnum, ImageOK: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -253,7 +253,7 @@ func TestEffortProfile_ReasoningEffortDialectWithEnum(t *testing.T) {
 	// Without an enum the dialect stays the pure pass-through (OpenAI-shaped
 	// endpoints take the canonical ladder as-is).
 	out, err := convertResponsesRequestToOpenAIFor([]byte(mkResponsesReasoningReq("xhigh")),
-		convertReqOpts{ReasoningDialect: ReasoningEffort, ImageOK: true})
+		RequestOptions{ReasoningDialect: ReasoningEffort, ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}

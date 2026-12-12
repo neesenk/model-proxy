@@ -35,14 +35,6 @@ func (d *Diagnostics) Add(code, detail string) {
 	d.mu.Unlock()
 }
 
-// Addf records one formatted diagnostic.
-func (d *Diagnostics) Addf(code, format string, args ...any) {
-	if d == nil {
-		return
-	}
-	d.Add(code, fmt.Sprintf(format, args...))
-}
-
 // Items returns a detached copy, oldest first.
 func (d *Diagnostics) Items() []Diagnostic {
 	if d == nil {

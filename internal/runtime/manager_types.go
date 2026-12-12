@@ -114,70 +114,6 @@ func (p Pin) ExpiresLabel(now time.Time) string {
 	return "expires in " + d.Round(time.Second).String()
 }
 
-// Latch is a session-scoped route-tier escalation: after enough consecutive
-// bad runs the session is pinned to Target for the Dwell window. It is memory-
-// only, not persisted, and cleared on ReplaceGeneration — same lifecycle as
-// session sticky. Latches are keyed by latchKey (session + route), like the
-// repeat_turn window: one route's bad runs never reset or escalate another's.
-type Latch struct {
-	Target  string    `json:"target"`
-	Since   time.Time `json:"since"`
-	BadRuns int       `json:"bad_runs"`
-}
-
-// latchKey identifies one session's escalation latch on one exposed route.
-type latchKey struct {
-	SessionKey string
-	Route      string
-}
-
-// LatchOutcome is one request outcome applied to the (session, route) latch by
-// Manager.RecordLatchOutcome in a single critical section.
-type LatchOutcome struct {
-	SessionKey string
-	Route      string
-	Now        time.Time
-	// Dwell is the latch expiry window (escalation.dwell): a latch whose Since
-	// is older than Dwell is treated as absent.
-	Dwell time.Duration
-	// Consecutive is the escalation threshold: when the bad-run streak reaches
-	// it, the latch escalates to Target, Since refreshes and the streak resets.
-	Consecutive int
-	// Target is the latch target applied on escalation ("provider/model" or
-	// "grade:<name>"). It is only written when the streak reaches Consecutive.
-	Target string
-	// BadSignals is the number of bad-run increments this outcome contributes
-	// (multiple configured bad signals may fire on one outcome).
-	BadSignals int
-	// Good marks a committed run with no bad signals: it resets the bad-run
-	// streak of an existing latch but keeps Target/Since (hysteresis).
-	Good bool
-}
-
-// repeatTurnKey identifies one session's routing window on one exposed route.
-// The window is memory-only, generation-scoped, and bounded.
-type repeatTurnKey struct {
-	SessionKey string
-	Route      string
-}
-
-// repeatTurnEntry is one observed turn fingerprint with its observation time.
-type repeatTurnEntry struct {
-	TurnKey string
-	At      time.Time
-}
-
-// repeatTurnWindow holds the recent turn keys for one (session, route). It is
-// bounded by maxRepeatTurnWindowEntries to prevent unbounded growth.
-type repeatTurnWindow struct {
-	Entries []repeatTurnEntry
-}
-
-// maxRepeatTurnWindowEntries caps the per-(session,route) window. The value
-// covers many agentic sub-requests within one dwell window without unbounded
-// memory growth.
-const maxRepeatTurnWindowEntries = 64
-
 // ModelKey scopes model failures and learned parameter incompatibilities to one
 // provider/model pair.
 type ModelKey struct {
@@ -193,7 +129,6 @@ type PersistedHealth struct {
 	CircuitOpenUntil time.Time            `json:"circuit_open_until,omitempty"`
 	Frozen           bool                 `json:"frozen,omitempty"`
 	ModelLocks       map[string]time.Time `json:"model_locks,omitempty"`
-	ParamBlock       map[string][]string  `json:"param_block,omitempty"`
 }
 
 // PersistSnapshot is an atomic, detached view suitable for durable encoding.
@@ -232,13 +167,6 @@ type ModelLockStatus struct {
 	LockedUntil time.Time
 }
 
-// QualityStatus is the detached per-provider quality EWMA state, decayed to
-// the snapshot's capture time.
-type QualityStatus struct {
-	ErrorRate        float64 // 0..1
-	TTFTMilliseconds int64
-}
-
 // CredentialDenial is one account's credential failure proven on the
 // forwarding path (an upstream 401 after refresh, an account-disablement
 // code, a lapsed plan subscription). Class uses the credential vocabulary the
@@ -259,7 +187,6 @@ type DashboardSnapshot struct {
 	Sticky     map[string]Sticky
 	Pins       map[string]Pin
 	Quotas     map[string]*provider.QuotaSnapshot
-	Quality    map[string]QualityStatus
 	// CredentialDenials carries the forwarding-path credential failures (see
 	// CredentialDenial) keyed by runtime provider key.
 	CredentialDenials map[string]CredentialDenial
@@ -316,14 +243,9 @@ type ScheduleInput struct {
 	// with the same sliding-dwell sticky mechanics, sessionless requests
 	// rotate per request). Pin narrowing, disabled-model filtering and
 	// availability gating apply identically under both strategies.
-	Strategy string
-	// Quality weights (surplus-units penalty per unit of decayed EWMA). Zero
-	// weights mean "no data / disabled" and reproduce the pre-quality ordering
-	// exactly.
-	QualityErrWeight  float64
-	QualityTTFTWeight float64
-	Commit            bool
-	Generation        uint64
+	Strategy   string
+	Commit     bool
+	Generation uint64
 	// IgnorePins renders the schedule as if no operator pin existed. Only
 	// meaningful for read-only previews (Commit=false): the dashboard overlays
 	// the pin on the DEFAULT chain instead of showing the pin-narrowed chain,
@@ -343,9 +265,6 @@ type ScheduleInput struct {
 type ScheduleFacts struct {
 	Billing provider.BillingClass
 	Surplus float64
-	// QualityPenalty is subtracted from Surplus for ordering (and the sticky
-	// switch-margin comparison); Surplus itself stays the pure quota pace score.
-	QualityPenalty float64
 }
 
 type ScheduleResult struct {

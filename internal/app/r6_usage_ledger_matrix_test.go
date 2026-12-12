@@ -48,9 +48,9 @@ func (l *lineReadCloser) Read(p []byte) (int, error) {
 
 func (l *lineReadCloser) Close() error { return nil }
 
-// matrixLedgers feeds one response body through both ledgers and returns
-// their four-bucket readings.
-func matrixLedgers(t *testing.T, body []byte) (counters.TokenUsage, requestlog.Usage) {
+// matrixLedgers feeds one response body through the authoritative UsageScanner
+// and returns its four-bucket reading.
+func matrixLedgers(t *testing.T, body []byte) counters.TokenUsage {
 	t.Helper()
 	tc := counters.NewTokenCounter()
 	key := counters.TokenKey{Provider: "p", Model: "m"}
@@ -68,23 +68,16 @@ func matrixLedgers(t *testing.T, body []byte) (counters.TokenUsage, requestlog.U
 	if err := s.Close(); err != nil {
 		t.Fatalf("scanner close: %v", err)
 	}
-	return tc.Snapshot()[key], requestlog.ExtractUsage(string(body))
+	return tc.Snapshot()[key]
 }
 
-// assertLedger checks one sample: the two ledgers agree, and both equal the
-// sample's absolute truth.
+// assertLedger checks one sample against the authoritative UsageScanner.
 func assertLedger(t *testing.T, label string, body []byte, want requestlog.Usage) {
 	t.Helper()
-	sc, rl := matrixLedgers(t, body)
+	sc := matrixLedgers(t, body)
 	got := requestlog.Usage{Input: sc.Input, Output: sc.Output, CacheRead: sc.CacheRead, CacheCreation: sc.CacheCreation}
-	if got != rl {
-		t.Errorf("%s: ledgers diverge — counters=%+v requestlog=%+v (truth %+v)", label, got, rl, want)
-	}
 	if got != want {
 		t.Errorf("%s: counters = %+v, want %+v", label, got, want)
-	}
-	if rl != want {
-		t.Errorf("%s: requestlog = %+v, want %+v", label, rl, want)
 	}
 }
 
@@ -294,15 +287,11 @@ func TestUsageLedgerMatrix_RecordedWireStreams(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read fixture: %v", err)
 		}
-		sc, rl := matrixLedgers(t, raw)
-		got := requestlog.Usage{Input: sc.Input, Output: sc.Output, CacheRead: sc.CacheRead, CacheCreation: sc.CacheCreation}
-		if got != rl {
-			t.Errorf("%s: ledgers diverge — counters=%+v requestlog=%+v", e.Name(), got, rl)
-		}
-		total.Input += rl.Input
-		total.Output += rl.Output
-		total.CacheRead += rl.CacheRead
-		total.CacheCreation += rl.CacheCreation
+		sc := matrixLedgers(t, raw)
+		total.Input += sc.Input
+		total.Output += sc.Output
+		total.CacheRead += sc.CacheRead
+		total.CacheCreation += sc.CacheCreation
 	}
 	if files == 0 {
 		t.Fatalf("no recorded .sse streams under %s", dir)

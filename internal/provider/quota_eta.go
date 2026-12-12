@@ -1,22 +1,14 @@
 package provider
 
 import (
-	"encoding/json"
 	"model-proxy/internal/display"
-	"os"
-	"path/filepath"
 	"time"
 )
 
 // quota_eta.go: exhaustion prediction ("at the current burn rate the ultimate
 // window runs out in ~40m"). The estimate is DISPLAY-ONLY — scheduling never
-// reads it. Two producers set QuotaSnapshot.ExhaustionEta:
-//
-//   - the daemon's quota tracker (internal/runtime), on every committed poll,
-//     using the previously committed Manager snapshot as baseline;
-//   - DecorateExhaustionEta, for the `usage` CLI — a separate process that
-//     live-fetches a single snapshot, so its only baseline is the tracker's
-//     last persisted snapshot in ~/.model-proxy/quota_state.json.
+// reads it. The daemon's quota tracker (internal/runtime) computes it on every
+// committed poll using the previously committed Manager snapshot as baseline.
 
 // DefaultEtaMaxGap bounds the snapshot gap the CLI decoration accepts: the
 // default poll interval is 5m, so 3× that = 15m. A wider gap means the daemon
@@ -71,6 +63,18 @@ func ultimateWindow(s *QuotaSnapshot) *QuotaWindow {
 	return nil
 }
 
+// ultimateRemaining returns the RemainingPct of the window marked Ultimate, or
+// -1 if there is none (the parser then can't derive a scheduling base). Shared
+// by the codex/zhipu/volcengine/aqp quota parsers.
+func ultimateRemaining(windows []QuotaWindow) float64 {
+	for _, w := range windows {
+		if w.Ultimate {
+			return w.RemainingPct
+		}
+	}
+	return -1
+}
+
 // exhaustionHint renders the CLI window-line suffix "· 按当前速率 ~40m 后耗尽"
 // (Gray; "" when there is no prediction or it is already in the past).
 func exhaustionHint(eta, now time.Time) string {
@@ -79,51 +83,4 @@ func exhaustionHint(eta, now time.Time) string {
 		return ""
 	}
 	return display.Gray(" · 按当前速率 ~" + display.FormatDuration(secs) + " 后耗尽")
-}
-
-// DecorateExhaustionEta sets s.ExhaustionEta for the `usage` CLI: the CLI
-// live-fetches one snapshot, so the burn-rate baseline is the daemon tracker's
-// last persisted snapshot (~/.model-proxy/quota_state.json). Best-effort — no
-// daemon/no file/stale file/pooled virtual keys all yield no prediction, never
-// an error. Keyed by plain provider name; pooled accounts (state keys are
-// "name#accountID" virtuals) get no CLI prediction.
-func DecorateExhaustionEta(providerName string, s *QuotaSnapshot) {
-	if s == nil || s.Err != "" {
-		return
-	}
-	if s.AsOf.IsZero() {
-		s.AsOf = time.Now()
-	}
-	s.ExhaustionEta = EstimateExhaustionEta(loadPersistedQuotaBaseline(providerName), s, DefaultEtaMaxGap)
-}
-
-// loadPersistedQuotaBaseline reads the daemon-persisted snapshot for
-// providerName from ~/.model-proxy/quota_state.json. Read-only projection of
-// the format internal/runtime.PersistedQuotaSnapshot writes (the write owner —
-// provider cannot import runtime, that would be an import cycle); only the
-// fields EstimateExhaustionEta needs are decoded. Returns nil on any failure.
-func loadPersistedQuotaBaseline(providerName string) *QuotaSnapshot {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return nil
-	}
-	data, err := os.ReadFile(filepath.Join(home, ".model-proxy", "quota_state.json"))
-	if err != nil {
-		return nil
-	}
-	var wrap struct {
-		Providers map[string]struct {
-			Windows []QuotaWindow `json:"windows"`
-			AsOf    time.Time     `json:"as_of"`
-			Err     string        `json:"err"`
-		} `json:"providers"`
-	}
-	if err := json.Unmarshal(data, &wrap); err != nil {
-		return nil
-	}
-	p, ok := wrap.Providers[providerName]
-	if !ok {
-		return nil
-	}
-	return &QuotaSnapshot{Windows: p.Windows, AsOf: p.AsOf, Err: p.Err}
 }

@@ -21,13 +21,12 @@ import (
 	"time"
 
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/forward"
 	mcpkg "model-proxy/internal/mcp"
 	"model-proxy/internal/observe/counters"
-	observeevents "model-proxy/internal/observe/events"
 	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/observe/requestlog"
 	"model-proxy/internal/provider"
-	"model-proxy/internal/targetexec"
 	"model-proxy/internal/webauth"
 )
 
@@ -179,14 +178,14 @@ func (p *Proxy) serveMCP(w http.ResponseWriter, r *http.Request) {
 	// writer's captured status/provider). The Live monitor's contract mirrors
 	// the LLM surface: every start pairs an end with a stable request_id.
 	if p.events != nil {
-		p.events.Publish(observeevents.Event{Type: "start", Ts: started.UnixMilli(), RequestID: requestID, Agent: ident.uaAgent, Protocol: "mcp", Exposed: name})
+		p.events.Publish(counters.Event{Type: "start", Ts: started.UnixMilli(), RequestID: requestID, Agent: ident.uaAgent, Protocol: "mcp", Exposed: name})
 		lw := &mcpLiveWriter{ResponseWriter: w, status: http.StatusOK}
 		defer func() {
 			agent := ident.uaAgent
 			if ident.resolvedAgent != "" {
 				agent = ident.resolvedAgent
 			}
-			p.events.Publish(observeevents.Event{
+			p.events.Publish(counters.Event{
 				Type:      "end",
 				Ts:        time.Now().UnixMilli(),
 				RequestID: requestID,
@@ -234,12 +233,6 @@ func (p *Proxy) serveMCP(w http.ResponseWriter, r *http.Request) {
 		body, err = io.ReadAll(limited)
 		if err != nil {
 			http.Error(w, "mcp: request body too large or unreadable", http.StatusRequestEntityTooLarge)
-			return
-		}
-		var ok bool
-		body, ok = p.mcpGuardScan(snap, name, requestID, body)
-		if !ok {
-			http.Error(w, "mcp: request blocked by outbound guard", http.StatusBadRequest)
 			return
 		}
 	}
@@ -743,7 +736,7 @@ func (p *Proxy) mcpCallerGone(w http.ResponseWriter, r *http.Request, name strin
 	}
 	mcpSetLiveStatus(w, mcpStatusClientGone)
 	method := mcpMethodLabel(frame, httpMethod)
-	if cause := targetexec.ServerCloseCause(r.Context()); cause != nil {
+	if cause := forward.ServerCloseCause(r.Context()); cause != nil {
 		logx.Warnf("[mcp %s] %s abandoned without a verdict — server closed the client connection before %s answered (%v)",
 			name, method, waitedOn, cause)
 	} else {

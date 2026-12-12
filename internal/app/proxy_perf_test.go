@@ -6,10 +6,8 @@ import (
 	"io"
 	"log"
 	configdomain "model-proxy/internal/config"
-	"model-proxy/internal/providerbuild"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -64,11 +62,6 @@ func newProxyServerP(t testing.TB, upstreamURL, auth string, modelMap map[string
 			"t": {OpenAIBaseURL: upstreamURL, Provider: testProviderID, Models: provModels},
 		},
 		Routes: routes,
-		// The forward benchmarks measure rewrite/forward overhead; the secret
-		// guard scans the full body on every request (its own cost belongs to
-		// its own guard benchmarks). A zero-value Guard config defaults to
-		// "log" (scan on), which would silently dominate the LargeBody case.
-		Guard: configdomain.GuardConfig{Secrets: "off"},
 	}
 	p := newTestProxy(t, cfg)
 	return p, httptest.NewServer(http.HandlerFunc(p.Handler))
@@ -119,320 +112,78 @@ func largeBody() []byte {
 
 // --- benchmarks ---
 
-// BenchmarkProxy_Forward_NoMap: small body, forward with NO model rewrite
-// (identity model_map: target model == called model, so RewriteModel is a
-// passthrough). A nil model_map would configure NO route at all and measure
-// the no-route error path instead of a real forward.
+func benchProxyForward(b *testing.B, handler http.HandlerFunc, modelMap map[string]string, body []byte, withReqLog bool, timeout time.Duration) {
+	b.Helper()
+	silenceLog(b)
+	up := newUpstream(handler)
+	defer up.Close()
+	pxp, px := newProxyServerP(b, up.URL, "static", modelMap)
+	defer px.Close()
+	if withReqLog {
+		l := requestlog.New(requestlog.Options{
+			Directory: b.TempDir(), MaxFileSize: 1 << 30, MaxBodyBytes: 1 << 20,
+		})
+		go l.Run()
+		defer l.Shutdown()
+		pxp.reqLog = l
+	}
+	cli := &http.Client{Timeout: timeout}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		resp, err := cli.Post(px.URL+"/v1/messages", "application/json", bytes.NewReader(body))
+		if err != nil {
+			b.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			b.Fatalf("forward returned %d", resp.StatusCode)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+}
+
+func fixedJSONHandler(size int) http.HandlerFunc {
+	payload := bytes.Repeat([]byte("y"), size)
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		w.Write(payload)
+	}
+}
+
+var (
+	identityBenchMap  = map[string]string{"claude-opus-4-7": "claude-opus-4-7"}
+	rewrittenBenchMap = map[string]string{"claude-opus-4-7": "glm-5.2"}
+)
+
 func BenchmarkProxy_Forward_NoMap(b *testing.B) {
-	silenceLog(b)
-	up := newUpstream(jsonOK)
-	defer up.Close()
-	px := newProxyServer(b, up.URL, "static", map[string]string{"claude-opus-4-7": "claude-opus-4-7"})
-	defer px.Close()
-	body := smallBody()
-	cli := &http.Client{Timeout: 10 * time.Second}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		resp, err := cli.Post(px.URL+"/v1/messages", "application/json", bytes.NewReader(body))
-		if err != nil {
-			b.Fatal(err)
-		}
-		// A non-200 means the benchmark is measuring an error path (e.g. no
-		// matching route), not a real forward — fail loudly instead of
-		// reporting meaningless numbers.
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			b.Fatalf("forward returned %d", resp.StatusCode)
-		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-	}
+	benchProxyForward(b, jsonOK, identityBenchMap, smallBody(), false, 10*time.Second)
 }
 
-// BenchmarkProxy_Forward_WithMap: small body, model_map hit (triggers rewriteModel: unmarshal+marshal the whole body).
 func BenchmarkProxy_Forward_WithMap(b *testing.B) {
-	silenceLog(b)
-	up := newUpstream(jsonOK)
-	defer up.Close()
-	mm := map[string]string{"claude-opus-4-7": "glm-5.2"}
-	px := newProxyServer(b, up.URL, "static", mm)
-	defer px.Close()
-	body := smallBody()
-	cli := &http.Client{Timeout: 10 * time.Second}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		resp, err := cli.Post(px.URL+"/v1/messages", "application/json", bytes.NewReader(body))
-		if err != nil {
-			b.Fatal(err)
-		}
-		// A non-200 means the benchmark is measuring an error path (e.g. no
-		// matching route), not a real forward — fail loudly instead of
-		// reporting meaningless numbers.
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			b.Fatalf("forward returned %d", resp.StatusCode)
-		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-	}
+	benchProxyForward(b, jsonOK, rewrittenBenchMap, smallBody(), false, 10*time.Second)
 }
 
-// BenchmarkProxy_Forward_WithMap_LargeBody: large body, model_map hit, amplifying rewriteModel's json cost.
 func BenchmarkProxy_Forward_WithMap_LargeBody(b *testing.B) {
-	silenceLog(b)
-	up := newUpstream(jsonOK)
-	defer up.Close()
-	mm := map[string]string{"claude-opus-4-7": "glm-5.2"}
-	px := newProxyServer(b, up.URL, "static", mm)
-	defer px.Close()
-	body := largeBody()
-	cli := &http.Client{Timeout: 10 * time.Second}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		resp, err := cli.Post(px.URL+"/v1/messages", "application/json", bytes.NewReader(body))
-		if err != nil {
-			b.Fatal(err)
-		}
-		// A non-200 means the benchmark is measuring an error path (e.g. no
-		// matching route), not a real forward — fail loudly instead of
-		// reporting meaningless numbers.
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			b.Fatalf("forward returned %d", resp.StatusCode)
-		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-	}
+	benchProxyForward(b, jsonOK, rewrittenBenchMap, largeBody(), false, 10*time.Second)
 }
 
-// BenchmarkProxy_Forward_SSE: streaming (SSE) forwarding, 3 event chunks.
 func BenchmarkProxy_Forward_SSE(b *testing.B) {
-	silenceLog(b)
-	up := newUpstream(sseOK)
-	defer up.Close()
-	px := newProxyServer(b, up.URL, "static", map[string]string{"claude-opus-4-7": "claude-opus-4-7"})
-	defer px.Close()
-	body := smallBody()
-	cli := &http.Client{Timeout: 10 * time.Second}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		resp, err := cli.Post(px.URL+"/v1/messages", "application/json", bytes.NewReader(body))
-		if err != nil {
-			b.Fatal(err)
-		}
-		// A non-200 means the benchmark is measuring an error path (e.g. no
-		// matching route), not a real forward — fail loudly instead of
-		// reporting meaningless numbers.
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			b.Fatalf("forward returned %d", resp.StatusCode)
-		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-	}
+	benchProxyForward(b, sseOK, identityBenchMap, smallBody(), false, 10*time.Second)
 }
 
-// BenchmarkProxy_Forward_RequestLog_SmallBody measures the hot-path overhead of
-// per-request access logging on a small non-streaming response: bodycapture
-// tee + record construction + non-blocking enqueue. The logger writes to a temp dir
-// with a running loop, so the full pipeline (capture -> channel -> file write)
-// is exercised. Compare against BenchmarkProxy_Forward_NoMap (logging disabled)
-// to size the cost.
 func BenchmarkProxy_Forward_RequestLog_SmallBody(b *testing.B) {
-	silenceLog(b)
-	up := newUpstream(jsonOK)
-	defer up.Close()
-	pxp, px := newProxyServerP(b, up.URL, "static", map[string]string{"claude-opus-4-7": "claude-opus-4-7"})
-	defer px.Close()
-	// Wire a file-based request logger (running loop) onto the proxy.
-	dir := b.TempDir()
-	l := requestlog.New(requestlog.Options{
-		Directory: dir, MaxFileSize: 1 << 30, MaxBodyBytes: 1 << 20,
-	})
-	go l.Run()
-	defer l.Shutdown()
-	pxp.reqLog = l
-	body := smallBody()
-	cli := &http.Client{Timeout: 10 * time.Second}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		resp, err := cli.Post(px.URL+"/v1/messages", "application/json", bytes.NewReader(body))
-		if err != nil {
-			b.Fatal(err)
-		}
-		// A non-200 means the benchmark is measuring an error path (e.g. no
-		// matching route), not a real forward — fail loudly instead of
-		// reporting meaningless numbers.
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			b.Fatalf("forward returned %d", resp.StatusCode)
-		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-	}
+	benchProxyForward(b, jsonOK, identityBenchMap, smallBody(), true, 10*time.Second)
 }
 
-// BenchmarkProxy_Forward_RequestLog_LargeBody measures logging overhead with a
-// large response body, where the bodycapture tee cost (per-byte memory copy
-// into the bounded buffer) dominates. The upstream returns a ~64KB body.
 func BenchmarkProxy_Forward_RequestLog_LargeBody(b *testing.B) {
-	silenceLog(b)
-	up := newUpstream(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("content-type", "application/json")
-		w.Write(bytes.Repeat([]byte("y"), 64*1024))
-	})
-	defer up.Close()
-	pxp, px := newProxyServerP(b, up.URL, "static", map[string]string{"claude-opus-4-7": "claude-opus-4-7"})
-	defer px.Close()
-	dir := b.TempDir()
-	l := requestlog.New(requestlog.Options{
-		Directory: dir, MaxFileSize: 1 << 30, MaxBodyBytes: 1 << 20,
-	})
-	go l.Run()
-	defer l.Shutdown()
-	pxp.reqLog = l
-	body := smallBody()
-	cli := &http.Client{Timeout: 10 * time.Second}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		resp, err := cli.Post(px.URL+"/v1/messages", "application/json", bytes.NewReader(body))
-		if err != nil {
-			b.Fatal(err)
-		}
-		// A non-200 means the benchmark is measuring an error path (e.g. no
-		// matching route), not a real forward — fail loudly instead of
-		// reporting meaningless numbers.
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			b.Fatalf("forward returned %d", resp.StatusCode)
-		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-	}
+	benchProxyForward(b, fixedJSONHandler(64*1024), identityBenchMap, smallBody(), true, 10*time.Second)
 }
 
-// BenchmarkProxy_Forward_RequestLog_1MB measures logging overhead at the
-// max_body_bytes scale (1MB response): the bodycapture reader copies 1MB into
-// the bounded buffer per request. Sizes the per-byte copy cost that dominates
-// for large streaming responses.
 func BenchmarkProxy_Forward_RequestLog_1MB(b *testing.B) {
-	silenceLog(b)
-	up := newUpstream(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("content-type", "application/json")
-		w.Write(bytes.Repeat([]byte("y"), 1024*1024))
-	})
-	defer up.Close()
-	pxp, px := newProxyServerP(b, up.URL, "static", map[string]string{"claude-opus-4-7": "claude-opus-4-7"})
-	defer px.Close()
-	dir := b.TempDir()
-	l := requestlog.New(requestlog.Options{
-		Directory: dir, MaxFileSize: 1 << 30, MaxBodyBytes: 1 << 20,
-	})
-	go l.Run()
-	defer l.Shutdown()
-	pxp.reqLog = l
-	body := smallBody()
-	cli := &http.Client{Timeout: 30 * time.Second}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		resp, err := cli.Post(px.URL+"/v1/messages", "application/json", bytes.NewReader(body))
-		if err != nil {
-			b.Fatal(err)
-		}
-		// A non-200 means the benchmark is measuring an error path (e.g. no
-		// matching route), not a real forward — fail loudly instead of
-		// reporting meaningless numbers.
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			b.Fatalf("forward returned %d", resp.StatusCode)
-		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-	}
-}
-
-// BenchmarkProxy_Forward_Guard_LargeBody: clean ~64KB body with the guard
-// fully on (secrets=log + known secrets + decode + paths) — every request
-// pays the literal prefilter, so this sizes its cost on a large clean body.
-// Compare against BenchmarkProxy_Forward_WithMap_LargeBody (guard off).
-func BenchmarkProxy_Forward_Guard_LargeBody(b *testing.B) {
-	silenceLog(b)
-	up := newUpstream(jsonOK)
-	defer up.Close()
-	cfg := &configdomain.Config{
-		Listen: "127.0.0.1:0",
-		Providers: map[string]configdomain.Provider{
-			"t": {OpenAIBaseURL: up.URL, Provider: testProviderID, Models: []string{"claude-opus-4-7"}},
-		},
-		Routes: map[string][]configdomain.RouteTarget{"claude-opus-4-7": {{Provider: "t", Model: "claude-opus-4-7"}}},
-		Guard:  configdomain.GuardConfig{Secrets: "log", KnownSecrets: true, Decode: true, Paths: "log"},
-	}
-	p := newTestProxy(b, cfg)
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-	body := largeBody()
-	cli := &http.Client{Timeout: 10 * time.Second}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		resp, err := cli.Post(px.URL+"/v1/messages", "application/json", bytes.NewReader(body))
-		if err != nil {
-			b.Fatal(err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			b.Fatalf("forward returned %d", resp.StatusCode)
-		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-	}
-}
-
-// TestProxy_Guard_CleanBodyScanBudget guards the guard: clean-body scanning
-// runs on EVERY request, so the literal prefilter must keep it cheap. The
-// guard package measures ~0.3ms per 64KB body; the budget (race-aware, see
-// race_budget_*_test.go) keeps >10x headroom so a loaded CI machine cannot
-// flake.
-func TestProxy_Guard_CleanBodyScanBudget(t *testing.T) {
-	sc, err := buildGuardScanner(&configdomain.Config{Guard: configdomain.GuardConfig{KnownSecrets: true, Decode: true}},
-		[]providerbuild.Secret{{Value: "poolkey-" + strings.Repeat("wX9q", 8), Label: "pool:test#1/api_key"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	body := largeBody()
-	const scans = 20
-	start := time.Now()
-	for i := 0; i < scans; i++ {
-		if names := sc.Scan(body); len(names) != 0 {
-			t.Fatalf("clean body secret hit: %v", names)
-		}
-		if cats := sc.ScanPaths(body); len(cats) != 0 {
-			t.Fatalf("clean body path hit: %v", cats)
-		}
-		// The context-aware scan must short-circuit on the same literal gate:
-		// a clean body never pays the JSON structure walk.
-		if strong, weak := sc.ScanPathsContext(body); len(strong) != 0 || len(weak) != 0 {
-			t.Fatalf("clean body path-context hit: %v/%v", strong, weak)
-		}
-	}
-	if elapsed := time.Since(start); elapsed > guardScanBudget {
-		t.Errorf("guard clean-body scan: %d x 64KB took %s, budget %s", scans, elapsed, guardScanBudget)
-	}
+	benchProxyForward(b, fixedJSONHandler(1024*1024), identityBenchMap, smallBody(), true, 30*time.Second)
 }
 
 // BenchmarkAuthInject_AQP_ColdMint: AQP provider cache-miss path — every
@@ -445,13 +196,8 @@ func BenchmarkAuthInject_AQP_ColdMint(b *testing.B) {
 		fmt.Fprint(w, `{"retcode":0,"data":{"api_key":"cold-key-0123456789abcdef","project_id":"p"}}`)
 	})
 	defer mint.Close()
-	dir := b.TempDir()
-	cookiePath := dir + "/cookie.json"
-	cookieFile := `{"sso_session_cookie":"SSO_C=fake"}`
-	if err := os.WriteFile(cookiePath, []byte(cookieFile), 0o600); err != nil {
-		b.Fatal(err)
-	}
-	p := provider.NewAqpKeyProvider(mint.URL, cookiePath)
+	cookieStore := benchOAuthStore([]byte(`{"sso_session_cookie":"SSO_C=fake"}`))
+	p := provider.NewAqpKeyProviderWithStore(mint.URL, cookieStore)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -461,8 +207,14 @@ func BenchmarkAuthInject_AQP_ColdMint(b *testing.B) {
 	}
 }
 
+type benchOAuthStore []byte
+
+func (s benchOAuthStore) Load() ([]byte, error) { return s, nil }
+func (s benchOAuthStore) Save([]byte) error     { return nil }
+func (s benchOAuthStore) Delete() error         { return nil }
+
 // BenchmarkAuthInject_AQP_Cached: AQP provider cache hit (goes through the mutex).
-// Uses a mock mint server + a temp cookie file; Refresh once, then bench Inject (cache hit).
+// Uses a mock mint server + an in-memory cookie store; Refresh once, then bench Inject (cache hit).
 func BenchmarkAuthInject_AQP_Cached(b *testing.B) {
 	silenceLog(b)
 	mint := newUpstream(func(w http.ResponseWriter, r *http.Request) {
@@ -470,14 +222,8 @@ func BenchmarkAuthInject_AQP_Cached(b *testing.B) {
 		fmt.Fprint(w, `{"retcode":0,"data":{"api_key":"cached-key-0123456789abcdef","project_id":"p"}}`)
 	})
 	defer mint.Close()
-	// Temp cookie file.
-	dir := b.TempDir()
-	cookiePath := dir + "/cookie.json"
-	cookieFile := `{"sso_session_cookie":"SSO_C=fake"}`
-	if err := os.WriteFile(cookiePath, []byte(cookieFile), 0o600); err != nil {
-		b.Fatal(err)
-	}
-	p := provider.NewAqpKeyProvider(mint.URL, cookiePath)
+	cookieStore := benchOAuthStore([]byte(`{"sso_session_cookie":"SSO_C=fake"}`))
+	p := provider.NewAqpKeyProviderWithStore(mint.URL, cookieStore)
 	// Warm up: mint once to fill the cache.
 	if err := p.Refresh(); err != nil {
 		b.Fatal(err)
@@ -662,7 +408,7 @@ func claudeCodeBody(turns int) []byte {
 	const code = "func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {\n" +
 		"\tordered, decision := p.svc.Schedule(req.runtime.Cfg, req.exposed, req.sessionKey)\n" +
 		"\tfor index, target := range ordered {\n\t\tplan, err := planTarget(req.runtime, target, req.proto)\n" +
-		"\t\tif err != nil {\n\t\t\treturn serveResult{planningErr: true}\n\t\t}\n\t\t_, _, _ = index, plan, decision\n\t}\n" +
+		"\t\tif err != nil {\n\t\t\treturn serveResult{sawHard: true}\n\t\t}\n\t\t_, _, _ = index, plan, decision\n\t}\n" +
 		"\treturn serveResult{} // 中文注释：转发管线\n}\n"
 	var b bytes.Buffer
 	b.WriteString(`{"model":"claude-opus-4-7","max_tokens":32000,"stream":false,"system":[{"type":"text","text":`)
@@ -699,7 +445,6 @@ func BenchmarkProxy_Forward_ClaudeCodeBody_1MB(b *testing.B) {
 			"t": {AnthropicBaseURL: up.URL, Provider: testProviderID, Models: []string{"claude-opus-4-7"}},
 		},
 		Routes: map[string][]configdomain.RouteTarget{"claude-opus-4-7": {{Provider: "t", Model: "claude-opus-4-7"}}},
-		Guard:  configdomain.GuardConfig{Secrets: "log", KnownSecrets: true, Decode: true, Paths: "log"},
 	})
 	logger := requestlog.New(requestlog.Options{Directory: b.TempDir(), MaxFileSize: 1 << 30, MaxBodyBytes: 5 << 20})
 	go logger.Run()

@@ -5,7 +5,6 @@ package runtime
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"model-proxy/internal/provider"
@@ -16,14 +15,11 @@ import (
 type Manager struct {
 	mu sync.Mutex
 
-	generation  uint64
-	health      map[string]*providerHealth
-	sticky      map[string]Sticky
-	latch       map[latchKey]Latch
-	repeatTurns map[repeatTurnKey]*repeatTurnWindow
-	pins        map[string]Pin
-	modelLocks  map[ModelKey]*modelLock
-	paramBlock  map[ModelKey]map[string]bool
+	generation uint64
+	health     map[string]*providerHealth
+	sticky     map[string]Sticky
+	pins       map[string]Pin
+	modelLocks map[ModelKey]*modelLock
 	// disabledModels is the operator disable override (Web Status→Models
 	// toggle): a disabled (provider, model) is excluded from scheduling and
 	// from the exposed model list. It deliberately survives hot reloads
@@ -57,14 +53,6 @@ type Manager struct {
 	// every release while anyone waits (wakeSlotWaitersLocked).
 	slotFree    chan struct{}
 	slotWaiters int
-	// quality is copy-on-write: record paths (under m.mu) publish a NEW
-	// immutable map of providerQuality VALUES; readers load the pointer without
-	// the mutex so the scheduling critical section skips the decayed-status
-	// projection (map alloc + EWMA math per provider). Mutations are rare
-	// relative to DecideOrder calls, and each copies a map of provider-count
-	// size. Readers revalidate the loaded pointer after taking m.mu so a
-	// concurrent publication cannot cross a generation boundary unnoticed.
-	quality atomic.Pointer[map[string]providerQuality]
 	// now is the clock seam for failure-streak timing (RecordFailure's persist
 	// gate). nil = wall clock; in-package tests inject a fake so streak spans
 	// are advanced deterministically instead of sleeping. Struct-literal
@@ -87,20 +75,11 @@ func (m *Manager) ensureLocked() {
 	if m.sticky == nil {
 		m.sticky = make(map[string]Sticky)
 	}
-	if m.latch == nil {
-		m.latch = make(map[latchKey]Latch)
-	}
-	if m.repeatTurns == nil {
-		m.repeatTurns = make(map[repeatTurnKey]*repeatTurnWindow)
-	}
 	if m.pins == nil {
 		m.pins = make(map[string]Pin)
 	}
 	if m.modelLocks == nil {
 		m.modelLocks = make(map[ModelKey]*modelLock)
-	}
-	if m.paramBlock == nil {
-		m.paramBlock = make(map[ModelKey]map[string]bool)
 	}
 	if m.disabledModels == nil {
 		m.disabledModels = make(map[ModelKey]bool)
@@ -119,10 +98,6 @@ func (m *Manager) ensureLocked() {
 	}
 	if m.concurrency == nil {
 		m.concurrency = make(map[string]*concurrencyState)
-	}
-	if m.quality.Load() == nil {
-		empty := map[string]providerQuality{}
-		m.quality.Store(&empty)
 	}
 }
 
@@ -158,10 +133,7 @@ func (m *Manager) ReplaceGeneration(generation uint64, liveQuotaKeys map[string]
 	m.generation = generation
 	m.health = make(map[string]*providerHealth)
 	m.sticky = make(map[string]Sticky)
-	m.latch = make(map[latchKey]Latch)
-	m.repeatTurns = make(map[repeatTurnKey]*repeatTurnWindow)
 	m.modelLocks = make(map[ModelKey]*modelLock)
-	m.paramBlock = make(map[ModelKey]map[string]bool)
 	m.spread = make(map[string]uint64)
 	m.rr = make(map[string]uint64)
 	for name := range m.quotas {
@@ -193,44 +165,4 @@ func (m *Manager) ReplaceGeneration(generation uint64, liveQuotaKeys map[string]
 	if pruned {
 		m.wakeSlotWaitersLocked()
 	}
-	empty := map[string]providerQuality{}
-	m.quality.Store(&empty)
-}
-
-// RenameQuotaKeys carries quota snapshots across provider key renames (legacy
-// bare-name → pooled virtual key) at a RELOAD boundary, complementing the
-// startup file rename (renameQuotaStateProviderKeys in the composition root):
-// without it, the swap's live-key pruning drops the bare entry and the account
-// runs at the unmeasured tier until the next successful poll. Same winner
-// semantics as the startup file rename — when `to` already holds an entry it
-// is the fresher observation for the same account and wins; `from` is dropped
-// either way (ReplaceGeneration prunes it against the live key set
-// regardless).
-func (m *Manager) RenameQuotaKeys(renames map[string]string) {
-	if len(renames) == 0 {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ensureLocked()
-	for from, to := range renames {
-		entry, ok := m.quotas[from]
-		if !ok {
-			continue
-		}
-		delete(m.quotas, from)
-		if _, exists := m.quotas[to]; !exists {
-			m.quotas[to] = entry
-		}
-	}
-}
-
-// GenerationArg keeps compatibility with callers that omit a generation while
-// letting request-scoped paths bind runtime mutations to their captured reload
-// generation.
-func GenerationArg(generations []uint64) uint64 {
-	if len(generations) == 0 {
-		return 0
-	}
-	return generations[0]
 }

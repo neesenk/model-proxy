@@ -9,33 +9,15 @@ import (
 	"model-proxy/internal/provider"
 )
 
-// penalty combines the decayed quality signals into a surplus-units penalty.
-// Zero weights (config-disabled or no data) mean zero penalty, reproducing the
-// pre-quality ordering exactly. Penalties below 1e-6 snap to zero: EWMA decay
-// converges asymptotically, and a residual 1e-10 must not flip an otherwise
-// exact tie.
-func (q QualityStatus) penalty(errWeight, ttftWeight float64) float64 {
-	ttftNorm := float64(q.TTFTMilliseconds) / float64(ttftReference.Milliseconds())
-	if ttftNorm > 1 {
-		ttftNorm = 1
-	}
-	p := errWeight*q.ErrorRate + ttftWeight*ttftNorm
-	if p < 1e-6 {
-		return 0
-	}
-	return p
-}
-
 type scheduleCandidate struct {
 	target Target
 	index  int
 	tier   int
-	score  float64 // quota surplus − quality penalty: the actual ordering key
+	score  float64 // quota surplus: the ordering key
 }
 
 type scheduleState struct {
 	quotas          map[string]*provider.QuotaSnapshot
-	quality         map[string]QualityStatus
 	sticky          map[string]Sticky
 	pins            map[string]Pin
 	spread          map[string]uint64
@@ -112,24 +94,16 @@ func schedulingTier(billing provider.BillingClass) int {
 // committed, current-generation call. Sticky itself is never written here; the
 // caller commits StickyProvider with SetSticky after the decision.
 func (m *Manager) DecideOrder(input ScheduleInput) ScheduleResult {
-	// Project the decayed quality statuses BEFORE the lock: the state is
-	// copy-on-write immutable, so the map allocation + EWMA math per provider
-	// normally stays outside the scheduling critical section. The source
-	// pointer is revalidated under m.mu so a concurrent publication (especially
-	// ReplaceGeneration) cannot pair newer locked state with older quality.
-	projectedQuality := m.projectQualitySnapshot(input.Now)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.ensureLocked()
-	quality := m.reconcileQualityProjectionLocked(projectedQuality, input.Now)
 
 	state := scheduleState{
-		quotas:  m.quotas,
-		quality: quality,
-		sticky:  m.sticky,
-		pins:    m.pins,
-		spread:  m.spread,
-		rr:      m.rr,
+		quotas: m.quotas,
+		sticky: m.sticky,
+		pins:   m.pins,
+		spread: m.spread,
+		rr:     m.rr,
 		targetAvailable: func(target Target, now time.Time) bool {
 			health := m.health[target.Provider]
 			return (health == nil || health.available(now)) &&
@@ -141,24 +115,6 @@ func (m *Manager) DecideOrder(input ScheduleInput) ScheduleResult {
 	}
 	commit := input.Commit && m.generationMatchesLocked(input.Generation)
 	return decideOrder(input, state, commit)
-}
-
-// projectQuality projects an immutable EWMA snapshot to detached statuses
-// decayed to `now` (a provider that stopped failing must not carry a stale
-// penalty). Pure — no lock, no Manager state.
-func projectQuality(state map[string]providerQuality, now time.Time) map[string]QualityStatus {
-	if len(state) == 0 {
-		return nil
-	}
-	out := make(map[string]QualityStatus, len(state))
-	for name, q := range state {
-		errRate, ttftNorm := q.decayed(now)
-		out[name] = QualityStatus{
-			ErrorRate:        errRate,
-			TTFTMilliseconds: int64(ttftNorm * float64(ttftReference.Milliseconds())),
-		}
-	}
-	return out
 }
 
 func decideOrder(input ScheduleInput, state scheduleState, commit bool) ScheduleResult {
@@ -183,15 +139,11 @@ func decideOrder(input ScheduleInput, state scheduleState, commit bool) Schedule
 			input.Now,
 			input.QuotaMaxAge,
 		)
-		facts[i].QualityPenalty = state.quality[target.Provider].penalty(
-			input.QualityErrWeight,
-			input.QualityTTFTWeight,
-		)
 		candidates = append(candidates, scheduleCandidate{
 			target: target,
 			index:  i,
 			tier:   schedulingTier(effectiveBilling(facts[i].Billing, target.Billing)),
-			score:  facts[i].Surplus - facts[i].QualityPenalty,
+			score:  facts[i].Surplus,
 		})
 	}
 
@@ -524,14 +476,9 @@ func poolBandByID(
 }
 
 func (m *Manager) Dashboard(now time.Time) DashboardSnapshot {
-	// The quality map loads atomically; projecting (per-provider EWMA walk)
-	// outside m.mu keeps the common-path lock critical section minimal. The
-	// source pointer is revalidated after locking, matching DecideOrder.
-	projectedQuality := m.projectQualitySnapshot(now)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.ensureLocked()
-	quality := m.reconcileQualityProjectionLocked(projectedQuality, now)
 
 	snapshot := DashboardSnapshot{
 		Generation: m.generation,
@@ -540,7 +487,6 @@ func (m *Manager) Dashboard(now time.Time) DashboardSnapshot {
 		Sticky:     make(map[string]Sticky, len(m.sticky)),
 		Pins:       make(map[string]Pin, len(m.pins)),
 		Quotas:     cloneQuotas(m.quotas),
-		Quality:    quality,
 		capturedAt: now,
 		spread:     make(map[string]uint64, len(m.spread)),
 		rr:         make(map[string]uint64, len(m.rr)),
@@ -704,12 +650,11 @@ func (snapshot DashboardSnapshot) PreviewOrder(input ScheduleInput) ScheduleResu
 		pins = nil
 	}
 	state := scheduleState{
-		quotas:  snapshot.Quotas,
-		quality: snapshot.Quality,
-		sticky:  snapshot.Sticky,
-		pins:    pins,
-		spread:  snapshot.spread,
-		rr:      snapshot.rr,
+		quotas: snapshot.Quotas,
+		sticky: snapshot.Sticky,
+		pins:   pins,
+		spread: snapshot.spread,
+		rr:     snapshot.rr,
 		targetAvailable: func(target Target, now time.Time) bool {
 			// The same availability facts DecideOrder applies, read off the
 			// detached snapshot: health, saturation, model lock, quota.

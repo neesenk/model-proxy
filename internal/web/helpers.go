@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"model-proxy/internal/appapi"
 	"model-proxy/internal/observe/logx"
 	"net/http"
 	"net/url"
@@ -55,7 +54,7 @@ func writeJSONErr(w http.ResponseWriter, code int, msg string) {
 }
 
 func writePortErr(w http.ResponseWriter, fallback int, err error) {
-	var classified *appapi.HTTPError
+	var classified *HTTPError
 	if errors.As(err, &classified) && classified.Status != 0 {
 		writeJSONErr(w, classified.Status, classified.Message)
 		return

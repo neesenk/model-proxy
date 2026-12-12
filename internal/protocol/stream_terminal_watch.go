@@ -535,27 +535,6 @@ func openAIVerdictCandidate(payload []byte) bool {
 	}
 }
 
-// sseEmitJSON appends one SSE event frame (event: line + data: payload) to
-// dst. It is sseEmit's any-typed variant for struct payloads, whose field
-// order sonic keeps stable (map keys it does not).
-func sseEmitJSON(dst *[]byte, event string, payload any) {
-	b, _ := sonic.Marshal(payload)
-	*dst = append(*dst, []byte("event: "+event+"\n")...)
-	*dst = append(*dst, []byte("data: ")...)
-	*dst = append(*dst, b...)
-	*dst = append(*dst, []byte("\n\n")...)
-}
-
-// mustSonicMarshal marshals a struct payload; struct field order (unlike map
-// key order) is stable under sonic, and a struct cannot fail to marshal.
-func mustSonicMarshal(v any) []byte {
-	b, err := sonic.Marshal(v)
-	if err != nil {
-		panic("protocol: struct marshal failed: " + err.Error())
-	}
-	return b
-}
-
 // synthesize builds the protocol-native terminal error event. The payload
 // types are structs so the wire bytes are deterministic (see their comment);
 // the frame shape matches the converters' premature-end emissions.
@@ -567,14 +546,12 @@ func (w *TerminalWatcher) synthesize() []byte {
 		event.Type = "error"
 		event.Error.Type = "api_error"
 		event.Error.Message = watchAnthropicTruncated
-		sseEmitJSON(&out, "error", event)
+		sseEmit(&out, "error", event)
 	case OpenAI:
 		var chunk watchOpenAIErrorChunk
 		chunk.Error.Message = watchOpenAITruncated
 		chunk.Error.Type = "api_error"
-		out = append(out, []byte("data: ")...)
-		out = append(out, mustSonicMarshal(chunk)...)
-		out = append(out, []byte("\n\n")...)
+		sseEmitData(&out, chunk)
 	case Responses:
 		var event watchResponsesFailedEvent
 		event.Type = "response.failed"
@@ -583,7 +560,7 @@ func (w *TerminalWatcher) synthesize() []byte {
 		event.Response.Status = "failed"
 		event.Response.Error.Code = "api_error"
 		event.Response.Error.Message = watchResponsesTruncated
-		sseEmitJSON(&out, "response.failed", event)
+		sseEmit(&out, "response.failed", event)
 	}
 	return out
 }

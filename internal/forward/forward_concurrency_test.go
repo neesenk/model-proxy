@@ -9,8 +9,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"model-proxy/internal/targetexec"
 )
 
 // allSaturated arranges the harness so every target is at its concurrency
@@ -175,7 +173,7 @@ func newRacingGate(racers int) *racingGate {
 	}
 }
 
-func (g *racingGate) TakeInflight(provider string) (targetexec.InflightSlot, bool) {
+func (g *racingGate) TakeInflight(provider string) (InflightSlot, bool) {
 	g.arrived <- struct{}{}
 	g.once.Do(func() {
 		for i := 0; i < g.racers; i++ {
@@ -197,8 +195,8 @@ func TestServeLostSlotRaceReleasesNoVerdict(t *testing.T) {
 	up := newFakeUpstream(t, openaiOKResponder("won"))
 	h := newHarness()
 	gate := newRacingGate(2)
-	h.svc.NewHealthGate = func(Snapshot) targetexec.HealthGate { return gate }
-	gate.RecordConcurrencyLimit("up", 1, 0, 1) // a one-slot account
+	h.svc.NewState = func(Snapshot, Runtime) State { return gate }
+	gate.RecordConcurrencyLimit("up", RateLimitDecision{ConcurrencyLimit: 1}) // a one-slot account
 	cfg := &Config{
 		Providers: map[string]Provider{"up": {OpenAIBaseURL: up.srv.URL, Provider: "test-static"}},
 		Routes:    map[string][]RouteTarget{"m": {{Provider: "up", Model: "real-model"}}},
@@ -234,11 +232,11 @@ func TestServeLostSlotRaceReleasesNoVerdict(t *testing.T) {
 	verdicts, noVerdicts := 0, 0
 	for _, outcome := range released {
 		switch outcome {
-		case targetexec.InflightSucceeded:
+		case InflightSucceeded:
 			verdicts++
-		case targetexec.InflightNoVerdict:
+		case InflightNoVerdict:
 			noVerdicts++
-		case targetexec.InflightFailed:
+		case InflightFailed:
 			t.Errorf("slot releases = %v: the account has no failed request to report", released)
 		}
 	}

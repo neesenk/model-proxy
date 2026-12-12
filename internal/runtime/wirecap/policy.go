@@ -1,72 +1,56 @@
+// Package wirecap owns the endpoint wire-capability domain: the concurrency-safe,
+// persisted model-level verdict store (ModelStore), the protocol-selection policy
+// over those verdicts, and the model_caps.json / disabled_models.json file formats.
+// Executing probes, 404-correction triggers and async persistence scheduling remain
+// application concerns (internal/app/modelcaps.go); probe execution itself lives in
+// internal/probe.
 package wirecap
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
-	"time"
 )
 
-// LegFresh reports whether a concluded verdict is still trusted. Positive
-// conclusions remain valid until corrected at runtime; negative conclusions
-// expire so a transient 404 cannot downgrade an endpoint forever.
-func LegFresh(
-	verdict Verdict,
-	probedAt time.Time,
-	now time.Time,
-	negativeTTL time.Duration,
-) bool {
+// Verdict is a three-valued endpoint capability conclusion.
+type Verdict uint8
+
+const (
+	Unknown Verdict = iota
+	Yes
+	No
+)
+
+func (verdict Verdict) String() string {
 	switch verdict {
 	case Yes:
-		return true
+		return "yes"
 	case No:
-		return now.Sub(probedAt) < negativeTTL
+		return "no"
 	default:
-		return false
+		return "unknown"
 	}
 }
 
-// ClassifyStatus maps one HTTP probe outcome to a capability conclusion.
-func ClassifyStatus(status int, err error) Verdict {
-	if err != nil {
-		return Unknown
-	}
-	if status == 404 {
-		return No
-	}
-	if status >= 200 && status < 500 {
+// parseVerdict parses the stable persisted representation.
+func parseVerdict(value string) Verdict {
+	switch value {
+	case "yes":
 		return Yes
-	}
-	return Unknown
-}
-
-// ClassifyProviderStatus maps one PROVIDER-level probe outcome to a
-// capability conclusion. Differs from ClassifyStatus in exactly one case: a
-// 400 whose body carries a model/tool rejection wording is No, not yes.
-// Provider-level legs are probed with a function tool attached (agent-grade,
-// same as model legs), and a 400 like "Function tools ... are not supported
-// for gpt-5.6-luna in /v1/chat/completions" means the endpoint exists but
-// the tools-attached leg is not callable — claiming yes would replay the
-// bare-ping false positive the tool attachment exists to catch. A provider
-// no expires via negativeTTL, so a wrong phrase match self-heals on the next
-// probe pass (unlike model-level nos, which are fingerprint-gated).
-func ClassifyProviderStatus(status int, err error, body []byte) Verdict {
-	if err != nil {
+	case "no":
+		return No
+	default:
 		return Unknown
 	}
-	if status == 400 {
-		lower := strings.ToLower(string(body))
-		for _, phrase := range modelRejectionPhrases {
-			if strings.Contains(lower, phrase) {
-				return No
-			}
-		}
-		for _, re := range modelRejectionREs {
-			if re.MatchString(lower) {
-				return No
-			}
-		}
-	}
-	return ClassifyStatus(status, err)
+}
+
+func (verdict Verdict) MarshalJSON() ([]byte, error) {
+	return json.Marshal(verdict.String())
+}
+
+func (verdict *Verdict) UnmarshalJSON(data []byte) error {
+	*verdict = parseVerdict(strings.Trim(string(data), `"`))
+	return nil
 }
 
 // modelRejectionPhrases are the 400-error wordings that mean "this model is
@@ -220,18 +204,8 @@ func classifyModelLeg(probed bool, status int, err error, body []byte, evidence 
 	case 404:
 		return No, ""
 	case 429:
-		// 429 is normally transient (auth/quota — the route exists but says
-		// nothing about THIS model) → unknown. EXCEPT when the body carries a
-		// plan-permission denial: BigModel ships those
-		// ("当前订阅套餐暂未开放<model>权限") on 429, and treating them as
-		// unknown leaves a PERMANENT "? unknown" that re-probes forever. The
-		// scan is deliberately limited to planPermissionPhrases — the generic
-		// rejection table stays 400-only because gateway/CDN 429 error pages
-		// can carry "does not exist"-style boilerplate, and a model-level no
-		// is fingerprint-gated (no TTL): one misread locks the leg.
-		if planPermissionDenied(body) {
-			return No, ModelLegDenied
-		}
+		// Plan-permission denials already returned No at the top of
+		// classifyModelLeg; every other 429 is transient.
 		return Unknown, ModelLegTransient
 	case 401, 403:
 		if modelAccessDenialWordings(body) {
@@ -275,78 +249,26 @@ func modelAccessDenialWordings(body []byte) bool {
 	return false
 }
 
-// Resolve applies the wire-verdict fallback matrix after explicit protocol
-// configuration and provider protocol hints have declined to choose.
-// Anthropic support is config-declared (anthropic_base_url), so the only
-// probed verdicts are the openai-base chat/responses legs:
-//
-//	anthropic client + hasAnthropicBase        → passthrough (dedicated base)
-//	anthropic client + verdict.responses == yes → convert to responses
-//	anthropic client + verdict.responses == no  → convert to chat
-//	anthropic client + otherwise unknown        → passthrough (status quo while probing)
-//	responses client + verdict.responses == no  → convert to chat
-//	responses client + otherwise                → passthrough
-//	chat client                                 → passthrough
-func Resolve(
-	clientProtocol string,
-	hasAnthropicBase bool,
-	capabilities Capabilities,
-	ok bool,
-) (protocol string, viaResponsesVerdict bool) {
-	switch clientProtocol {
-	case "anthropic":
-		if hasAnthropicBase {
-			return "anthropic", false
-		}
-		if ok {
-			switch capabilities.Responses {
-			case Yes:
-				return "responses", true
-			case No:
-				return "openai", false
-			}
-		}
-		return clientProtocol, false
-	case "responses":
-		if ok && capabilities.Responses == No {
-			return "openai", false
-		}
-		return clientProtocol, false
-	default:
-		return clientProtocol, false
-	}
-}
-
-// ResolveModel applies the MODEL-level capability matrix before the
-// provider-level Resolve. A model-level hit (mok) with concluded legs wins;
-// unconcluded combinations fall through to the provider-level matrix. The
-// returned viaResponsesVerdict marks a verdict-driven switch TO responses —
+// ResolveModel applies the model-level capability matrix after explicit
+// protocol configuration and provider protocol hints have declined to choose.
+// The returned viaResponsesVerdict marks a verdict-driven switch TO responses —
 // the only case the runtime 404 correction rewinds.
 //
 //	anthropic client + hasAnthropicBase + model.anthropic == yes → passthrough
 //	anthropic client + model.responses == yes                    → convert to responses
-//	  (covers both "no anthropic base" and "model absent from the anthropic base")
 //	anthropic client + model.anthropic == no                     → convert to chat
-//	  (a probed no overrides the base declaration — the leg is dead for THIS
-//	  model; same rule as routing.NativeProtocolsWithVerdict, so takeover and
-//	  forward never disagree)
 //	anthropic client + model fully concluded, responses != yes   → convert to chat
 //	responses client + model.responses == yes                    → passthrough
 //	responses client + model.responses == no                     → first probed-yes
-//	  alternative (chat, then anthropic); an unconcluded alternative beats the
-//	  known-dead legs (unknown ≠ dead); all-no stays chat so the upstream
-//	  error surfaces cleanly
+//	  alternative (chat, then anthropic); unknown beats known-dead; all-no stays chat
 //	chat client + model.chat == no                               → first probed-yes
-//	  alternative (responses, then anthropic), unknown alternatives next;
-//	  all-no stays passthrough so the upstream error surfaces cleanly
-//	chat client otherwise                                         → passthrough
+//	  alternative (responses, then anthropic), unknown next; all-no stays passthrough
+//	otherwise (unprobed/unconcluded)                             → passthrough
 func ResolveModel(
 	clientProtocol string,
 	hasAnthropicBase bool,
 	modelCaps ModelProtocols,
 	mok bool,
-	capabilities Capabilities,
-	cok bool,
 ) (protocol string, viaResponsesVerdict bool) {
 	if mok {
 		switch clientProtocol {
@@ -357,23 +279,8 @@ func ResolveModel(
 			case modelCaps.Responses == Yes:
 				return "responses", true
 			case modelCaps.Anthropic == No:
-				// A probed model-level no overrides the endpoint declaration
-				// (routing.NativeProtocolsWithVerdict's settle treats it the
-				// same way) — the anthropic leg is dead for this model, so
-				// never fall back to provider-level anthropic passthrough.
-				// The openai base takes over, preferring responses when the
-				// provider-level verdict backs it and the model-level
-				// responses leg did not conclude no (a model-level no beats
-				// a provider-level yes — rewindable via the 404 correction);
-				// otherwise chat, worth one attempt even when unconcluded
-				// (unknown ≠ dead).
-				if cok && capabilities.Responses == Yes && modelCaps.Responses != No {
-					return "responses", true
-				}
 				return "openai", false
 			case modelCaps.Concluded():
-				// No anthropic base and responses concluded not-yes → chat is
-				// the definitional openai-base fallback.
 				return "openai", false
 			}
 		case "responses":
@@ -381,12 +288,6 @@ func ResolveModel(
 			case Yes:
 				return "responses", false
 			case No:
-				// The responses leg is dead — fall to the first probed-yes
-				// alternative (shopee's claude models are anthropic-only).
-				// An UNCONCLUDED alternative beats the known-dead legs too
-				// (unknown ≠ dead, same philosophy as the anthropic branch's
-				// chat fallback); only when every leg concluded no does the
-				// choice stay chat, letting the upstream error surface.
 				if modelCaps.Chat == Yes {
 					return "openai", false
 				}
@@ -402,13 +303,6 @@ func ResolveModel(
 				return "openai", false
 			}
 		default:
-			// Chat client: passthrough is the default, but a probed model-level
-			// chat no is authoritative — the same rule the anthropic branch
-			// applies (routing.NativeProtocolsWithVerdict excludes the leg).
-			// Convert to the first probed-yes alternative instead of riding a
-			// dead leg; unconcluded or all-no stays passthrough (status quo
-			// while probing / the upstream error surfaces and is now cleanly
-			// translatable).
 			if modelCaps.Chat == No {
 				if modelCaps.Responses == Yes {
 					return "responses", true
@@ -416,7 +310,6 @@ func ResolveModel(
 				if modelCaps.Anthropic == Yes {
 					return "anthropic", false
 				}
-				// Unknown alternatives beat the known-dead chat leg.
 				if modelCaps.Responses == Unknown {
 					return "responses", true
 				}
@@ -427,5 +320,5 @@ func ResolveModel(
 			return clientProtocol, false
 		}
 	}
-	return Resolve(clientProtocol, hasAnthropicBase, capabilities, cok)
+	return clientProtocol, false
 }

@@ -15,7 +15,7 @@
 1. **空 200 视为模型失败**—— `docs/architecture/routing-and-failure.md`「模型级失败」
 2. **404 failover 并锁模型**—— `docs/architecture/routing-and-failure.md`「模型级失败」
 3. **400/403 拒绝按证据归因**—— `docs/architecture/routing-and-failure.md`「错误翻译协议」「内容性拒绝不熔断」「模型级失败」
-4. **Unsupported parameter 自动剥离一次**—— `docs/architecture/routing-and-failure.md`「Unsupported parameter 学习」
+4. **Unsupported parameter 自动剥离一次**（已退役）—— 编号保留只为历史引用可解析；当前只保留 `developer_role`/`thinking_adaptive` 两条无状态一次性方言改写重试，见 `docs/architecture/routing-and-failure.md`「方言改写重试」
 5. **daily/quota 429 使用长冷却**—— `docs/architecture/routing-and-failure.md`「429 分类」、`docs/architecture/runtime-state.md`「Freeze」「Unfreeze」
 6. **冻结态恢复需要 config fingerprint**—— `docs/architecture/runtime-state.md`「Freeze」
 7. **最后一个 target commit 上游错误**—— `docs/architecture/routing-and-failure.md`「模型级失败」
@@ -26,41 +26,41 @@
 12. **provider 级 wire 探测只把 404 与「模型/工具拒绝」400 判 no，其余 4xx 视为端点存在**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 13. **Responses 跨协议 body 解析失败落 502 而非 400**—— `docs/architecture/protocol-conversion.md`「边界」
 14. **唯一可转换 target 冷却中时立即 400 而非等待恢复**—— `docs/architecture/protocol-conversion.md`「边界」
-15. **guard known-secret 凭据值进内存扫描器**—— `docs/architecture/guard.md`「known-secret 凭据值只进内存」
-16. **guard.paths 不支持 redact**—— `docs/architecture/guard.md`「路径不支持 redact」
-17. **guard 命中永不含匹配内容**—— `docs/architecture/guard.md`「命中永不含匹配内容」
-18. **cache key 基于 redact 后的 body**（已退役，2026-11-26 随 `4528bb39` 移除响应缓存）—— 本条不再是现行契约，编号保留只为历史引用可解析；仍然成立的部分（redact 在转发前改写请求体，上游收到的是改写后的 body）见 `docs/architecture/guard.md`「动作评估（`internal/forward`）」
-19. **seclog 审计日志 reload 换代、换代瞬间允许丢尾记录**—— `docs/architecture/guard.md`「reload 换代」
-20. **guard 分片检测的会话窗口存 redact 前原文**—— `docs/architecture/guard.md`「分片检测」「会话身份」
-21. **guard 分片命中＝精确匹配拦截（决策 37 语义；历史上曾按 action 降级）**—— `docs/architecture/guard.md`「分片检测」
+15. **guard known-secret 凭据值进内存扫描器**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
+16. **guard.paths 不支持 redact**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
+17. **guard 命中永不含匹配内容**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
+18. **cache key 基于 redact 后的 body**（已退役，2026-11-26 随 `4528bb39` 移除响应缓存）—— 编号保留只为历史引用可解析
+19. **seclog 审计日志 reload 换代、换代瞬间允许丢尾记录**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
+20. **guard 分片检测的会话窗口存 redact 前原文**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
+21. **guard 分片命中＝精确匹配拦截**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
 22. **apikey 池 keychain 模式不可用时 fail-closed，不回落明文**—— `docs/architecture/provider-pools.md`「凭据文件」
-23. **guard.paths strong 只算工具调用侧；weak（正文/工具结果侧提及）完全忽略（不计数、不 block、不发 live event、不落审计记录）**—— `docs/architecture/guard.md`「敏感路径：strong 与 weak」
+23. **guard.paths strong 只算工具调用侧；weak 完全忽略**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
 24. **凭据存储单一开关：`credentials:` 驱动池与 OAuth 两侧，env 只覆盖 OAuth**—— `docs/architecture/provider-pools.md`「凭据文件」
 25. **keychain→file 部分回迁：缺条目或身份不一致时保留元数据；显式 logout 跨模式清理**—— `docs/architecture/provider-pools.md`「凭据文件」「OAuth 账号池（aqp/codex）」
-26. **guard 扫描按次预算：对抗性 body 有界降级为漏报，不再无界耗时或内存**—— `docs/architecture/guard.md`「按次预算」
+26. **guard 扫描按次预算**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
 27. **keychain 条目超限（ErrEntryTooLarge）时懒迁移保留明文服务，不锁死账号**—— `docs/architecture/provider-pools.md`「OAuth 账号池（aqp/codex）」
-28. **guard scanner 构建失败：启动降级、换入侧一律拒绝（有意不对称）**—— `docs/architecture/guard.md`「构建与换代」
+28. **guard scanner 构建失败不对称策略**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
 29. **模型级探测的分类口径与 provider 级刻意不同**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 30. **anthropic 支持由 config 声明，不在 openai base 上探测或透传**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 31. **无 probed-yes 替代腿时的有意透传**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 32. **学习-重试家族的 fusion 覆盖范围**（已退役，2026-11-26 随 `4528bb39` 移除 fusion）—— 本条不再是现行契约，编号保留只为历史引用可解析；学习课程 `developer_role`/`thinking_adaptive` 现由各 provider 的 `ErrorTranslator` 认领、只在普通执行器路径生效，见 `docs/architecture/routing-and-failure.md`「错误翻译协议」
 
 33. **响应 model 归一化以 calledModel 为唯一客户端可见名（含 `provider/model` 前缀形态）**—— `docs/architecture/protocol-conversion.md`「接线要求」
-34. **`/api/security/explain` 是决策 17 的显式例外边界，seclog 红线本身不变**—— `docs/architecture/guard.md`「explain 端点」
-35. **path 检测只做精确内容匹配能兜住的类别；`proxy_creds` 类别退役**—— `docs/architecture/guard.md`「路径类别表」
-36. **guard AI 二次判定（`guard.adjudicate`）：内容外发的显式 opt-in 例外 + 三级判定 + 全链 fail-open + 持久化拦截**—— `docs/architecture/guard.md`「AI 二次判定（`internal/adjudicate`）」
-37. **精确匹配拦截（known-secret 家族）＝记录 + 拦截请求 + 拉黑会话，无条件执行；携带凭据溯源**—— `docs/architecture/guard.md`「精确匹配拦截」
-38. **审计双层存储：SQLite 可查询库 + JSONL 全量留痕**—— `docs/architecture/guard.md`「双层存储」
-39. **high 判定内容拦截缓存（repeat interception）**—— `docs/architecture/guard.md`「重复拦截」
-40. **unblock 留痕 + 请求行 guard 关联（查询时 join）**—— `docs/architecture/guard.md`「拉黑表、解除与豁免」「请求行的 guard 关联」
-41. **裁决入队在准入临界区读取配置**—— `docs/architecture/guard.md`「入队与去重」
-42. **adjudicationSink 在 verdict 时刻取当前代 seclog，而非命中时刻快照**—— `docs/architecture/guard.md`「判定记录取当前代」
+34. **`/api/security/explain` 例外边界**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
+35. **path 检测类别表与 `proxy_creds` 退役**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
+36. **guard AI 二次判定（`guard.adjudicate`）**（已退役）—— 编号保留只为历史引用可解析
+37. **精确匹配拦截（known-secret 家族）**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
+38. **安全审计双层存储**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
+39. **high 判定内容拦截缓存（repeat interception）**（已退役）—— 编号保留只为历史引用可解析
+40. **请求行 guard 关联**（已退役，随 Guard 子系统移除）—— 编号保留只为历史引用可解析
+41. **裁决入队在准入临界区读取配置**（已退役）—— 编号保留只为历史引用可解析
+42. **adjudicationSink 在 verdict 时刻取当前代 seclog**（已退役）—— 编号保留只为历史引用可解析
 43. **同协议透传流截断时合成协议原生错误终态（不伪造成功终态）**—— `docs/architecture/protocol-conversion.md`「同协议透传同样 fail-closed」「提交后流中止的归因日志」
 44. **login 真实探测的三态判定**—— `docs/backend-contracts.md`「OpenCode Go 套餐契约」、`CLI.md` §4
 45. **eval.sample_rate 0 或缺省 = 默认 0.05**（已退役，2026-11-26 随 `4528bb39` 移除评估功能）—— 本条不再是现行契约，编号保留只为历史引用可解析
 
 46. **models refresh 的 keep 规则按「确定性否定」收敛**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
-47. **规划级失败不计 escalation 坏运行；selector 决策按实际服务如实归因**—— `docs/architecture/request-routing.md`「会话内升级（escalation）」「判定选择器（selector）」
+47. **规划级失败不计 escalation 坏运行；selector 决策按实际服务如实归因**（已退役，随智能请求路由移除）—— 编号保留只为历史引用可解析
 48. **重复顶层键的 first/last-wins 分歧（流式快路径 vs 全量解析）**—— `docs/architecture/protocol-conversion.md`「边界」
 49. **对外网络的连接噪音容忍：快失败重派 + 熔断 streak 持续门槛**—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 50. **全链失败终态落 request-log 行（`provider="(failover)"`），failover 链每一跳都落腿**—— `docs/architecture/routing-and-failure.md`「粘滞×可用性×配额 交互矩阵」
@@ -72,7 +72,7 @@
 56. **网关拒绝不是凭据问题，但要有熔断**（2026-11-27，用户裁定）—— `docs/architecture/routing-and-failure.md`「普通转发的 403 归因」
 57. **定价目录的刷新不在请求路径上等网络**（2026-11-27）—— `docs/web-api.md`「Analytics 等价成本」
 58. **daemon 关停向 Web 端宣布重启，页面把它当状态而不是错误**（2026-11-27，用户裁定）—— `docs/frontend.md`「自动刷新 tick 盘点」与 `docs/web-api.md` 的 `/api/events` 行
-59. **调度质量分的 TTFT 只取流式到达的应答，缓冲到达的应答不采样**（2026-11-28，11-27 日检）—— `docs/architecture/runtime-state.md`「Quality 打分」
+59. **调度质量分的 TTFT 只取流式到达的应答**（已退役，随 Quality 评分移除；看板 LAT/TTFT 统计仍遵守决策 61）—— 编号保留只为历史引用可解析
 60. **MCP 2026-07-28 版客户端的 `server/discover` 探测得到「无会话 400」，不实现该方法**（2026-11-28，11-27 日检）—— `docs/architecture/mcp.md`「聚合路由」
 61. **LAT 与 TTFT 只对流式应答采样：均值 = 和 ÷ 样本数（`first_byte_count`），不是请求数**（2026-11-29，用户裁定「可以排除」+「LAT 同样只统计流式」）—— `docs/web-api.md`「延迟与失败口径」
 62. **同协议透传也按供应商枚举归一 `reasoning_effort`，仅限声明了「透传形受限枚举」的 provider**（2026-11-29，11-28 日检）—— `docs/architecture/protocol-conversion.md`「请求映射（Responses 方向）」
@@ -104,7 +104,7 @@
 - **config `billing:` 是付费方式元数据，不门禁轮询/展示/调度**—— `docs/architecture/runtime-state.md`「调度分」（tier 档位）与「配额归一化」（轮询范围）
 - **pin 命中被禁目标回落调度**—— `docs/architecture/runtime-state.md`「Pin」「Disabled models」
 - **测试与观测行为**（生产包测试文件不受 DAG 检查、登录明文回显、live event 恰好投递一次、半开单飞不等待）—— `docs/engineering/testing.md`「架构 DAG 与交互合同」、`CLI.md` §4、`docs/architecture/observe.md`「Live events」、`docs/architecture/routing-and-failure.md`「基本路由语义」
-- **Web 与 guard 行为**（AddPreset 落盘后 reload 失败不回滚、admin 会话 cookie 承载 token、分片检测会话键客户端可控）—— `docs/web-api.md` 的 `/api/presets/<name>` 与 `/api/auth/session` 行、`docs/architecture/guard.md`「分片检测」
+- **Web 会话行为**（admin 会话 cookie 承载 token）—— `docs/web-api.md` 的 `/api/auth/session` 行
 
 ## 修改要求
 

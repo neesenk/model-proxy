@@ -12,6 +12,7 @@ func TestNativeProtocols(t *testing.T) {
 		"both":        {OpenAIBaseURL: "https://x/v1", AnthropicBaseURL: "https://x/anthropic/v1"},
 		"claude-ish":  {AnthropicBaseURL: "https://x/anthropic/v1"},
 		"codex":       {OpenAIBaseURL: "https://x/v1", Provider: "codex"},
+		"typesafe":    {DecisionsBaseURL: "https://x/v1", Provider: "typesafe"},
 	}}
 	cases := []struct {
 		name   string
@@ -20,6 +21,7 @@ func TestNativeProtocols(t *testing.T) {
 	}{
 		{"explicit protocol pins the backend", configdomain.RouteTarget{Provider: "both", Model: "m", Protocol: "responses"}, map[string]bool{"responses": true}},
 		{"hint applies when undeclared (codex)", configdomain.RouteTarget{Provider: "codex", Model: "m"}, map[string]bool{"responses": true}},
+		{"hint applies when undeclared (typesafe)", configdomain.RouteTarget{Provider: "typesafe", Model: "m"}, map[string]bool{"decisions": true}},
 		{"openai endpoint ⇒ openai native only", configdomain.RouteTarget{Provider: "openai-only", Model: "m"}, map[string]bool{"openai": true}},
 		{"anthropic endpoint ⇒ anthropic native only", configdomain.RouteTarget{Provider: "claude-ish", Model: "m"}, map[string]bool{"anthropic": true}},
 		{"both endpoints ⇒ both native", configdomain.RouteTarget{Provider: "both", Model: "m"}, map[string]bool{"anthropic": true, "openai": true}},
@@ -77,49 +79,24 @@ func TestNativeProtocolsWithVerdict(t *testing.T) {
 	}
 }
 
-// TestChatReachableRoutes_DerivedRoutesDropsDecisionsOnly covers the
-// production path (RouteTable → ChatReachableRoutes): a typesafe provider's
-// models — whether configured with a pure decisions base or the
-// openai_base_url gateway fallback form — are decisions-only (ProtocolHint
-// short-circuits before base-URL declarations) and must be dropped, while
-// chat models survive.
-func TestChatReachableRoutes_DerivedRoutesDropsDecisionsOnly(t *testing.T) {
-	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{
-		"zhipu":   {OpenAIBaseURL: "https://z/v1", Models: []string{"glm-5.3"}},
-		"ts-pure": {Provider: "typesafe", DecisionsBaseURL: "https://ts/v1", Models: []string{"jev-pure"}},
-		"ts-gw":   {Provider: "typesafe", OpenAIBaseURL: "https://gw/v1", Models: []string{"jev-gw"}},
-	}}
-	kept, dropped := ChatReachableRoutes(cfg, DeriveRoutesFrom(cfg))
-	if len(dropped) != 2 || dropped[0] != "jev-gw" || dropped[1] != "jev-pure" {
-		t.Fatalf("dropped = %v, want [jev-gw jev-pure]", dropped)
-	}
-	if _, ok := kept["glm-5.3"]; !ok {
-		t.Errorf("chat model glm-5.3 must stay reachable, kept = %v", kept)
-	}
-	if _, ok := kept["jev-pure"]; ok {
-		t.Errorf("decisions-only model jev-pure must be dropped, kept = %v", kept)
-	}
-}
-
 // TestChatReachableRoutes_ExplicitTargets covers the explicit-route edge
-// cases: a pinned protocol wins in both directions, a chat failover target
-// rescues an otherwise decisions-only route, and abstaining targets (unknown
-// provider, empty route) stay reachable.
+// cases: a pinned non-chat protocol is dropped, a chat failover target
+// rescues the route, and abstaining targets (unknown provider, empty route)
+// stay reachable.
 func TestChatReachableRoutes_ExplicitTargets(t *testing.T) {
 	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{
-		"chat":    {OpenAIBaseURL: "https://x/v1"},
-		"ts-pure": {Provider: "typesafe", DecisionsBaseURL: "https://ts/v1"},
+		"chat": {OpenAIBaseURL: "https://x/v1"},
 	}}
 	routes := map[string][]configdomain.RouteTarget{
-		"pinned-decisions": {{Provider: "chat", Model: "m", Protocol: "decisions"}},
-		"pinned-chat":      {{Provider: "ts-pure", Model: "m", Protocol: "openai"}},
-		"mixed-failover":   {{Provider: "ts-pure", Model: "m"}, {Provider: "chat", Model: "m"}},
+		"pinned-nonchat":   {{Provider: "chat", Model: "m", Protocol: "decisions"}},
+		"pinned-chat":      {{Provider: "chat", Model: "m", Protocol: "openai"}},
+		"mixed-failover":   {{Provider: "chat", Model: "m", Protocol: "decisions"}, {Provider: "chat", Model: "m"}},
 		"unknown-provider": {{Provider: "ghost", Model: "m"}},
 		"no-targets":       {},
 	}
 	kept, dropped := ChatReachableRoutes(cfg, routes)
-	if len(dropped) != 1 || dropped[0] != "pinned-decisions" {
-		t.Fatalf("dropped = %v, want [pinned-decisions]", dropped)
+	if len(dropped) != 1 || dropped[0] != "pinned-nonchat" {
+		t.Fatalf("dropped = %v, want [pinned-nonchat]", dropped)
 	}
 	for _, name := range []string{"pinned-chat", "mixed-failover", "unknown-provider", "no-targets"} {
 		if _, ok := kept[name]; !ok {

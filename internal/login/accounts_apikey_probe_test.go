@@ -52,7 +52,7 @@ func TestAddApikeyAccount_AuthlessModelsProbesRealRequest(t *testing.T) {
 
 	// Garbage key: rejected by the real-request probe, never pooled.
 	setPoolHome(t, t.TempDir())
-	if _, err := AddApikeyAccount(cfg, "opencode-go", prov, accountCred{APIKey: "garbage"}, "", true); err == nil ||
+	if _, err := AddApikeyAccount(cfg, "opencode-go", prov, accounts.Credentials{APIKey: "garbage"}, "", true); err == nil ||
 		!strings.Contains(err.Error(), "validation failed") {
 		t.Fatalf("garbage key: want 'validation failed', got %v", err)
 	}
@@ -69,11 +69,11 @@ func TestAddApikeyAccount_AuthlessModelsProbesRealRequest(t *testing.T) {
 
 	// Valid key: probe 200 → pooled.
 	setPoolHome(t, t.TempDir())
-	id, err := AddApikeyAccount(cfg, "opencode-go", prov, accountCred{APIKey: "good-key"}, "", true)
+	id, err := AddApikeyAccount(cfg, "opencode-go", prov, accounts.Credentials{APIKey: "good-key"}, "", true)
 	if err != nil {
 		t.Fatalf("valid key: %v", err)
 	}
-	if id != accounts.AccountID("opencode-go", accountCred{APIKey: "good-key"}) {
+	if id != accounts.AccountID("opencode-go", accounts.Credentials{APIKey: "good-key"}) {
 		t.Fatalf("id = %q, want the key-derived account id", id)
 	}
 	pool, err = LoadPool("opencode-go", "opencode-go")
@@ -101,7 +101,7 @@ func TestAddApikeyAccount_AuthlessModelsNoModelsConfigured(t *testing.T) {
 	}
 	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"opencode-go": prov}}
 
-	if _, err := AddApikeyAccount(cfg, "opencode-go", prov, accountCred{APIKey: "k"}, "", true); err == nil ||
+	if _, err := AddApikeyAccount(cfg, "opencode-go", prov, accounts.Credentials{APIKey: "k"}, "", true); err == nil ||
 		!strings.Contains(err.Error(), "no models") {
 		t.Fatalf("no models configured: want a fail-closed 'no models' error, got %v", err)
 	}
@@ -136,12 +136,12 @@ func TestAddApikeyAccount_AuthfulModelsUnchanged(t *testing.T) {
 	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"qwen-plan": prov}}
 
 	setPoolHome(t, t.TempDir())
-	if _, err := AddApikeyAccount(cfg, "qwen-plan", prov, accountCred{APIKey: "garbage"}, "", true); err == nil ||
+	if _, err := AddApikeyAccount(cfg, "qwen-plan", prov, accounts.Credentials{APIKey: "garbage"}, "", true); err == nil ||
 		!strings.Contains(err.Error(), "validation failed") {
 		t.Fatalf("authful /models 401: want 'validation failed', got %v", err)
 	}
 	setPoolHome(t, t.TempDir())
-	if _, err := AddApikeyAccount(cfg, "qwen-plan", prov, accountCred{APIKey: "good-key"}, "", true); err != nil {
+	if _, err := AddApikeyAccount(cfg, "qwen-plan", prov, accounts.Credentials{APIKey: "good-key"}, "", true); err != nil {
 		t.Fatalf("authful /models 200: %v", err)
 	}
 	if chatHits.Load() != 0 {
@@ -219,7 +219,7 @@ func TestAddApikeyAccount_UnverifiableProbeDoesNotPool(t *testing.T) {
 	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"opencode-go": prov}}
 
 	setPoolHome(t, t.TempDir())
-	_, err := AddApikeyAccount(cfg, "opencode-go", prov, accountCred{APIKey: "candidate-key"}, "", true)
+	_, err := AddApikeyAccount(cfg, "opencode-go", prov, accounts.Credentials{APIKey: "candidate-key"}, "", true)
 	if !errors.Is(err, ErrKeyUnverifiable) {
 		t.Fatalf("503 probe: want ErrKeyUnverifiable, got %v", err)
 	}

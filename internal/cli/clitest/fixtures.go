@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"model-proxy/internal/accounts"
+	configdomain "model-proxy/internal/config"
 )
 
 // GrabStdout captures everything written to os.Stdout during fn.
@@ -21,23 +23,78 @@ func GrabStdout(t *testing.T, fn func()) string {
 		t.Fatal(err)
 	}
 	os.Stdout = w
-	defer func() { os.Stdout = orig }()
-	done := make(chan string)
+	done := make(chan string, 1)
 	go func() {
+		defer r.Close()
 		b, _ := io.ReadAll(r)
 		done <- string(b)
 	}()
+	var out string
+	var read bool
+	defer func() {
+		os.Stdout = orig
+		_ = w.Close()
+		if !read {
+			<-done
+		}
+	}()
 	fn()
-	w.Close()
-	return <-done
+	os.Stdout = orig
+	_ = w.Close()
+	out = <-done
+	read = true
+	return out
 }
 
-// WriteTempConfig writes a YAML config body into a temp dir.
+// SeedProviderStoreFromConfig seeds <home>/.model-proxy/provider.json from any
+// inline providers: block in cfgPath if provider.json does not already exist.
+// Test-only bridge so CLI test fixtures can describe listen+providers+routes in
+// one YAML string while production reads providers exclusively from provider.json.
+func SeedProviderStoreFromConfig(t *testing.T, home, cfgPath string) {
+	t.Helper()
+	storePath := configdomain.ProviderStorePathUnder(home)
+	if _, err := os.Stat(storePath); err == nil {
+		return
+	}
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return
+	}
+	cfg, err := configdomain.LoadConfigFromBytes(cfgPath, data)
+	if err != nil || len(cfg.Providers) == 0 {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(storePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := configdomain.SaveProviderStore(storePath, cfg.Providers); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// WriteTempConfig writes a YAML config body into a temp dir. When the fixture
+// carries an inline providers: block, it also seeds <HOME>/.model-proxy/provider.json
+// (isolating HOME into a temp dir first if the test has not already done so) so
+// in-process CLI tests see those providers under the provider.json-only contract.
 func WriteTempConfig(t *testing.T, body string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if cfg, err := configdomain.LoadConfigFromBytes(path, []byte(body)); err == nil && len(cfg.Providers) > 0 {
+		home := os.Getenv("HOME")
+		if home == "" || !strings.HasPrefix(filepath.Clean(home), filepath.Clean(os.TempDir())) {
+			home = t.TempDir()
+			SetPoolHome(t, home)
+		}
+		storePath := configdomain.ProviderStorePathUnder(home)
+		if err := os.MkdirAll(filepath.Dir(storePath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := configdomain.SaveProviderStore(storePath, cfg.Providers); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return path
 }

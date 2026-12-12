@@ -213,8 +213,8 @@ func TestModelCapsFileRoundTrip(t *testing.T) {
 }
 
 func TestModelCapsPath(t *testing.T) {
-	got := ModelCapsPath("/home/u/.model-proxy/quota_state.json")
-	want := "/home/u/.model-proxy/model_caps.json"
+	got := ModelCapsPath(filepath.FromSlash("/home/u/.model-proxy/quota_state.json"))
+	want := filepath.FromSlash("/home/u/.model-proxy/model_caps.json")
 	if got != want {
 		t.Errorf("ModelCapsPath = %q, want %q", got, want)
 	}

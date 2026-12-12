@@ -19,10 +19,10 @@ const maxImageGuardDecodeBytes = 64 << 20
 // default float64 decode would corrupt >2^53 integers (snowflake ids).
 var sonicNumberLiteral = sonic.Config{UseNumber: true}.Froze()
 
-// shrinkRequestImages bounds inline image data URLs. It returns the original
+// ShrinkImages bounds inline image data URLs. It returns the original
 // bytes when nothing changes so same-protocol requests are only rewritten after
 // a concrete upstream 413.
-func shrinkRequestImages(body []byte, maxBytes, maxDimension int) ([]byte, bool) {
+func ShrinkImages(body []byte, maxBytes, maxDimension int) ([]byte, bool) {
 	var root any
 	if sonicNumberLiteral.Unmarshal(body, &root) != nil {
 		return body, false

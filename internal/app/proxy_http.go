@@ -11,8 +11,7 @@ import (
 	// dispatches into that mux only when MP_PPROF=1 was set at construction.
 	_ "net/http/pprof"
 
-	"model-proxy/internal/httpx"
-	observeevents "model-proxy/internal/observe/events"
+	observeevents "model-proxy/internal/observe/counters"
 	"model-proxy/internal/protocol"
 	runtimestate "model-proxy/internal/runtime"
 	webtransport "model-proxy/internal/web"
@@ -24,7 +23,7 @@ import (
 // each request a unique id with ONE atomic add (no crypto/rand syscall per
 // request). Always generated — even when request_log is off — so live start↔end
 // event pairing + Live↔Requests cross-page linking work.
-var reqIDPrefix = httpx.NewRequestID()[:8]
+var reqIDPrefix = NewRequestID()[:8]
 var reqIDCounter atomic.Uint64
 
 func nextRequestID() string {
@@ -67,12 +66,12 @@ func (p *Proxy) Handler(w http.ResponseWriter, r *http.Request) {
 		// key source swap and the listen address must not be observed from
 		// different reload generations.
 		p.mu.RLock()
+		keys := p.apiKeys.Load()
 		forwardListen := ""
 		if p.cfg != nil {
 			forwardListen = p.cfg.Listen
 		}
 		p.mu.RUnlock()
-		keys := p.apiKeys.Load()
 		keysEnabled := keys != nil && keys.Enabled()
 		if keysEnabled {
 			presented := webauth.BearerFromRequest(r.Header.Get)
@@ -109,15 +108,6 @@ func (p *Proxy) Handler(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("content-type", "application/json")
 		w.Write(p.scheduleStatus())
-		return
-	}
-	if r.Method == http.MethodPost && r.URL.Path == "/debug/route" {
-		// Per-request routing decision preview: no upstream call, no scheduler
-		// mutation (see serveRoutePreview).
-		if !webtransport.GuardAdminBrowserOrigin(w, r, adminAuthEnabled, adminBrowserListen) {
-			return
-		}
-		p.serveRoutePreview(w, r)
 		return
 	}
 	if p.pprofEnabled && strings.HasPrefix(r.URL.Path, "/debug/pprof") {
@@ -229,6 +219,6 @@ func writeModels(w http.ResponseWriter, data []byte) {
 // same token check to its own subtree, so both routes to the surface enforce
 // the same boundary.
 func isAdminProxyEndpoint(path string) bool {
-	return path == "/debug/schedule" || path == "/debug/route" ||
+	return path == "/debug/schedule" ||
 		strings.HasPrefix(path, "/debug/pprof") || path == "/api/events"
 }

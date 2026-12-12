@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"model-proxy/internal/observe/logx"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,19 +19,12 @@ import (
 // scheduler. Quota values live in the shared runtime Manager; the tracker mutex
 // only deduplicates refresh work.
 type QuotaTracker struct {
-	mu        sync.Mutex // guards RefreshGuard + syncErrs; quota values live in runtime
-	runtime   *Manager
-	Path      string
-	cfg       func() *configdomain.Config
-	provs     func() map[string]provider.Provider
-	stopCh    chan struct{}
-	stopOnce  sync.Once
-	lifeMu    sync.Mutex
-	accepting bool
-	// poller tracks the background poll goroutine(s) so stop can WAIT for them
-	// to drain (Proxy.Close / tests) rather than leaving a poll that fires a
-	// persist after the owner has torn down or moved to a new config generation.
-	poller sync.WaitGroup
+	mu      sync.Mutex // guards RefreshGuard + syncErrs; quota values live in runtime
+	runtime *Manager
+	Path    string
+	cfg     func() *configdomain.Config
+	provs   func() map[string]provider.Provider
+	life    *Lifecycle
 	// generation identifies the Proxy config generation that owns provider
 	// snapshots. A nil callback means a standalone/test tracker with generation 0.
 	Generation func() uint64
@@ -75,9 +67,6 @@ type QuotaTracker struct {
 	// under; NewProxy restores ONLY when it matches the current config's
 	// fingerprint (see healthConfigFingerprint).
 	LoadedHealthFP string
-	// loadedWireCaps is populated by load() on boot; NewProxy restores the
-	// verdicts whose base_url still matches the current config (wirecap.go).
-	LoadedWireCaps map[string]runtimewire.Capabilities
 }
 
 type PersistedFullSnapshot struct {
@@ -86,7 +75,6 @@ type PersistedFullSnapshot struct {
 	Health     map[string]PersistedHealth
 	HealthFP   string
 	Generation uint64
-	WireCaps   map[string]runtimewire.Capabilities
 }
 
 // RefreshState tracks per-provider refresh dedup state (guarded by QuotaTracker.mu).
@@ -119,8 +107,7 @@ func NewQuotaTracker(
 		Path:               path,
 		cfg:                cfg,
 		provs:              provs,
-		stopCh:             make(chan struct{}),
-		accepting:          true,
+		life:               NewLifecycle(),
 		retryAttemptsValue: 3,
 		retryBackoffValue:  time.Second,
 	}
@@ -133,22 +120,9 @@ func (t *QuotaTracker) CurrentGeneration() uint64 {
 	return t.Generation()
 }
 
-// launch admits a background task and increments the WaitGroup under the same
-// lifecycle mutex used by stop. This makes accepting+Add atomic with the
-// accepting=false transition, so Add can never race a zero-counter Wait.
+// Launch admits a background task under the tracker's Lifecycle.
 func (t *QuotaTracker) Launch(fn func()) bool {
-	t.lifeMu.Lock()
-	if !t.accepting {
-		t.lifeMu.Unlock()
-		return false
-	}
-	t.poller.Add(1)
-	t.lifeMu.Unlock()
-	go func() {
-		defer t.poller.Done()
-		fn()
-	}()
-	return true
+	return t.life.Run(func(<-chan struct{}) { fn() })
 }
 
 // FreshnessMaxAge returns the quota-snapshot freshness window: frozen at
@@ -191,27 +165,17 @@ func (t *QuotaTracker) Start() {
 				t.PollAll(time.Now())
 			case <-ticker.C:
 				t.PollAll(time.Now())
-			case <-t.stopCh:
+			case <-t.StopChannel():
 				return
 			}
 		}
 	})
 }
 
-// stop signals the poller goroutine(s) to exit and waits for them to drain, so
-// the owner (Proxy.Close / tests) releases the tracker deterministically —
-// without the wait a lingering poll could fire a persist after the owner has
-// torn down or moved to a new config generation. Idempotent via stopOnce.
+// Stop signals the poller goroutine(s) to exit and waits for them to drain.
 func (t *QuotaTracker) Stop() {
-	t.stopOnce.Do(func() {
-		t.lifeMu.Lock()
-		t.accepting = false
-		if t.stopCh != nil {
-			close(t.stopCh)
-		}
-		t.lifeMu.Unlock()
-		t.poller.Wait()
-	})
+	t.life.BeginStop()
+	t.life.Wait()
 }
 
 func (t *QuotaTracker) PollAfter(d time.Duration) {
@@ -219,16 +183,16 @@ func (t *QuotaTracker) PollAfter(d time.Duration) {
 		select {
 		case <-time.After(d):
 			t.PollAll(time.Now())
-		case <-t.stopCh:
+		case <-t.StopChannel():
 		}
 	})
 }
 
-// stopped reports whether stop has been signaled (non-blocking). Used by the
+// Stopped reports whether stop has been signaled (non-blocking). Used by the
 // async dispatchers to no-op a poll dispatched after Close.
 func (t *QuotaTracker) Stopped() bool {
 	select {
-	case <-t.stopCh:
+	case <-t.StopChannel():
 		return true
 	default:
 		return false
@@ -520,12 +484,15 @@ func (t *QuotaTracker) SetRetryBackoff(d time.Duration) {
 
 // StopChannel returns the channel closed by Stop (read-only lifecycle probe
 // for tests; production never selects on it directly).
-func (t *QuotaTracker) StopChannel() <-chan struct{} { return t.stopCh }
+func (t *QuotaTracker) StopChannel() <-chan struct{} { return t.life.StopChannel() }
 
 func (t *QuotaTracker) AdmissionOpen() bool {
-	t.lifeMu.Lock()
-	defer t.lifeMu.Unlock()
-	return t.accepting
+	if t.life == nil {
+		return false
+	}
+	t.life.mu.Lock()
+	defer t.life.mu.Unlock()
+	return !t.life.stopping
 }
 
 func (t *QuotaTracker) Runtime() *Manager { return t.runtime }
@@ -593,7 +560,7 @@ func (t *QuotaTracker) FetchQuota(p provider.Provider, now time.Time) *provider.
 			// calls (the stop wake-up is the last thing we do).
 			select {
 			case <-time.After(t.retryBackoff() << uint(attempt)):
-			case <-t.stopCh:
+			case <-t.StopChannel():
 				s.AsOf = now
 				return s
 			}
@@ -738,9 +705,6 @@ func (t *QuotaTracker) Persist() error {
 		wrap["sticky"] = s.Sticky
 		wrap["health"] = s.Health
 		wrap["health_fp"] = s.HealthFP
-		if len(s.WireCaps) > 0 {
-			wrap["wire_caps"] = s.WireCaps
-		}
 	} else {
 		snapshots := t.runtime.Quotas()
 		out := make(map[string]PersistedQuotaSnapshot, len(snapshots))
@@ -756,51 +720,9 @@ func (t *QuotaTracker) Persist() error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(t.Path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := runtimewire.WriteFileAtomic(t.Path, ".quota_state-*.tmp", data, 0); err != nil {
+		logx.Warnf("[quota] persist failed: %v", err)
 		return err
-	}
-	// Unique temp file PER WRITE (same dir, so the rename is atomic on every
-	// platform): two trackers — or a tracker vs a synchronous caller — sharing
-	// one state file no longer race on a fixed ".tmp" name (loser's rename used
-	// to fail ENOENT, and interleaved writes could corrupt the file). Rename is
-	// atomic → last writer wins, the file is never half-written.
-	f, err := os.CreateTemp(dir, ".quota_state-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	remove := func() { _ = os.Remove(tmp) }
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		remove()
-		return err
-	}
-	// fsync before rename: a crash+reboot must not leave the rename durable
-	// while the data isn't (empty state file).
-	if err := f.Sync(); err != nil {
-		f.Close()
-		remove()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		remove()
-		return err
-	}
-	if err := os.Rename(tmp, t.Path); err != nil {
-		logx.Warnf("[quota] persist rename failed: %v", err)
-		remove()
-		return err
-	}
-	// fsync the containing directory so the RENAME itself is durable: without
-	// it a crash+reboot can lose the directory entry even though the temp file
-	// was fsynced. Best-effort — some platforms/filesystems cannot fsync a
-	// directory (e.g. Windows), and the rename is already done.
-	if d, err := os.Open(dir); err == nil {
-		if err := d.Sync(); err != nil {
-			logx.Debugf("[quota] persist dir fsync failed: %v", err)
-		}
-		d.Close()
 	}
 	return nil
 }
@@ -811,11 +733,10 @@ func (t *QuotaTracker) Load() {
 		return
 	}
 	var wrap struct {
-		Providers map[string]PersistedQuotaSnapshot   `json:"providers"`
-		Sticky    map[string]Sticky                   `json:"sticky"`
-		Health    map[string]PersistedHealth          `json:"health"`
-		HealthFP  string                              `json:"health_fp"`
-		WireCaps  map[string]runtimewire.Capabilities `json:"wire_caps"`
+		Providers map[string]PersistedQuotaSnapshot `json:"providers"`
+		Sticky    map[string]Sticky                 `json:"sticky"`
+		Health    map[string]PersistedHealth        `json:"health"`
+		HealthFP  string                            `json:"health_fp"`
 	}
 	if err := json.Unmarshal(data, &wrap); err != nil {
 		return
@@ -841,5 +762,4 @@ func (t *QuotaTracker) Load() {
 	t.LoadedSticky = wrap.Sticky
 	t.LoadedHealth = wrap.Health
 	t.LoadedHealthFP = wrap.HealthFP
-	t.LoadedWireCaps = wrap.WireCaps
 }

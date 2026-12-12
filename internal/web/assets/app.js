@@ -22,17 +22,17 @@
 // el builds an element with optional className/text/attrs/handlers.
 import {
   esc, linkifyEsc, fmtNum, avgLatencyMs, hasReset, fmtDur, untilHuman,
-  YAML_EDITOR_MIN_HEIGHT, visibleYamlEditorHeight,
-  verdictBadge, modelCapMatrix, visibleModelRows, providerCapsSummary, providerFrozen, providerCapped, providerNames,
+  visibleYamlEditorHeight,
+  verdictBadge, modelCapMatrix, visibleModelRows, providerCapsSummary, providerNames,
   providerBusy, concurrencyUsage, concurrencyNote, providerRowActions, routeDownState,
   accountProviderKey, splitProviderKey, providerDisplayName,
   credentialBannerHTML,
   catalogMatchHTML, catalogMatchEditorHTML, parseModelLines, mergeFetchedModels, providerDeleteSummary, mutationWarningMessage, aliasRowHTML, providerModelsEditorHTML,
   providerSettingsEditorHTML, providerSettingsDiff, proxyFailureHint,
   settingsDiff, settingsRestartKeys, configSummaryHTML, TOKEN_RANGES, tokensRangeQuery, tokenRangeLabel,
-  tokenRangeTriggerLabel, parseLocalDate, tokenRangeBounds, tokenCustomBounds, tokenRangePickerHTML,
+  parseLocalDate, tokenRangeBounds, tokenCustomBounds, tokenRangePickerHTML,
   quotaUsageFromSec, quotaWindowFromSec, quotaWindowForProvider,
-  WEEKDAYS, monthTitle, calendarMonthGrid, twoMonthWindow, shiftMonth, ymd, isFutureDay, rangePick,
+  shiftMonth, rangePick,
   parseSSE, isSSE, prettyJSON, formatJSONLoose, highlightJSON, splitLinesByBudget, linkedModels,
   sessionsForAgent, linkedAgents,
   analyticsChartSeries, analyticsTableRows, ANALYTICS_METRICS, pctDelta, analyticsTickLabel,
@@ -40,23 +40,19 @@ import {
   HEAT_DAYS, analyticsHeatLevel, analyticsYearGrid, analyticsYearMonthSpans, analyticsHeatCellSize, analyticsHeatTip,
   analyticsRowSortKey, ANALYTICS_TABLE_SORT, analyticsSortRows, analyticsTipOrder,
   analyticsMetricOptions, analyticsMetricAllowed,
-  liveSessionSummary, liveSessionOrder, shortSessionId, linkedProviders, ruleHitsLeaderboard, sessionTimeline, sessionBarSummary, responseExcerpt, requestExcerpt, chatViewHTML, responseContentType, parseChatRequest, chatTurnsSliceHTML, CHAT_RECENT, requestRowHTML, requestTableHeadHTML, sessionHealthSummary, guardMarksDetailHTML, requestMetaHTML, orderDetailRecords, committedRecordOf,
+  liveSessionSummary, liveSessionOrder, shortSessionId, linkedProviders, sessionTimeline, sessionBarSummary, responseExcerpt, requestExcerpt, chatViewHTML, responseContentType, parseChatRequest, chatTurnsSliceHTML, CHAT_RECENT, requestRowHTML, requestTableHeadHTML, sessionHealthSummary, requestMetaHTML, orderDetailRecords, committedRecordOf,
   cumulativeOffsets, virtualWindow, mergeRecordsPages, oldestTsSec,
   hashQueryParams, requestsFilterQuery, requestsFilterFromQuery,
   parseRequestTimeValue, requestTimeValue, requestTimeBounds, requestTimePickerHTML,
-  fmtGuardDetail, fmtProgressBytes, mergeLiveAndPersistedRow, shouldFetchDetail,
+  fmtProgressBytes, mergeLiveAndPersistedRow, shouldFetchDetail,
   detailFetchState, detailReopenState, notLoggedHint, quotaErrKind, accountUsageState,
   accountRemainingLabel, accountDenialLabel, callsDeniedLabel, scheduleTierLabel, scheduleTierTitle, scheduleRouteStickyMeta,
   scheduleCredentialLabel, syncErrLabel,
-  keysTableHTML, keyUsageTableHTML, keyCreatedBannerHTML, keyRelTime,
-  pathStrengthFromAction, securityLegendHTML, securityExplainHTML, securityKpisHTML, mergeSecurityFeed, securitySegmentsHTML,
-  SECURITY_RANGES, securityRangeFromSecs, securityFilterQuery, securityFilterFromQuery, explainCacheKey,
+  keysTableHTML, keyUsageTableHTML, keyCreatedBannerHTML,
   POPUP_OPEN_SEL, INTERACTIVE_CONTROL_SEL, refreshHoldReason, staleDataText, modelsRefreshResultHTML,
   iconPin, iconRefresh, iconChevron, statusBadgeHTML, kpiDeltaClass, logLineHTML, sumItemHTML,
-  takeoverRunSummary, takeoverRestoreSummary, takeoverVariantLabel,
-  takeoverWriteVariantsLabel, takeoverClientLabel,
-  takeoverFamilyGroups, takeoverFamilyBadge, highlightConfig,
-  TAKEOVER_TEMPLATE_EXAMPLES, TAKEOVER_PLACEHOLDERS,
+  takeoverRunSummary, takeoverRestoreSummary,
+  takeoverClientBadge, takeoverProtocolLabel, takeoverBuildRequest, highlightConfig,
   MCP_ANALYTICS_METRICS, mcpAnalyticsFilterSeries, mcpAnalyticsToolFilter,
   mcpAnalyticsSummaryGroups, mcpAnalyticsChartSeries, mcpAnalyticsMetricOptions, mcpAnalyticsValueText,
   mcpAnalyticsSummaryTableHTML, mcpAnalyticsEmptyHTML, mcpAnalyticsSkeletonHTML,
@@ -221,14 +217,6 @@ async function apiDel(path) {
   });
   return apiParse(r);
 }
-async function apiPut(path, body) {
-  const r = await fetch(path, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify(body),
-  });
-  return apiParse(r);
-}
 async function apiParse(r) {
   let txt = '';
   try { txt = await r.text(); } catch (_) { /* network blip */ }
@@ -344,7 +332,6 @@ const panels = {
   analytics: document.getElementById('tab-analytics'),
   requests: document.getElementById('tab-requests'),
   mcp: document.getElementById('tab-mcp'),
-  security: document.getElementById('tab-security'),
   keys: document.getElementById('tab-keys'),
 };
 let activeTab = 'status';
@@ -376,7 +363,7 @@ function parseHash() {
   const raw = (location.hash || '').replace(/^#\/?/, ''); // drop leading "#"/"#/"
   const [path, queryRaw] = raw.split('?');
   let [tab, ...rest] = path.split('/');
-  if (tab === 'config' || tab === 'accounts' || tab === 'status' || tab === 'analytics' || tab === 'requests' || tab === 'mcp' || tab === 'security' || tab === 'takeover' || tab === 'keys') {
+  if (tab === 'config' || tab === 'accounts' || tab === 'status' || tab === 'analytics' || tab === 'requests' || tab === 'mcp' || tab === 'takeover' || tab === 'keys') {
     // decodeURIComponent so provider/section names with special chars
     // round-trip; a malformed sequence decodes to "" (treated as "no sub" ->
     // first provider / default section). For #status/<section>, sub is the
@@ -466,26 +453,9 @@ function requestsHash() {
   const parts = [requestsFilterQuery(requestsFilter)];
   if (requestDrill) {
     parts.push('request=' + encodeURIComponent(requestDrill.request));
-    if (requestDrill.kind) parts.push('kind=' + encodeURIComponent(requestDrill.kind));
-    if (requestDrill.name) parts.push('name=' + encodeURIComponent(requestDrill.name));
   }
   const q = parts.filter(Boolean).join('&');
   return '#requests/' + seg + (q ? '?' + q : '');
-}
-
-// securityHash builds the Security URL hash from the live filter (same
-// only-non-defaults rule — an unfiltered tab stays a clean #security).
-function securityHash() {
-  const q = securityFilterQuery(securityFilter);
-  return '#security' + (q ? '?' + q : '');
-}
-
-// updateSecurityHash mirrors filter changes into the URL. Filter picks are
-// navigation (push — Back steps back through filter states inside the tab,
-// never exits it); the hashchange/boot echo path passes no argument and
-// replaces (the hash already reflects the target).
-function updateSecurityHash(push) {
-  if (activeTab === 'security') setHash(securityHash(), !!push);
 }
 
 // updateRequestsHash mirrors filter changes into the URL. replaceState by
@@ -526,7 +496,6 @@ function syncRequestsFreeControls() {
   // trigger/popover re-render IS the sync — after a hash-driven change
   // (back/forward) the label must follow, or it would show a stale window.
   renderRequestTimePicker();
-  requestsFilter.shadow = '';
 }
 
 // pushHash sets the hash without re-triggering the hashchange listener (the
@@ -605,12 +574,10 @@ function activateTab(name) {
   // re-entry).
   if (prevTab === 'requests' && name !== 'requests') stopLiveEvents();
   if (name === 'status') {
-    securityStopAutoRefresh();
     accountsStopAutoRefresh();
     renderStatusTab();
   } else {
     stopStatusRefresh();
-    securityStopAutoRefresh();
     accountsStopAutoRefresh();
   }
   if (name === 'config') renderConfigTab();
@@ -619,7 +586,6 @@ function activateTab(name) {
   if (name === 'requests') renderRequestsTab();
   if (name === 'mcp') renderMCPTab();
   if (name === 'takeover') renderTakeoverTab();
-  if (name === 'security') renderSecurityTab();
   if (name === 'keys') renderKeysTab();
   // Reflect the tab in the URL. A tab switch is a navigation the user may want
   // to Back out of, so push a history entry. Accounts used to skip this
@@ -630,7 +596,6 @@ function activateTab(name) {
   // refresh lands on the same view.
   if (name === 'status') navHash(statusHash());
   else if (name === 'requests') navHash(requestsHash());
-  else if (name === 'security') navHash(securityHash());
   else if (name === 'mcp') navHash(mcpHash(mcpSubTabState()));
   else navHash(tabHash(name));
 }
@@ -648,15 +613,7 @@ function handleHashChange() {
   const reqView = tab === 'requests' ? requestsViewFromKey(sub) : null;
   // Requests filter/drill seeding does NOT happen here — the router owns it
   // (mountLogPage/applyLogQuery seed the target page's slice; seeding here
-  // would pollute the PREVIOUS page's filters on a cross-page step). The
-  // Security filter follows the same split, with one addition: a NULL seed
-  // (a bare #security — Back to the unfiltered tab) RESETS the filter —
-  // retaining it would strand the controls on a hash that no longer carries
-  // them.
-  const secSeed = tab === 'security' ? securityFilterFromQuery(query) : null;
-  if (tab === 'security') {
-    securityFilter = secSeed || { kind: '', verdict: '', range: 'all', rule: '' };
-  }
+  // would pollute the PREVIOUS page's filters on a cross-page step).
   const switched = tab !== activeTab;
   if (switched) {
     activateTabSilent(tab);
@@ -715,20 +672,6 @@ function handleHashChange() {
       scheduleFormRestoreGuard();
     }
   }
-  if (tab === 'security') {
-    // Mirror image of the requests branch: after a switch the tab render
-    // already ran through the seeded filter; without one (an in-tab hash
-    // edit / leaderboard drill / Back to the bare tab) sync the controls
-    // and reload in place — the filter was reset above when the hash went
-    // bare, so the controls and the feed must follow it down.
-    syncSecurityControls();
-    syncRuleSel();
-    scheduleFormRestoreGuard();
-    if (!switched && document.getElementById('sec-table')) {
-      loadSecurity();
-      renderSecurityFeed();
-    }
-  }
   if (tab === 'mcp') {
     const target = mcpSubTabFromHash(sub) || mcpSubTabState();
     mcpSubTabSave(target);
@@ -754,12 +697,10 @@ function activateTabSilent(name) {
   // re-entry).
   if (prevTab === 'requests' && name !== 'requests') stopLiveEvents();
   if (name === 'status') {
-    securityStopAutoRefresh();
     accountsStopAutoRefresh();
     renderStatusTab();
   } else {
     stopStatusRefresh();
-    securityStopAutoRefresh();
     accountsStopAutoRefresh();
   }
   if (name === 'config') renderConfigTab();
@@ -768,7 +709,6 @@ function activateTabSilent(name) {
   if (name === 'requests') renderRequestsTab();
   if (name === 'mcp') renderMCPTab();
   if (name === 'takeover') renderTakeoverTab();
-  if (name === 'security') renderSecurityTab();
   if (name === 'keys') renderKeysTab();
 }
 
@@ -844,7 +784,7 @@ function activeRequestsPage() {
 // resumes where the user left it.
 function newLogPageState() {
   return {
-    filters: { session: '', agent: '', model: '', provider: '', errors: false, shadow: '', time: '' },
+    filters: { session: '', agent: '', model: '', provider: '', errors: false, time: '' },
     combos: { providerOptions: [], modelOptions: [], sessionOptions: [], facetState: { providerModels: {}, agents: [] }, sessions: [], lastRecords: [], sessionPool: [] },
     drill: null,
     // 时间筛选弹层 UI 态（open + 日历视图月），按页独立；生效值在
@@ -937,15 +877,10 @@ function requestDrillFromQuery(params) {
   if (!params || !params.request) return null;
   return {
     request: String(params.request),
-    kind: params.kind === 'secret' || params.kind === 'path' ? params.kind : '',
-    name: params.name || '',
   };
 }
 
-// applyRequestDrill renders (or clears) the pinned request card. Fetches the
-// request detail through the shared bounded cache; the explain context is
-// fetched once per pin (no cache — reopening is rare and freshness matters
-// more than the request saved).
+// applyRequestDrill renders (or clears) the pinned request card.
 async function applyRequestDrill() {
   const host = document.getElementById('req-drill');
   if (!host) return;
@@ -955,7 +890,7 @@ async function applyRequestDrill() {
     return;
   }
   host.hidden = false;
-  const { request, kind, name } = requestDrill;
+  const { request } = requestDrill;
   host.innerHTML = '<div class="msg hint">loading request ' + esc(String(request).slice(-8)) + '…</div>';
   let recs = requestsDetailCache.get(request);
   if (!recs) {
@@ -971,22 +906,11 @@ async function applyRequestDrill() {
     recs = resp.records || [];
     cacheRequestDetail(request, recs);
   }
-  let explainHtml = '';
-  if (kind && name) {
-    try {
-      const q = 'request_id=' + encodeURIComponent(request) + '&kind=' + encodeURIComponent(kind) + '&name=' + encodeURIComponent(name);
-      const ex = await apiGet('/api/security/explain?' + q);
-      explainHtml = securityExplainHTML(ex);
-    } catch (e) {
-      explainHtml = '<div class="msg hint">guard hits could not be re-located: ' + esc(e.message) + '</div>';
-    }
-  }
   if (!requestDrill || requestDrill.request !== request || !host.isConnected) return; // pin changed/unmounted mid-fetch
   host.innerHTML = `<div class="card" style="margin-bottom:12px;">
-    <header class="card-head"><span class="card-head-title"><h2>Request ${esc(request)}</h2><span class="meta">pinned from the Security drill${kind ? ' · guard hits located below' : ''}</span></span>
+    <header class="card-head"><span class="card-head-title"><h2>Request ${esc(request)}</h2><span class="meta">pinned request</span></span>
     <span class="card-head-side"><button id="req-drill-close" class="btn" title="close the pinned view">✕</button></span></header>
     <div class="card-body">
-    ${explainHtml}
     <div class="req-drill-detail">${recs.length ? detailRecordsHTML(recs, {}) : '<div class="msg hint">no record</div>'}</div>
   </div></div>`;
   const close = document.getElementById('req-drill-close');
@@ -1420,16 +1344,6 @@ function scheduleFormRestoreGuard() {
           syncClearable(sel);
         }
       }
-    } else if (tab === 'security') {
-      // Chrome's same-document form restore rolls an interacted select back
-      // to the pushed entry's snapshot on Back (no JS events) — re-assert
-      // the security filter's values the same way.
-      const k = document.getElementById('sec-kind');
-      if (k && k.value !== securityFilter.kind) k.value = securityFilter.kind;
-      const v = document.getElementById('sec-verdict');
-      if (v && v.value !== securityFilter.verdict) v.value = securityFilter.verdict;
-      const r = document.getElementById('sec-range');
-      if (r && r.value !== securityFilter.range) r.value = securityFilter.range;
     }
     window.setTimeout(tick, 100);
   };
@@ -1447,7 +1361,6 @@ function clearLogFilters(st) {
   st.filters.model = '';
   st.filters.provider = '';
   st.filters.errors = false;
-  st.filters.shadow = '';
   st.filters.time = '';
 }
 
@@ -2494,17 +2407,10 @@ function reqRowForId(id) {
 const REQUESTS_DETAIL_CACHE_MAX = 10;
 const requestsDetailCache = new Map();
 
-// requestsGuardCache holds the guard/adjudication annotations from the
-// detail envelope (/api/requests/<id> guard key) beside the records cache —
-// evicted with it.
-const requestsGuardCache = new Map();
-
-function cacheRequestDetail(id, recs, guard) {
+function cacheRequestDetail(id, recs) {
   requestsDetailCache.set(id, recs);
-  requestsGuardCache.set(id, guard || []);
   while (requestsDetailCache.size > REQUESTS_DETAIL_CACHE_MAX) {
     requestsDetailCache.delete(requestsDetailCache.keys().next().value);
-    requestsGuardCache.delete(requestsGuardCache.keys().next().value);
   }
 }
 
@@ -2640,11 +2546,8 @@ function detailRecordsHTML(recs, opts) {
     const rel = [];
     if (recTs != null && o.sessionStartTs != null && recTs >= o.sessionStartTs) rel.push('T+' + fmtDurMs(recTs - o.sessionStartTs));
     if (recTs != null && o.prevTs != null && recTs >= o.prevTs) rel.push('Δ' + fmtDurMs(recTs - o.prevTs) + ' after prev');
-    // The guard trail card rides the FIRST record: context first (which
-    // request this is), then the security outcome for it.
-    const guardCard = html === '' && o.guard ? guardMarksDetailHTML(o.guard) : '';
     html += `<div class="req-rec">
-      ${requestMetaHTML(r, rel, { providerLabel: displayProvider })}${guardCard}
+      ${requestMetaHTML(r, rel, { providerLabel: displayProvider })}
       ${chat}
       <details class="raw-body" data-raw="${esc(reqId)}"><summary>raw request body (${fmtNum(r.request_size)} bytes · ${esc(rawBodyLabel(r.request_body, '', 'request'))})</summary><div class="raw-body-host"><span class="hint">renders on first expand</span></div></details>
       <details class="raw-body" data-raw="${esc(resId)}"><summary>raw response body (${fmtNum(r.response_size)} bytes · ${esc(r.response_aggregated ? 'aggregated from SSE' : rawBodyLabel(r.response_body, ct, 'response'))})</summary><div class="raw-body-host"><span class="hint">renders on first expand</span></div></details>
@@ -2681,7 +2584,6 @@ function requestRelTimeOpts(id) {
 // replay is the LLM forward pipeline (chat-completions re-send); MCP
 // exchanges have no provider axis.
 function replayStripHTML(id, model) {
-  if (id.startsWith('shadow-')) return '';
   if (!activeRequestsPage().replay) return '';
   return `<div class="req-replay" data-replay-id="${esc(id)}" data-replay-model="${esc(model || '')}">` +
     '<span class="hint">Replay to</span>' +
@@ -2774,7 +2676,7 @@ async function replayRun(strip) {
     if (!requestsDetailCache.has(id)) {
       try {
         const d = await apiGet(requestDetailURL(id));
-        if (d && d.records && d.records.length) cacheRequestDetail(id, d.records, Array.isArray(d.guard) ? d.guard : []);
+        if (d && d.records && d.records.length) cacheRequestDetail(id, d.records);
       } catch (_) { /* no request body → raw-body-only rendering */ }
     }
     result.innerHTML = replayResultHTML(id, res);
@@ -2830,7 +2732,7 @@ async function toggleRequestDetail(tr) {
   const relOpts = requestRelTimeOpts(id);
   const cached = requestsDetailCache.get(id);
   if (cached) {
-    row.firstElementChild.innerHTML = detailRecordsHTML(cached, { ...relOpts, guard: requestsGuardCache.get(id) }) + replayStripHTML(id, replayModelOf(cached));
+    row.firstElementChild.innerHTML = detailRecordsHTML(cached, relOpts) + replayStripHTML(id, replayModelOf(cached));
     wireReplayStrip(row.firstElementChild);
     reqDetailChanged();
     return;
@@ -2853,10 +2755,9 @@ async function toggleRequestDetail(tr) {
     reqDetailChanged();
     return;
   }
-  const guard = Array.isArray(resp.guard) ? resp.guard : [];
-  row.firstElementChild.innerHTML = detailRecordsHTML(recs, { ...requestRelTimeOpts(id), guard }) + replayStripHTML(id, replayModelOf(recs));
+  row.firstElementChild.innerHTML = detailRecordsHTML(recs, requestRelTimeOpts(id)) + replayStripHTML(id, replayModelOf(recs));
   wireReplayStrip(row.firstElementChild);
-  cacheRequestDetail(id, recs, guard);
+  cacheRequestDetail(id, recs);
   // The detail's height joins the row's footprint — remeasure so the
   // spacers below (and any further fetches) stay anchored.
   reqDetailChanged();
@@ -3031,844 +2932,6 @@ function bodyLinesHTML(text) {
   return `<div class="log-pre">${lines.map((line) => longLineHTML(line) || `<span class="log-line">${esc(line)}</span>`).join('')}</div>`;
 }
 
-// ---------- Security tab (guard audit log) ----------
-
-// Per-tab filter state. kind narrows the AUDIT half server-side (the ring is
-// client-filtered to match); verdict/rule narrow the merged feed client-side;
-// range bounds the audit query (from=<now-secs>). Persists across re-renders
-// within a session and rides the URL hash (#security?kind=…, see
-// securityFilterQuery).
-let securityFilter = { kind: '', verdict: '', range: 'all', rule: '' };
-const securityReqSeq = seqGuard();
-// Row budget of the audit half — "show more" grows it to the backend's 1000
-// cap; a kind/range change resets it (a new window is a new query).
-let securityLimit = 100;
-// Flags of the last audit query, rendered by renderSecurityFeed (inserting
-// them ad-hoc after a table build would be wiped by the next rebuild — the
-// old skipped-lines hint died exactly that way): skipped-lines count, and
-// whether the audit log is enabled at all (drives the off-hints).
-let securityFeedSkipped = 0;
-let securityAuditOn = true;
-// Summary/feed-layer cache: the audit and adjudication loaders each own one
-// half of both the KPI row and the MERGED chronological feed, so whichever
-// lands first paints with the data it has and the second refresh completes
-// the picture (stale halves are never blanked).
-let securityKpiData = { blocks: null, stats: null, counts: null, countsError: '' };
-let securityFeedData = { records: null, adjudications: null };
-// The Rule-hits leaderboard's own audit slice: FIXED query params (all
-// kinds, whole retention, the 1000-row cap) so the Activity filters — which
-// go server-side on the FEED query — cannot change its counts. The
-// leaderboard is the rule-ops view; the only allowed coupling is its own
-// rows drilling INTO the feed (setSecurityRule), never the reverse.
-let securityRulesData = { records: null };
-const securityRulesSeq = seqGuard();
-// The adjudication channel's current on/off switch (feed.enabled) — the KPI
-// row's LLM tiles and the rule-leaderboard's noise hint key off it, telling
-// off from merely quiet.
-let securityAdjudicationEnabled = false;
-// Which refresh halves failed since their last success — the parts list of
-// the shared stale-data banner (setRefreshError).
-const securityFailParts = new Set();
-// analyze expansions the user opened, keyed by explainCacheKey. renderSecurity
-// Feed rebuilds #sec-table wholesale (Refresh / auto-refresh / filter change),
-// so the open set is snapshotted here and every expansion that still has a row
-// is restored after the rebuild — same snapshot-then-restore rule as
-// renderLogsInto's open <details>.
-const securityExpanded = new Set();
-// Bounded explain-result cache by the same key. A restored expansion paints
-// from cache instead of refetching every 30s tick; entries hold either the
-// settled result or the in-flight promise (concurrent restores share one
-// request). In-page rendered data only — nothing persisted beyond the page.
-const SECURITY_EXPLAIN_CACHE_MAX = 32;
-const securityExplainCache = new Map();
-
-// securityRefreshOk clears one half's failure mark, dropping the banner once
-// every half is healthy again (or narrowing it while others still fail).
-function securityRefreshOk(part) {
-  securityFailParts.delete(part);
-  if (!securityFailParts.size) setRefreshError(panels.security, null);
-  else setRefreshError(panels.security, staleDataText('refresh failed', [...securityFailParts]));
-}
-
-// securityRefreshFail records one half's failure. A failed half keeps the
-// last successful data on screen and names itself in the banner; only a
-// first-load failure (no data anywhere yet) returns true so the caller can
-// fall back to its inline error card.
-function securityRefreshFail(part) {
-  securityFailParts.add(part);
-  const hasData = securityFeedData.records || securityFeedData.adjudications || securityKpiData.blocks;
-  if (hasData) setRefreshError(panels.security, staleDataText('refresh failed', [...securityFailParts]));
-  return !hasData;
-}
-
-// securityRenderAll repaints every Security data host from stored data. The
-// loaders commit through this ONE function so the gate's parked fire (which
-// replaces earlier pending fires) is always a complete picture — a half's
-// commit can never be lost to another half landing during the same gesture.
-function securityRenderAll() {
-  renderSecurityKpis();
-  renderSecurityFeed();
-  renderRuleLeaderboard();
-  paintSecurityBlocks();
-}
-
-// commitSecurityRender is the loaders' commit-time checkpoint of the
-// interaction gate (see deferAutoRefresh): a fetch that was still in flight
-// when the user started a text selection / opened a select must NOT rebuild
-// the panel when it lands — that wipes the selection mid-gesture and janks
-// the double-click (the deterministic "switch back to Security, dblclick,
-// page stutters" path: re-entry always fires these fetches). The data is
-// already stored; the parked commit paints from it once the gesture ends
-// (hold watcher). Synchronous user actions (filter clicks, verdict select)
-// keep calling the renderers directly — user-initiated renders bypass the
-// gate by contract.
-function commitSecurityRender() {
-  const panel = panels.security;
-  if (panel && deferAutoRefresh(panel, securityRenderAll)) return;
-  securityRenderAll();
-}
-
-// securityMergedRows merges the two feed halves narrowed to the current kind
-// window (the audit half is already server-filtered by kind; the ring half
-// is filtered here so the two agree). Verdict/rule narrowing stays with the
-// callers that honor it: the KPI row counts the whole kind window, the
-// activity table narrows further.
-function securityMergedRows() {
-  return mergeSecurityFeed(securityFeedData.records, securityFeedData.adjudications)
-    .filter((r) => !securityFilter.kind || r.kind === securityFilter.kind);
-}
-
-function renderSecurityKpis() {
-  const el = document.getElementById('sec-kpis');
-  if (!el) return;
-  el.innerHTML = securityKpisHTML(securityKpiData.blocks, securityKpiData.counts, securityKpiData.stats, securityAdjudicationEnabled, securityKpiData.countsError);
-}
-
-// syncSecurityRuleChip paints the removable rule-filter chip into the
-// Activity controls row (the leaderboard click and the chip's ✕ are the two
-// ways to toggle it — both go through setSecurityRule).
-function syncSecurityRuleChip() {
-  const chip = document.getElementById('sec-rule-chip');
-  if (!chip) return;
-  chip.innerHTML = securityFilter.rule
-    ? `<button id="sec-rule-clear" class="btn" title="clear rule filter">rule: ${esc(securityFilter.rule)} ✕</button>`
-    : '';
-  const btn = document.getElementById('sec-rule-clear');
-  if (btn) btn.onclick = () => setSecurityRule('');
-}
-
-// setSecurityRule toggles the feed's rule filter (client-side over the
-// merged rows) and mirrors it into the URL hash. The leaderboard's selection
-// flips in place (syncRuleSel) — rebuilding that table on click is what used
-// to eat double-click text selections on its rows: the clicked row died
-// mid-gesture, between the two clicks.
-function setSecurityRule(rule) {
-  securityFilter.rule = rule || '';
-  updateSecurityHash(true);
-  renderSecurityFeed();
-  syncRuleSel();
-}
-
-// syncRuleSel flips the leaderboard rows' selection marker to the current
-// rule filter without rebuilding the table (the data did not change — only
-// which row is the active filter).
-function syncRuleSel() {
-  document.querySelectorAll('#sec-rules tr.sec-rule').forEach((tr) => {
-    tr.classList.toggle('sel', securityFilter.rule === tr.dataset.rule);
-  });
-}
-
-// renderSecurityFeed renders the merged audit + AI-verdict feed: one
-// chronological table (newest first). Fresh verdicts are deduped upstream
-// (mergeSecurityFeed folds the ring entry into its audit record, surfacing
-// the judge model/cached inline); ring-only rows (cached occurrences,
-// pre-restart leftovers) keep the ai· badge. LOW verdicts never render
-// here: the judge suppressed them, so they exist only in the KPI counter,
-// the rule-hit counts and the JSONL trail — listing them would be noise.
-//
-// Re-entry and every 30s tick re-fetch and re-render; on an unchanged feed
-// the rebuild is pure waste AND lands as a full-table innerHTML swap that
-// eats a text selection just started (the gate only sees selections that
-// already exist — a fetch landing between the two clicks of a double-click
-// is invisible to it). So: fingerprint everything that feeds the markup and
-// skip the DOM write entirely when nothing changed (same idiom as the Logs
-// card's logsPrevKey). Incremental state (open analyze expansions, the
-// user's own DOM edits) rides the untouched DOM.
-let securityFeedFingerprint = '';
-
-function renderSecurityFeed() {
-  const tbl = document.getElementById('sec-table');
-  if (!tbl) return;
-  syncSecurityRuleChip();
-  const ring = securityFeedData.adjudications;
-  if (!securityAuditOn && (!ring || !ring.length)) {
-    securityFeedFingerprint = '';
-    tbl.innerHTML = '<div class="msg hint">Security audit is off. Enable <code>guard.audit</code> in config to persist guard hits (secret / path / drift) to the audit log.</div>';
-    return;
-  }
-  const rows = securityMergedRows()
-    .filter((r) => r.verdict !== 'low')
-    .filter((r) => !securityFilter.verdict || r.verdict === securityFilter.verdict)
-    .filter((r) => !securityFilter.rule || r.names.includes(securityFilter.rule));
-  const hints = [];
-  if (!securityAuditOn && ring && ring.length) {
-    hints.push('<div class="msg hint">guard.audit is off — history is not persisted; only the in-memory recent AI verdicts are shown.</div>');
-  }
-  if (securityFeedSkipped > 0) {
-    hints.push(`<div class="hint" style="margin-bottom:8px;">skipped ${fmtNum(securityFeedSkipped)} unreadable line(s) while scanning</div>`);
-  }
-  if (!rows.length) {
-    securityFeedFingerprint = '';
-    tbl.innerHTML = hints.join('') + '<div class="msg hint">No matching records.</div>';
-    return;
-  }
-  const recs = securityFeedData.records || [];
-  const fingerprint = JSON.stringify([
-    rows, hints, securityLimit,
-    securityAuditOn && recs.length >= securityLimit && securityLimit < 1000,
-  ]);
-  if (fingerprint === securityFeedFingerprint && tbl.querySelector('table')) {
-    // Identical data, table already on screen: keep the DOM (and any
-    // in-progress text selection / open expansion) exactly as it is.
-    syncRuleSel();
-    return;
-  }
-  securityFeedFingerprint = fingerprint;
-  const kindBadge = { secret: 'warn', path: '', drift: 'muted', unblock: 'ok' };
-  const vBadge = { high: 'err', medium: 'warn', error: 'warn', skipped: 'muted' };
-  const body = [];
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    // Both halves are analyzable when the explain endpoint can query them
-    // (request id + secret/path kind) — cached ring verdicts (ai· rows) and
-    // audit records share the same re-scan surface, and the ring row's
-    // "why" (verdict reason + located hits) is exactly what analyze shows.
-    // The explain key never rides an HTML attribute (its separator would not
-    // survive attribute parsing); handlers carry it in closures and the
-    // expansion row holds it as a DOM property.
-    const analyzable = r.requestId && (r.kind === 'secret' || r.kind === 'path');
-    // Drill into the original request: opens the Requests tab pinned to this
-    // request with the guard hits located and highlighted (the explain view
-    // rides the request detail). kind+name let the drill re-scan server-side.
-    const drillUrl = r.requestId && (r.kind === 'secret' || r.kind === 'path')
-      ? requestsLink('request=' + encodeURIComponent(r.requestId) +
-        '&kind=' + encodeURIComponent(r.kind) +
-        '&name=' + encodeURIComponent(r.names.join(',')))
-      : '';
-    const drillLink = drillUrl
-      ? `<div><a class="mono drill-link" href="${drillUrl}" title="view the original request with the hit highlighted">req ${esc(String(r.requestId).slice(-6))} ↗</a></div>`
-      : '';
-    // Session cell: session-link (same idiom as the Blocked table and the
-    // request tables) — click drills into that session's requests.
-    const sessionCell = r.sessionId
-      ? `<td class="mono session-link" data-session="${esc(r.sessionId)}" title="${esc(r.sessionId)} — view this session's requests">${esc(shortSessionId(r.sessionId))}</td>`
-      : '<td class="mono">—</td>';
-    if (r.src === 'ai') {
-      // A merged multi-rule row carries the per-rule breakdown as segments;
-      // the single-why rendering stays for one-segment rows.
-      const segs = securitySegmentsHTML(r);
-      const why = segs ? '' : (r.reason || r.detail);
-      const evidence = !segs && r.evidence ? `<div class="hint">${esc(r.evidence)}</div>` : '';
-      body.push(`<tr data-sec-i="${i}"${analyzable ? ' class="sec-row"' : ''}>
-      <td class="mono">${esc(fmtMs(r.ts))}</td>
-      <td><span class="badge ${vBadge[r.verdict] || ''}">${esc(r.verdict)}</span>${r.cached ? ' <span class="badge muted">cached</span>' : ''}</td>
-      <td><span class="badge ${r.kind === 'path' ? '' : 'warn'}">ai·${esc(r.kind)}</span></td>
-      <td class="mono">${esc(r.names.join(', ') || '—')}</td>
-      <td class="mono">${esc(r.exposed || '—')}</td>
-      ${sessionCell}
-      <td class="mono">${segs}${esc(why || '—')}${evidence}${drillLink}</td>
-    </tr>`);
-      continue;
-    }
-    const strength = r.kind === 'path' ? r.strength : '';
-    const strengthBadge = strength ? ` <span class="badge ${strength === 'strong' ? 'warn' : 'muted'}">${strength}</span>` : '';
-    // Merged rows carry the judge attribution the ring added on top of the
-    // persistent audit record. The verdict's own judgment logic (the LLM
-    // reason, verbatim) and the exact-match attribution (source label +
-    // masked key, in detail) render directly — no program-side paraphrase.
-    const judge = r.judge ? ` <span class="hint">judge ${esc(r.judge)}${r.cached ? ' · cached' : ''}</span>` : '';
-    // Merged multi-rule rows: the headline verdict already rides the verdict
-    // column; the per-rule verdicts/reasons render as segments instead of a
-    // duplicated single reason.
-    const segs = securitySegmentsHTML(r);
-    const verdictText = segs ? '' : (r.reason ? `<div>${esc(r.reason)}</div>${r.evidence ? `<div class="hint">evidence: ${esc(r.evidence)}</div>` : ''}` : '');
-    const detailText = r.detail ? `<div>${esc(r.detail)}</div>` : '';
-    body.push(`<tr data-sec-i="${i}"${analyzable ? ' class="sec-row"' : ''}>
-      <td class="mono">${esc(fmtMs(r.ts))}</td>
-      <td>${r.verdict ? `<span class="badge ${vBadge[r.verdict] || ''}">${esc(r.verdict)}</span>` : '—'}</td>
-      <td><span class="badge ${kindBadge[r.kind] || ''}">${esc(r.kind)}</span></td>
-      <td class="mono">${esc(r.names.join(', ') || '—')}</td>
-      <td class="mono">${esc(r.agent ? r.agent + (r.exposed ? ' @ ' + r.exposed : '') : '—')}</td>
-      ${sessionCell}
-      <td class="mono">${segs}${verdictText}${detailText}<div>action=${esc(r.action || '—')}${strengthBadge}${judge}</div>${drillLink}</td>
-    </tr>`);
-  }
-  // The audit half may have more rows than the current budget (the ring
-  // half is always fully loaded) — offer to deepen the query window.
-  const more = securityAuditOn && recs.length >= securityLimit && securityLimit < 1000
-    ? `<div style="margin-top:8px;"><button id="sec-more" class="btn" title="deepen the audit window (up to 1,000 rows)">Show More</button></div>`
-    : '';
-  tbl.innerHTML = hints.join('') + `<table class="table">
-  <thead><tr><th>time</th><th>verdict</th><th>kind</th><th>rule / names</th><th>who</th><th>session</th><th>detail</th></tr></thead>
-  <tbody>${body.join('')}</tbody></table>` + more;
-  const moreBtn = document.getElementById('sec-more');
-  if (moreBtn) {
-    moreBtn.onclick = () => {
-      securityLimit = Math.min(1000, securityLimit >= 500 ? 1000 : securityLimit >= 250 ? 500 : 250);
-      loadSecurity();
-    };
-  }
-  // Each data row carries one click router: the session cell is a
-  // session-link drilling into that session's requests (same idiom as the
-  // Blocked table), anywhere else on an analyzable row toggles its analyze
-  // expansion (cursor:pointer via .sec-row), clicks that land on the drill
-  // link (or any future a/button) navigate instead, and the second click of
-  // a double-click is a text-selection gesture — the detail cell carries
-  // copyable verdict text. Rows with neither a session nor an analyzable
-  // hit (headless drift) stay inert.
-  tbl.querySelectorAll('tr[data-sec-i]').forEach((tr) => {
-    const rec = rows[Number(tr.dataset.secI)];
-    if (!rec) return;
-    const analyzable = !!rec.requestId && (rec.kind === 'secret' || rec.kind === 'path');
-    if (!analyzable && !rec.sessionId) return;
-    const key = analyzable ? explainCacheKey(rec.requestId, rec.kind, rec.names) : '';
-    tr.onclick = (e) => {
-      if (e.detail > 1) return;
-      const session = sessionLinkClick(e);
-      if (session) {
-        location.hash = requestsLink(requestsFilterQuery({ session }));
-        return;
-      }
-      if (e.target.closest('a, button')) return;
-      if (analyzable) analyzeSecurityHit(tr, key, rec);
-    };
-  });
-  restoreSecurityDetails(rows);
-  // No leaderboard rebuild here: this render also runs on rule-filter clicks
-  // (setSecurityRule), and replacing leaderboard rows mid-gesture kills the
-  // double-click text selection being made on them. The loaders rebuild it
-  // when their data actually changes.
-  syncRuleSel();
-}
-
-// fmtMs renders a unix-millisecond audit timestamp as "MM-DD HH:MM:SS" —
-// the audit log spans days (30d retention), so a time-only format is wrong.
-function fmtMs(ms) {
-  if (!ms) return '—';
-  const d = new Date(Number(ms));
-  if (isNaN(d.getTime())) return '—';
-  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${d.toLocaleTimeString('en-US', { hour12: false })}`;
-}
-
-// renderSecurityTab builds the guard audit-log view: KPI tiles, the
-// blocked-session card, the rule leaderboard, and the merged Activity feed
-// with its filter row. On-demand (no poll) — fetch happens on tab entry and on
-// Refresh, like Requests. Records carry pattern/path NAMES and the action
-// only; matched content never reaches the API, so every field is safe to
-// render verbatim.
-// Security auto-refresh: a 30s background tick while the tab is the ACTIVE
-// view. The tick passes through the interaction gate (open select/popover,
-// focused control, text selection defers it; the hold watcher re-runs the
-// refresh when the interaction ends). The loaders render only their own
-// data hosts — the toolbar selects are never rebuilt — so a tick can never
-// close a dropdown; failures keep the last successful halves on screen via
-// securityRefreshFail's stale banner (first-load failures still fall back
-// to the inline error card).
-let securityRefreshTimer = null;
-
-function securityStopAutoRefresh() {
-  if (securityRefreshTimer) {
-    clearInterval(securityRefreshTimer);
-    securityRefreshTimer = null;
-  }
-  cancelAutoRefreshHold(panels.security);
-}
-
-function securityMaybeAutoRefresh() {
-  securityStopAutoRefresh();
-  securityRefreshTimer = setInterval(() => {
-    const panel = panels.security;
-    if (!panel || !panel.classList.contains('active')) return;
-    if (deferAutoRefresh(panel, () => refreshSecurityData())) return;
-    refreshSecurityData();
-  }, 30000);
-}
-
-async function renderSecurityTab() {
-  const panel = panels.security;
-  if (!panel) return;
-  if (await retainTab(panel, '#sec-table', () => { refreshSecurityData(); securityMaybeAutoRefresh(); })) {
-    securityMaybeAutoRefresh();
-    return;
-  }
-  securityStopAutoRefresh();
-  // Seed the filter from the URL hash (#security?kind=…): a refresh or a
-  // shared link must land on the same view, not the unfiltered list.
-  const seeded = securityFilterFromQuery(parseHash().query);
-  if (seeded) securityFilter = seeded;
-  securityKpiData = { blocks: null, stats: null, counts: null, countsError: '' };
-  securityFeedData = { records: null, adjudications: null };
-  securityRulesData = { records: null };
-  // Information hierarchy: summary tiles first, then the actionable blocked
-  // list with its unblock controls, then the merged chronological feed. The
-  // rule leaderboard lives INSIDE Activity (a collapsible section between
-  // the legend and the feed it filters) — its click-to-filter target is the
-  // feed table right below it.
-  panel.innerHTML = `<div id="sec-kpis"></div>
-  <div class="card">
-    <header class="card-head"><span class="card-head-title"><h2>Blocked sessions</h2><span class="meta">high verdicts + exact matches · persist until unblocked</span></span><span class="card-head-side"><button id="sec-unblock-all" class="btn danger" hidden>Unblock all</button></span></header>
-    <div class="card-body">
-    <div id="sec-blocks"><span class="hint">loading…</span></div>
-  </div></div>
-  <div class="card">
-    <header class="card-head"><span class="card-head-title"><h2>Activity</h2><span class="meta">audit + AI verdicts · newest first · low verdicts suppressed</span></span></header>
-    <div class="card-body">
-    <div class="req-controls" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
-      <select id="sec-kind" class="req-input" title="filter by guard hit kind (server-side)">
-        <option value="" ${securityFilter.kind === '' ? 'selected' : ''}>All Kinds</option>
-        <option value="secret" ${securityFilter.kind === 'secret' ? 'selected' : ''}>Secret</option>
-        <option value="path" ${securityFilter.kind === 'path' ? 'selected' : ''}>Path</option>
-        <option value="drift" ${securityFilter.kind === 'drift' ? 'selected' : ''}>Drift</option>
-        <option value="unblock" ${securityFilter.kind === 'unblock' ? 'selected' : ''}>Unblock</option>
-      </select>
-      <select id="sec-verdict" class="req-input" title="filter by adjudication verdict">
-        <option value="" ${securityFilter.verdict === '' ? 'selected' : ''}>All Verdicts</option>
-        <option value="high" ${securityFilter.verdict === 'high' ? 'selected' : ''}>High</option>
-        <option value="medium" ${securityFilter.verdict === 'medium' ? 'selected' : ''}>Medium</option>
-        <option value="error" ${securityFilter.verdict === 'error' ? 'selected' : ''}>Error</option>
-        <option value="skipped" ${securityFilter.verdict === 'skipped' ? 'selected' : ''}>Skipped</option>
-      </select>
-      <select id="sec-range" class="req-input" title="audit query window">
-        ${SECURITY_RANGES.map((r) => `<option value="${r.value}" ${securityFilter.range === r.value ? 'selected' : ''}>${r.label}</option>`).join('')}
-      </select>
-      <span id="sec-rule-chip"></span>
-      <button id="sec-refresh" class="btn">${iconRefresh()}Refresh</button>
-    </div>
-    ${securityLegendHTML()}
-    <details id="sec-rules" class="sec-rules" open>
-      <summary>Rule hits <span class="meta">whole audit window · all kinds · independent of the feed filters</span></summary>
-      <div id="sec-rules-body"></div>
-    </details>
-    <div id="sec-table"></div>
-  </div></div>`;
-  // kind and range change the SERVER query (a new window is a new query:
-  // the row budget resets); verdict narrows the merged feed client-side.
-  const reloadAudit = () => {
-    securityFilter.kind = document.getElementById('sec-kind').value;
-    securityFilter.range = document.getElementById('sec-range').value;
-    securityLimit = 100;
-    updateSecurityHash(true);
-    loadSecurity();
-  };
-  document.getElementById('sec-refresh').onclick = () => refreshSecurityData();
-  document.getElementById('sec-kind').onchange = reloadAudit;
-  document.getElementById('sec-range').onchange = reloadAudit;
-  document.getElementById('sec-verdict').onchange = () => {
-    securityFilter.verdict = document.getElementById('sec-verdict').value;
-    updateSecurityHash(true);
-    renderSecurityFeed();
-  };
-  const unblockAll = document.getElementById('sec-unblock-all');
-  if (unblockAll) unblockAll.onclick = () => unblockAllSessions();
-  refreshSecurityData();
-  securityMaybeAutoRefresh();
-}
-
-// syncSecurityControls pushes the filter state back into the tab's selects
-// (a hash-driven filter change must reach them, or the next Refresh would
-// read the stale DOM values back into the filter — same story as the
-// Requests tab's syncRequestsFreeControls).
-
-function syncSecurityControls() {
-  const k = document.getElementById('sec-kind');
-  if (k) k.value = securityFilter.kind;
-  const v = document.getElementById('sec-verdict');
-  if (v) v.value = securityFilter.verdict;
-  const r = document.getElementById('sec-range');
-  if (r) r.value = securityFilter.range;
-}
-
-// unblockAllSessions clears every persisted block (the blocked list is short
-// and the action is reversible by re-judgment). Sequential DELETEs keep the
-// failure semantics simple: stop on the first error, the refresh shows what
-// actually cleared.
-async function unblockAllSessions() {
-  const btn = document.getElementById('sec-unblock-all');
-  if (btn) btn.disabled = true;
-  try {
-    for (const b of securityKpiData.blocks || []) {
-      try {
-        await apiDel('/api/security/blocks/' + encodeURIComponent(b.session_id));
-      } catch (e) {
-        // Surface the first failure and stop; the table refresh shows what
-        // actually cleared.
-        const el = document.getElementById('sec-blocks');
-        if (el) el.insertAdjacentHTML('afterbegin', `<div class="msg err">${esc(e.message)}</div>`);
-        return;
-      }
-    }
-    loadSecurityBlocks();
-    loadSecurity();
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-// refreshSecurityData reloads the audit table and the guard cards. Shared by
-// the first mount and every tab re-entry (which keeps the rendered cards on
-// screen instead of re-flashing the loading skeleton).
-function refreshSecurityData() {
-  loadSecurity();
-  loadSecurityAdjudications();
-  loadSecurityBlocks();
-  loadSecurityRules();
-}
-
-// loadSecurityRules feeds the Rule-hits leaderboard: a second audit query
-// with FIXED parameters (no kind, no from — the whole 30d retention — at the
-// backend's 1000-row cap), deliberately independent of the Activity filters.
-// The feed's kind/range selects go server-side on ITS query; sharing that
-// response would let a feed filter silently re-scope the leaderboard (narrow
-// the feed to path hits and every secret rule would vanish from the ops
-// view). Same stale-on-failure contract as the other loaders: banner part
-// "rules", old data stays on screen.
-async function loadSecurityRules() {
-  const seq = securityRulesSeq.next();
-  let resp;
-  try {
-    resp = await apiGet('/api/security?limit=1000');
-  } catch (e) {
-    if (!securityRulesSeq.isLatest(seq)) return;
-    securityRefreshFail('rules');
-    return;
-  }
-  if (!securityRulesSeq.isLatest(seq)) return;
-  securityRulesData.records = resp.records || [];
-  securityRefreshOk('rules');
-  commitSecurityRender();
-}
-
-// loadSecurityAdjudications feeds the AI-verdict half of the KPI row and
-// the merged activity feed (suppressed low verdicts are visible in the feed
-// and nowhere else). Failures keep the last successful data (never blank the
-// halves already rendered) and surface through the shared banner.
-async function loadSecurityAdjudications() {
-  const tbl = document.getElementById('sec-table');
-  let resp;
-  try {
-    resp = await apiGet('/api/security/adjudications');
-  } catch (e) {
-    if (securityRefreshFail('adjudications') && tbl && !tbl.firstElementChild) {
-      tbl.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
-    }
-    return;
-  }
-  securityRefreshOk('adjudications');
-  const recs = (resp && resp.adjudications) || [];
-  securityAdjudicationEnabled = !!(resp && resp.enabled);
-  securityKpiData.stats = (resp && resp.stats) || {};
-  securityFeedData.adjudications = recs;
-  commitSecurityRender();
-}
-
-// renderRuleLeaderboard paints the rule-ops table INSIDE Activity (the
-// collapsible #sec-rules section above the feed): per-rule hit counts over
-// the whole audit window from the leaderboard's OWN unfiltered audit slice
-// (see loadSecurityRules — the Activity kind/range filters must not change
-// these counts) plus suppressed low verdicts from the ring. Pattern rules
-// piling up hits while the AI second opinion is OFF get the "enable
-// adjudicate" hint — high-frequency false-positive rules are exactly the
-// channel's use case (the threshold avoids hinting on one-off hits). Rows
-// are drill targets: clicking one narrows the Activity feed to that rule
-// (click again / the chip ✕ clears). Only the body div is rewritten — the
-// <details> wrapper (and the user's open/collapsed choice) survives data
-// refreshes; an empty leaderboard hides the section entirely.
-function renderRuleLeaderboard() {
-  const wrap = document.getElementById('sec-rules');
-  const el = document.getElementById('sec-rules-body');
-  if (!wrap || !el) return;
-  const rows = ruleHitsLeaderboard(securityRulesData.records, securityFeedData.adjudications);
-  if (!rows.length) {
-    wrap.hidden = true;
-    el.innerHTML = '';
-    return;
-  }
-  wrap.hidden = false;
-  const top = rows.slice(0, 8);
-  const kindBadge = { secret: 'warn', path: '', drift: 'muted' };
-  const body = top.map((r) => {
-    const hint = r.adjudicable && r.hits >= 3 && !securityAdjudicationEnabled
-      ? ' <span class="badge warn" title="Pattern hits at this frequency are usually benign fixtures/docs — the AI second opinion can suppress them (guard.adjudicate)">noisy — adjudicate can suppress</span>'
-      : '';
-    const sel = securityFilter.rule === r.name ? ' sel' : '';
-    return `<tr class="sec-rule${sel}" data-rule="${esc(r.name)}" title="filter the Activity feed by this rule">
-      <td class="mono">${esc(r.name)}</td>
-      <td><span class="badge ${kindBadge[r.kind] || ''}">${esc(r.kind)}</span></td>
-      <td class="num">${fmtNum(r.hits)}</td>
-      <td class="mono">${esc(r.lastTs ? fmtMs(r.lastTs) : '—')}${hint}</td>
-    </tr>`;
-  }).join('');
-  el.innerHTML = `<table class="table">
-    <thead><tr><th>rule</th><th>kind</th><th class="num">hits</th><th>last seen</th></tr></thead>
-    <tbody>${body}</tbody>
-  </table>`;
-  el.querySelectorAll('tr.sec-rule').forEach((tr) => {
-    tr.onclick = (e) => {
-      // The second click of a double-click (text selection) must not re-toggle
-      // the filter: click one already re-rendered this row away, and running
-      // the action again mid-gesture destroys the selection being made.
-      if (e.detail > 1) return;
-      setSecurityRule(securityFilter.rule === tr.dataset.rule ? '' : tr.dataset.rule);
-    };
-  });
-}
-
-// paintSecurityBlocks renders the persisted session-block table from stored
-// data (called by securityRenderAll). The session cell is a session-link:
-// blocked-session → "what did it send" is the natural investigation path,
-// and the hash drill lands on the Requests tab with that session pinned
-// (Back returns to Security).
-function paintSecurityBlocks() {
-  const el = document.getElementById('sec-blocks');
-  if (!el) return;
-  const blocks = securityKpiData.blocks || [];
-  const all = document.getElementById('sec-unblock-all');
-  if (all) all.hidden = blocks.length === 0;
-  if (!blocks.length) {
-    el.innerHTML = '<div class="msg hint">No blocked sessions.</div>';
-    return;
-  }
-  const rows = blocks.map((b) => `<tr>
-    <td class="mono session-link" data-session="${esc(b.session_id)}" title="${esc(b.session_id)} — view this session's requests">${esc(b.session_id)}</td>
-    <td><span class="badge ${b.kind === 'path' ? '' : 'warn'}">${esc(b.kind)}</span></td>
-    <td class="mono">${esc(b.rule)}</td>
-    <td class="mono">${esc(b.reason || '—')}</td>
-    <td class="mono">${esc(fmtMs(b.ts))}</td>
-    <td class="mono">${esc(b.request_id || '—')}</td>
-    <td><button class="btn sec-unblock" data-sid="${esc(b.session_id)}">unblock</button></td>
-  </tr>`).join('');
-  el.innerHTML = `<table class="table">
-  <thead><tr><th>session</th><th>kind</th><th>rule</th><th>reason</th><th>since</th><th>request</th><th></th></tr></thead>
-  <tbody>${rows}</tbody></table>`;
-  el.querySelectorAll('tr').forEach((tr) => {
-    tr.onclick = (e) => {
-      // Same double-click guard as the rule leaderboard: the second click of
-      // a selection gesture must not re-fire the drill navigation.
-      if (e.detail > 1) return;
-      const session = sessionLinkClick(e);
-      if (session) location.hash = requestsLink(requestsFilterQuery({ session }));
-    };
-  });
-  el.querySelectorAll('.sec-unblock').forEach((btn) => {
-    btn.onclick = async (e) => {
-      e.stopPropagation();
-      btn.disabled = true;
-      try {
-        await apiDel('/api/security/blocks/' + encodeURIComponent(btn.dataset.sid));
-        loadSecurityBlocks();
-        loadSecurity();
-      } catch (err) {
-        btn.disabled = false;
-        el.insertAdjacentHTML('afterbegin', `<div class="msg err">${esc(err.message)}</div>`);
-      }
-    };
-  });
-}
-
-// loadSecurityBlocks fetches the persisted session blocks (with per-row
-// unblock, DELETE /api/security/blocks/<id>); errors surface the backend
-// message. Painting goes through the gated commit like every loader.
-async function loadSecurityBlocks() {
-  const el = document.getElementById('sec-blocks');
-  if (!el) return;
-  let resp;
-  try {
-    resp = await apiGet('/api/security/blocks');
-  } catch (e) {
-    // Keep the last successful table on screen; only a first-load failure
-    // (nothing rendered yet) shows the inline error card.
-    if (securityRefreshFail('blocks') && !el.querySelector('table')) {
-      el.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
-    }
-    return;
-  }
-  securityRefreshOk('blocks');
-  securityKpiData.blocks = (resp && resp.blocks) || [];
-  commitSecurityRender();
-}
-
-async function loadSecurity() {
-  const tbl = document.getElementById('sec-table');
-  // Keep the previous table visible while the fetch runs; only an empty
-  // table shows the loading hint (a refresh must not flash blank).
-  if (tbl && !tbl.firstElementChild) tbl.innerHTML = '<span class="hint">loading…</span>';
-  const q = new URLSearchParams();
-  // The audit half is the dense historical tail; the KPI tiles carry the
-  // digest. "show more" deepens this to the backend's 1000 cap.
-  q.set('limit', String(securityLimit));
-  // kind and the range preset go server-side — a client-side filter would
-  // only narrow the newest N rows and hide older history forever.
-  if (securityFilter.kind) q.set('kind', securityFilter.kind);
-  const from = securityRangeFromSecs(securityFilter.range);
-  if (from) q.set('from', String(from));
-  // Sequence guard: a slow older response must not overwrite the newer one's
-  // rendering.
-  const seq = securityReqSeq.next();
-  let resp;
-  try {
-    resp = await apiGet('/api/security?' + q.toString());
-  } catch (e) {
-    if (!securityReqSeq.isLatest(seq)) return;
-    if (securityRefreshFail('security') && tbl && !tbl.firstElementChild) {
-      tbl.innerHTML = `<div class="msg err">${esc(e.message)}</div>`;
-    }
-    return;
-  }
-  if (!securityReqSeq.isLatest(seq)) return;
-  securityAuditOn = !!resp.enabled;
-  securityFeedSkipped = resp.skipped || 0;
-  securityFeedData.records = resp.records || [];
-  // Server-side verdict aggregation over the same window (the KPI tiles read
-  // this; counting the client-merged feed drifted with the in-memory ring).
-  securityKpiData.counts = resp.counts || null;
-  // Zero counts and unavailable counts are different states: the verdict
-  // tiles must render '—' when the server-side aggregation failed.
-  securityKpiData.countsError = resp.counts_error || '';
-  securityRefreshOk('security');
-  commitSecurityRender();
-}
-
-// analyzeSecurityHit toggles one row's inline analysis expansion: on expand
-// it fetches /api/security/explain ON DEMAND (never prefetched) and renders
-// located, highlighted match snippets; a second click collapses (the trigger
-// is a click on the row itself — there is no button column). The open
-// state rides securityExpanded, so the feed re-render that follows a Refresh
-// or auto-refresh tick restores the expansion instead of silently collapsing
-// it. Rows sharing one key (same request + kind + names — e.g. repeated
-// cached verdicts of one request) share one expansion.
-function analyzeSecurityHit(tr, key, rec) {
-  if (!rec || !key) return;
-  if (securityExpanded.has(key)) {
-    securityExpanded.delete(key);
-    removeSecurityDetail(key);
-    return;
-  }
-  securityExpanded.add(key);
-  insertSecurityDetail(tr, key, rec);
-}
-
-
-// insertSecurityDetail builds the expansion row under tr. A cached result
-// paints immediately; anything else (nothing yet, or a fetch still in flight)
-// parks an "analyzing…" placeholder that the fetch's settle handler fills.
-function insertSecurityDetail(tr, key, rec) {
-  const detailTr = document.createElement('tr');
-  detailTr.className = 'sec-detail';
-  detailTr.dataset.secKey = key;
-  const td = document.createElement('td');
-  td.colSpan = 7;
-  const cached = securityExplainCache.get(key);
-  if (cached && typeof cached.then !== 'function') {
-    td.innerHTML = securityExplainHTML(cached);
-  } else {
-    td.innerHTML = '<span class="hint">analyzing…</span>';
-    securityExplainFor(key, rec);
-  }
-  detailTr.appendChild(td);
-  tr.after(detailTr);
-}
-
-// removeSecurityDetail drops the expansion row(s) for one key (toggle-off).
-function removeSecurityDetail(key) {
-  for (const tr of document.querySelectorAll('#sec-table tr.sec-detail')) {
-    if (tr.dataset.secKey === key) tr.remove();
-  }
-}
-
-// securityExplainFor returns the (possibly still in-flight) explain result
-// for key, fetching it at most once: the promise itself is cached so a
-// re-render's restore racing the original click shares one request. On
-// settle the promise entry is swapped for the result (dropped on error) and
-// every connected expansion row is painted — the row the fetch started
-// under may have been replaced by a re-render in the meantime.
-function securityExplainFor(key, rec) {
-  const hit = securityExplainCache.get(key);
-  if (hit) return hit;
-  const q = new URLSearchParams({
-    request_id: rec.requestId,
-    kind: rec.kind,
-    name: (rec.names || []).join(','),
-  });
-  const p = apiGet('/api/security/explain?' + q.toString()).then(
-    (resp) => {
-      securityExplainSet(key, resp);
-      paintSecurityDetail(key);
-      return resp;
-    },
-    (e) => {
-      securityExplainCache.delete(key);
-      paintSecurityDetail(key, `<div class="msg err">${esc(e.message || String(e))}</div>`);
-      return null;
-    },
-  );
-  securityExplainSet(key, p);
-  return p;
-}
-
-// securityExplainSet stores a result or in-flight promise and keeps the cache
-// bounded: oldest-first eviction, skipping keys with a live expansion (their
-// entry is what the next restore paints from).
-function securityExplainSet(key, value) {
-  securityExplainCache.delete(key);
-  securityExplainCache.set(key, value);
-  while (securityExplainCache.size > SECURITY_EXPLAIN_CACHE_MAX) {
-    let evicted = false;
-    for (const k of securityExplainCache.keys()) {
-      if (securityExpanded.has(k)) continue;
-      securityExplainCache.delete(k);
-      evicted = true;
-      break;
-    }
-    if (!evicted) break; // everything resident is expanded — let the cap slide
-  }
-}
-
-// paintSecurityDetail writes rendered explain HTML (or a ready-made error
-// block) into every connected expansion row for key. html omitted = paint
-// from cache ("analyzing…" placeholder while the entry is still a promise).
-function paintSecurityDetail(key, html) {
-  for (const tr of document.querySelectorAll('#sec-table tr.sec-detail')) {
-    if (tr.dataset.secKey !== key) continue;
-    const cached = securityExplainCache.get(key);
-    tr.cells[0].innerHTML = html !== undefined
-      ? html
-      : (cached && typeof cached.then !== 'function' ? securityExplainHTML(cached) : '<span class="hint">analyzing…</span>');
-  }
-}
-
-// restoreSecurityDetails re-inserts the expansions the user opened before
-// this table rebuild (Refresh / auto-refresh / filter change wiped them with
-// the innerHTML swap). Row→tr correlation goes through the HTML-safe row
-// index (data-sec-i), never the explain key itself. One expansion per key:
-// the first row carrying it wins, so repeated identical rows (cached verdict
-// floods) show one canonical detail instead of one per row.
-function restoreSecurityDetails(rows) {
-  const idxByKey = new Map();
-  (rows || []).forEach((r, i) => {
-    if (!r.requestId || (r.kind !== 'secret' && r.kind !== 'path')) return;
-    const key = explainCacheKey(r.requestId, r.kind, r.names);
-    if (!idxByKey.has(key)) idxByKey.set(key, i);
-  });
-  for (const key of securityExpanded) {
-    const i = idxByKey.get(key);
-    if (i === undefined) continue;
-    const tr = document.querySelector(`#sec-table tr[data-sec-i="${i}"]`);
-    if (!tr) continue;
-    if (tr.nextElementSibling && tr.nextElementSibling.classList.contains('sec-detail')) continue;
-    insertSecurityDetail(tr, key, rows[i]);
-  }
-}
-
 // ---------- Live monitor (Status → Live section, SSE /api/events) ----------
 
 // The SSE handshake REPLAYS the hub's recent-event ring on every connect
@@ -3899,7 +2962,6 @@ let liveActive = false;  // the section's card is mounted and connected
 let liveRows = [];       // newest-first ring of merged request rows (capped)
 let liveByReq = {};      // request_id -> row object (while in the ring)
 let liveDetailState = new Map(); // request_id -> {loading, error} (records live in requestsDetailCache)
-let livePendingGuards = new Map(); // request_id -> [{ts, type, detail}] for hits that arrived before start
 let liveEventSeq = 0;    // synthetic key counter for standalone event-only rows
                        // (NEVER reset on remount: retained rows keep their
                        // keys, and a reset would mint colliding 'ev-N' keys)
@@ -3944,7 +3006,6 @@ function renderLiveCard(target, query) {
     if (r.requestId) liveByReq[r.requestId] = r;
   }
   liveDetailState.clear();
-  livePendingGuards.clear();
   S.session = '';
   S.records = [];
   S.agg = null;
@@ -4275,7 +3336,6 @@ function persistedSummaryRow(rec) {
     output: rec.output || 0,
     cacheRead: rec.cache_read || 0,
     cacheCreation: rec.cache_creation || 0,
-    shadow: !!rec.shadow,
     attemptOnly: !!rec.attempt_only,
     // Folded failover hops (the list API folds paired legs into their
     // committed row): {provider,status,attempt,latencyMs} metadata per hop,
@@ -4290,11 +3350,6 @@ function persistedSummaryRow(rec) {
       : [],
     turnKey: rec.turn_key || '',
     inFlight: false,
-    guardHits: [],
-    // Guard/adjudication annotations joined server-side from the security
-    // audit trail (interceptions, verdicts, unblocks) — rendered as badges by
-    // requestRowHTML.
-    guardMarks: Array.isArray(rec.guard) ? rec.guard : [],
     progressText: '', progressBytes: 0,
     persisted: true,
   };
@@ -4317,7 +3372,7 @@ function liveSessionRows() {
       requestId: r.requestId, ts: r.ts, session: r.session,
       agent: '', model: '', tool: '', provider: '', status: 0, latencyMs: null,
       input: 0, output: 0, cacheRead: 0, cacheCreation: 0,
-      turnKey: '', inFlight: false, guardHits: [],
+      turnKey: '', inFlight: false,
       progressText: '', progressBytes: 0,
     }));
   }
@@ -4394,7 +3449,6 @@ function sessionHealthChipsHTML(h) {
     const more = h.models.length - 2;
     chips.push({ text: more > 0 ? `${top} +${more}` : top });
   }
-  if (h.shadow > 0) chips.push({ text: `${h.shadow} shadow` });
   if (!chips.length) return '';
   return `<div class="sess-health">${chips.map((c) => `<span class="live-chip${c.cls ? ' ' + c.cls : ''}">${esc(c.text)}</span>`).join('')}</div>`;
 }
@@ -4781,7 +3835,7 @@ function applyLiveEvent(e) {
       tool: e.tool || '',
       provider: '', status: 0, latencyMs: null, input: 0, output: 0,
       cacheRead: 0, cacheCreation: 0,
-      inFlight: true, guardHits: popPendingGuards(e.request_id),
+      inFlight: true,
       progressText: '', progressBytes: 0,
     };
     liveRows.unshift(liveByReq[e.request_id]);
@@ -4822,40 +3876,17 @@ function applyLiveEvent(e) {
     }
     return;
   }
-  // Non-lifecycle event (guard/other/…): attach to the request's row when the
-  // id is known, else queue it so a later start/end can claim it.
-  const hit = { ts: e.ts, type: e.type, detail: e.detail || '' };
-  if (e.request_id && liveByReq[e.request_id]) {
-    // Replay fold: a re-broadcast hit identical to one already attached
-    // (same ts+type+detail) must not double the ⚑ badge.
-    const hits = liveByReq[e.request_id].guardHits;
-    if (!hits.some((h) => h.ts === hit.ts && h.type === hit.type && h.detail === hit.detail)) {
-      hits.push(hit);
-    }
-  } else if (e.request_id) {
-    const pending = livePendingGuards.get(e.request_id) || [];
-    pending.push(hit);
-    livePendingGuards.set(e.request_id, pending);
-  } else {
-    // Replay fold: an identical standalone event (same ts + rendered detail)
-    // already in the ring is a re-broadcast — one line, not two.
-    const detail = (e.type || '') + ' ' + (e.detail || '');
-    if (liveRows.some((r) => r.eventOnly && r.ts === e.ts && r.guardDetail === detail)) return;
+  // Standalone non-lifecycle event without a request id: render as a one-line row.
+  if (!e.request_id) {
+    const detail = ((e.type || '') + ' ' + (e.detail || '')).trim();
+    if (liveRows.some((r) => r.eventOnly && r.ts === e.ts && r.eventDetail === detail)) return;
     liveRows.unshift({
       ts: e.ts, agent: e.agent, model: e.exposed || '',
-      eventOnly: true, guardDetail: detail,
+      eventOnly: true, eventDetail: detail,
       key: 'ev-' + (liveEventSeq++),
     });
     trimLiveRows();
   }
-}
-
-// popPendingGuards returns and clears any guard hits that arrived before the
-// request's start event, so they still attach to the correct row.
-function popPendingGuards(id) {
-  const hits = livePendingGuards.get(id) || [];
-  livePendingGuards.delete(id);
-  return hits;
 }
 
 // synthLiveRow back-fills a ring entry for an end event whose start row was
@@ -4868,7 +3899,7 @@ function synthLiveRow(e) {
     tool: e.tool || '',
     provider: '', status: 0, latencyMs: null, input: 0, output: 0,
     cacheRead: 0, cacheCreation: 0,
-    inFlight: false, guardHits: popPendingGuards(e.request_id),
+    inFlight: false,
     progressText: '', progressBytes: 0,
   };
   liveByReq[e.request_id] = row;
@@ -4909,20 +3940,12 @@ function trimLiveRows() {
 }
 
 // liveSummaryRowHTML returns the summary <tr> for one live request row — the
-// SHARED requestRowHTML with the live specifics (guard badge, live-key, the
+// SHARED requestRowHTML with the live specifics (live-key, the
 // popover-open highlight). `open` marks the row whose detail popover is open.
 function liveSummaryRowHTML(r, open) {
-  const guardCount = r.guardHits.length;
-  const guardTitle = guardCount
-    ? esc(r.guardHits.map((h) => fmtGuardDetail(h.detail)).join('\n'))
-    : '';
-  const guard = guardCount
-    ? ` <span class="badge warn" title="${guardTitle}">⚑ guard${guardCount > 1 ? ' ×' + guardCount : ''}</span>`
-    : '';
   return requestRowHTML(r, {
     rowClass: 'live-row' + (open ? ' live-open' : ''),
     liveKey: true,
-    modelNote: guard,
     fmtTime: fmtTimeSafe,
     providerLabel: displayProvider,
     ...activeRequestsPage().table,
@@ -4934,7 +3957,7 @@ function liveEventRowHTML(r) {
   return `<tr data-live-key="${esc(r.key)}">
     <td class="mono">${esc(fmtTimeSafe(r.ts))}</td>
     <td class="mono">${esc(r.agent || '—')}</td>
-    <td colspan="6"><span class="badge warn" title="${esc(fmtGuardDetail(r.guardDetail))}">⚑ ${esc(fmtGuardDetail(r.guardDetail) || 'event')}</span></td>
+    <td colspan="6"><span class="badge warn" title="${esc(r.eventDetail || '')}">${esc(r.eventDetail || 'event')}</span></td>
   </tr>`;
 }
 
@@ -5193,26 +4216,10 @@ function applyLiveEventDOM(e) {
   }
 }
 
-// liveGuardSectionHTML renders the accumulated guard hits for a live detail
-// view. Extracted so popover updates can replace just this section.
-function liveGuardSectionHTML(r) {
-  if (!r.guardHits || !r.guardHits.length) return '';
-  let html = `<div class="live-guard-section"><div class="section-title">guard hits</div>`;
-  for (const h of r.guardHits) {
-    html += `<div class="live-guard-hit">
-      <span class="mono">${esc(fmtTimeSafe(h.ts))}</span>
-      <span class="badge warn">⚑ ${esc(fmtGuardDetail(h.detail))}</span>
-    </div>`;
-  }
-  html += `</div>`;
-  return html;
-}
-
-// liveDetailHTML renders the popover content for one request row: accumulated
-// guard hits first, then the requestlog body records (or a hint while in flight
-// or before the first fetch).
+// liveDetailHTML renders the popover content for one request row: the
+// requestlog body records (or a hint while in flight or before the first fetch).
 function liveDetailHTML(r) {
-  let html = liveGuardSectionHTML(r);
+  let html = '';
   const state = liveDetailState.get(r.requestId) || {};
   const recs = requestsDetailCache.get(r.requestId);
   if (r.inFlight) {
@@ -5353,7 +4360,6 @@ function fillLiveDetailPop(dialog, row) {
   const key = [
     row.requestId,
     row.inFlight ? 'inflight' : recs ? 'recs' : state.loading ? 'load' : state.notLogged ? 'nl' : state.error ? 'err:' + state.error : 'wait',
-    (row.guardHits ? row.guardHits.length : 0),
   ].join('|');
   if (key !== livePopBodyKey) {
     livePopBodyKey = key;
@@ -6031,45 +5037,61 @@ function dashRenderChart(host, legendHost) {
   destroyDashChart();
   host.innerHTML = '';
   const metric = ANALYTICS_METRICS.find((m) => m.id === dashMetric) || ANALYTICS_METRICS[0];
-  const uSeries = [{ label: 'time' }];
-  data.labels.forEach((label, i) => {
-    const stroke = colors[i % colors.length];
-    uSeries.push({ label, stroke, width: 1, fill: withAlpha(stroke, 0.55), paths: analyticsBarPaths(metric.stack), points: { show: false } });
+  const opts = buildBarChartOpts({
+    host,
+    width,
+    metric,
+    labels: data.labels,
+    colors,
+    // The x window is derived from the live data on every (re)autscale,
+    // so it slides with each fetch's trailing-hour slice; the padded
+    // range keeps edge columns unclipped (see analyticsXRange).
+    xRange: (u, min, max) => (u.data[0] && u.data[0].length ? analyticsXRange(u.data[0]) : [min, max]),
+    plugin: analyticsTooltip(dashMetric, 'minute', metric.stack),
   });
-  const axis = uplotAxisStyle();
   try {
-    const u = new uPlot({
-      title: metric.label + ' (' + metric.axis + ')',
-      width,
-      height: 260,
-      series: uSeries,
-      scales: {
-        // The x window is derived from the live data on every (re)autscale,
-        // so it slides with each fetch's trailing-hour slice; the padded
-        // range keeps edge columns unclipped (see analyticsXRange). y keeps
-        // the 0 baseline (all metrics are non-negative; stacked metrics cap
-        // at the largest visible-series column sum, analyticsYRange).
-        x: { time: true, range: (u, min, max) => (u.data[0] && u.data[0].length ? analyticsXRange(u.data[0]) : [min, max]) },
-        y: { range: analyticsYRange(metric.stack) },
-      },
-      plugins: [analyticsTooltip(dashMetric, 'minute', metric.stack)],
-      axes: [
-        { ...axis, values: analyticsXAxisValues },
-        { label: metric.axis, size: 60, ...axis, values: (_u, splits) => splits.map((v) => (v == null ? '' : fmtCompact(v))) },
-      ],
-      legend: { show: false },
-    }, [data.x, ...data.ys], host);
+    const u = new uPlot(opts, [data.x, ...data.ys], host);
     dashChart = { u, sig, width, labels: data.labels };
     analyticsRenderLegend(legendHost, u, data.labels, colors, dashLegendHidden);
   } catch (_) { /* malformed data */ }
 }
 
+// leaderboardRowHTML builds one 10-column row shared by dashRenderTable and
+// analyticsRenderTable (health badge, graded latency/ttft/tok-s, cost tip,
+// cost share). opts.drill + opts.errTip enable Analytics row drill & error tip.
+function leaderboardRowHTML(r, h, totalCost, opts) {
+  const dims = (h && h.dims) || {};
+  const share = r.costShare != null ? r.costShare * 100
+    : (r.cost != null && totalCost > 0 ? r.cost / totalCost * 100 : null);
+  const gradeBadge = h && h.grade != null
+    ? `<span class="badge ${h.grade}">${h.grade === 'ok' ? 'healthy' : h.grade === 'warn' ? 'degraded' : 'poor'}</span>`
+    : '<span class="badge muted">n/a</span>';
+  const graded = (dim, text) => `<td class="num${dim && dim.grade ? ' ' + dim.grade : ''}">${text}</td>`;
+  const costTip = r.costPerMTok == null ? '' : ` title="$${r.costPerMTok.toFixed(2)} per 1M tokens"`;
+  const shareTip = share == null ? '' : ` title="${share.toFixed(1)}% of priced cost"`;
+  const trAttrs = opts && opts.drill
+    ? ` data-drill="${esc(requestsLink(requestsFilterQuery({ provider: r.provider, model: r.model, agent: r.agent })))}" title="view requests · ${esc(r.label)}"`
+    : '';
+  const errTip = opts && opts.errTip && r.errPct != null
+    ? ` title="${esc(`${fmtNum(r.failures)} failures · ${fmtNum(r.failovers)} failover attempts · ${fmtNum(r.rateLimited)} rate-limited (429)`)}"`
+    : '';
+  return `<tr${trAttrs}>
+      <td class="mono">${esc(r.label)}</td>
+      <td>${gradeBadge}</td>
+      <td class="num">${fmtNum(r.requests)}</td>
+      <td class="num" title="${esc(fmtNum(r.tokens))} tokens">${fmtCompact(r.tokens)}</td>
+      <td class="num"${errTip}>${r.errPct == null ? '—' : r.errPct.toFixed(1) + '%'}</td>
+      ${graded(dims.latency, r.latencyMs == null ? '—' : fmtNum(Math.round(r.latencyMs)) + 'ms')}
+      ${graded(dims.ttft, r.ttftMs == null ? '—' : fmtNum(Math.round(r.ttftMs)) + 'ms')}
+      ${graded(dims.toksec, r.tokSec == null ? '—' : r.tokSec.toFixed(1))}
+      <td class="num"${costTip}>${r.cost == null ? 'n/a' : '$' + r.cost.toFixed(4)}</td>
+      <td class="num"${shareTip}>${share == null ? '—' : share.toFixed(1) + '%'}</td>
+    </tr>`;
+}
+
 // dashRenderTable renders the dashboard leaderboard: the Analytics table's
-// window rows plus the merged Model Health view — a health status badge per
-// model (ok/warn/err from modelHealthFromSeries) and the graded value cells
-// (avg lat / ttft / tok/s carry their dimension's grade color, so a slow
-// dimension is visible at a glance next to the overall badge). Rows sort by
-// the active chart metric, same as the Analytics leaderboard.
+// window rows plus the merged Model Health view. Rows sort by the active
+// chart metric, same as the Analytics leaderboard.
 function dashRenderTable(host) {
   if (!host) return;
   const resp = dashData;
@@ -6078,31 +5100,7 @@ function dashRenderTable(host) {
   const health = new Map(modelHealthFromSeries(resp && resp.series).map((r) => [labelMap[r.label] || r.label, r]));
   const totalCost = rows.reduce((sum, r) => sum + (r.cost || 0), 0);
   rows.sort((a, b) => analyticsRowSortKey(b, dashMetric) - analyticsRowSortKey(a, dashMetric));
-  const gradeBadge = (g) => g == null ? '<span class="badge muted">n/a</span>'
-    : `<span class="badge ${g}">${g === 'ok' ? 'healthy' : g === 'warn' ? 'degraded' : 'poor'}</span>`;
-  const graded = (dim, text) => `<td class="num${dim && dim.grade ? ' ' + dim.grade : ''}">${text}</td>`;
-  const body = rows.map((r) => {
-    const h = health.get(r.label) || {};
-    const dims = h.dims || {};
-    const share = r.cost != null && totalCost > 0 ? r.cost / totalCost * 100 : null;
-    // v2: $/1M tok lives on the cost cell as a hover note (the dashboard pane
-    // is narrower than the Analytics tab — the extra column crowded it), and
-    // cost share is a plain number (no inline bar).
-    const costTip = r.costPerMTok == null ? '' : ` title="$${r.costPerMTok.toFixed(2)} per 1M tokens"`;
-    const shareTip = share == null ? '' : ` title="${share.toFixed(1)}% of priced cost"`;
-    return `<tr>
-      <td class="mono">${esc(r.label)}</td>
-      <td>${gradeBadge(h.grade)}</td>
-      <td class="num">${fmtNum(r.requests)}</td>
-      <td class="num" title="${esc(fmtNum(r.tokens))} tokens">${fmtCompact(r.tokens)}</td>
-      <td class="num">${r.errPct == null ? '—' : r.errPct.toFixed(1) + '%'}</td>
-      ${graded(dims.latency, r.latencyMs == null ? '—' : fmtNum(Math.round(r.latencyMs)) + 'ms')}
-      ${graded(dims.ttft, r.ttftMs == null ? '—' : fmtNum(Math.round(r.ttftMs)) + 'ms')}
-      ${graded(dims.toksec, r.tokSec == null ? '—' : r.tokSec.toFixed(1))}
-      <td class="num"${costTip}>${r.cost == null ? 'n/a' : '$' + r.cost.toFixed(4)}</td>
-      <td class="num"${shareTip}>${share == null ? '—' : share.toFixed(1) + '%'}</td>
-    </tr>`;
-  }).join('');
+  const body = rows.map((r) => leaderboardRowHTML(r, health.get(r.label), totalCost)).join('');
   host.innerHTML = `<table class="table">
       <thead><tr><th>Series</th><th>Status</th><th class="num">Requests</th><th class="num">Tokens</th><th class="num">Err</th><th class="num">Avg Lat</th><th class="num">TTFT</th><th class="num">Tok/s</th><th class="num">Cost</th><th class="num">Cost Share</th></tr></thead>
       <tbody>${body || '<tr><td colspan="10" class="hint">No series in range</td></tr>'}</tbody>
@@ -6129,16 +5127,6 @@ function buildCard(title, meta, bodyHTML, extraBodyClass = '', headActionsHTML =
   </section>`;
 }
 
-// renderWarningsCard surfaces implicit-route ambiguity warnings (a model served
-// by >1 logged-in provider with no explicit route). Hidden when none.
-function renderWarningsCard(target, st) {
-  const ws = st.warnings || [];
-  if (!ws.length) return;
-  const items = ws.map(w => `<div class="msg warn">⚠ ${esc(w)}</div>`).join('');
-  target.insertAdjacentHTML('beforeend', buildCard('Warnings', `${ws.length}`, items));
-}
-
-// healthPill renders a status pill reflecting circuit + rate-limit state.
 // healthPill renders a status pill reflecting circuit + rate-limit state. A
 // provider with no health record (never failed / never rate-limited; health is
 // created lazily on first failure) shows a neutral "—" rather than "unknown".
@@ -7241,7 +6229,33 @@ function sinceLabel() {
 // open popover blocks the 5s tick (see renderStatusTab) so a re-render can
 // never clobber an in-progress pick.
 let tokensRange = { preset: 'today', customStart: '', customEnd: '' };
-let tokensRangePicker = { open: false, view: null, pick: null, selecting: false };
+// makeRangePicker owns the shared popover lifecycle (open/close/Esc/outside
+// click) for the four tokenRangePickerHTML hosts (Status, Accounts, Analytics,
+// MCP Analytics). Esc and outside clicks discard any in-progress custom pick.
+function makeRangePicker(onDismiss) {
+  const ctl = {
+    state: { open: false, view: null, pick: null, selecting: false },
+    host: null,
+    open(range, host = null) {
+      const anchor = (range.preset === 'custom' && parseLocalDate(range.customStart)) || new Date();
+      ctl.state = { open: true, view: { year: anchor.getFullYear(), month: anchor.getMonth() }, pick: null, selecting: false };
+      ctl.host = host;
+      document.addEventListener('keydown', onKey);
+      document.addEventListener('click', onOutside, true);
+    },
+    close() {
+      ctl.state = { open: false, view: null, pick: null, selecting: false };
+      ctl.host = null;
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('click', onOutside, true);
+    },
+  };
+  function onKey(e) { if (e.key === 'Escape') { ctl.close(); onDismiss(); } }
+  function onOutside(e) { if (!e.target.closest('.tr-wrap')) { ctl.close(); onDismiss(); } }
+  return ctl;
+}
+
+const tokensRangePicker = makeRangePicker(() => renderStatusPanel());
 
 // statusQuotaWindow resolves the quota-window preset for the Status tokens
 // cards: the CROSS-PROVIDER quota map from the 5s status snapshot — the
@@ -7292,26 +6306,45 @@ function tokensRangeMeta() {
   return statusTokensEffectiveRange().preset === 'all' ? sinceLabel() : statusTokensRangeLabel();
 }
 
-// rangePickerClose closes the popover and discards any in-progress custom
-// pick — Esc and outside clicks never change the applied range.
-function rangePickerClose() {
-  tokensRangePicker = { open: false, view: null, pick: null, selecting: false };
-  document.removeEventListener('keydown', rangePickerOnKey);
-  document.removeEventListener('click', rangePickerOnOutside, true);
-}
-
-function rangePickerOnKey(e) {
-  if (e.key === 'Escape') {
-    rangePickerClose();
-    renderStatusPanel();
-  }
-}
-
-function rangePickerOnOutside(e) {
-  if (!e.target.closest('.tr-wrap')) {
-    rangePickerClose();
-    renderStatusPanel();
-  }
+// wireTokenRangeActions binds preset/day/month-nav clicks inside a rendered
+// tokenRangePickerHTML container — shared by the Status, Accounts, Analytics
+// and MCP Analytics pickers.
+function wireTokenRangeActions(root, ns, getPicker, getRange, onPreset, onCustom, rerender) {
+  root.querySelectorAll(`[data-${ns}-preset]`).forEach((btn) => {
+    btn.onclick = () => {
+      const value = btn.dataset[`${ns}Preset`];
+      if (value === 'custom') {
+        const p = getPicker();
+        p.selecting = true;
+        p.pick = null;
+        rerender();
+        return;
+      }
+      onPreset(value);
+    };
+  });
+  root.querySelectorAll(`[data-${ns}-day]`).forEach((btn) => {
+    btn.onclick = () => {
+      const p = getPicker();
+      if (!p.selecting && getRange().preset !== 'custom') {
+        p.selecting = true;
+      }
+      const result = rangePick(p.pick, btn.dataset[`${ns}Day`]);
+      if (!result.complete) {
+        p.pick = result.pick;
+        rerender();
+        return;
+      }
+      onCustom(result.start, result.end);
+    };
+  });
+  root.querySelectorAll(`[data-${ns}-nav]`).forEach((btn) => {
+    btn.onclick = () => {
+      const p = getPicker();
+      p.view = shiftMonth(p.view.year, p.view.month, Number(btn.dataset[`${ns}Nav`]));
+      rerender();
+    };
+  });
 }
 
 // renderTokensRangeControls draws the 时间维度-style time-dimension picker
@@ -7324,7 +6357,7 @@ function rangePickerOnOutside(e) {
 // range applies and closes; future days are dimmed and unclickable; ‹ ›
 // move the window by one month, never past the month containing today).
 function renderTokensRangeControls(target) {
-  const picker = tokensRangePicker;
+  const picker = tokensRangePicker.state;
   // The Quota Window preset rides the cross-provider quota map (first
   // resolvable plan provider); an unresolvable preset degrades to 'all'.
   const quota = statusQuotaWindow();
@@ -7341,57 +6374,14 @@ function renderTokensRangeControls(target) {
   const wrap = target.lastElementChild.querySelector('.tr-wrap');
   target.querySelector('#btn-tokens-reset').addEventListener('click', resetTokens);
   wrap.querySelector('#tr-trigger').addEventListener('click', () => {
-    if (picker.open) {
-      rangePickerClose();
-    } else {
-      // Open on the month containing the current selection (custom start day
-      // when a custom range is applied), else the month containing today.
-      const anchor = (tokensRange.preset === 'custom' && parseLocalDate(tokensRange.customStart)) || new Date();
-      tokensRangePicker = { open: true, view: { year: anchor.getFullYear(), month: anchor.getMonth() }, pick: null, selecting: false };
-      document.addEventListener('keydown', rangePickerOnKey);
-      document.addEventListener('click', rangePickerOnOutside, true);
-    }
+    if (picker.open) tokensRangePicker.close();
+    else tokensRangePicker.open(tokensRange);
     renderStatusPanel();
   });
-  wrap.querySelectorAll('[data-tr-preset]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const value = btn.dataset.trPreset;
-      if (value === 'custom') {
-        // Checkmark moves to custom and the calendar takes over; the applied
-        // range only changes once both days are picked.
-        tokensRangePicker.selecting = true;
-        tokensRangePicker.pick = null;
-        renderStatusPanel();
-        return;
-      }
-      tokensRange.preset = value;
-      rangePickerClose();
-      renderStatusTab();
-    });
-  });
-  wrap.querySelectorAll('[data-tr-day]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (!tokensRangePicker.selecting && tokensRange.preset !== 'custom') {
-        // Clicking days without the custom dimension armed starts a custom pick.
-        tokensRangePicker.selecting = true;
-      }
-      const result = rangePick(tokensRangePicker.pick, btn.dataset.trDay);
-      if (!result.complete) {
-        tokensRangePicker.pick = result.pick;
-        renderStatusPanel();
-        return;
-      }
-      tokensRange = { preset: 'custom', customStart: result.start, customEnd: result.end };
-      rangePickerClose();
-      renderStatusTab();
-    });
-  });
-  wrap.querySelectorAll('[data-tr-nav]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      tokensRangePicker.view = shiftMonth(picker.view.year, picker.view.month, Number(btn.dataset.trNav));
-      renderStatusPanel();
-    });
-  });
+  wireTokenRangeActions(wrap, 'tr', () => tokensRangePicker.state, () => tokensRange,
+    (value) => { tokensRange.preset = value; tokensRangePicker.close(); renderStatusTab(); },
+    (start, end) => { tokensRange = { preset: 'custom', customStart: start, customEnd: end }; tokensRangePicker.close(); renderStatusTab(); },
+    renderStatusPanel);
 }
 
 // renderAgentsCard draws the per-agent breakdown ("who is burning my quota"):
@@ -7907,8 +6897,7 @@ async function renderConfigTab() {
   panel.innerHTML =
     `<div id="config-summary" class="card"><div class="card-body"><span class="msg">loading…</span></div></div>
      <details class="editor" id="ed-route"><summary>${iconChevron()}Routes</summary><div class="editor-body"><span class="msg">loading…</span></div></details>
-     <details class="editor" id="ed-guard-rules"><summary>${iconChevron()}Guard rules (extra patterns / paths)</summary><div class="editor-body"><span class="msg">loading…</span></div></details>
-     <details class="editor" id="ed-settings"><summary>${iconChevron()}Settings (log / scheduling / request log / stats / guard)</summary><div class="editor-body"><span class="msg">loading…</span></div></details>
+     <details class="editor" id="ed-settings"><summary>${iconChevron()}Settings (log / scheduling / request log / stats)</summary><div class="editor-body"><span class="msg">loading…</span></div></details>
      <div class="card" id="yaml-card">
        <header class="card-head"><h2>Raw YAML</h2><span class="meta" id="yaml-meta"></span></header>
        <div class="card-body">
@@ -7984,126 +6973,9 @@ async function loadConfigAll() {
   // Route form
   buildRouteForm('ed-route');
 
-  // Guard rule lists (extra_patterns / extra_paths) form
-  buildGuardRulesForm('ed-guard-rules');
-
-  // Scalar settings form (log level, scheduling, request_log, stats, cache, guard)
+  // Scalar settings form (log level, scheduling, request_log, stats)
   buildSettingsForm();
   scheduleYamlEditorResize();
-}
-
-// buildGuardRulesForm renders the guard rule-list editor: extra_patterns
-// rows (name / regex / optional literal pre-filter) and extra_paths rows
-// (literal strings). It edits the same /api/config/edit kind the scalar
-// Guard settings group uses; the lists are always sent wholesale (present
-// replaces, empty lists send null to delete the key). Validation is
-// backend-owned (name charset, literal-must-substring); the backend message
-// surfaces verbatim.
-function buildGuardRulesForm(editorId) {
-  const ed = document.getElementById(editorId);
-  if (!ed) return;
-  const body = ed.querySelector('.editor-body');
-  if (!body) return;
-  const g = ((configCache && configCache.settings) || {}).guard || {};
-  const patternsEmpty = '<tr><td colspan="4" class="subdue">no custom patterns</td></tr>';
-  const pathsEmpty = '<tr><td colspan="2" class="subdue">no custom paths</td></tr>';
-  const patterns = (g.extra_patterns || []).map((p) => `<tr>
-      <td><input class="req-input gr-name" value="${esc(p.name || '')}" placeholder="myvendor_key" aria-label="pattern name"></td>
-      <td><input class="req-input gr-regex" value="${esc(p.regex || '')}" placeholder="\\bmv-[A-Za-z0-9]{32,}" aria-label="pattern regex"></td>
-      <td><input class="req-input gr-literal" value="${esc(p.literal || '')}" placeholder="mv- (optional)" aria-label="pattern literal"></td>
-      <td><button class="btn small danger gr-del" title="Remove this pattern">✕</button></td>
-    </tr>`).join('');
-  const paths = (g.extra_paths || []).map((p) => `<tr>
-      <td><input class="req-input gp-lit" value="${esc(p)}" placeholder="~/.company/secrets" aria-label="sensitive path"></td>
-      <td><button class="btn small danger gp-del" title="Remove this path">✕</button></td>
-    </tr>`).join('');
-  body.innerHTML = `
-    <div class="section-title">extra_patterns <span class="hint">(custom secret rules; name ^[a-z0-9_]{1,32}$, literal must be a guaranteed substring of every regex match)</span></div>
-    <table class="table guard-rules-table"><thead><tr><th>name</th><th>regex</th><th>literal</th><th></th></tr></thead>
-      <tbody id="gr-rows">${patterns || patternsEmpty}</tbody></table>
-    <div class="row-actions"><button class="btn small" id="gr-add">+ pattern</button></div>
-    <div class="section-title" style="margin-top:14px">extra_paths <span class="hint">(literal sensitive-path strings matched against the request body; "~" is matched literally)</span></div>
-    <table class="table guard-rules-table"><thead><tr><th>path</th><th></th></tr></thead>
-      <tbody id="gp-rows">${paths || pathsEmpty}</tbody></table>
-    <div class="row-actions"><button class="btn small" id="gp-add">+ path</button></div>
-    <div class="row-actions" style="margin-top:14px">
-      <span class="spacer"></span>
-      <button class="btn primary small" id="gr-save">Save guard rules</button>
-    </div>
-    <div class="msg" id="gr-msg"></div>`;
-  const wireRemove = (btn, emptyHtml) => {
-    btn.addEventListener('click', () => {
-      const row = btn.closest('tr');
-      const rows = btn.closest('tbody');
-      row.remove();
-      if (rows && !rows.querySelector('input')) rows.innerHTML = emptyHtml;
-    });
-  };
-  body.querySelectorAll('.gr-del').forEach((b) => wireRemove(b, patternsEmpty));
-  body.querySelectorAll('.gp-del').forEach((b) => wireRemove(b, pathsEmpty));
-  document.getElementById('gr-add').addEventListener('click', () => {
-    const rows = document.getElementById('gr-rows');
-    const empty = rows.querySelector('.subdue');
-    if (empty) empty.remove();
-    rows.insertAdjacentHTML('beforeend', `<tr>
-      <td><input class="req-input gr-name" placeholder="myvendor_key"></td>
-      <td><input class="req-input gr-regex" placeholder="\\bmv-[A-Za-z0-9]{32,}"></td>
-      <td><input class="req-input gr-literal" placeholder="mv- (optional)"></td>
-      <td><button class="btn small danger gr-del" title="Remove this pattern">✕</button></td>
-    </tr>`);
-    wireRemove(rows.lastElementChild.querySelector('.gr-del'), patternsEmpty);
-    rows.lastElementChild.querySelector('.gr-name').focus();
-  });
-  document.getElementById('gp-add').addEventListener('click', () => {
-    const rows = document.getElementById('gp-rows');
-    const empty = rows.querySelector('.subdue');
-    if (empty) empty.remove();
-    rows.insertAdjacentHTML('beforeend', `<tr>
-      <td><input class="req-input gp-lit" placeholder="~/.company/secrets"></td>
-      <td><button class="btn small danger gp-del" title="Remove this path">✕</button></td>
-    </tr>`);
-    wireRemove(rows.lastElementChild.querySelector('.gp-del'), pathsEmpty);
-    rows.lastElementChild.querySelector('.gp-lit').focus();
-  });
-  document.getElementById('gr-save').addEventListener('click', saveGuardRules);
-}
-
-// saveGuardRules collects the edited lists and posts them as one guard edit.
-// Empty lists send null (delete the key → revert to none), matching the
-// scalar form's revert-to-default signal; rows with a blank name AND regex
-// are skipped as artifacts of the add-row UI.
-async function saveGuardRules() {
-  const msg = document.getElementById('gr-msg');
-  const btn = document.getElementById('gr-save');
-  const read = (sel) => Array.from(document.querySelectorAll(sel)).map((i) => i.value);
-  const names = read('#gr-rows .gr-name');
-  const regexes = read('#gr-rows .gr-regex');
-  const literals = read('#gr-rows .gr-literal');
-  const patterns = [];
-  for (let i = 0; i < names.length; i++) {
-    const name = (names[i] || '').trim();
-    const regex = (regexes[i] || '').trim();
-    if (!name && !regex) continue;
-    patterns.push({ name, regex, literal: (literals[i] || '').trim() });
-  }
-  const paths = read('#gp-rows .gp-lit').map((v) => v.trim()).filter(Boolean);
-  btn.disabled = true;
-  showMsg(msg, 'ok', 'saving…');
-  try {
-    await apiPost('/api/config/edit', {
-      kind: 'guard',
-      data: {
-        extra_patterns: patterns.length ? patterns : null,
-        extra_paths: paths.length ? paths : null,
-      },
-    });
-    await loadConfigAll();
-    showMsg(msg, 'ok', 'saved & reloaded');
-  } catch (e) {
-    showMsg(msg, 'err', e.message);
-  } finally {
-    btn.disabled = false;
-  }
 }
 
 function buildRouteForm(editorId) {
@@ -8348,14 +7220,6 @@ const SETTINGS_GROUPS = [
         key: 'quota_switch_margin', label: 'quota_switch_margin', type: 'number', def: '15',
         help: 'Switch provider when another one beats the current effective remaining by at least this many percentage points.',
       },
-      {
-        key: 'quality_error_weight', label: 'quality_error_weight', type: 'number', def: '100',
-        help: 'Surplus penalty per unit error-rate EWMA (2m half-life), in percent (100 = 1.0), subtracted from the quota surplus. 0 disables the signal.',
-      },
-      {
-        key: 'quality_ttft_weight', label: 'quality_ttft_weight', type: 'number', def: '20',
-        help: 'Surplus penalty per unit normalized TTFT EWMA (10s reference, streamed answers only), in percent (20 = 0.2). 0 disables the signal.',
-      },
     ],
   },
   {
@@ -8407,40 +7271,6 @@ const SETTINGS_GROUPS = [
       {
         key: 'retention', label: 'retention', type: 'text', def: '720h',
         help: 'Delete minute buckets older than this (30d). 0 keeps history forever.',
-      },
-    ],
-  },
-  {
-    kind: 'guard', title: 'Guard',
-    note: 'Rule lists live in the Guard rules editor above; guard.adjudicate stays YAML-only (explicit opt-in to send matched snippets to a model).',
-    fields: [
-      {
-        key: 'secrets', label: 'secrets', type: 'select', options: ['log', 'redact', 'block', 'off'], def: 'log',
-        help: 'Action on secret-channel hits: log (counter + event + audit), redact (rewrite the body, then log), block (reject with 400), off.',
-      },
-      {
-        key: 'paths', label: 'paths', type: 'select', options: ['log', 'block', 'off'], def: 'log',
-        help: 'Action on STRONG sensitive-path hits (tool-invocation side). Weak mentions are always ignored.',
-      },
-      {
-        key: 'known_secrets', label: 'known_secrets', type: 'checkbox', def: 'true',
-        help: 'Also match the proxy\'s own managed credentials (pool keys, OAuth tokens) exactly.',
-      },
-      {
-        key: 'decode', label: 'decode', type: 'checkbox', def: 'true',
-        help: 'Catch base64/hex/url-encoded forms of known secrets.',
-      },
-      {
-        key: 'audit', label: 'audit', type: 'checkbox', def: 'true',
-        help: 'Persist security events to the audit log (guard.audit_path, 30d retention).',
-      },
-      {
-        key: 'session_scan', label: 'session_scan', type: 'checkbox', def: 'true',
-        help: 'Detect a known credential split into fragments across one session\'s requests (reported as known_secret_fragmented).',
-      },
-      {
-        key: 'audit_path', label: 'audit_path', type: 'text', def: '~/.model-proxy/log/security/security.log',
-        help: 'Optional absolute path for the security audit log. Empty = the default location.',
       },
     ],
   },
@@ -8726,8 +7556,7 @@ let accountsSelectedProvider = null;
 // switches, and an open popover defers the 30s tick (data-popup gate).
 let accountsRange = { preset: 'quota', customStart: '', customEnd: '' };
 let accountsRangeTouched = false;
-let accountsRangePicker = { open: false, view: null, pick: null, selecting: false };
-let accountsRangePickerHost = null;
+const accountsRangePicker = makeRangePicker(() => accountsPickerRender());
 // accountsTokensQueryLast is the /api/tokens query the current accountsTokens
 // payload was fetched with — a provider switch (or a quota reset rolling
 // over) changes the derived quota window, and comparing against this detects
@@ -8898,29 +7727,6 @@ async function loadAccountsData(background = false) {
   }
 }
 
-// accountsPickerClose closes the popover and discards any in-progress custom
-// pick — Esc and outside clicks never change the applied range.
-function accountsPickerClose() {
-  accountsRangePicker = { open: false, view: null, pick: null, selecting: false };
-  accountsRangePickerHost = null;
-  document.removeEventListener('keydown', accountsPickerOnKey);
-  document.removeEventListener('click', accountsPickerOnOutside, true);
-}
-
-function accountsPickerOnKey(e) {
-  if (e.key === 'Escape') {
-    accountsPickerClose();
-    accountsPickerRender();
-  }
-}
-
-function accountsPickerOnOutside(e) {
-  if (!e.target.closest('.tr-wrap')) {
-    accountsPickerClose();
-    accountsPickerRender();
-  }
-}
-
 // accountsPickerHTML renders ONE account card's date-range trigger + popover
 // — the shared pure.js builder `tokenRangePickerHTML` (the same .tr-* look
 // and interaction as the Status→Token usage and Analytics pickers) bound to
@@ -8933,8 +7739,8 @@ function accountsPickerOnOutside(e) {
 // effective range (quota → all degradation) drives the checkmark and label.
 function accountsPickerHTML(acctKey) {
   const eff = accountsEffectiveRange();
-  const open = accountsRangePicker.open && acctKey === accountsRangePickerHost;
-  const picker = open ? accountsRangePicker : { open: false, view: null, pick: null, selecting: false };
+  const open = accountsRangePicker.state.open && acctKey === accountsRangePicker.host;
+  const picker = open ? accountsRangePicker.state : { open: false, view: null, pick: null, selecting: false };
   const extra = accountsQuotaFromSec() != null ? [{ value: 'quota', label: 'Quota Window' }] : [];
   return tokenRangePickerHTML(eff, picker, 'acc', { extraPresets: extra, label: accountsRangeLabel() });
 }
@@ -8963,61 +7769,17 @@ function accountsPickerRender() {
     const key = host.dataset.acct || '';
     host.innerHTML = accountsPickerHTML(key);
     host.querySelector('.tr-trigger').onclick = () => {
-      if (accountsRangePicker.open && accountsRangePickerHost === key) {
-        accountsPickerClose();
+      if (accountsRangePicker.state.open && accountsRangePicker.host === key) {
+        accountsRangePicker.close();
       } else {
-        // Open (or move the popover to this card) on the month containing the
-        // current selection (custom start day when a custom range is
-        // applied), else the month containing today.
-        const anchor = (accountsRange.preset === 'custom' && parseLocalDate(accountsRange.customStart)) || new Date();
-        accountsRangePicker = { open: true, view: { year: anchor.getFullYear(), month: anchor.getMonth() }, pick: null, selecting: false };
-        accountsRangePickerHost = key;
-        document.addEventListener('keydown', accountsPickerOnKey);
-        document.addEventListener('click', accountsPickerOnOutside, true);
+        accountsRangePicker.open(accountsRange, key);
       }
       accountsPickerRender();
     };
-    host.querySelectorAll('[data-acc-preset]').forEach((btn) => {
-      btn.onclick = () => {
-        const value = btn.dataset.accPreset;
-        if (value === 'custom') {
-          // Checkmark moves to custom and the calendar takes over; the applied
-          // range only changes once both days are picked.
-          accountsRangePicker.selecting = true;
-          accountsRangePicker.pick = null;
-          accountsPickerRender();
-          return;
-        }
-        accountsRange = { preset: value, customStart: '', customEnd: '' };
-        accountsRangeTouched = true; // explicit pick pins the preset
-        accountsPickerClose();
-        loadAccountsData();
-      };
-    });
-    host.querySelectorAll('[data-acc-day]').forEach((btn) => {
-      btn.onclick = () => {
-        if (!accountsRangePicker.selecting && accountsRange.preset !== 'custom') {
-          // Clicking days without the custom dimension armed starts a custom pick.
-          accountsRangePicker.selecting = true;
-        }
-        const result = rangePick(accountsRangePicker.pick, btn.dataset.accDay);
-        if (!result.complete) {
-          accountsRangePicker.pick = result.pick;
-          accountsPickerRender();
-          return;
-        }
-        accountsRange = { preset: 'custom', customStart: result.start, customEnd: result.end };
-        accountsRangeTouched = true; // an applied custom range is an explicit pick
-        accountsPickerClose();
-        loadAccountsData();
-      };
-    });
-    host.querySelectorAll('[data-acc-nav]').forEach((btn) => {
-      btn.onclick = () => {
-        accountsRangePicker.view = shiftMonth(accountsRangePicker.view.year, accountsRangePicker.view.month, Number(btn.dataset.accNav));
-        accountsPickerRender();
-      };
-    });
+    wireTokenRangeActions(host, 'acc', () => accountsRangePicker.state, () => accountsRange,
+      (value) => { accountsRange = { preset: value, customStart: '', customEnd: '' }; accountsRangeTouched = true; accountsRangePicker.close(); loadAccountsData(); },
+      (start, end) => { accountsRange = { preset: 'custom', customStart: start, customEnd: end }; accountsRangeTouched = true; accountsRangePicker.close(); loadAccountsData(); },
+      accountsPickerRender);
   });
 }
 
@@ -9770,7 +8532,7 @@ function openAddModal(providerName, providerId) {
         <button type="button" class="link-btn" id="add-cancel" aria-label="Close">Close</button>
       </header>
       <div class="modal-body">
-        <p>Credentials are stored at <code>~/.model-proxy/${esc(providerName)}_apikey.json</code> and never logged.</p>
+        <p>Credentials are stored at <code>~/.model-proxy/${esc(providerName)}_apikeys.json</code> and never logged.</p>
         <div class="field">
           <label for="add-label">label (optional)</label>
           <input id="add-label" type="text" placeholder="e.g. work / personal" autocomplete="off">
@@ -10353,31 +9115,9 @@ let anAllTimeSince = 0;
 // the Status tab's tokensRangePicker): open flag, the two-month calendar
 // view anchor, an in-progress custom start-day pick. Module-level so it
 // survives the picker's own re-renders (which deliberately do NOT refetch).
-let anRangePicker = { open: false, view: null, pick: null, selecting: false };
-
-// analyticsPickerClose closes the popover and discards any in-progress pick
-// — Esc and outside clicks never change the applied range.
-function analyticsPickerClose() {
-  anRangePicker = { open: false, view: null, pick: null, selecting: false };
-  document.removeEventListener('keydown', analyticsPickerOnKey);
-  document.removeEventListener('click', analyticsPickerOnOutside, true);
-}
-
-function analyticsPickerOnKey(e) {
-  if (e.key === 'Escape') {
-    const panel = panels.analytics;
-    analyticsPickerClose();
-    if (panel) analyticsPickerRender(panel);
-  }
-}
-
-function analyticsPickerOnOutside(e) {
-  if (!e.target.closest('.tr-wrap')) {
-    const panel = panels.analytics;
-    analyticsPickerClose();
-    if (panel) analyticsPickerRender(panel);
-  }
-}
+const anRangePicker = makeRangePicker(() => {
+  if (panels.analytics) analyticsPickerRender(panels.analytics);
+});
 
 // analyticsPickerHTML renders the date-range trigger + popover bound to the
 // analytics range state — markup comes from the single pure.js builder
@@ -10393,7 +9133,7 @@ function analyticsPickerHTML() {
   const eff = (range.preset === 'quota' && !quota) ? { preset: 'all', customStart: '', customEnd: '' } : range;
   const extra = [{ value: 'quota', label: 'Quota Window', disabled: !quota }];
   const label = (eff.preset === 'quota' && quota) ? `Quota (${state.provider})` : undefined;
-  return tokenRangePickerHTML(eff, anRangePicker, 'an', { extraPresets: extra, label });
+  return tokenRangePickerHTML(eff, anRangePicker.state, 'an', { extraPresets: extra, label });
 }
 
 // analyticsPickerRender (re)draws the picker into its toolbar host and wires
@@ -10405,59 +9145,14 @@ function analyticsPickerRender(panel) {
   if (!host) return;
   host.innerHTML = analyticsPickerHTML();
   host.querySelector('.tr-trigger').onclick = () => {
-    if (anRangePicker.open) {
-      analyticsPickerClose();
-    } else {
-      const anchor = (analyticsState().range.preset === 'custom' && parseLocalDate(analyticsState().range.customStart)) || new Date();
-      anRangePicker = { open: true, view: { year: anchor.getFullYear(), month: anchor.getMonth() }, pick: null, selecting: false };
-      document.addEventListener('keydown', analyticsPickerOnKey);
-      document.addEventListener('click', analyticsPickerOnOutside, true);
-    }
+    if (anRangePicker.state.open) anRangePicker.close();
+    else anRangePicker.open(analyticsState().range);
     analyticsPickerRender(panel);
   };
-  host.querySelectorAll('[data-an-preset]').forEach((btn) => {
-    btn.onclick = () => {
-      const value = btn.dataset.anPreset;
-      if (value === 'custom') {
-        anRangePicker.selecting = true;
-        anRangePicker.pick = null;
-        analyticsPickerRender(panel);
-        return;
-      }
-      analyticsSave('range2', { preset: value, customStart: '', customEnd: '' });
-      // A new window invalidates an explicit granularity pick (minute over a
-      // month is nonsense) — reset to auto, which re-derives from the span;
-      // a new window also drops any drag-zoom selection.
-      analyticsSave('gran', 'auto');
-      anZoom = null;
-      analyticsPickerClose();
-      renderAnalyticsTab();
-    };
-  });
-  host.querySelectorAll('[data-an-day]').forEach((btn) => {
-    btn.onclick = () => {
-      if (!anRangePicker.selecting && analyticsState().range.preset !== 'custom') {
-        anRangePicker.selecting = true;
-      }
-      const result = rangePick(anRangePicker.pick, btn.dataset.anDay);
-      if (!result.complete) {
-        anRangePicker.pick = result.pick;
-        analyticsPickerRender(panel);
-        return;
-      }
-      analyticsSave('range2', { preset: 'custom', customStart: result.start, customEnd: result.end });
-      analyticsSave('gran', 'auto'); // same reset as preset switches
-      anZoom = null;
-      analyticsPickerClose();
-      renderAnalyticsTab();
-    };
-  });
-  host.querySelectorAll('[data-an-nav]').forEach((btn) => {
-    btn.onclick = () => {
-      anRangePicker.view = shiftMonth(anRangePicker.view.year, anRangePicker.view.month, Number(btn.dataset.anNav));
-      analyticsPickerRender(panel);
-    };
-  });
+  wireTokenRangeActions(host, 'an', () => anRangePicker.state, () => analyticsState().range,
+    (value) => { analyticsSave('range2', { preset: value, customStart: '', customEnd: '' }); analyticsSave('gran', 'auto'); anZoom = null; anRangePicker.close(); renderAnalyticsTab(); },
+    (start, end) => { analyticsSave('range2', { preset: 'custom', customStart: start, customEnd: end }); analyticsSave('gran', 'auto'); anZoom = null; anRangePicker.close(); renderAnalyticsTab(); },
+    () => analyticsPickerRender(panel));
 }
 
 // analyticsSeg renders one segmented control into `host` ([value,label,
@@ -11097,16 +9792,10 @@ function stackTotalRow(u, idx, fmt) {
   return n >= 2 ? `<div class="row tot"><span class="lab">Total</span><span>${esc(fmt(sum))}</span></div>` : '';
 }
 
-// analyticsTooltip builds a uPlot plugin rendering a floating tooltip at the
-// cursor: the bucket's local time plus one row per VISIBLE series (color dot,
-// label, metric-formatted value — legend-toggled series are skipped), and a
-// trailing Total row for stacked metrics (the column's full height). Row
-// order mirrors the chart (analyticsTipOrder): stacked metrics read
-// top-to-bottom like the column's blocks, rate metrics by value descending.
-// The tip lives inside u.over so it clips with the plot; pointer-events:
-// none keeps it from swallowing the cursor. Flips to the left of the cursor
-// near the right edge.
-function analyticsTooltip(metricId, gran, stacked) {
+// buildUplotTooltip builds the shared uPlot floating-tooltip plugin: bucket
+// timestamp + visible series rows ordered via analyticsTipOrder + stacked Total
+// row, formatting values through formatValue.
+function buildUplotTooltip(gran, stacked, formatValue) {
   return {
     hooks: {
       init: (u) => {
@@ -11140,9 +9829,9 @@ function analyticsTooltip(metricId, gran, stacked) {
           const raw = u.series[i].stroke;
           const stroke = typeof raw === 'function' ? raw(u, i) : raw;
           const dot = typeof stroke === 'string' ? ` style="background:${stroke}"` : '';
-          rows += `<div class="row"><i class="dot"${dot}></i><span class="lab">${esc(u.series[i].label)}</span><span>${esc(analyticsValueText(metricId, values[k]))}</span></div>`;
+          rows += `<div class="row"><i class="dot"${dot}></i><span class="lab">${esc(u.series[i].label)}</span><span>${esc(formatValue(values[k]))}</span></div>`;
         }
-        if (stacked) rows += stackTotalRow(u, idx, (v) => analyticsValueText(metricId, v));
+        if (stacked) rows += stackTotalRow(u, idx, formatValue);
         tip.innerHTML = `<div class="t">${esc(analyticsBucketLabel(t, gran))}</div>${rows}`;
         tip.hidden = false;
         // Position next to the cursor, flipping near the right edge.
@@ -11158,13 +9847,50 @@ function analyticsTooltip(metricId, gran, stacked) {
   };
 }
 
+// buildBarChartOpts builds the shared uPlot options for the column charts
+// (Status→Dashboard, Analytics, MCP Analytics): series column builders, theme
+// axes, 0-baseline y scale, tooltip plugin, and optional drag-zoom handler.
+function buildBarChartOpts({ host, width, metric, labels, colors, xRange, plugin, onSelect }) {
+  const series = [{ label: 'time' }];
+  labels.forEach((label, i) => {
+    const stroke = colors[i % colors.length];
+    series.push({ label, stroke, width: 1, fill: withAlpha(stroke, 0.55), paths: analyticsBarPaths(metric.stack), points: { show: false } });
+  });
+  const axis = uplotAxisStyle();
+  const opts = {
+    title: metric.label + ' (' + metric.axis + ')',
+    width: width || Math.max(host.clientWidth || 600, 320),
+    height: 260,
+    series,
+    scales: {
+      x: { time: true, range: xRange },
+      y: { range: analyticsYRange(metric.stack) },
+    },
+    plugins: [plugin],
+    axes: [
+      { ...axis, values: analyticsXAxisValues },
+      { label: metric.axis, size: 60, ...axis, values: (_u, splits) => splits.map((v) => (v == null ? '' : fmtCompact(v))) },
+    ],
+    legend: { show: false },
+  };
+  if (onSelect) {
+    opts.cursor = { drag: { x: true, y: false, setScale: true } };
+    opts.hooks = {
+      setSelect: [(u) => {
+        const from = u.posToVal(u.select.left, 'x');
+        const to = u.posToVal(u.select.left + u.select.width, 'x');
+        if (to - from > 1) onSelect(from, to);
+      }],
+    };
+  }
+  return opts;
+}
+
+function analyticsTooltip(metricId, gran, stacked) {
+  return buildUplotTooltip(gran, stacked, (v) => analyticsValueText(metricId, v));
+}
+
 // analyticsRenderCharts draws the selected metric's trend chart with uPlot.
-// Each series becomes one line sharing the palette across metric switches. x
-// is in unix seconds — uPlot's time unit — and every series gets an explicit
-// stroke because uPlot 1.6.x does not auto-assign colors (a missing stroke
-// renders the axes and legend but no line). Points stay visible: a series
-// with a single bucket (sparse traffic) would otherwise render nothing at
-// all — an isolated point draws no line segment.
 function analyticsRenderCharts(panel, resp, metricId, gran) {
   if (typeof uPlot === 'undefined') return; // vendored script failed to load
   const host = panel.querySelector('#an-chart');
@@ -11182,60 +9908,18 @@ function analyticsRenderCharts(panel, resp, metricId, gran) {
   }
   const colors = analyticsChartColors();
   const fullRange = analyticsXRange(data.x);
-  const series = [{ label: 'time' }];
-  data.labels.forEach((label, i) => {
-    // Every metric renders as columns (one aggregate per bucket): a
-    // connecting line would imply traffic between sparse buckets, and
-    // isolated points read as scatter, not as levels. Additive metrics
-    // stack (each series one cumulative segment of the bucket total);
-    // rates/averages overlap translucently (analyticsBarPaths).
-    const stroke = colors[i % colors.length];
-    series.push({ label, stroke, width: 1, fill: withAlpha(stroke, 0.55), paths: analyticsBarPaths(metric.stack), points: { show: false } });
+  const opts = buildBarChartOpts({
+    host,
+    metric,
+    labels: data.labels,
+    colors,
+    xRange: () => (anZoom ? [anZoom.from, anZoom.to] : fullRange),
+    plugin: analyticsTooltip(metric.id, gran, metric.stack),
+    onSelect: (from, to) => {
+      anZoom = { from, to };
+      analyticsZoomControls(panel);
+    },
   });
-  // Canvas-drawn axis text/ticks/grid don't inherit CSS: forward the theme
-  // colors (same helper as the Status→Dashboard charts) so the axes stay
-  // readable in dark mode. Tick values use K/M compaction — token counts
-  // dwarf the default width. The x axis formats in LOCAL 24-hour time.
-  const axis = uplotAxisStyle();
-  const opts = {
-    title: metric.label + ' (' + metric.axis + ')',
-    width: Math.max(host.clientWidth || 600, 320),
-    height: 260,
-    series,
-    // Every metric here is a non-negative quantity, so the y scale is pinned
-    // to a 0 baseline: uPlot's auto-zoom would magnify noise (a 5%→8% error
-    // rate as a full-height cliff) and drop the bar columns' shared floor —
-    // and stacked metrics cap at the largest visible-series column sum
-    // (analyticsYRange). The x scale pads both edges (see analyticsXRange)
-    // so edge columns render at full width with breathing room at the
-    // right — and defers to an active drag-zoom selection, which
-    // auto-refresh re-renders must preserve instead of resetting.
-    scales: {
-      x: { time: true, range: () => (anZoom ? [anZoom.from, anZoom.to] : fullRange) },
-      y: { range: analyticsYRange(metric.stack) },
-    },
-    cursor: { drag: { x: true, y: false, setScale: true } },
-    hooks: {
-      // Record the finished drag-selection's data range so re-renders
-      // (auto-refresh, metric switch) restore the zoomed window.
-      setSelect: [(u) => {
-        const from = u.posToVal(u.select.left, 'x');
-        const to = u.posToVal(u.select.left + u.select.width, 'x');
-        if (to - from > 1) {
-          anZoom = { from, to };
-          analyticsZoomControls(panel);
-        }
-      }],
-    },
-    plugins: [analyticsTooltip(metric.id, gran, metric.stack)],
-    axes: [
-      { ...axis, values: analyticsXAxisValues },
-      { label: metric.axis, size: 60, ...axis, values: (_u, splits) => splits.map((v) => (v == null ? '' : fmtCompact(v))) },
-    ],
-    // The built-in legend is replaced by analyticsRenderLegend (row-limited
-    // chips + a "+N more" dropdown when the series list is long).
-    legend: { show: false },
-  };
   try {
     const u = new uPlot(opts, [data.x, ...data.ys], host);
     analyticsCharts.push(u);
@@ -11266,22 +9950,25 @@ function analyticsXRange(xs) {
   return [first - padSec, last + Math.max((last - first) * 0.05, padSec)];
 }
 
-// analyticsZoomControls toggles the chart corner's "reset zoom" button from
-// anZoom and wires its click: clear the selection and restore the full
-// padded window on the live chart.
-function analyticsZoomControls(panel) {
-  const btn = panel.querySelector('#an-zoom-reset');
+function syncZoomResetButton(btn, isZoomed, clearZoom, getChart) {
   if (!btn) return;
-  btn.hidden = !anZoom;
+  btn.hidden = !isZoomed;
   if (btn.onclick) return; // wired once per render
   btn.onclick = () => {
-    anZoom = null;
-    const u = analyticsCharts[analyticsCharts.length - 1];
+    clearZoom();
+    const u = getChart();
     if (u && u.data[0] && u.data[0].length) {
       try { u.setScale('x', { min: analyticsXRange(u.data[0])[0], max: analyticsXRange(u.data[0])[1] }); } catch (_) { /* malformed */ }
     }
     btn.hidden = true;
   };
+}
+
+// analyticsZoomControls toggles the chart corner's "reset zoom" button from
+// anZoom and wires its click: clear the selection and restore the full
+// padded window on the live chart.
+function analyticsZoomControls(panel) {
+  syncZoomResetButton(panel.querySelector('#an-zoom-reset'), !!anZoom, () => { anZoom = null; }, () => analyticsCharts[analyticsCharts.length - 1]);
 }
 
 // analyticsXAxisValues is the shared x-axis `values` callback for the trend
@@ -11534,30 +10221,7 @@ function analyticsRenderTable(panel, resp, metricId) {
   }
   const sort = analyticsSortState();
   const ordered = analyticsSortRows(rows, metricId, sort);
-  const gradeBadge = (g) => g == null ? '<span class="badge muted">n/a</span>'
-    : `<span class="badge ${g}">${g === 'ok' ? 'healthy' : g === 'warn' ? 'degraded' : 'poor'}</span>`;
-  const graded = (dim, text) => `<td class="num${dim && dim.grade ? ' ' + dim.grade : ''}">${text}</td>`;
-  const body = ordered.map((r) => {
-    const h = health.get(r.label) || {};
-    const dims = h.dims || {};
-    const share = r.costShare != null ? r.costShare * 100 : null;
-    const costTip = r.costPerMTok == null ? '' : ` title="$${r.costPerMTok.toFixed(2)} per 1M tokens"`;
-    const shareTip = share == null ? '' : ` title="${share.toFixed(1)}% of priced cost"`;
-    const drill = requestsLink(requestsFilterQuery({ provider: r.provider, model: r.model, agent: r.agent }));
-    const errTip = r.errPct == null ? '' : ` title="${esc(`${fmtNum(r.failures)} failures · ${fmtNum(r.failovers)} failover attempts · ${fmtNum(r.rateLimited)} rate-limited (429)`)}"`;
-    return `<tr data-drill="${esc(drill)}" title="view requests · ${esc(r.label)}">
-      <td class="mono">${esc(r.label)}</td>
-      <td>${gradeBadge(h.grade)}</td>
-      <td class="num">${fmtNum(r.requests)}</td>
-      <td class="num" title="${esc(fmtNum(r.tokens))} tokens">${fmtCompact(r.tokens)}</td>
-      <td class="num"${errTip}>${r.errPct == null ? '—' : r.errPct.toFixed(1) + '%'}</td>
-      ${graded(dims.latency, r.latencyMs == null ? '—' : fmtNum(Math.round(r.latencyMs)) + 'ms')}
-      ${graded(dims.ttft, r.ttftMs == null ? '—' : fmtNum(Math.round(r.ttftMs)) + 'ms')}
-      ${graded(dims.toksec, r.tokSec == null ? '—' : r.tokSec.toFixed(1))}
-      <td class="num"${costTip}>${r.cost == null ? 'n/a' : '$' + r.cost.toFixed(4)}</td>
-      <td class="num"${shareTip}>${share == null ? '—' : share.toFixed(1) + '%'}</td>
-    </tr>`;
-  }).join('');
+  const body = ordered.map((r) => leaderboardRowHTML(r, health.get(r.label), totalCost, { drill: true, errTip: true })).join('');
   // Every column is sortable: the header carries the column id, the active
   // pin shows its direction arrow (and aria-sort), first click uses the
   // column's default direction, the next click toggles.
@@ -11648,8 +10312,6 @@ async function boot() {
     activateTabSilent('mcp');
   } else if (bootTab === 'takeover') {
     activateTabSilent('takeover');
-  } else if (bootTab === 'security') {
-    activateTabSilent('security');
   } else if (bootTab === 'keys') {
     activateTabSilent('keys');
   } else {
@@ -11711,7 +10373,10 @@ let mcpAnalyticsLoading = false;
 // newer load started must not clobber the newer filters' data (the same
 // guard the Requests/Security/Takeover loaders use).
 const mcpAnalyticsReqSeq = seqGuard();
-let mcpAnalyticsPicker = { open: false, view: null, pick: null, selecting: false };
+const mcpAnalyticsPicker = makeRangePicker(() => {
+  const host = panels.mcp && panels.mcp.querySelector('.mcp-host');
+  if (host) mcpAnalyticsPickerRender(host);
+});
 
 function mcpAnalyticsState() {
   let range = { preset: '1h', customStart: '', customEnd: '' };
@@ -12057,28 +10722,6 @@ function mcpAnalyticsBucketLabel(ts, gran) {
   return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
-function mcpAnalyticsPickerClose() {
-  mcpAnalyticsPicker = { open: false, view: null, pick: null, selecting: false };
-  document.removeEventListener('keydown', mcpAnalyticsPickerOnKey);
-  document.removeEventListener('click', mcpAnalyticsPickerOnOutside, true);
-}
-
-function mcpAnalyticsPickerOnKey(e) {
-  if (e.key === 'Escape') {
-    mcpAnalyticsPickerClose();
-    const host = panels.mcp && panels.mcp.querySelector('.mcp-host');
-    if (host) mcpAnalyticsPickerRender(host);
-  }
-}
-
-function mcpAnalyticsPickerOnOutside(e) {
-  if (!e.target.closest('.tr-wrap')) {
-    mcpAnalyticsPickerClose();
-    const host = panels.mcp && panels.mcp.querySelector('.mcp-host');
-    if (host) mcpAnalyticsPickerRender(host);
-  }
-}
-
 // mcpAnalyticsPickerRender draws the range trigger + popover from the shared
 // pure.js builder (the same component as the Analytics toolbar and Status
 // tokens) and wires the 'mcpa' namespace. Applying a preset or a custom day
@@ -12088,61 +10731,19 @@ function mcpAnalyticsPickerRender(host) {
   const hostEl = host.querySelector('#mcpa-range-host');
   if (!hostEl) return;
   const state = mcpAnalyticsState();
-  hostEl.innerHTML = tokenRangePickerHTML(state.range, mcpAnalyticsPicker, 'mcpa');
+  hostEl.innerHTML = tokenRangePickerHTML(state.range, mcpAnalyticsPicker.state, 'mcpa');
   const trigger = hostEl.querySelector('.tr-trigger');
   if (trigger) {
     trigger.onclick = () => {
-      if (mcpAnalyticsPicker.open) {
-        mcpAnalyticsPickerClose();
-      } else {
-        const anchor = (state.range.preset === 'custom' && parseLocalDate(state.range.customStart)) || new Date();
-        mcpAnalyticsPicker = { open: true, view: { year: anchor.getFullYear(), month: anchor.getMonth() }, pick: null, selecting: false };
-        document.addEventListener('keydown', mcpAnalyticsPickerOnKey);
-        document.addEventListener('click', mcpAnalyticsPickerOnOutside, true);
-      }
+      if (mcpAnalyticsPicker.state.open) mcpAnalyticsPicker.close();
+      else mcpAnalyticsPicker.open(state.range);
       mcpAnalyticsPickerRender(host);
     };
   }
-  hostEl.querySelectorAll('[data-mcpa-preset]').forEach((btn) => {
-    btn.onclick = () => {
-      const value = btn.dataset.mcpaPreset;
-      if (value === 'custom') {
-        mcpAnalyticsPicker.selecting = true;
-        mcpAnalyticsPicker.pick = null;
-        mcpAnalyticsPickerRender(host);
-        return;
-      }
-      mcpAnalyticsSave('range', { preset: value, customStart: '', customEnd: '' });
-      mcpAnalyticsSave('gran', 'auto');
-      mcpAnalyticsZoom = null;
-      mcpAnalyticsPickerClose();
-      loadMCPAnalytics(host);
-    };
-  });
-  hostEl.querySelectorAll('[data-mcpa-day]').forEach((btn) => {
-    btn.onclick = () => {
-      if (!mcpAnalyticsPicker.selecting && state.range.preset !== 'custom') {
-        mcpAnalyticsPicker.selecting = true;
-      }
-      const result = rangePick(mcpAnalyticsPicker.pick, btn.dataset.mcpaDay);
-      if (!result.complete) {
-        mcpAnalyticsPicker.pick = result.pick;
-        mcpAnalyticsPickerRender(host);
-        return;
-      }
-      mcpAnalyticsSave('range', { preset: 'custom', customStart: result.start, customEnd: result.end });
-      mcpAnalyticsSave('gran', 'auto');
-      mcpAnalyticsZoom = null;
-      mcpAnalyticsPickerClose();
-      loadMCPAnalytics(host);
-    };
-  });
-  hostEl.querySelectorAll('[data-mcpa-nav]').forEach((btn) => {
-    btn.onclick = () => {
-      mcpAnalyticsPicker.view = shiftMonth(mcpAnalyticsPicker.view.year, mcpAnalyticsPicker.view.month, Number(btn.dataset.mcpaNav));
-      mcpAnalyticsPickerRender(host);
-    };
-  });
+  wireTokenRangeActions(hostEl, 'mcpa', () => mcpAnalyticsPicker.state, () => state.range,
+    (value) => { mcpAnalyticsSave('range', { preset: value, customStart: '', customEnd: '' }); mcpAnalyticsSave('gran', 'auto'); mcpAnalyticsZoom = null; mcpAnalyticsPicker.close(); loadMCPAnalytics(host); },
+    (start, end) => { mcpAnalyticsSave('range', { preset: 'custom', customStart: start, customEnd: end }); mcpAnalyticsSave('gran', 'auto'); mcpAnalyticsZoom = null; mcpAnalyticsPicker.close(); loadMCPAnalytics(host); },
+    () => mcpAnalyticsPickerRender(host));
 }
 
 // mcpAnalyticsEffectiveGran mirrors the Analytics tab's granularity gating:
@@ -12449,41 +11050,18 @@ function mcpAnalyticsRenderChart(view, series, metricId, gran) {
   }
   const colors = analyticsChartColors();
   const fullRange = analyticsXRange(data.x);
-  const uSeries = [{ label: 'time' }];
-  data.labels.forEach((label, i) => {
-    const stroke = colors[i % colors.length];
-    uSeries.push({ label, stroke, width: 1, fill: withAlpha(stroke, 0.55), paths: analyticsBarPaths(metric.stack), points: { show: false } });
+  const opts = buildBarChartOpts({
+    host,
+    metric,
+    labels: data.labels,
+    colors,
+    xRange: () => (mcpAnalyticsZoom ? [mcpAnalyticsZoom.from, mcpAnalyticsZoom.to] : fullRange),
+    plugin: buildUplotTooltip(gran, metric.stack, (v) => mcpAnalyticsValueText(metric.id, v)),
+    onSelect: (from, to) => {
+      mcpAnalyticsZoom = { from, to };
+      mcpAnalyticsZoomControls(view);
+    },
   });
-  const axis = uplotAxisStyle();
-  const opts = {
-    title: metric.label + ' (' + metric.axis + ')',
-    width: Math.max(host.clientWidth || 600, 320),
-    height: 260,
-    series: uSeries,
-    scales: {
-      x: { time: true, range: () => (mcpAnalyticsZoom ? [mcpAnalyticsZoom.from, mcpAnalyticsZoom.to] : fullRange) },
-      y: { range: analyticsYRange(metric.stack) },
-    },
-    cursor: { drag: { x: true, y: false, setScale: true } },
-    hooks: {
-      // Record the finished drag-selection's data range so re-renders
-      // (auto-refresh, metric switch) restore the zoomed window.
-      setSelect: [(u) => {
-        const from = u.posToVal(u.select.left, 'x');
-        const to = u.posToVal(u.select.left + u.select.width, 'x');
-        if (to - from > 1) {
-          mcpAnalyticsZoom = { from, to };
-          mcpAnalyticsZoomControls(view);
-        }
-      }],
-    },
-    plugins: [mcpAnalyticsChartTooltip(metric.id, gran, metric.stack)],
-    axes: [
-      { ...axis, values: analyticsXAxisValues },
-      { label: metric.axis, size: 60, ...axis, values: (_u, splits) => splits.map((v) => (v == null ? '' : fmtCompact(v))) },
-    ],
-    legend: { show: false },
-  };
   try {
     const u = new uPlot(opts, [data.x, ...data.ys], host);
     mcpAnalyticsCharts.push(u);
@@ -12496,83 +11074,17 @@ function mcpAnalyticsRenderChart(view, series, metricId, gran) {
 // mcpAnalyticsZoom and wires its click: clear the selection and restore the
 // full padded window on the live chart.
 function mcpAnalyticsZoomControls(view) {
-  const btn = view.querySelector('#mcpa-zoom-reset');
-  if (!btn) return;
-  btn.hidden = !mcpAnalyticsZoom;
-  if (btn.onclick) return; // wired once per render
-  btn.onclick = () => {
-    mcpAnalyticsZoom = null;
-    const u = mcpAnalyticsCharts[mcpAnalyticsCharts.length - 1];
-    if (u && u.data[0] && u.data[0].length) {
-      try { u.setScale('x', { min: analyticsXRange(u.data[0])[0], max: analyticsXRange(u.data[0])[1] }); } catch (_) { /* malformed */ }
-    }
-    btn.hidden = true;
-  };
-}
-
-// mcpAnalyticsChartTooltip is the MCP Analytics variant of analyticsTooltip:
-// same floating bucket label + series rows + stacked Total row, but values
-// formatted by the active MCP metric (calls/errors/avg_ms).
-function mcpAnalyticsChartTooltip(metricId, gran, stacked) {
-  return {
-    hooks: {
-      init: (u) => {
-        const tip = document.createElement('div');
-        tip.className = 'an-tip';
-        tip.hidden = true;
-        u.over.appendChild(tip);
-        u.mcpaTip = tip;
-      },
-      setCursor: (u) => {
-        const tip = u.mcpaTip;
-        if (!tip) return;
-        const idx = u.cursor.idx;
-        if (idx == null || u.cursor.left < 0 || !u.data[0] || !u.data[0].length) {
-          tip.hidden = true;
-          return;
-        }
-        const t = u.data[0][idx];
-        // Row order mirrors the chart (analyticsTipOrder, shared with the
-        // Analytics tooltip): stacked metrics top-to-bottom like the column,
-        // rate metrics by the bucket's value descending.
-        const seriesIdx = [];
-        for (let i = 1; i < u.series.length; i++) seriesIdx.push(i);
-        const values = seriesIdx.map((i) => u.data[i][idx]);
-        const hidden = seriesIdx.map((i) => u.series[i].show === false);
-        let rows = '';
-        for (const k of analyticsTipOrder(values, hidden, stacked)) {
-          const i = seriesIdx[k];
-          // uPlot normalizes stroke into a function at init — evaluate it to
-          // get the color (the raw property is never a string at runtime).
-          const raw = u.series[i].stroke;
-          const stroke = typeof raw === 'function' ? raw(u, i) : raw;
-          const dot = typeof stroke === 'string' ? ` style="background:${stroke}"` : '';
-          rows += `<div class="row"><i class="dot"${dot}></i><span class="lab">${esc(u.series[i].label)}</span><span>${esc(mcpAnalyticsValueText(metricId, values[k]))}</span></div>`;
-        }
-        if (stacked) rows += stackTotalRow(u, idx, (v) => mcpAnalyticsValueText(metricId, v));
-        tip.innerHTML = `<div class="t">${esc(analyticsBucketLabel(t, gran))}</div>${rows}`;
-        tip.hidden = false;
-        const w = tip.offsetWidth, h = tip.offsetHeight;
-        let x = u.cursor.left + 14;
-        if (x + w > u.over.clientWidth - 4) x = Math.max(u.cursor.left - w - 14, 4);
-        let y = u.cursor.top + 14;
-        if (y + h > u.over.clientHeight - 4) y = Math.max(u.cursor.top - h - 14, 4);
-        tip.style.left = x + 'px';
-        tip.style.top = y + 'px';
-      },
-    },
-  };
+  syncZoomResetButton(view.querySelector('#mcpa-zoom-reset'), !!mcpAnalyticsZoom, () => { mcpAnalyticsZoom = null; }, () => mcpAnalyticsCharts[mcpAnalyticsCharts.length - 1]);
 }
 
 // ---------- Takeover tab ----------
 
-// Client takeover surface (/api/takeover): every template with its
-// install/takeover/drift state, takeover/restore execution (the daemon twins
-// of `model-proxy takeover|restore`) and user template editing
-// (/api/takeover/templates/<name>). All renders are user-triggered (tab
-// activation via retainTab, Refresh/button clicks), so the deferAutoRefresh
-// gate does not apply; a failed refresh keeps the old DOM and reports through
-// setRefreshError like every other tab.
+// Client takeover surface (/api/takeover): every built-in client with its
+// install/takeover/drift state and takeover/restore execution (the daemon
+// twins of `model-proxy takeover|restore`). All renders are user-triggered
+// (tab activation via retainTab, Refresh/button clicks), so the
+// deferAutoRefresh gate does not apply; a failed refresh keeps the old DOM and
+// reports through setRefreshError like every other tab.
 let takeoverData = null;
 // In-flight mutation guard: action buttons disable while a run is in flight.
 let takeoverBusy = false;
@@ -12603,6 +11115,10 @@ async function loadTakeover() {
     setRefreshError(panel, null);
   } catch (e) {
     if (!takeoverReqSeq.isLatest(seq)) return;
+    if (!takeoverData && panel && panel.querySelector) {
+      const host = panel.querySelector('.tk-host');
+      if (host) host.innerHTML = '';
+    }
     setRefreshError(panel, (e && e.message) || String(e));
   }
 }
@@ -12614,49 +11130,39 @@ function takeoverResultHTML() {
   return `<div class="msg">${takeoverResult.html}</div>` + warnings;
 }
 
-// The table shows ONE row per client family (one template document). The
-// protocol variants live inside the merged variants: document — View opens
-// the whole document, and variant choice happens in the Takeover confirm
-// dialog (auto-selected by native coverage, pickable per run). The family
-// row's hint names the auto variant so the preview is visible at a glance.
-function takeoverFamilyRowHTML(g) {
-  const taken = !!(g.taken && g.taken.length);
+function takeoverClientRowHTML(c) {
+  const taken = !!c.taken_over;
   let action = '';
-  const viewBtn = `<button class="btn small" data-tk-edit="${esc(g.family)}">Edit</button>`;
-  // A taken-over family can be taken over AGAIN without restoring first:
-  // takeover is idempotent and keeps the ORIGINAL backup, so syncing newly
-  // added models/MCP never requires a Restore → Takeover round trip (the CLI
-  // has always allowed this). Label it Re-takeover to set that expectation.
-  if (g.installed) {
+  if (c.installed) {
     const tip = taken
       ? ' title="re-apply the current models/MCP config to this client — keeps the existing backup"'
       : '';
-    action = `<button class="btn small primary" data-tk-takeover="${esc(g.family)}" ${takeoverBusy ? 'disabled' : ''}${tip}>${taken ? 'Re-takeover' : 'Takeover'}</button> `;
+    action = `<button class="btn small primary" data-tk-takeover="${esc(c.name)}" ${takeoverBusy ? 'disabled' : ''}${tip}>${taken ? 'Re-takeover' : 'Takeover'}</button> `;
   }
   if (taken) {
-    action += `<button class="btn small ok" data-tk-restore="${esc(g.family)}" ${takeoverBusy ? 'disabled' : ''}>Restore</button> `;
+    action += `<button class="btn small ok" data-tk-restore="${esc(c.name)}" ${takeoverBusy ? 'disabled' : ''}>Restore</button>`;
   }
-  const file = g.variants[0] ? g.variants[0].file : '';
-  const fmt = g.variants[0] ? g.variants[0].format : '';
-  return `<tr class="tk-family"><td><span class="tk-fam-name">${esc(g.family)}</span> <span class="badge muted">${esc(fmt)}</span></td>` +
-    `<td class="hint" title="${esc(file)}">${esc(file)}</td>` +
-    `<td>${takeoverFamilyBadge(g)}</td>` +
-    `<td>${action}${viewBtn}</td></tr>`;
+  const proto = takeoverProtocolLabel(c.protocol);
+  const driftDetail = (taken && !c.drift_ok && (c.current || c.expected))
+    ? `<div class="hint">${esc(c.current || '(missing)')} ≠ ${esc(c.expected || '(missing)')}</div>`
+    : '';
+  return `<tr class="tk-family"><td><span class="tk-fam-name">${esc(c.name)}</span> <span class="badge muted">${esc(c.format || '')}</span>` +
+    (proto ? ` <span class="hint">${esc(proto)}</span>` : '') + `</td>` +
+    `<td class="hint" title="${esc(c.file || '')}">${esc(c.file || '')}</td>` +
+    `<td>${takeoverClientBadge(c)}${driftDetail}</td>` +
+    `<td>${action}</td></tr>`;
 }
 
 function renderTakeoverInto() {
   const host = panels.takeover && panels.takeover.querySelector('.tk-host');
   if (!host || !takeoverData) return;
   const clients = takeoverData.clients || [];
-  const groups = takeoverFamilyGroups(clients);
-  const rows = groups.map(takeoverFamilyRowHTML).join('');
+  const rows = clients.map(takeoverClientRowHTML).join('');
   const table = `<table class="table"><thead><tr><th>Client</th><th>Config File</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
-  const actions =
-    '<button class="btn small" data-tk-new>New Template</button>' +
-    '<button class="btn small" data-tk-refresh>Refresh</button>';
+  const actions = '<button class="btn small" data-tk-refresh>Refresh</button>';
   const result = takeoverResultHTML();
-  const dirs = `<div class="hint tk-dirs">templates: ${esc(takeoverData.templates_dir || '')} · backups: ${esc(takeoverData.backup_dir || '')}</div>`;
-  host.innerHTML = buildCard('Client Takeover', `${groups.length} clients · ${clients.length} templates`, result + table + dirs, '', actions);
+  const dirs = `<div class="hint tk-dirs">backups: ${esc(takeoverData.backup_dir || '')}</div>`;
+  host.innerHTML = buildCard('Client Takeover', `${clients.length} clients`, result + table + dirs, '', actions);
 
   for (const btn of host.querySelectorAll('[data-tk-takeover]')) {
     btn.onclick = () => openTakeoverConfirm(btn.dataset.tkTakeover);
@@ -12664,77 +11170,37 @@ function renderTakeoverInto() {
   for (const btn of host.querySelectorAll('[data-tk-restore]')) {
     btn.onclick = () => takeoverRestore(btn.dataset.tkRestore);
   }
-  for (const btn of host.querySelectorAll('[data-tk-edit]')) {
-    btn.onclick = () => openTakeoverTemplate(btn.dataset.tkEdit);
-  }
   const refresh = host.querySelector('[data-tk-refresh]');
   if (refresh) refresh.onclick = () => loadTakeover();
-  const add = host.querySelector('[data-tk-new]');
-  if (add) add.onclick = () => openTakeoverTemplate('');
 }
 
 // ---------- Takeover run confirmation dialog ----------
 
-// takeoverWriteFmt resolves a preview write's client-config format from the
-// surface (write.templates[0] names a template the surface carries).
-function takeoverWriteFmt(write) {
-  const name = (write.templates || [])[0];
-  const c = (takeoverData && takeoverData.clients || []).find((x) => x.name === name);
-  return c ? c.format : '';
-}
-
-// tkPreviewWriteHTML renders one file a takeover would write: path + exists
-// badge + contributing variants (protocol labels; raw template ids only on
-// hover), then the highlighted final content (exactly what the run leaves
-// behind — the dialog's whole point).
 function tkPreviewWriteHTML(w) {
-  const raw = (w.templates || []).join(' + ');
-  const variants = takeoverWriteVariantsLabel(w.templates, takeoverData && takeoverData.clients);
   const exists = w.exists
     ? '<span class="badge muted" title="only the entries managed by model-proxy are added or replaced — everything else in the file stays untouched">updates existing file</span>'
     : '<span class="badge warn">creates new file</span>';
   const notes = (w.notes || []).map((n) => `<div class="tk-note">ⓘ ${esc(n)}</div>`).join('');
   return `<div class="tk-write">` +
     `<div class="tk-write-head"><span class="file">${esc(w.file)}</span>${exists}` +
-    `<span class="hint" title="${esc(raw)}">${esc(variants)}</span></div>${notes}` +
-    `<pre class="code">${highlightConfig(w.content || '', takeoverWriteFmt(w))}</pre></div>`;
+    `<span class="hint">${esc(w.client || '')}</span></div>${notes}` +
+    `<pre class="code">${highlightConfig(w.content || '', w.format || '')}</pre></div>`;
 }
 
-// openTakeoverConfirm runs the takeover flow with a preview first (the Web
-// twin of the CLI's interactive prompt). Everything the run will write is
-// chosen HERE, at the point of execution:
-//   - WHAT: the model/provider part, the MCP surface, or both (checkboxes)
-//   - WHICH entries: subsets of the exposed models and gateway MCP servers
-//     (all selected by default; unchecking any narrows the request)
-//   - variant: multi-variant families pick the protocol variant to write
-//     (the auto-selected one by default; picking another pins that exact
-//     template, identical to naming it on the CLI) plus a split option
-// The dialog shows the exact config Takeover would leave behind (managed
-// entries only) before the Confirm button fires the run.
 async function openTakeoverConfirm(client) {
   if (takeoverBusy) return;
   const modal = document.getElementById('tk-run-modal');
   if (!modal) return;
-  const group = (takeoverFamilyGroups(takeoverData && takeoverData.clients || [])
-    .find((g) => g.family === client)) || { variants: [], mcp: false };
-  const variants = group.variants || [];
-  const multi = variants.length > 1;
-  const hasMCP = !!group.mcp;
-  // A family with any backup marker is already taken over — the run just
-  // re-applies the managed entries (the original backup is kept).
-  const taken = variants.some((c) => c.taken_over);
+  const entry = ((takeoverData && takeoverData.clients) || []).find((c) => c.name === client) || {};
+  const hasMCP = !!entry.has_mcp;
+  const taken = !!entry.taken_over;
   const actionLabel = taken ? 'Re-takeover' : 'Takeover';
   const allModels = (takeoverData && takeoverData.models) || [];
   const allMcp = (takeoverData && takeoverData.mcp) || [];
 
-  // Mutable run shape: variant selection + scope + subset selections.
-  let sel = { client, mode: 'unified' };
   let scopeModel = true, scopeMCP = hasMCP;
   let modelSel = null, mcpSel = null; // null = all; Set = checked subset
 
-  // Every choice in this dialog is a chip (toggle for scopes/subsets, one
-  // mutually-exclusive group for variants) — one interaction language, wrap
-  // layout instead of tall checkbox lists.
   const chip = (label, attr, on, extra) =>
     `<button type="button" class="tk-chip" ${attr} aria-pressed="${on}" ${extra || ''}>${esc(label)}</button>`;
   const chipGroup = (items, scroll) =>
@@ -12746,13 +11212,6 @@ async function openTakeoverConfirm(client) {
     chip(m, `data-tkr-model="${esc(m)}"`, true)), allModels.length > 12);
   const mcpChips = hasMCP ? chipGroup(allMcp.map((m) =>
     chip(m, `data-tkr-mcp="${esc(m)}"`, true)), allMcp.length > 12) : '';
-  const variantChips = multi ? chipGroup(variants.map((c) => {
-    const tip = c.auto_selected
-      ? 'picked automatically — the protocol most of your models speak natively'
-      : `write every model through the ${c.protocol} protocol (conversion where needed)`;
-    return chip(takeoverVariantLabel(c), `data-tkr-variant-chip="${esc(c.name)}"`, !!c.auto_selected, `title="${esc(tip)}"`);
-  }).concat([chip('Split by Protocol', 'data-tkr-variant-chip="split"', false,
-    'title="one provider entry per protocol — every model connects natively, no conversion"')])) : '';
 
   const row = (label, body, scope) =>
     `<div class="tk-pick-row" data-tkr-row="${scope || ''}"><span class="tk-pick-label">${label}</span>${body}</div>`;
@@ -12767,7 +11226,6 @@ async function openTakeoverConfirm(client) {
          ${row('Include', chipGroup([scopeChips]))}
          ${row(`Models <span class="hint" data-tkr-count="models">${allModels.length}/${allModels.length}</span>`, modelChips, 'model')}
          ${hasMCP ? row(`MCP <span class="hint" data-tkr-count="mcp">${allMcp.length}/${allMcp.length}</span>`, mcpChips, 'mcp') : ''}
-         ${multi ? row('Protocol', variantChips) : ''}
        </div>
        <div class="tk-summary" id="tkr-summary" hidden></div>
        <div class="hint tk-status" id="tkr-status">loading preview…</div>
@@ -12783,22 +11241,19 @@ async function openTakeoverConfirm(client) {
   const msgEl = modal.querySelector('#tkr-msg');
   const runBtn = modal.querySelector('#tkr-run');
   const fail = (text) => { msgEl.hidden = false; msgEl.textContent = text; runBtn.disabled = true; };
-  delete modal.dataset.hLocked; // re-lock on this open's first rendered frame
+  delete modal.dataset.hLocked;
 
-  const buildReq = () => {
-    const scope = scopeModel && scopeMCP ? '' : (scopeModel ? 'model' : (scopeMCP ? 'mcp' : 'none'));
-    if (scope === 'none') return null;
-    const req = { client: sel.client, mode: sel.mode, scope };
-    if (modelSel) req.models = allModels.filter((m) => modelSel.has(m));
-    if (mcpSel) req.mcp = allMcp.filter((m) => mcpSel.has(m));
-    return req;
-  };
-  // Preview loads keep the previous content on screen (no flash): only a
-  // status line tracks loading, and rapid chip clicks coalesce into one
-  // request.
+  const buildReq = () => takeoverBuildRequest({
+    client, scopeModel, scopeMCP, allModels, modelSel, allMcp, mcpSel,
+  });
   const previewSeq = seqGuard();
   let previewTimer = null;
   let statusTimer = null;
+  const clearTimers = () => {
+    if (previewTimer) { clearTimeout(previewTimer); previewTimer = null; }
+    if (statusTimer) { clearTimeout(statusTimer); statusTimer = null; }
+  };
+  modal.addEventListener('close', clearTimers, { once: true });
   const statusEl = () => modal.querySelector('#tkr-status');
   const loadPreview = () => {
     if (previewTimer) clearTimeout(previewTimer);
@@ -12809,12 +11264,18 @@ async function openTakeoverConfirm(client) {
     const seq = previewSeq.next();
     const req = buildReq();
     if (!req) {
-      writesEl.innerHTML = '<span class="hint">nothing selected — turn Models or MCP back on above</span>';
+      if (statusTimer) { clearTimeout(statusTimer); statusTimer = null; }
+      const status = statusEl();
+      if (status) status.textContent = '';
+      const summary = modal.querySelector('#tkr-summary');
+      if (summary) summary.hidden = true;
+      const emptyMsg = (scopeModel && modelSel && modelSel.size === 0)
+        ? 'no models selected — check at least one model or turn Models off above'
+        : 'nothing selected — turn Models or MCP back on above';
+      writesEl.innerHTML = `<span class="hint">${emptyMsg}</span>`;
       runBtn.disabled = true;
       return;
     }
-    // The status line only appears for SLOW requests (>400ms): fast
-    // previews land with zero visual change.
     const status = statusEl();
     if (statusTimer) clearTimeout(statusTimer);
     if (status) {
@@ -12822,13 +11283,10 @@ async function openTakeoverConfirm(client) {
     }
     try {
       const res = await apiPost('/api/takeover/preview', Object.assign({ managed_only: true }, req));
-      if (!previewSeq.isLatest(seq)) return; // a newer selection superseded this one
+      if (!previewSeq.isLatest(seq)) return;
       const html = !(res.writes || []).length
         ? '<span class="hint">nothing to write</span>'
         : res.writes.map(tkPreviewWriteHTML).join('');
-      // Replace the preview WITHOUT the flash: skip identical content, and
-      // carry each code block's scroll position over the rebuild (losing the
-      // reading position on every chip click is what reads as flicker).
       if (writesEl.innerHTML !== html) {
         const scrolls = [...writesEl.querySelectorAll('pre.code')].map((el) => el.scrollTop);
         writesEl.innerHTML = html;
@@ -12839,25 +11297,15 @@ async function openTakeoverConfirm(client) {
       if (statusTimer) clearTimeout(statusTimer);
       if (status) status.textContent = '';
       runBtn.disabled = false;
-      // The summary bar mirrors the live selection: switching anything
-      // (variant/scope/subset) shows HERE first, even when the preview body
-      // is largely identical between variants. Variants show their friendly
-      // label (Auto (…)/All …/Split by Protocol), never the raw template id.
       const summary = modal.querySelector('#tkr-summary');
       if (summary) {
         const counts = [];
         if (scopeModel) counts.push((modelSel ? modelSel.size + '/' + allModels.length : String(allModels.length)) + ' models');
         if (scopeMCP && hasMCP) counts.push((mcpSel ? mcpSel.size + '/' + allMcp.length : String(allMcp.length)) + ' MCP');
-        const picked = variants.find((v) => v.name === sel.client);
-        const variantText = sel.mode === 'split' ? 'Split by Protocol' : (picked ? takeoverVariantLabel(picked) : '');
         summary.hidden = false;
         summary.innerHTML = '<span class="val">' + esc(client) + '</span>'
-          + (multi && variantText ? ' · ' + esc(variantText) : '')
           + (counts.length ? ' · ' + esc(counts.join(' · ')) : '');
       }
-      // Lock the dialog's body height on the first rendered frame: the
-      // dialog opens hugging its content (no empty floor) and stays that
-      // tall while selections swap the preview inside it.
       if (!modal.dataset.hLocked) {
         modal.dataset.hLocked = '1';
         const body = modal.querySelector('.modal-body');
@@ -12873,22 +11321,17 @@ async function openTakeoverConfirm(client) {
     const el = modal.querySelector(`[data-tkr-count="${kind}"]`);
     if (el) el.textContent = `${n}/${total}`;
   };
-  // Scope chips: toggle, keep at least one on.
   for (const c of modal.querySelectorAll('[data-tkr-scope]')) {
     c.onclick = () => {
       const isModel = c.dataset.tkrScope === 'model';
       if (isModel) scopeModel = !scopeModel;
       else scopeMCP = !scopeMCP;
       c.setAttribute('aria-pressed', String(isModel ? scopeModel : scopeMCP));
-      // The subset list only makes sense while its scope is on.
       const subsetRow = modal.querySelector(`[data-tkr-row="${c.dataset.tkrScope}"]`);
       if (subsetRow) subsetRow.hidden = !(isModel ? scopeModel : scopeMCP);
       loadPreview();
     };
   }
-  // Subset chips: toggle one entry; all-on collapses back to "no filter".
-  // kind is the SINGULAR dataset key ('model'/'mcp' — data-tkr-model →
-  // dataset.tkrModel); plural is only the count label.
   const bindSubset = (kind, countKind) => {
     const key = 'tkr' + kind.charAt(0).toUpperCase() + kind.slice(1);
     const chips = [...modal.querySelectorAll(`[data-tkr-${kind}]`)];
@@ -12910,32 +11353,19 @@ async function openTakeoverConfirm(client) {
   };
   bindSubset('model', 'models');
   bindSubset('mcp', 'mcp');
-  // Variant chips: mutually exclusive (the last pressed stays on).
-  for (const c of modal.querySelectorAll('[data-tkr-variant-chip]')) {
-    c.onclick = () => {
-      for (const x of modal.querySelectorAll('[data-tkr-variant-chip]')) {
-        x.setAttribute('aria-pressed', String(x === c));
-      }
-      if (c.dataset.tkrVariantChip === 'split') {
-        sel = { client, mode: 'split' };
-      } else {
-        sel = { client: c.dataset.tkrVariantChip, mode: 'unified' };
-      }
-      loadPreview();
-    };
-  }
   modal.querySelector('#tkr-cancel').onclick = () => modal.close();
   modal.querySelector('#tkr-no').onclick = () => modal.close();
   runBtn.onclick = async () => {
     if (takeoverBusy) return;
     const req = buildReq();
     if (!req) return;
+    clearTimers();
     takeoverBusy = true;
     runBtn.disabled = true;
     renderTakeoverInto();
     try {
       const res = await apiPost('/api/takeover', req);
-      takeoverResult = { html: takeoverRunSummary(res, takeoverData && takeoverData.clients), warnings: res.warnings || [], err: '' };
+      takeoverResult = { html: takeoverRunSummary(res), warnings: res.warnings || [], err: '' };
       modal.close();
     } catch (e) {
       takeoverResult = { html: '', warnings: [], err: (e && e.message) || String(e) };
@@ -12948,20 +11378,14 @@ async function openTakeoverConfirm(client) {
   await loadPreview();
 }
 
-// takeoverRestore restores one family (or all, confirmDialog first — restore
-// ends the takeover) and re-renders. The confirmation lists the backups that
-// would be restored, so the user sees exactly what ends.
 async function takeoverRestore(client) {
   if (takeoverBusy) return;
-  const surface = takeoverData && takeoverData.clients || [];
-  const scope = surface.filter((c) => c.family === client && c.taken_over);
-  const list = scope.length
-    ? '<div class="hint">' + scope.map((c) => `${esc(takeoverClientLabel(c))} → ${esc(c.file)}`).join('<br>') + '</div>'
-    : '';
-  const what = `client ${client}`;
+  const surface = (takeoverData && takeoverData.clients) || [];
+  const entry = surface.find((c) => c.name === client && c.taken_over);
+  const list = entry ? `<div class="hint">${esc(entry.name)} → ${esc(entry.file)}</div>` : '';
   const ok = await confirmDialog(
     'Restore ' + client + '?',
-    `Restore the original config of ${what} from the takeover backup? This ends the takeover and deletes the backup marker.${list ? '<br><br>Backups to restore:<br>' + list : ''}`,
+    `Restore the original config of client ${esc(client)} from the takeover backup? This ends the takeover and deletes the backup marker.${list ? '<br><br>Backup to restore:<br>' + list : ''}`,
     'Restore',
     { htmlMessage: true },
   );
@@ -12976,228 +11400,6 @@ async function takeoverRestore(client) {
   }
   takeoverBusy = false;
   await loadTakeover();
-}
-
-// ---------- Takeover template editor ----------
-
-// openTakeoverTemplate opens the #tk-modal editor: name '' starts a new user
-// template; an existing name loads its YAML (preset → read-only view with
-// Save As Override, user → editable with Save/Delete).
-async function openTakeoverTemplate(name) {
-  const modal = document.getElementById('tk-modal');
-  if (!modal) return;
-  // Entering the editor invalidates any render still in flight for the
-  // previous open and clears the stale preview host — the doc fetch below is
-  // async, and until it rebuilds the modal the OLD DOM (a previous draft,
-  // maybe) would still read as current.
-  modal.dataset.tkPreviewSeq = String((Number(modal.dataset.tkPreviewSeq) || 0) + 1);
-  const staleHost = modal.querySelector('#tk-rendered');
-  if (staleHost) staleHost.innerHTML = '<span class="hint">rendering…</span>';
-  let doc = null;
-  if (name) {
-    try {
-      doc = await apiGet('/api/takeover/templates/' + encodeURIComponent(name));
-    } catch (e) {
-      takeoverResult = { html: '', warnings: [], err: (e && e.message) || String(e) };
-      renderTakeoverInto();
-      return;
-    }
-  }
-  renderTakeoverTemplateModal(modal, name, doc);
-  if (!modal.open) modal.showModal();
-  // The rendered-config preview loads after the modal opens so the dialog is
-  // interactive while the dry-run renders. Existing templates render the
-  // saved doc; a new template previews its starter skeleton as a draft.
-  if (name) loadTakeoverTemplatePreview(modal, name);
-  else {
-    const host = modal.querySelector('#tk-rendered');
-    if (host) host.innerHTML = '<span class="hint">type a template name to preview the draft.</span>';
-  }
-}
-
-// loadTakeoverTemplatePreview fills the editor's rendered-config section with
-// ONLY the entries this exact template writes (managed_only: rendered from an
-// empty file), not the whole merged client config — the editor answers "what
-// does this template contribute", the run-confirm dialog answers "what will
-// my file look like". Exact template pin; mode unified so a protocol pin can
-// never conflict with the template.
-async function loadTakeoverTemplatePreview(modal, name, draft) {
-  const host = modal.querySelector('#tk-rendered');
-  if (!host) return;
-  // Request serial: a slow earlier render (typ. a draft preview still in
-  // flight when the editor closed/reopened) must not clobber the fresh one.
-  modal.dataset.tkPreviewSeq = String((Number(modal.dataset.tkPreviewSeq) || 0) + 1);
-  const seq = modal.dataset.tkPreviewSeq;
-  // A draft (unsaved editor text) renders through template_body; a brand-new
-  // template previews via its typed name the same way — the disk template is
-  // never consulted for drafts.
-  const body = draft != null ? { client: name, mode: 'unified', managed_only: true, template_body: draft } : null;
-  try {
-    const res = await apiPost('/api/takeover/preview', body || { client: name, mode: 'unified', managed_only: true });
-    if (seq !== modal.dataset.tkPreviewSeq) return;
-    const writes = res.writes || [];
-    if (!writes.length) {
-      host.innerHTML = '<span class="hint">nothing to write</span>';
-      return;
-    }
-    const c = (takeoverData && takeoverData.clients || []).find((x) => x.name === name);
-    const fmt = c ? c.format : '';
-    host.innerHTML = writes.map((w) =>
-      `<div class="tk-write-head"><span class="file">${esc(w.file)}</span>` +
-      `<span class="badge muted">${w.exists ? 'updates existing file' : 'creates new file'}</span></div>` +
-      `<pre class="code">${highlightConfig(w.content || '', fmt)}</pre>`).join('');
-  } catch (e) {
-    host.innerHTML = `<div class="msg err">${esc((e && e.message) || String(e))}</div>`;
-  }
-}
-
-// tkPlaceholderHelp renders the placeholder documentation table (data from
-// pure.js TAKEOVER_PLACEHOLDERS — the engine's placeholder set).
-function tkPlaceholderHelp() {
-  const rows = TAKEOVER_PLACEHOLDERS.map((p) =>
-    `<tr><td class="mono">${esc(p.name)}</td><td class="hint">${esc(p.desc)}</td></tr>`).join('');
-  return `<details><summary class="hint">placeholders &amp; blocks reference</summary>` +
-    `<table class="table"><thead><tr><th>Placeholder</th><th>Resolves to</th></tr></thead><tbody>${rows}</tbody></table></details>`;
-}
-
-function renderTakeoverTemplateModal(modal, name, doc) {
-  const isNew = !name;
-  const source = doc ? doc.source : 'user';
-  const presetView = doc && doc.source === 'preset';
-  const title = isNew ? 'New Template' : `${name} (${source === 'preset' ? 'built-in' : 'custom'})`;
-  const nameField = isNew
-    ? '<div class="field"><label for="tk-name">Template Name</label><input id="tk-name" autocomplete="off" spellcheck="false" placeholder="my-agent"></div>'
-    : '';
-  // New templates pick their client-config format first; the picker swaps the
-  // starter skeleton (TAKEOVER_TEMPLATE_EXAMPLES) so the YAML always matches
-  // the chosen format's blocks.
-  const formatField = isNew
-    ? `<div class="field"><label for="tk-format">Format</label><select id="tk-format" class="req-input">`
-      + ['json', 'toml', 'env'].map((f) => `<option value="${f}" ${f === 'json' ? 'selected' : ''}>${f}</option>`).join('')
-      + `</select><span class="hint">client config file format — the starter YAML below adapts.</span></div>`
-    : '';
-  const pathHint = doc && doc.path ? `<span class="hint">${esc(doc.path)}</span>` : '';
-  const saveLabel = presetView ? 'Save As Override' : 'Save';
-  const deleteBtn = doc && doc.source === 'user'
-    ? '<button type="button" class="btn small danger" id="tk-delete">Delete</button>'
-    : '';
-  // Every template opens EDITABLE — editing a built-in preset and saving
-  // writes the user override that replaces it (the hint says so); no
-  // read-only view to flip out of first.
-  const presetHint = presetView
-    ? '<span class="hint">Built-in preset — saving stores your own copy, which then takes precedence.</span>'
-    : '';
-  const yamlField = `<div class="field"><label for="tk-yaml">Template YAML</label>
-         <textarea id="tk-yaml" rows="18" spellcheck="false">${esc(isNew ? TAKEOVER_TEMPLATE_EXAMPLES.json : (doc ? doc.yaml : ''))}</textarea>
-         ${isNew ? tkPlaceholderHelp() : presetHint + pathHint}
-       </div>`;
-  const rendered = `<div class="field"><label>Rendered Config <span class="hint">(draft — only what this template writes, not the whole client file)</span>
-         <button type="button" class="btn small" id="tk-refresh-draft">Refresh</button></label>
-         <div id="tk-rendered"><span class="hint">rendering…</span></div>
-       </div>`;
-  modal.innerHTML =
-    `<header class="modal-head">
-       <h2 id="tk-title">${esc(title)}</h2>
-       <button type="button" class="link-btn" id="tk-cancel" aria-label="Close">Close</button>
-     </header>
-     <div class="modal-body">
-       ${nameField}
-       ${formatField}
-       ${yamlField}
-       ${rendered}
-       <div class="msg err" id="tk-msg" hidden></div>
-       <div class="modal-actions">
-         ${deleteBtn}
-         <button type="button" class="btn small primary" id="tk-save">${saveLabel}</button>
-       </div>
-     </div>`;
-
-  // Format picker: swapping the format re-seeds the starter skeleton, unless
-  // the user already edited it (dirty textarea keeps their text).
-  const fmtSel = modal.querySelector('#tk-format');
-  const yamlArea = modal.querySelector('#tk-yaml');
-  if (fmtSel && yamlArea) {
-    fmtSel.onchange = () => {
-      if (yamlArea.value !== yamlArea.defaultValue && !yamlArea.value.startsWith('# Takeover template')) {
-        if (!confirm('Replace the edited YAML with the ' + fmtSel.value + ' starter?')) return;
-      }
-      yamlArea.value = TAKEOVER_TEMPLATE_EXAMPLES[fmtSel.value] || '';
-    };
-  }
-
-  const close = () => { if (modal.open) modal.close(); };
-  modal.querySelector('#tk-cancel').addEventListener('click', close);
-  const msg = modal.querySelector('#tk-msg');
-  const fail = (text) => { msg.hidden = false; msg.textContent = text; };
-
-  // Draft preview: edits re-render (debounced) through template_body — the
-  // unsaved YAML, never the disk template. New templates need a typed name
-  // first; while it is missing the preview host says so instead of firing.
-  let draftTimer = null;
-  const previewNow = async () => {
-    const target = isNew ? (modal.querySelector('#tk-name') ? modal.querySelector('#tk-name').value.trim() : '') : name;
-    const host = modal.querySelector('#tk-rendered');
-    if (!target) {
-      if (host) host.innerHTML = '<span class="hint">type a template name to preview the draft.</span>';
-      return;
-    }
-    await loadTakeoverTemplatePreview(modal, target, yamlArea ? yamlArea.value : '');
-  };
-  if (yamlArea) {
-    yamlArea.addEventListener('input', () => {
-      if (draftTimer) clearTimeout(draftTimer);
-      draftTimer = setTimeout(previewNow, 900);
-    });
-  }
-  const nameInput = modal.querySelector('#tk-name');
-  if (nameInput) {
-    nameInput.addEventListener('input', () => {
-      if (draftTimer) clearTimeout(draftTimer);
-      draftTimer = setTimeout(previewNow, 900);
-    });
-  }
-  const refreshBtn = modal.querySelector('#tk-refresh-draft');
-  if (refreshBtn) refreshBtn.addEventListener('click', () => {
-    if (draftTimer) clearTimeout(draftTimer);
-    previewNow();
-  });
-
-  modal.querySelector('#tk-save').addEventListener('click', async () => {
-    const target = isNew ? modal.querySelector('#tk-name').value.trim() : name;
-    if (!target) { fail('template name is required'); return; }
-    const yaml = modal.querySelector('#tk-yaml').value;
-    const saveBtn = modal.querySelector('#tk-save');
-    saveBtn.disabled = true;
-    try {
-      await apiPut('/api/takeover/templates/' + encodeURIComponent(target), { yaml });
-      close();
-      takeoverResult = { html: `template ${esc(target)} saved`, warnings: [], err: '' };
-      await loadTakeover();
-    } catch (e) {
-      fail((e && e.message) || String(e));
-      saveBtn.disabled = false;
-    }
-  });
-
-  const del = modal.querySelector('#tk-delete');
-  if (del) {
-    del.addEventListener('click', async () => {
-      const ok = await confirmDialog(
-        `Delete template ${name}?`,
-        'Remove this user template? If it overrides a built-in preset, the preset becomes active again.',
-        'Delete',
-      );
-      if (!ok) return;
-      try {
-        await apiDel('/api/takeover/templates/' + encodeURIComponent(name));
-        close();
-        takeoverResult = { html: `template ${esc(name)} deleted`, warnings: [], err: '' };
-        await loadTakeover();
-      } catch (e) {
-        fail((e && e.message) || String(e));
-      }
-    });
-  }
 }
 
 boot();
@@ -13413,7 +11615,7 @@ async function renderKeyUsage(id) {
   if (!box) return;
   if (!id) { box.innerHTML = ''; return; }
   box.innerHTML = `<div class="card"><header class="card-head"><span class="card-head-title"><h3>Usage — ${esc(id)}</h3>
-    <span class="meta">per model · shadow evaluations excluded</span></span>
+    <span class="meta">per model</span></span>
     <span class="card-head-side">${[1, 7, 30].map((d) => `<button class="btn small${d === keysUsageDays ? ' primary' : ''}" data-key-days="${d}">${d}d</button>`).join('')}</span></header>
     <div class="card-body" id="keys-usage-body"><span class="hint">loading…</span></div></div>`;
   for (const b of box.querySelectorAll('[data-key-days]')) {

@@ -6,7 +6,6 @@ package stats
 import (
 	"context"
 	"model-proxy/internal/observe/logx"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -444,6 +443,10 @@ func (f *Flusher) enqueueMCP(batch MCPBatch) {
 	}
 	for _, d := range f.mcpQueue[1].deltas {
 		cur := merged[d.Name]
+		cur.Name = d.Name
+		if d.Kind != "" {
+			cur.Kind = d.Kind
+		}
 		cur.Calls += d.Calls
 		cur.Errors += d.Errors
 		cur.LatencyMsSum += d.LatencyMsSum
@@ -483,6 +486,11 @@ func (f *Flusher) enqueueMCPTool(batch MCPToolBatch) {
 	}
 	for _, d := range f.mcpToolQueue[1].deltas {
 		cur := merged[mergeKey{d.Name, d.Tool}]
+		cur.Name = d.Name
+		cur.Tool = d.Tool
+		if d.Kind != "" {
+			cur.Kind = d.Kind
+		}
 		cur.Calls += d.Calls
 		cur.Errors += d.Errors
 		cur.LatencyMsSum += d.LatencyMsSum
@@ -508,90 +516,49 @@ func (f *Flusher) enqueueMCPTool(batch MCPToolBatch) {
 }
 
 func (f *Flusher) flushPending(ctx context.Context, limit int) bool {
+	wrote := flushPendingBatches(&f.pending, &f.flushFailures, limit, "provider",
+		func(b Batch) int64 { return b.minute },
+		func(b Batch) error { return f.stats.FlushContext(ctx, b.minute, b.deltas) })
+	return flushPendingBatches(&f.agentQueue, &f.agentFlushFailures, limit, "agent",
+		func(b AgentBatch) int64 { return b.minute },
+		func(b AgentBatch) error { return f.stats.FlushAgentsContext(ctx, b.minute, b.deltas) }) || wrote
+}
+
+func flushPendingBatches[B any](
+	queue *[]B,
+	failures *uint64,
+	limit int,
+	label string,
+	minuteOf func(B) int64,
+	flush func(B) error,
+) bool {
 	wrote := false
-	for attempts := 0; len(f.pending) > 0 && attempts < limit; attempts++ {
-		batch := f.pending[0]
-		if err := f.stats.FlushContext(ctx, batch.minute, batch.deltas); err != nil {
-			f.flushFailures++
-			if f.flushFailures == 1 || f.flushFailures%60 == 0 {
-				logx.Warnf(
-					"[stats] flush failed: %v (minute %d retained; attempt %d)",
-					err,
-					batch.minute,
-					f.flushFailures,
-				)
+	for attempts := 0; len(*queue) > 0 && attempts < limit; attempts++ {
+		batch := (*queue)[0]
+		if err := flush(batch); err != nil {
+			*failures++
+			if *failures == 1 || *failures%60 == 0 {
+				logx.Warnf("[stats] %s flush failed: %v (minute %d retained; attempt %d)", label, err, minuteOf(batch), *failures)
 			}
 			break
 		}
-		f.flushFailures = 0
-		f.pending = f.pending[1:]
-		wrote = true
-	}
-	for attempts := 0; len(f.agentQueue) > 0 && attempts < limit; attempts++ {
-		batch := f.agentQueue[0]
-		if err := f.stats.FlushAgentsContext(ctx, batch.minute, batch.deltas); err != nil {
-			f.agentFlushFailures++
-			if f.agentFlushFailures == 1 || f.agentFlushFailures%60 == 0 {
-				logx.Warnf(
-					"[stats] agent flush failed: %v (minute %d retained; attempt %d)",
-					err,
-					batch.minute,
-					f.agentFlushFailures,
-				)
-			}
-			break
-		}
-		f.agentFlushFailures = 0
-		f.agentQueue = f.agentQueue[1:]
+		*failures = 0
+		*queue = (*queue)[1:]
 		wrote = true
 	}
 	return wrote
 }
 
 func (f *Flusher) flushPendingMCP(ctx context.Context, limit int) bool {
-	wrote := false
-	for attempts := 0; len(f.mcpQueue) > 0 && attempts < limit; attempts++ {
-		batch := f.mcpQueue[0]
-		if err := f.stats.FlushMCPBucketsContext(ctx, batch.minute, batch.deltas); err != nil {
-			f.mcpFlushFailures++
-			if f.mcpFlushFailures == 1 || f.mcpFlushFailures%60 == 0 {
-				logx.Warnf(
-					"[stats] MCP flush failed: %v (minute %d retained; attempt %d)",
-					err,
-					batch.minute,
-					f.mcpFlushFailures,
-				)
-			}
-			break
-		}
-		f.mcpFlushFailures = 0
-		f.mcpQueue = f.mcpQueue[1:]
-		wrote = true
-	}
-	return wrote
+	return flushPendingBatches(&f.mcpQueue, &f.mcpFlushFailures, limit, "MCP",
+		func(b MCPBatch) int64 { return b.minute },
+		func(b MCPBatch) error { return f.stats.FlushMCPBucketsContext(ctx, b.minute, b.deltas) })
 }
 
 func (f *Flusher) flushPendingMCPTools(ctx context.Context, limit int) bool {
-	wrote := false
-	for attempts := 0; len(f.mcpToolQueue) > 0 && attempts < limit; attempts++ {
-		batch := f.mcpToolQueue[0]
-		if err := f.stats.FlushMCPToolBucketsContext(ctx, batch.minute, batch.deltas); err != nil {
-			f.mcpToolFlushFailures++
-			if f.mcpToolFlushFailures == 1 || f.mcpToolFlushFailures%60 == 0 {
-				logx.Warnf(
-					"[stats] MCP tool flush failed: %v (minute %d retained; attempt %d)",
-					err,
-					batch.minute,
-					f.mcpToolFlushFailures,
-				)
-			}
-			break
-		}
-		f.mcpToolFlushFailures = 0
-		f.mcpToolQueue = f.mcpToolQueue[1:]
-		wrote = true
-	}
-	return wrote
+	return flushPendingBatches(&f.mcpToolQueue, &f.mcpToolFlushFailures, limit, "MCP tool",
+		func(b MCPToolBatch) int64 { return b.minute },
+		func(b MCPToolBatch) error { return f.stats.FlushMCPToolBucketsContext(ctx, b.minute, b.deltas) })
 }
 
 func (f *Flusher) PendingCounts() (provider, agent int) {
@@ -718,10 +685,4 @@ func UntilNextMinute(now time.Time) time.Duration {
 		return 50 * time.Millisecond
 	}
 	return duration
-}
-
-// LegacyTokensPath resolves the pre-SQLite token counter file imported once at
-// boot (migration source; never written).
-func LegacyTokensPath(homeDir string) string {
-	return filepath.Join(homeDir, ".model-proxy", "token_usage.json")
 }

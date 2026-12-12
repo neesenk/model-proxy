@@ -140,15 +140,26 @@ func captureStdoutProvider(fn func()) string {
 		panic(err)
 	}
 	os.Stdout = w
-	done := make(chan string)
+	done := make(chan string, 1)
 	go func() {
+		defer r.Close()
 		b, _ := io.ReadAll(r)
 		done <- string(b)
 	}()
+	var read bool
+	defer func() {
+		os.Stdout = oldOut
+		_ = w.Close()
+		if !read {
+			<-done
+		}
+	}()
 	fn()
-	w.Close()
 	os.Stdout = oldOut
-	return <-done
+	_ = w.Close()
+	out := <-done
+	read = true
+	return out
 }
 
 func captureProv(t *testing.T, fn func()) string {

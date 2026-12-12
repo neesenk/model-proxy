@@ -56,10 +56,17 @@ func requestLogMux(t *testing.T, dir string) *http.ServeMux {
 		},
 	})
 	if dir != "" {
+		idx, err := requestlog.OpenIndex(dir, "")
+		if err != nil {
+			t.Fatalf("open index: %v", err)
+		}
+		t.Cleanup(func() { _ = idx.Close() })
+		proxy.reqLogIndex = idx
 		proxy.reqLog = requestlog.New(requestlog.Options{
 			Directory:    dir,
 			MaxFileSize:  1 << 20,
 			MaxBodyBytes: 1 << 10,
+			Index:        idx,
 		})
 	}
 	web := NewWebServer(proxy, "test-config.yaml")
@@ -199,53 +206,6 @@ func TestHandleRequests_ListAndDetail(t *testing.T) {
 	}
 }
 
-func TestHandleRequests_ShadowFilter(t *testing.T) {
-	dir := t.TempDir()
-	writeReqLog(t, dir, "requests-20260718-100000.log", []requestlog.Record{
-		{
-			Ts:        "2026-07-18T10:00:00Z",
-			RequestID: "request-a",
-			Exposed:   "client-model",
-			Provider:  "primary",
-			Status:    http.StatusOK,
-		},
-		{
-			Ts:        "2026-07-18T10:00:01Z",
-			RequestID: "shadow-request-a",
-			Shadow:    true,
-			Exposed:   "client-model",
-			Provider:  "shadow",
-			Status:    http.StatusOK,
-		},
-	})
-	mux := requestLogMux(t, dir)
-
-	all := serveRequestLogList(t, mux, "")
-	if ids := requestIDs(t, all); len(ids) != 2 ||
-		ids[0] != "shadow-request-a" || ids[1] != "request-a" {
-		t.Errorf("unfiltered request IDs = %v, want [shadow-request-a request-a]", ids)
-	}
-	var shadow bool
-	if err := json.Unmarshal(all[0]["shadow"], &shadow); err != nil || !shadow {
-		t.Errorf("shadow summary flag = %s (err=%v), want true", all[0]["shadow"], err)
-	}
-
-	only := serveRequestLogList(t, mux, "?shadow=only")
-	if ids := requestIDs(t, only); len(ids) != 1 || ids[0] != "shadow-request-a" {
-		t.Errorf("shadow=only request IDs = %v, want [shadow-request-a]", ids)
-	}
-
-	exclude := serveRequestLogList(t, mux, "?shadow=exclude")
-	if ids := requestIDs(t, exclude); len(ids) != 1 || ids[0] != "request-a" {
-		t.Errorf("shadow=exclude request IDs = %v, want [request-a]", ids)
-	}
-
-	invalid := serveRequestLogList(t, mux, "?shadow=invalid")
-	if ids := requestIDs(t, invalid); len(ids) != 2 {
-		t.Errorf("invalid shadow filter request IDs = %v, want both records", ids)
-	}
-}
-
 // ---- request_log_integration_test.go ----
 
 // newReqLogProxy wires a real requestlog.Logger into a test Proxy. Call the
@@ -273,7 +233,12 @@ func newReqLogProxy(t *testing.T, cfg *configdomain.Config) (*Proxy, string, fun
 
 func allRecords(t *testing.T, dir string) []requestlog.Record {
 	t.Helper()
-	records, err := requestlog.QueryRecords(dir, requestlog.Filter{Limit: 1000})
+	idx, err := requestlog.OpenIndex(dir, "")
+	if err != nil {
+		t.Fatalf("open request log index: %v", err)
+	}
+	defer idx.Close()
+	records, err := idx.Records(requestlog.Filter{Limit: 1000})
 	if err != nil {
 		t.Fatalf("query request log: %v", err)
 	}
@@ -494,39 +459,6 @@ func TestForward_RequestLog_CapturesBodies_SSE(t *testing.T) {
 	}
 }
 
-func TestForward_RequestLog_NilLoggerPassThrough(t *testing.T) {
-	const responseBody = `{"ok":true}`
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("content-type", "application/json")
-		_, _ = io.WriteString(w, responseBody)
-	}))
-	defer upstream.Close()
-
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"backend": {OpenAIBaseURL: upstream.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
-			"client-model": {{Provider: "backend", Model: "client-model", Protocol: "responses"}},
-		},
-	}
-	proxy := newTestProxy(t, cfg)
-	proxy.providers["backend"] = &testProv{key: "test-token"}
-	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
-	defer server.Close()
-
-	code, body := post(t, server.URL+"/v1/responses", `{"model":"client-model","input":[]}`)
-	if code != http.StatusOK {
-		t.Errorf("status = %d, want 200 with request logging disabled", code)
-	}
-	if body != responseBody {
-		t.Errorf("body = %q, want intact pass-through body %q", body, responseBody)
-	}
-	if proxy.reqLog != nil {
-		t.Error("request logger is non-nil even though request logging was not started")
-	}
-}
-
 // TestForward_RequestLog_CapturesAgent proves the detected calling agent is
 // persisted in the request-log record for both recognized and unrecognized UAs.
 func TestForward_RequestLog_CapturesAgent(t *testing.T) {
@@ -641,7 +573,7 @@ func TestReload_WarnsWhenRequestLogEnabledButInactive(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxy := newTestProxy(t, cfg)
-	if err := proxy.Reload(configPath); err != nil {
+	if err := reloadWithFixtures(t, proxy, configPath); err != nil {
 		t.Fatalf("reload: %v", err)
 	}
 	logOutput := output.String()
@@ -681,7 +613,7 @@ func TestReload_NoWarnWhenRequestLogDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxy := newTestProxy(t, cfg)
-	if err := proxy.Reload(configPath); err != nil {
+	if err := reloadWithFixtures(t, proxy, configPath); err != nil {
 		t.Fatalf("reload: %v", err)
 	}
 	if strings.Contains(output.String(), "request_log.enabled is true") {
@@ -757,75 +689,6 @@ func TestRequestLog_SmallCapTruncatesBodiesEndToEnd(t *testing.T) {
 	}
 }
 
-// TestForward_RequestLog_AggregatesCompletedStreams: with
-// request_log.aggregate_streams the composition root wires the protocol
-// aggregator into the request logger. The client still receives the stream
-// byte-for-byte; the log stores the completed stream as its aggregated chat
-// completion (flagged response_aggregated, wire size kept).
-func TestForward_RequestLog_AggregatesCompletedStreams(t *testing.T) {
-	const backendStream = "data: {\"id\":\"c1\",\"model\":\"backend-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\n" +
-		"data: {\"id\":\"c1\",\"model\":\"backend-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n" +
-		"data: [DONE]\n\n"
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("content-type", "text/event-stream")
-		_, _ = io.WriteString(w, backendStream)
-	}))
-	defer upstream.Close()
-	proxy := newTestProxy(t, &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"backend": {OpenAIBaseURL: upstream.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
-			"backend-model": {{Provider: "backend", Model: "backend-model", Protocol: "openai"}},
-		},
-	})
-	proxy.providers["backend"] = &testProv{key: "test-token"}
-	dir := t.TempDir()
-	proxy.initRequestLog(configdomain.RequestLogConfig{Enabled: true, Dir: dir, AggregateStreams: true})
-	proxy.reqLogStarted = proxy.lifecycle.Run(func(<-chan struct{}) { proxy.reqLog.Run() })
-	proxy.reqLogIndexStarted = proxy.lifecycle.Run(func(<-chan struct{}) { proxy.reqLogIndex.Run() })
-	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
-	defer server.Close()
-
-	code, clientBody := post(t, server.URL+"/v1/chat/completions",
-		`{"model":"backend-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != http.StatusOK || clientBody != backendStream {
-		t.Fatalf("client = (%d, %q), want the upstream stream byte-for-byte", code, clientBody)
-	}
-	awaitCommitMetrics(t, proxy, counters.PMKey{Provider: "backend", Model: "backend-model"})
-	proxy.Close() // drains the request logger
-
-	records := allRecords(t, dir)
-	if len(records) != 1 {
-		t.Fatalf("request log record count = %d, want 1", len(records))
-	}
-	record := records[0]
-	if !record.ResponseAggregated || record.ResponseSize != int64(len(backendStream)) {
-		t.Fatalf("record aggregated=%v size=%d, want aggregated with wire size %d", record.ResponseAggregated, record.ResponseSize, len(backendStream))
-	}
-	var completion struct {
-		Object  string `json:"object"`
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal([]byte(record.ResponseBody), &completion); err != nil {
-		t.Fatalf("logged body is not the aggregated JSON: %v (%q)", err, record.ResponseBody)
-	}
-	if completion.Object != "chat.completion" || len(completion.Choices) != 1 ||
-		completion.Choices[0].Message.Content != "hello" || completion.Choices[0].FinishReason != "stop" ||
-		completion.Usage.PromptTokens != 5 || completion.Usage.CompletionTokens != 2 {
-		t.Errorf("aggregated completion = %+v (%s)", completion, record.ResponseBody)
-	}
-}
-
 // TestForward_RequestLog_TruncatedStreamAggregationDoesNotEmitConvertWarn:
 // regression (2026-12-02 12:04:24): compass severed 31 passthrough chat streams
 // mid-JSON line; request_log.aggregate_streams fed each captured stream into
@@ -853,7 +716,6 @@ func TestForward_RequestLog_TruncatedStreamAggregationDoesNotEmitConvertWarn(t *
 	dir := t.TempDir()
 	proxy.initRequestLog(configdomain.RequestLogConfig{Enabled: true, Dir: dir, AggregateStreams: true})
 	proxy.reqLogStarted = proxy.lifecycle.Run(func(<-chan struct{}) { proxy.reqLog.Run() })
-	proxy.reqLogIndexStarted = proxy.lifecycle.Run(func(<-chan struct{}) { proxy.reqLogIndex.Run() })
 	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
 	defer server.Close()
 
@@ -920,7 +782,6 @@ func TestForward_RequestLog_TruncatedResponsePreservesLiveUsageInIndexAndScan(t 
 	dir := t.TempDir()
 	proxy.initRequestLog(configdomain.RequestLogConfig{Enabled: true, Dir: dir, MaxBodyBytes: 512, AggregateStreams: true})
 	proxy.reqLogStarted = proxy.lifecycle.Run(func(<-chan struct{}) { proxy.reqLog.Run() })
-	proxy.reqLogIndexStarted = proxy.lifecycle.Run(func(<-chan struct{}) { proxy.reqLogIndex.Run() })
 	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
 	defer server.Close()
 
@@ -960,14 +821,12 @@ func TestForward_RequestLog_TruncatedResponsePreservesLiveUsageInIndexAndScan(t 
 			tokSnap, wantTrunc.Input+wantShort.Input, wantTrunc.Output+wantShort.Output, wantTrunc.CacheRead)
 	}
 
-	// 2. Indexer (SQLite) must match live usage for the truncated stream.
-	// proxy.Close already ran the final reconcile into <dir>/index.db.
-	idx, err := requestlog.NewIndexer(dir)
+	// 2. Index (SQLite) must match live usage for both truncated and short streams.
+	idx, err := requestlog.OpenIndex(dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	go idx.Run()
-	defer idx.Shutdown()
+	defer idx.Close()
 	sessions, err := idx.SessionSummaries(10, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -976,33 +835,20 @@ func TestForward_RequestLog_TruncatedResponsePreservesLiveUsageInIndexAndScan(t 
 	for _, s := range sessions {
 		bySession[s.SessionID] = s
 	}
-	gotIdx := bySession["sess-trunc"].Usage
-	if gotIdx != wantTrunc {
-		t.Errorf("index SessionSummary(sess-trunc) = %+v, want %+v", gotIdx, wantTrunc)
+	if got := bySession["sess-trunc"].Usage; got != wantTrunc {
+		t.Errorf("index SessionSummary(sess-trunc) = %+v, want %+v", got, wantTrunc)
+	}
+	if got := bySession["sess-short"].Usage; got != wantShort {
+		t.Errorf("index SessionSummary(sess-short) = %+v, want %+v", got, wantShort)
 	}
 
-	// 3. Directory scan fallback (UsageOnly) must match index for the truncated stream.
-	scanned, err := requestlog.QueryRecords(dir, requestlog.Filter{Session: "sess-trunc", UsageOnly: true, Limit: 10})
+	// 3. Full record lookup via index carries the persisted live-scanned Usage.
+	recs, err := idx.Records(requestlog.Filter{Session: "sess-trunc", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(scanned) != 1 || scanned[0].ParsedUsage != wantTrunc {
-		t.Errorf("scan QueryRecords(sess-trunc) ParsedUsage = %+v, want %+v", scanned, wantTrunc)
-	}
-
-	// 4. Untruncated record omits persisted usage from raw JSONL.
-	rawFiles, err := filepath.Glob(filepath.Join(dir, "requests-*.log"))
-	if err != nil || len(rawFiles) == 0 {
-		t.Fatalf("glob request logs: %v %v", rawFiles, err)
-	}
-	rawBytes, err := os.ReadFile(rawFiles[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, line := range strings.Split(strings.TrimSpace(string(rawBytes)), "\n") {
-		if strings.Contains(line, `"sess-short"`) && strings.Contains(line, `"usage":`) {
-			t.Errorf("untruncated record should not persist top-level usage field: %s", line)
-		}
+	if len(recs) != 1 || recs[0].EffectiveUsage() != wantTrunc {
+		t.Errorf("index Records(sess-trunc) EffectiveUsage = %+v, want %+v", recs, wantTrunc)
 	}
 }
 
@@ -1055,93 +901,5 @@ func TestInitRequestLogWiresHotRetention(t *testing.T) {
 	}
 	if strings.Contains(coldOutput.String(), "hot window") {
 		t.Errorf(`announcement added a hot-window note despite hot_retention "0":\n%s`, coldOutput.String())
-	}
-}
-
-// TestForward_AllTargetsFailedFoldsLegsIntoTerminalRow: through the real
-// handler and logger, a request the proxy answers with its own 502 shows up
-// in the list as ONE row — the terminal answer, every failover hop folded
-// into its failed_hops — instead of a lone "failover leg" row that made an
-// answered request look unanswered. The terminal row carries no usage: it is
-// a failure, not a token-bearing answer.
-func TestForward_AllTargetsFailedFoldsLegsIntoTerminalRow(t *testing.T) {
-	// The first hop is held past hopFloor, giving its folded latency a known
-	// lower bound: failed_hops[].latency_ms read 0 for every leg before the
-	// leg row carried its own hop clock.
-	const hopFloor = 20 * time.Millisecond
-	a := newFakeUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		for deadline := time.Now().Add(hopFloor); time.Now().Before(deadline); {
-			time.Sleep(time.Millisecond)
-		}
-		staticResponder(500, `{"error":"a exploded"}`)(w, r)
-	})
-	b := newFakeUpstream(t, staticResponder(503, `{"error":"b unavailable"}`))
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"a": {OpenAIBaseURL: a.srv.URL, Provider: testProviderID},
-			"b": {OpenAIBaseURL: b.srv.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{"m1": {
-			{Provider: "a", Model: "m1", Priority: 1},
-			{Provider: "b", Model: "m1", Priority: 2},
-		}},
-	}
-	proxy, dir, shutdown := newReqLogProxy(t, cfg)
-	proxy.providers["a"] = &testProv{key: "a"}
-	proxy.providers["b"] = &testProv{key: "b"}
-	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
-	defer server.Close()
-
-	const requestBody = `{"model":"m1","messages":[{"role":"user","content":"ping"}]}`
-	code, clientBody := post(t, server.URL+"/v1/chat/completions", requestBody)
-	if code != http.StatusBadGateway {
-		t.Fatalf("client status = %d (want the 502 terminal); body=%s", code, clientBody)
-	}
-	shutdown()
-
-	summaries, err := requestlog.QuerySummaries(dir, requestlog.Filter{})
-	if err != nil {
-		t.Fatalf("query summaries: %v", err)
-	}
-	if len(summaries) != 1 {
-		t.Fatalf("list rows = %+v, want exactly the terminal row (legs folded)", summaries)
-	}
-	row := summaries[0]
-	if row.AttemptOnly || row.Status != http.StatusBadGateway || row.Provider != "(failover)" {
-		t.Errorf("list row = attempt_only:%v status:%d provider:%q, want the terminal row: 502 from (failover)", row.AttemptOnly, row.Status, row.Provider)
-	}
-	wantHops := []requestlog.FailedHop{
-		{Provider: "a", Status: 500, Attempt: 0},
-		{Provider: "b", Status: 503, Attempt: 1},
-	}
-	if len(row.FailedHops) != len(wantHops) {
-		t.Fatalf("failed_hops = %+v, want both hops %+v", row.FailedHops, wantHops)
-	}
-	for i, want := range wantHops {
-		if got := row.FailedHops[i]; got.Provider != want.Provider || got.Status != want.Status || got.Attempt != want.Attempt {
-			t.Errorf("failed_hops[%d] = %+v, want %+v", i, got, want)
-		}
-	}
-	if got := row.FailedHops[0].LatencyMs; got < int64(hopFloor/time.Millisecond) {
-		t.Errorf("failed_hops[0].latency_ms = %d, want at least the %d ms the hop took", got, hopFloor/time.Millisecond)
-	}
-	if row.Input != 0 || row.Output != 0 || row.CacheRead != 0 || row.CacheCreation != 0 {
-		t.Errorf("terminal row usage = %d/%d/%d/%d, want all zero", row.Input, row.Output, row.CacheRead, row.CacheCreation)
-	}
-
-	records := allRecords(t, dir)
-	var legs, terminal int
-	for _, record := range records {
-		if record.AttemptOnly {
-			legs++
-			continue
-		}
-		terminal++
-		if record.ResponseBody != clientBody || record.RequestBody != requestBody {
-			t.Errorf("terminal record bodies = request %q / response %q, want the client request and the exact client response", record.RequestBody, record.ResponseBody)
-		}
-	}
-	if legs != 2 || terminal != 1 {
-		t.Errorf("records = %d legs + %d terminal, want 2 + 1", legs, terminal)
 	}
 }

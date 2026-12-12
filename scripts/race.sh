@@ -22,8 +22,7 @@ cd "$(dirname "$0")/.."
 DEFAULT_PKGS=(
 	./internal/app
 	./internal/runtime/...
-	./internal/targetexec
-	./internal/guard
+	./internal/forward
 	./internal/accounts
 	./internal/observe/...
 )
@@ -37,7 +36,6 @@ CPU_MATRIX_PKGS=(
 	./internal/app
 	./internal/runtime/...
 	./internal/forward
-	./internal/adjudicate
 	./internal/accounts
 	./internal/observe/stats
 	./internal/observe/requestlog

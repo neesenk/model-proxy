@@ -43,7 +43,7 @@ var Legs = []Leg{LegChat, LegAnthropic, LegResponses}
 // openai_base_url, anthropic needs anthropic_base_url) — classification treats
 // it as definitionally unsupported. Status 0 with Err set means the request
 // never reached an HTTP exchange (build/auth/network).
-// Translation is the answer's meaning per targetexec.ClassifyFailure (vendor
+// Translation is the answer's meaning per provider.ClassifyFailure (vendor
 // ModelProbeClassifier wording first); the wirecap fold reads it as the
 // leg's evidence.
 type LegResult struct {
@@ -112,32 +112,6 @@ func probeLeg(ctx context.Context, client *http.Client, prov configdomain.Provid
 	res.Status, res.Body, res.Err, res.Latency = rep.Status, rep.Body, err, rep.Latency
 	res.Translation = classifyProbeReply(impl, provider.UpstreamReply{Status: res.Status, Body: res.Body})
 	return res
-}
-
-// ProbeProviderOpenAILegs probes the provider-level callability of the two
-// openai-base legs (chat, responses) — the provider-level subset of
-// ProbeModelProtocols: anthropic support stays config-declared
-// (anthropic_base_url), never fabricated on the openai base. The legs go
-// through the SAME agent-grade pipeline as model-level probes (impl dialect
-// merge, function-tool attachment, max_completion_tokens retry), so a
-// provider-level yes means the leg is callable WITH tools — the false
-// positive where a gateway answers a bare ping but rejects function tools
-// (aqp's gpt-5.6 series) cannot recur on the provider fallback path.
-// `model` is the probe body's model id (PickModel's choice).
-func ProbeProviderOpenAILegs(ctx context.Context, client *http.Client, prov configdomain.Provider, impl provider.Provider, model string) (chat, responses LegResult) {
-	pr := impl.ProbeRequest(model)
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		chat = probeLeg(ctx, client, prov, impl, pr, model, LegChat)
-	}()
-	go func() {
-		defer wg.Done()
-		responses = probeLeg(ctx, client, prov, impl, pr, model, LegResponses)
-	}()
-	wg.Wait()
-	return chat, responses
 }
 
 // legBody returns the generic minimal probe body for a protocol leg.
@@ -242,31 +216,6 @@ func ProbeModelsWithCallback(ctx context.Context, client *http.Client, prov conf
 	}
 	wg.Wait()
 	return out
-}
-
-// PickModel picks the model id used in probe bodies: the provider's first
-// configured model, else the first explicit route target pointing at it, else
-// a derived route target for it. Shared by the daemon's capability probing and
-// `wire record`.
-func PickModel(cfg *configdomain.Config, derived map[string][]configdomain.RouteTarget, provName string) string {
-	if ms := cfg.Providers[provName].Models; len(ms) > 0 {
-		return ms[0]
-	}
-	for _, targets := range cfg.Routes {
-		for _, t := range targets {
-			if t.Provider == provName {
-				return t.Model
-			}
-		}
-	}
-	for _, targets := range derived {
-		for _, t := range targets {
-			if t.Provider == provName {
-				return t.Model
-			}
-		}
-	}
-	return ""
 }
 
 // LegsSummary renders a model's per-leg probe outcomes joined by " / ", e.g.

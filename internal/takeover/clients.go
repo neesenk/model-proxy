@@ -1,22 +1,342 @@
 package takeover
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"model-proxy/internal/catalog"
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/routing"
+	"model-proxy/internal/webauth"
 )
 
-// 客户端改写已模板化(template.go + presets/)。本文件保留模板引擎与外部
-// 共用的纯函数:暴露模型枚举、JSON 模型集合渲染器(opencode/pi 形状)、
-// TOML 文本编辑 helper 与文件 I/O helper。
+const (
+	defaultProviderID  = "model-proxy"
+	defaultDisplayName = "model-proxy"
+	managedSentinel    = "PROXY_MANAGED"
+)
 
-// ExposedModels returns all exposed model names across all protocol routes,
-// with their provider model metadata (context/output/modalities). Each entry
-// is {exposedName, providerName, realModel, catalog.Model}.
+// Client describes one built-in coding-agent takeover target. Each client owns
+// pure rendering functions (existing bytes -> rewritten bytes) so live writes
+// and Web dry-run previews share the exact same code path with zero temp files.
+type Client struct {
+	Name           string // claude | codex | kimi | opencode | pi
+	Description    string
+	File           string // main config path (~ expanded)
+	Format         string // json | toml
+	Protocol       string // anthropic | responses | openai
+	MCPFile        string // optional separate JSON MCP file (~ expanded); empty = same as File
+	CatalogFile    string // optional side catalog JSON (codex); removed on restore
+	WritesMetadata bool
+
+	renderMain  func(existing []byte, ctx renderContext, scope RewriteScope) ([]byte, error)
+	renderMCP   func(existing []byte, ctx renderContext) ([]byte, error)
+	renderSide  func(ctx renderContext) ([]byte, error)
+	readPointer func(cfg *configdomain.Config, mainData []byte) (current, expected string)
+}
+
+// HasMCP reports whether this client manages an MCP config surface.
+func (c *Client) HasMCP() bool {
+	return c != nil && (c.renderMCP != nil || c.Name == "codex" || c.Name == "opencode")
+}
+
+// Clients returns the 5 built-in coding-agent takeover clients sorted by name,
+// with home-relative paths resolved against the current user home directory.
+func Clients() []*Client {
+	codexCatalog := expandHome("~/.codex/model-proxy-models.json")
+	return []*Client{
+		{
+			Name:        "claude",
+			Description: "Claude Code — settings.json env + ~/.claude.json mcpServers",
+			File:        expandHome("~/.claude/settings.json"),
+			Format:      "json",
+			Protocol:    "anthropic",
+			MCPFile:     expandHome("~/.claude.json"),
+			renderMain:  renderClaudeMain,
+			renderMCP:   renderHTTPMCPJSON("mcpServers", true),
+			readPointer: readJSONPointer(bareProxyURL, "env", "ANTHROPIC_BASE_URL"),
+		},
+		{
+			Name:           "codex",
+			Description:    "Codex CLI — config.toml [model_providers] + model catalog + [mcp_servers]",
+			File:           expandHome("~/.codex/config.toml"),
+			Format:         "toml",
+			Protocol:       "responses",
+			CatalogFile:    codexCatalog,
+			WritesMetadata: true,
+			renderMain:     renderCodexMain(codexCatalog),
+			renderSide:     renderCodexCatalog,
+			readPointer:    readCodexPointer,
+		},
+		{
+			Name:           "kimi",
+			Description:    "Kimi Code CLI — config.toml openai provider + per-model blocks + ~/.kimi-code/mcp.json",
+			File:           expandHome("~/.kimi-code/config.toml"),
+			Format:         "toml",
+			Protocol:       "openai",
+			MCPFile:        expandHome("~/.kimi-code/mcp.json"),
+			WritesMetadata: true,
+			renderMain:     renderKimiMain,
+			renderMCP:      renderHTTPMCPJSON("mcpServers", false),
+			readPointer:    readKimiPointer,
+		},
+		{
+			Name:           "opencode",
+			Description:    "OpenCode — opencode.json provider + exposed models + mcp",
+			File:           expandHome("~/.config/opencode/opencode.json"),
+			Format:         "json",
+			Protocol:       "anthropic",
+			WritesMetadata: true,
+			renderMain:     renderOpenCodeMain,
+			readPointer:    readJSONPointer(v1ProxyURL, "provider", defaultProviderID, "options", "baseURL"),
+		},
+		{
+			Name:           "pi",
+			Description:    "pi — models.json provider + exposed models + ~/.pi/agent/mcp.json",
+			File:           expandHome("~/.pi/agent/models.json"),
+			Format:         "json",
+			Protocol:       "anthropic",
+			MCPFile:        expandHome("~/.pi/agent/mcp.json"),
+			WritesMetadata: true,
+			renderMain:     renderPiMain,
+			renderMCP:      renderHTTPMCPJSON("mcpServers", true),
+			readPointer:    readJSONPointer(bareProxyURL, "providers", defaultProviderID, "baseUrl"),
+		},
+	}
+}
+
+// ListClients resolves which ("" / "all" = every built-in client; otherwise
+// the single named client). An unknown name returns an error listing valid names.
+func ListClients(which string) ([]*Client, error) {
+	all := Clients()
+	if which == "" || which == "all" {
+		return all, nil
+	}
+	for _, c := range all {
+		if c.Name == which {
+			return []*Client{c}, nil
+		}
+	}
+	names := make([]string, 0, len(all))
+	for _, c := range all {
+		names = append(names, c.Name)
+	}
+	return nil, fmt.Errorf("unknown takeover client %q — available clients: %s", which, strings.Join(names, ", "))
+}
+
+// ClientInstalled reports whether the agent's main config file exists.
+func ClientInstalled(c *Client) bool {
+	if c == nil {
+		return false
+	}
+	_, err := os.Stat(c.File)
+	return err == nil
+}
+
+// WritesMetadata reports whether any client in the set writes per-model
+// metadata.
+func WritesMetadata(clients []*Client) bool {
+	for _, c := range clients {
+		if c != nil && c.WritesMetadata {
+			return true
+		}
+	}
+	return false
+}
+
+// Pointer reads the client's current proxy pointer from disk and returns
+// (current, expected) for drift detection.
+func (c *Client) Pointer(cfg *configdomain.Config) (current, expected string) {
+	if c == nil || c.readPointer == nil {
+		return "(no drift probe)", ""
+	}
+	data, err := os.ReadFile(c.File)
+	if err != nil {
+		_, exp := c.readPointer(cfg, nil)
+		return "(file missing)", exp
+	}
+	return c.readPointer(cfg, data)
+}
+
+// Rewrite applies a full-scope takeover for c.
+func (c *Client) Rewrite(cfg *configdomain.Config, meta map[string]map[string]catalog.Model, routes map[string][]configdomain.RouteTarget) error {
+	return c.RewriteOpts(cfg, meta, routes, TakeoverOptions{})
+}
+
+// RewriteOpts renders and atomically writes c's managed config files.
+func (c *Client) RewriteOpts(cfg *configdomain.Config, meta map[string]map[string]catalog.Model, routes map[string][]configdomain.RouteTarget, opts TakeoverOptions) error {
+	opts, err := opts.validated()
+	if err != nil {
+		return err
+	}
+	ctx := buildRenderContext(cfg, meta, routes, opts)
+	if opts.Scope != ScopeMCP || c.MCPFile == "" {
+		existing, err := readOptionalFile(c.File)
+		if err != nil {
+			return err
+		}
+		rendered, err := c.renderMain(existing, ctx, opts.Scope)
+		if err != nil {
+			return err
+		}
+		if err := writeAtomicEnsuringDir(c.File, rendered); err != nil {
+			return err
+		}
+		if c.CatalogFile != "" && c.renderSide != nil && opts.Scope != ScopeMCP && len(ctx.models) > 0 {
+			sideBytes, err := c.renderSide(ctx)
+			if err != nil {
+				return err
+			}
+			if err := writeAtomicEnsuringDir(c.CatalogFile, sideBytes); err != nil {
+				return fmt.Errorf("%s model catalog: %w", c.Name, err)
+			}
+		}
+	}
+	if c.MCPFile != "" && c.renderMCP != nil && opts.Scope != ScopeModel {
+		existing, err := readOptionalFile(c.MCPFile)
+		if err != nil {
+			return err
+		}
+		rendered, err := c.renderMCP(existing, ctx)
+		if err != nil {
+			return err
+		}
+		if err := writeAtomicEnsuringDir(c.MCPFile, rendered); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---- render context & model/MCP projection ----
+
+type mcpEntry struct {
+	Name string
+	URL  string
+}
+
+type renderContext struct {
+	proxyURL string
+	v1URL    string
+	primary  string
+	fast     string
+	models   []ExposedModel
+	mcp      []mcpEntry // entries to write
+	mcpAll   []mcpEntry // full gateway namespace (for stale cleanup + explicit subset)
+	apiKey   string
+}
+
+func (c renderContext) managedToken() string {
+	if c.apiKey != "" {
+		return c.apiKey
+	}
+	return managedSentinel
+}
+
+func bareProxyURL(cfg *configdomain.Config) string {
+	return strings.TrimRight("http://"+cfg.Listen, "/")
+}
+
+func v1ProxyURL(cfg *configdomain.Config) string {
+	return bareProxyURL(cfg) + "/v1"
+}
+
+func buildRenderContext(cfg *configdomain.Config, meta map[string]map[string]catalog.Model, routes map[string][]configdomain.RouteTarget, opts TakeoverOptions) renderContext {
+	proxyURL := bareProxyURL(cfg)
+	mcpEntries := mcpSurfaceEntries(cfg, proxyURL, false)
+	mcpAll := mcpSurfaceEntries(cfg, proxyURL, true)
+	if opts.MCP != nil {
+		want := make(map[string]bool, len(opts.MCP))
+		for _, n := range opts.MCP {
+			want[n] = true
+		}
+		filtered := make([]mcpEntry, 0, len(opts.MCP))
+		for _, e := range mcpAll {
+			if want[e.Name] {
+				filtered = append(filtered, e)
+			}
+		}
+		mcpEntries = filtered
+	}
+	models := ExposedModels(cfg, meta, routes)
+	if opts.Models != nil {
+		want := make(map[string]bool, len(opts.Models))
+		for _, m := range opts.Models {
+			want[m] = true
+		}
+		filtered := make([]ExposedModel, 0, len(opts.Models))
+		for _, m := range models {
+			if want[m.Exposed] {
+				filtered = append(filtered, m)
+			}
+		}
+		models = filtered
+	}
+	primary, fast := primaryAndFastModel(models)
+	return renderContext{
+		proxyURL: proxyURL,
+		v1URL:    proxyURL + "/v1",
+		primary:  primary,
+		fast:     fast,
+		models:   models,
+		mcp:      mcpEntries,
+		mcpAll:   mcpAll,
+		apiKey:   webauth.FirstToken(cfg.Web.Auth.APIKeysFile),
+	}
+}
+
+// mcpSurfaceEntries projects the gateway's MCP surface (config mcp: +
+// mcp_routes:) as client-config entries. Disabled entries are skipped. With
+// includeRouted false, servers aggregated into any enabled mcp_route are
+// pruned so the client sees the canonical route instead of duplicate tools.
+func mcpSurfaceEntries(cfg *configdomain.Config, proxyURL string, includeRouted bool) []mcpEntry {
+	routed := map[string]bool{}
+	for _, route := range cfg.MCPRoutes {
+		if !route.MCPRouteEffectiveEnabled() {
+			continue
+		}
+		for _, target := range route.Targets {
+			if target.Server != "" {
+				routed[target.Server] = true
+			}
+		}
+	}
+	entries := make([]mcpEntry, 0, len(cfg.MCP)+len(cfg.MCPRoutes))
+	for name, srv := range cfg.MCP {
+		if !srv.MCPEffectiveEnabled() {
+			continue
+		}
+		if routed[name] && !includeRouted {
+			continue
+		}
+		entries = append(entries, mcpEntry{Name: name, URL: proxyURL + "/mcp/" + name})
+	}
+	for name, route := range cfg.MCPRoutes {
+		if !route.MCPRouteEffectiveEnabled() {
+			continue
+		}
+		entries = append(entries, mcpEntry{Name: name, URL: proxyURL + "/mcp/" + name})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	return entries
+}
+
+// MCPSurfaceNames lists the MCP entries a takeover renders by default.
+func MCPSurfaceNames(cfg *configdomain.Config) []string {
+	entries := mcpSurfaceEntries(cfg, "", false)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name)
+	}
+	return names
+}
+
+// ExposedModel is one exposed route entry with its primary target's metadata.
 type ExposedModel struct {
 	Exposed   string
 	Provider  string
@@ -24,11 +344,17 @@ type ExposedModel struct {
 	PM        catalog.Model
 }
 
+// ExposedModels returns all exposed models sorted by name with primary target
+// metadata hydrated from meta.
 func ExposedModels(cfg *configdomain.Config, meta map[string]map[string]catalog.Model, routes map[string][]configdomain.RouteTarget) []ExposedModel {
 	var out []ExposedModel
-	add := func(exposed string, t configdomain.RouteTarget) {
+	for exposed, targets := range routes {
+		if len(targets) == 0 {
+			continue
+		}
+		t := primaryTarget(targets)
 		if _, ok := cfg.Providers[t.Provider]; !ok {
-			return
+			continue
 		}
 		var pm catalog.Model
 		if meta[t.Provider] != nil {
@@ -41,22 +367,10 @@ func ExposedModels(cfg *configdomain.Config, meta map[string]map[string]catalog.
 			PM:        pm,
 		})
 	}
-	for exposed, targets := range routes {
-		if len(targets) == 0 {
-			continue
-		}
-		// Use the highest-priority target's provider/model for metadata.
-		add(exposed, primaryTarget(targets))
-	}
-	// routes is a map — sort by exposed name so serialized client configs
-	// (pi models.json, opencode model maps) get a deterministic model order
-	// instead of a random one per run.
 	sort.Slice(out, func(i, j int) bool { return out[i].Exposed < out[j].Exposed })
 	return out
 }
 
-// primaryTarget returns the target a request tries first (lowest priority
-// value — the same rule schedule applies, minus peak/circuit filtering).
 func primaryTarget(targets []configdomain.RouteTarget) configdomain.RouteTarget {
 	best := targets[0]
 	for _, t := range targets[1:] {
@@ -67,19 +381,202 @@ func primaryTarget(targets []configdomain.RouteTarget) configdomain.RouteTarget 
 	return best
 }
 
-// DisplayName returns a human-readable name for a model.
-// Currently just returns the ID; can be extended later.
-func DisplayName(id string) string {
-	return id
+// primaryAndFastModel picks the largest-context exposed model as primary and
+// the smallest-context exposed model as fast (ties break alphabetically).
+func primaryAndFastModel(models []ExposedModel) (primary, fast string) {
+	if len(models) == 0 {
+		return "", ""
+	}
+	p, f := 0, 0
+	for i := 1; i < len(models); i++ {
+		if models[i].PM.Context > models[p].PM.Context ||
+			(models[i].PM.Context == models[p].PM.Context && models[i].Exposed < models[p].Exposed) {
+			p = i
+		}
+		if models[i].PM.Context < models[f].PM.Context ||
+			(models[i].PM.Context == models[f].PM.Context && models[i].Exposed < models[f].Exposed) {
+			f = i
+		}
+	}
+	return models[p].Exposed, models[f].Exposed
 }
 
-// opencodeModelsCollection builds the opencode model map from the exposed
-// models (routes + hydrated metadata). Each model gets name, limit.{context,
-// output}, modalities.{input,output}.
+// ---- per-client pure renderers ----
+
+func renderClaudeMain(existing []byte, ctx renderContext, scope RewriteScope) ([]byte, error) {
+	v, err := decodeJSONMap(existing)
+	if err != nil {
+		return nil, err
+	}
+	if scope != ScopeMCP {
+		env := dottedMap(v, []string{"env"})
+		env["ANTHROPIC_BASE_URL"] = ctx.proxyURL
+		env["ANTHROPIC_AUTH_TOKEN"] = ctx.managedToken()
+		if ctx.primary != "" {
+			env["ANTHROPIC_MODEL"] = ctx.primary
+			env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = ctx.primary
+			env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = ctx.primary
+		}
+		if ctx.fast != "" {
+			env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = ctx.fast
+		}
+	}
+	return json.MarshalIndent(v, "", "  ")
+}
+
+func renderOpenCodeMain(existing []byte, ctx renderContext, scope RewriteScope) ([]byte, error) {
+	v, err := decodeJSONMap(existing)
+	if err != nil {
+		return nil, err
+	}
+	if scope != ScopeMCP {
+		setDotted(v, []string{"provider", defaultProviderID}, map[string]any{
+			"name": defaultDisplayName,
+			"npm":  "@ai-sdk/anthropic",
+			"options": map[string]any{
+				"apiKey":  ctx.managedToken(),
+				"baseURL": ctx.v1URL,
+			},
+			"models": opencodeModelsCollection(ctx.models),
+		})
+	}
+	if scope != ScopeModel {
+		mergeMCPIntoJSON(v, "mcp", ctx, func(e mcpEntry) map[string]any {
+			return map[string]any{
+				"type":    "remote",
+				"url":     e.URL,
+				"enabled": true,
+				"headers": map[string]any{
+					"Authorization": "Bearer " + ctx.managedToken(),
+				},
+			}
+		})
+	}
+	return json.MarshalIndent(v, "", "  ")
+}
+
+func renderPiMain(existing []byte, ctx renderContext, scope RewriteScope) ([]byte, error) {
+	v, err := decodeJSONMap(existing)
+	if err != nil {
+		return nil, err
+	}
+	if scope != ScopeMCP {
+		setDotted(v, []string{"providers", defaultProviderID}, map[string]any{
+			"baseUrl": ctx.proxyURL,
+			"api":     "anthropic-messages",
+			"apiKey":  ctx.managedToken(),
+			"models":  piModelsCollection(ctx.models),
+		})
+	}
+	return json.MarshalIndent(v, "", "  ")
+}
+
+func renderHTTPMCPJSON(key string, includeHTTPType bool) func([]byte, renderContext) ([]byte, error) {
+	return func(existing []byte, ctx renderContext) ([]byte, error) {
+		v, err := decodeJSONMap(existing)
+		if err != nil {
+			return nil, err
+		}
+		mergeMCPIntoJSON(v, key, ctx, func(e mcpEntry) map[string]any {
+			entry := map[string]any{
+				"url": e.URL,
+				"headers": map[string]any{
+					"Authorization": "Bearer " + ctx.managedToken(),
+				},
+			}
+			if includeHTTPType {
+				entry["type"] = "http"
+			}
+			return entry
+		})
+		return json.MarshalIndent(v, "", "  ")
+	}
+}
+
+func renderCodexMain(catalogPath string) func([]byte, renderContext, RewriteScope) ([]byte, error) {
+	return func(existing []byte, ctx renderContext, scope RewriteScope) ([]byte, error) {
+		text := string(existing)
+		var err error
+		if scope != ScopeMCP {
+			text = SetTOMLTopKey(text, "model_provider", strconv.Quote(defaultProviderID))
+			if len(ctx.models) > 0 {
+				text = SetTOMLTopKey(text, "model_catalog_json", strconv.Quote(catalogPath))
+			}
+			sectionName := fmt.Sprintf("model_providers.%q", defaultProviderID)
+			body := fmt.Sprintf("\n[%s]\nname = %q\nbase_url = %q\nwire_api = \"responses\"\nrequires_openai_auth = true\n",
+				sectionName, defaultDisplayName, ctx.v1URL)
+			text, err = ReplaceOrAppendTOMLSection(text, sectionName, body)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if scope != ScopeModel {
+			text = removeTOMLSectionsWithURL(text, ctx.proxyURL+"/mcp/", nil)
+			for _, e := range ctx.mcp {
+				sectionName := fmt.Sprintf("mcp_servers.%q", e.Name)
+				body := fmt.Sprintf("\n[%s]\nurl = %q\nhttp_headers = { Authorization = %q }\n",
+					sectionName, e.URL, "Bearer "+ctx.managedToken())
+				text, err = ReplaceOrAppendTOMLSection(text, sectionName, body)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		return []byte(text), nil
+	}
+}
+
+func renderCodexCatalog(ctx renderContext) ([]byte, error) {
+	b, err := json.MarshalIndent(map[string]any{"models": codexModelCatalog(ctx.models)}, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+func renderKimiMain(existing []byte, ctx renderContext, scope RewriteScope) ([]byte, error) {
+	text := string(existing)
+	var err error
+	if scope != ScopeMCP {
+		provSection := fmt.Sprintf("providers.%q", defaultProviderID)
+		provBody := fmt.Sprintf("\n[%s]\ntype = \"openai\"\nbase_url = %q\napi_key = %q\n",
+			provSection, ctx.v1URL, ctx.managedToken())
+		text, err = ReplaceOrAppendTOMLSection(text, provSection, provBody)
+		if err != nil {
+			return nil, err
+		}
+		wantedModels := make(map[string]bool, len(ctx.models))
+		for _, m := range ctx.models {
+			wantedModels[m.Exposed] = true
+		}
+		text = removeStaleKimiModelSections(text, wantedModels)
+		for _, m := range ctx.models {
+			contextN := m.PM.Context
+			if contextN <= 0 {
+				contextN = routing.DefaultModelMetadata.Context
+			}
+			name := fmt.Sprintf("models.%q", m.Exposed)
+			var b strings.Builder
+			fmt.Fprintf(&b, "\n[%s]\nprovider = %q\nmodel = %q\nmax_context_size = %d\ncapabilities = %s\n",
+				name, defaultProviderID, m.Exposed, contextN, tomlStringArray(kimiCapabilities(m.PM)))
+			if eff := kimiEffortBlock(m.PM); eff != "" {
+				b.WriteString(eff)
+				b.WriteByte('\n')
+			}
+			text, err = ReplaceOrAppendTOMLSection(text, name, b.String())
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return []byte(text), nil
+}
+
+// ---- per-client model collections ----
+
 func opencodeModelsCollection(models []ExposedModel) map[string]any {
 	out := make(map[string]any, len(models))
 	for _, m := range models {
-		name := DisplayName(m.Exposed)
 		limit := map[string]any{}
 		if m.PM.Context > 0 {
 			limit["context"] = m.PM.Context
@@ -87,42 +584,33 @@ func opencodeModelsCollection(models []ExposedModel) map[string]any {
 		if m.PM.Output > 0 {
 			limit["output"] = m.PM.Output
 		}
-		modalities := map[string]any{
-			"input":  m.PM.Modalities.Input,
-			"output": m.PM.Modalities.Output,
+		input := m.PM.Modalities.Input
+		if len(input) == 0 {
+			input = []string{"text"}
 		}
-		// Default modalities if empty.
-		if len(m.PM.Modalities.Input) == 0 {
-			modalities["input"] = []string{"text"}
+		output := m.PM.Modalities.Output
+		if len(output) == 0 {
+			output = []string{"text"}
 		}
-		if len(m.PM.Modalities.Output) == 0 {
-			modalities["output"] = []string{"text"}
+		entry := map[string]any{
+			"name":  m.Exposed,
+			"limit": limit,
+			"modalities": map[string]any{
+				"input":  input,
+				"output": output,
+			},
 		}
-		out[m.Exposed] = map[string]any{
-			"name":       name,
-			"limit":      limit,
-			"modalities": modalities,
-		}
-		// opencode's model schema also carries reasoning / tool_call flags —
-		// omitting them makes opencode treat reasoning models as plain chat
-		// models (no reasoning-effort control, no tool support indicator).
-		// Only asserted true; opencode defaults both to false.
 		if m.PM.Reasoning {
-			entry := out[m.Exposed].(map[string]any)
 			entry["reasoning"] = true
 		}
 		if m.PM.ToolCall {
-			entry := out[m.Exposed].(map[string]any)
 			entry["tool_call"] = true
 		}
+		out[m.Exposed] = entry
 	}
 	return out
 }
 
-// piInputModalities projects catalog input modalities onto pi's models.json
-// schema, which only accepts "text" and "image" (Literal union). models.dev
-// also lists "pdf"/"video" for many models — passing those through writes an
-// invalid models.json and pi refuses to START, so anything else is dropped.
 func piInputModalities(in []string) []string {
 	out := make([]string, 0, len(in))
 	for _, m := range in {
@@ -136,61 +624,37 @@ func piInputModalities(in []string) []string {
 	return out
 }
 
-// piModelsCollection builds pi's model list: {id, name, input, maxTokens,
-// contextWindow} per exposed model, with conservative defaults for missing
-// metadata and one fallback entry when the route table is empty. Every entry
-// carries compat.sendSessionAffinityHeaders:true so pi sends its session id
-// (x-session-affinity) to the proxy — the anthropic-messages and
-// openai-completions paths gate that header on this flag (openai-responses
-// sends it by default), and the proxy records it as the request-log/live
-// session_id.
 func piModelsCollection(models []ExposedModel) []map[string]any {
-	piModels := []map[string]any{}
+	out := make([]map[string]any, 0, len(models))
 	for _, m := range models {
+		maxTokens := m.PM.Output
+		if maxTokens == 0 {
+			maxTokens = 4096
+		}
 		entry := map[string]any{
-			"name":      DisplayName(m.Exposed),
+			"name":      m.Exposed,
 			"id":        m.Exposed,
 			"input":     piInputModalities(m.PM.Modalities.Input),
-			"maxTokens": m.PM.Output,
+			"maxTokens": maxTokens,
 			"compat":    map[string]any{"sendSessionAffinityHeaders": true},
 		}
-		// reasoning is what makes pi send reasoning params and surface
-		// thinking blocks; omitting it silently disables thinking for
-		// reasoning-capable models. Only asserted true — pi defaults false.
 		if m.PM.Reasoning {
 			entry["reasoning"] = true
-		}
-		if m.PM.Output == 0 {
-			entry["maxTokens"] = 4096
 		}
 		if m.PM.Context > 0 {
 			entry["contextWindow"] = m.PM.Context
 		}
-		piModels = append(piModels, entry)
+		out = append(out, entry)
 	}
-	if len(piModels) == 0 {
-		piModels = []map[string]any{{"id": "glm-5.2", "name": "glm-5.2", "input": []string{"text"}, "maxTokens": 4096}}
-	}
-	return piModels
+	return out
 }
 
-// codexModelCatalog builds the ModelInfo list for codex's
-// model_catalog_json file ({"models":[...]}). The catalog REPLACES codex's
-// bundled model list, so every entry must be self-sufficient: visibility
-// "list" puts it in the /model picker, priority 50 sorts proxy models after
-// codex's own (6..99), and metadata comes from models.dev the same way as the
-// other clients. Reasoning levels map 1:1 from the effort dial (default =
-// highest); models without metadata still get a valid minimal entry.
 func codexModelCatalog(models []ExposedModel) []map[string]any {
 	out := make([]map[string]any, 0, len(models))
 	for _, m := range models {
-		// ModelInfo's serde has 16 fields WITHOUT #[serde(default)] — every
-		// entry must carry them all or codex rejects the whole catalog
-		// ("missing field …"). Defaults mirror codex's bundled models.json so
-		// proxy models behave like first-class entries.
 		entry := map[string]any{
 			"slug":                         m.Exposed,
-			"display_name":                 DisplayName(m.Exposed),
+			"display_name":                 m.Exposed,
 			"description":                  "Routed through model-proxy",
 			"supported_reasoning_levels":   []map[string]any{},
 			"shell_type":                   "unified_exec",
@@ -205,20 +669,17 @@ func codexModelCatalog(models []ExposedModel) []map[string]any {
 			"truncation_policy":            map[string]any{"mode": "tokens", "limit": 10000},
 			"experimental_supported_tools": []string{},
 			"used_fallback_model_metadata": false,
+			"model_messages": map[string]any{
+				"instructions_template":  codexInstructionsTemplate,
+				"instructions_variables": nil,
+			},
 		}
 		if m.PM.Context > 0 {
 			entry["context_window"] = m.PM.Context
 			entry["max_context_window"] = m.PM.Context
 		}
-		input := piInputModalities(m.PM.Modalities.Input)
-		if len(input) > 0 {
+		if input := piInputModalities(m.PM.Modalities.Input); len(input) > 0 {
 			entry["input_modalities"] = input
-		}
-		// Codex rejects entries without instructions (see
-		// codex_instructions.go); every entry carries the agent template.
-		entry["model_messages"] = map[string]any{
-			"instructions_template":  codexInstructionsTemplate,
-			"instructions_variables": nil,
 		}
 		if len(m.PM.ReasoningEfforts) > 0 {
 			levels := make([]map[string]any, 0, len(m.PM.ReasoningEfforts))
@@ -236,13 +697,184 @@ func codexModelCatalog(models []ExposedModel) []map[string]any {
 	return out
 }
 
-// stripTOMBOM splits a leading UTF-8 BOM (U+FEFF) off text. strings.TrimSpace
-// does not treat U+FEFF as whitespace, so without this every line-oriented
-// matcher is blind to a BOM'd first line: a Windows "UTF-8 with BOM" client
-// config (mainstream TOML parsers accept it) would slip past all header/key
-// matching and re-takeover would stack duplicate sections onto it. Every TOML
-// editor pairs this with restoreTOMBOM so a no-op rewrite stays
-// byte-identical and an edited file keeps its BOM.
+func tomlStringArray(items []string) string {
+	quoted := make([]string, 0, len(items))
+	for _, it := range items {
+		quoted = append(quoted, strconv.Quote(it))
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+func kimiCapabilities(pm catalog.Model) []string {
+	var caps []string
+	if pm.Reasoning {
+		caps = append(caps, "thinking", "always_thinking")
+	}
+	for _, in := range pm.Modalities.Input {
+		switch in {
+		case "image":
+			caps = append(caps, "image_in")
+		case "video":
+			caps = append(caps, "video_in")
+		}
+	}
+	if pm.ToolCall {
+		caps = append(caps, "tool_use")
+		if len(pm.ReasoningEfforts) > 0 {
+			caps = append(caps, "dynamically_loaded_tools")
+		}
+	}
+	return caps
+}
+
+func kimiEffortBlock(pm catalog.Model) string {
+	if len(pm.ReasoningEfforts) == 0 {
+		return ""
+	}
+	return "support_efforts = " + tomlStringArray(pm.ReasoningEfforts) +
+		"\ndefault_effort = " + strconv.Quote(pm.ReasoningEfforts[len(pm.ReasoningEfforts)-1])
+}
+
+// ---- per-client drift pointers ----
+
+func readJSONPointer(expectedFn func(*configdomain.Config) string, path ...string) func(*configdomain.Config, []byte) (string, string) {
+	return func(cfg *configdomain.Config, data []byte) (string, string) {
+		expected := expectedFn(cfg)
+		if data == nil {
+			return "(file missing)", expected
+		}
+		var v map[string]any
+		if err := json.Unmarshal(data, &v); err != nil {
+			return "(unreadable: " + err.Error() + ")", expected
+		}
+		cur := any(v)
+		for i, k := range path {
+			m, ok := cur.(map[string]any)
+			if !ok {
+				return "(missing)", expected
+			}
+			if i == len(path)-1 {
+				s, ok := m[k].(string)
+				if !ok {
+					return "(missing)", expected
+				}
+				return s, expected
+			}
+			cur = m[k]
+		}
+		return "(missing)", expected
+	}
+}
+
+func readCodexPointer(cfg *configdomain.Config, data []byte) (string, string) {
+	expected := v1ProxyURL(cfg)
+	if data == nil {
+		return "(file missing)", expected
+	}
+	text := string(data)
+	selector, found := tomlTopKeyValue(text, "model_provider")
+	if !found {
+		return "model_provider (missing)", expected
+	}
+	if selector != defaultProviderID {
+		return "model_provider = " + strconv.Quote(selector), expected
+	}
+	baseURL := tomlSectionScalar(text, fmt.Sprintf("model_providers.%q", defaultProviderID), "base_url")
+	if baseURL == "" {
+		return "(missing)", expected
+	}
+	return baseURL, expected
+}
+
+func readKimiPointer(cfg *configdomain.Config, data []byte) (string, string) {
+	expected := v1ProxyURL(cfg)
+	if data == nil {
+		return "(file missing)", expected
+	}
+	baseURL := tomlSectionScalar(string(data), fmt.Sprintf("providers.%q", defaultProviderID), "base_url")
+	if baseURL == "" {
+		return "(missing)", expected
+	}
+	return baseURL, expected
+}
+
+// ---- JSON & filesystem helpers ----
+
+func expandHome(p string) string {
+	if strings.HasPrefix(p, "~/") {
+		if h, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(h, p[2:])
+		}
+	}
+	return p
+}
+
+func readOptionalFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
+func writeAtomicEnsuringDir(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return atomicWriteFile(path, data, preserveMode(path))
+}
+
+func decodeJSONMap(data []byte) (map[string]any, error) {
+	if len(data) == 0 {
+		return map[string]any{}, nil
+	}
+	var v map[string]any
+	if err := json.Unmarshal(data, &v); err != nil {
+		return nil, err
+	}
+	if v == nil {
+		return map[string]any{}, nil
+	}
+	return v, nil
+}
+
+func dottedMap(v map[string]any, path []string) map[string]any {
+	for _, k := range path {
+		next, _ := v[k].(map[string]any)
+		if next == nil {
+			next = map[string]any{}
+			v[k] = next
+		}
+		v = next
+	}
+	return v
+}
+
+func setDotted(v map[string]any, path []string, value any) {
+	parent := dottedMap(v, path[:len(path)-1])
+	parent[path[len(path)-1]] = value
+}
+
+func mergeMCPIntoJSON(v map[string]any, key string, ctx renderContext, build func(mcpEntry) map[string]any) {
+	existing := dottedMap(v, []string{key})
+	proxyPrefix := ctx.proxyURL + "/mcp/"
+	for k, e := range existing {
+		if m, ok := e.(map[string]any); ok {
+			if u, ok := m["url"].(string); ok && strings.HasPrefix(u, proxyPrefix) {
+				delete(existing, k)
+			}
+		}
+	}
+	for _, e := range ctx.mcp {
+		existing[e.Name] = build(e)
+	}
+}
+
+// ---- TOML editing & scanning helpers ----
+
 func stripTOMBOM(text string) (string, bool) {
 	if strings.HasPrefix(text, "\uFEFF") {
 		return text[len("\uFEFF"):], true
@@ -257,19 +889,8 @@ func restoreTOMBOM(text string, hadBOM bool) string {
 	return text
 }
 
-// SetTOMLTopKey sets a top-level bare key (placed before any [section]).
-// The match is SEMANTIC and whitespace/quoting-tolerant: a pre-existing
-// `key="x"` line, `'key' = "x"`, or a dotted spelling the client normalized
-// differently all replace in place — matching only one exact spelling would
-// insert a duplicate key, which TOML rejects with a parse error (bricking
-// the whole client config). Duplicate occurrences of a managed key (e.g.
-// left behind by an earlier bad append) are collapsed to the single
-// rewritten line. The scan stays line-oriented and conservative: only a line
-// whose pre-`=` token parses to the same key path qualifies; a `=` inside a
-// value can never produce that shape. Lines inside multi-line constructs
-// ("""...""" strings, arrays spanning lines) are content, not key lines —
-// they are never matched, and a `[`-prefixed content line does not count as
-// the first section (tomlStructuralLines).
+// SetTOMLTopKey sets a top-level key (placed before any [section]), matching
+// semantically so quoting/whitespace differences replace in place.
 func SetTOMLTopKey(text, key, val string) (result string) {
 	text, hadBOM := stripTOMBOM(text)
 	defer func() { result = restoreTOMBOM(result, hadBOM) }()
@@ -315,7 +936,6 @@ func SetTOMLTopKey(text, key, val string) (result string) {
 				out = append(out, prefix+val)
 				replaced = true
 			}
-			// Later duplicates of the same key collapse into the rewrite above.
 			continue
 		}
 		out = append(out, l)
@@ -332,49 +952,25 @@ func SetTOMLTopKey(text, key, val string) (result string) {
 	return strings.Join(out, "\n")
 }
 
-// ReplaceOrAppendTOMLSection replaces an existing [section] block, or appends
-// a new one. Header matching is SEMANTIC: the target name and each file line
-// are parsed as dotted key paths (quoting style and whitespace collapse), so
-// a client that rewrote `[providers."model-proxy"]` as `[providers.model-proxy]`
-// still matches — an exact-text comparison would miss it and APPEND A
-// DUPLICATE TABLE, which TOML rejects with a parse error. A substring match
-// is never used (it would also hit header text embedded in a quoted value,
-// e.g. `x = "[foo]"`). ALL occurrences are consolidated: the first match is
-// replaced with the new body, later duplicates (e.g. left behind by an
-// earlier bad append) are dropped — re-takeover self-heals instead of
-// stacking copies. Header-shaped lines inside multi-line strings/arrays are
-// content and never match (tomlStructuralLines).
-//
-// Fail-closed on redefinitions: the write is refused with an error — leaving
-// the file byte-identical — if the table is already declared in a form the
-// header matcher cannot replace:
-//   - an ARRAY of tables with the same key path
-//     (`[[providers."model-proxy"]]`): appending the plain table would define
-//     the key twice;
-//   - a KEY line that defines (or implicitly creates) the same table:
-//     `providers.model-proxy = {…}` / `providers.model-proxy.base_url = 1` /
-//     a parent `providers = {…}` inline value all collide with the header
-//     per TOML's table-definition rules (see keyLineTableConflictLine).
-//
-// In every case a blind append would leave a document TOML rejects with a
-// parse error, bricking the client config.
+// ReplaceOrAppendTOMLSection replaces an existing [section] block (matching
+// semantically by TOML key path), or appends a new one. Fails closed if the
+// table is already declared as an [[array]] or via a colliding key/inline-table
+// line.
 func ReplaceOrAppendTOMLSection(text, sectionHeader, section string) (result string, err error) {
 	text, hadBOM := stripTOMBOM(text)
 	defer func() { result = restoreTOMBOM(result, hadBOM) }()
 
 	target, ok := parseTOMLKeyPath(sectionHeader)
 	if !ok {
-		// Structurally broken template name: keep the legacy exact-match
-		// behavior rather than appending unconditionally.
 		target = []string{sectionHeader}
 	}
 	lines := strings.Split(text, "\n")
 	structural := tomlStructuralLines(lines)
 	if i := arrayTableConflictLine(lines, structural, target); i >= 0 {
-		return "", fmt.Errorf("toml section [%s]: conflicts with existing array table %s (line %d) — a plain table and an array of tables cannot share a key; refusing to rewrite", sectionHeader, strings.TrimSpace(lines[i]), i+1)
+		return "", fmt.Errorf("toml section [%s]: conflicts with existing array table %s (line %d) — refusing to rewrite", sectionHeader, strings.TrimSpace(lines[i]), i+1)
 	}
 	if i := keyLineTableConflictLine(lines, structural, target); i >= 0 {
-		return "", fmt.Errorf("toml section [%s]: conflicts with existing key %s (line %d) — a key/inline-table line defines (or implicitly creates) the same table, and appending the header would redefine it; refusing to rewrite", sectionHeader, strings.TrimSpace(lines[i]), i+1)
+		return "", fmt.Errorf("toml section [%s]: conflicts with existing key %s (line %d) — refusing to rewrite", sectionHeader, strings.TrimSpace(lines[i]), i+1)
 	}
 	matches := sectionMatchIndices(lines, structural, target)
 	if len(matches) > 0 {
@@ -388,7 +984,6 @@ func ReplaceOrAppendTOMLSection(text, sectionHeader, section string) (result str
 					out = append(out, body...)
 					replaced = true
 				}
-				// Later duplicates of the same table collapse into the rewrite.
 				i = end
 				continue
 			}
@@ -404,10 +999,6 @@ func ReplaceOrAppendTOMLSection(text, sectionHeader, section string) (result str
 	return text, nil
 }
 
-// arrayTableConflictLine returns the line index of an [[array]] header
-// semantically equal to target, or -1. ReplaceOrAppendTOMLSection refuses to
-// write over it: a plain table appended after an array of tables redefines
-// the key, and TOML rejects the document with a parse error.
 func arrayTableConflictLine(lines []string, structural []bool, target []string) int {
 	for i, l := range lines {
 		if !structural[i] {
@@ -421,28 +1012,7 @@ func arrayTableConflictLine(lines []string, structural []bool, target []string) 
 	return -1
 }
 
-// keyLineTableConflictLine returns the line index of a structural key line
-// whose full path — enclosing plain-section header plus dotted key parts —
-// collides with target under TOML's table-definition rules:
-//   - the key path IS the target path (`glm = {…}` inside `[models]` vs
-//     appending `[models.glm]`): redefinition;
-//   - the target is a proper prefix of the key path and the key line lives in
-//     a SHALLOWER section (`[fruit]` + `apple.color = "red"` vs appending
-//     `[fruit.apple]`): a dotted key implicitly creates the table, and the
-//     header would redefine it — the spec's `[fruit.apple] # INVALID` case.
-//     Inside the target's own (or a deeper) section the same shape is an
-//     ordinary body key and never conflicts;
-//   - the key path is a proper prefix of the target (top-level
-//     `providers = {…}` vs appending `[providers."model-proxy"]`): inline
-//     tables and scalars are closed, sub-tables cannot attach from outside.
-//
-// Key lines under an `[[array]]` header belong to an array element, not the
-// named table, and are skipped: flagging them would refuse writes TOML
-// still accepts (arrayTableConflictLine covers the exact-name array case).
 func keyLineTableConflictLine(lines []string, structural []bool, target []string) int {
-	// section tracks the enclosing plain header's key path ([] = top level);
-	// nil means "inside an [[array]] body", whose key lines belong to an
-	// array element rather than the named table.
 	section := []string{}
 	for i, l := range lines {
 		if !structural[i] {
@@ -480,9 +1050,6 @@ func keyLineTableConflictLine(lines []string, structural []bool, target []string
 		case keyPathEqual, keyPathContained:
 			return i
 		case keyPathExtends:
-			// Only a dotted key crossing the target from a shallower section
-			// creates the target implicitly; body keys of the target's own or
-			// deeper sections are ordinary content.
 			if len(section) < len(target) {
 				return i
 			}
@@ -496,12 +1063,10 @@ type keyPathRelation int
 const (
 	keyPathDisjoint keyPathRelation = iota
 	keyPathEqual
-	keyPathExtends   // target is a proper prefix of full
-	keyPathContained // full is a proper prefix of target
+	keyPathExtends
+	keyPathContained
 )
 
-// classifyKeyPath classifies two key paths that share a root: element-wise
-// comparison (never substring — `mcp_servers_exa` is not `mcp_servers`).
 func classifyKeyPath(full, target []string) keyPathRelation {
 	n := len(full)
 	if len(target) < n {
@@ -522,10 +1087,6 @@ func classifyKeyPath(full, target []string) keyPathRelation {
 	}
 }
 
-// sectionMatchIndices maps line indices of headers semantically equal to
-// target (plain tables only) for quick lookup while rebuilding the file.
-// Content lines (multi-line strings/arrays) never match: a header-shaped
-// line inside a string is user data, not a table.
 func sectionMatchIndices(lines []string, structural []bool, target []string) map[int]bool {
 	matches := map[int]bool{}
 	for i, l := range lines {
@@ -540,12 +1101,6 @@ func sectionMatchIndices(lines []string, structural []bool, target []string) map
 	return matches
 }
 
-// sectionEnd returns the exclusive end line of the section starting at
-// start: the next header line (or EOF). Lines inside multi-line constructs
-// ("""...""" strings, arrays spanning lines) are content and cannot
-// terminate the section — a `[`-prefixed array element or a header-shaped
-// string line must not cut the body in two (the orphaned remainder would
-// leave unparseable TOML behind).
 func sectionEnd(lines []string, structural []bool, start int) int {
 	for i := start + 1; i < len(lines); i++ {
 		if structural[i] && strings.HasPrefix(strings.TrimSpace(lines[i]), "[") {
@@ -555,31 +1110,23 @@ func sectionEnd(lines []string, structural []bool, start int) int {
 	return len(lines)
 }
 
-// removeTOMLSection drops every [section] block whose header is semantically
-// equal to sectionHeader (header + body up to the next header line or EOF).
-// No-op when no header matches. Multi-line string/array content is never
-// mistaken for a header (tomlStructuralLines), so a header-shaped line
-// inside a user's """...""" value survives and cannot truncate the body
-// scan.
-func removeTOMLSection(text, sectionHeader string) (result string) {
+func removeStaleKimiModelSections(text string, keep map[string]bool) (result string) {
 	text, hadBOM := stripTOMBOM(text)
 	defer func() { result = restoreTOMBOM(result, hadBOM) }()
 
-	target, ok := parseTOMLKeyPath(sectionHeader)
-	if !ok {
-		target = []string{sectionHeader}
-	}
 	lines := strings.Split(text, "\n")
 	structural := tomlStructuralLines(lines)
-	matches := sectionMatchIndices(lines, structural, target)
-	if len(matches) == 0 {
-		return text
-	}
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); {
-		if matches[i] {
-			i = sectionEnd(lines, structural, i)
-			continue
+		if structural[i] {
+			trimmed := strings.TrimSpace(lines[i])
+			if parts, isArray, ok := tomlHeaderPath(trimmed); ok && !isArray && len(parts) == 2 && parts[0] == "models" {
+				end := sectionEnd(lines, structural, i)
+				if !keep[parts[1]] && sectionHasScalar(lines, structural, i+1, end, "provider", defaultProviderID) {
+					i = end
+					continue
+				}
+			}
 		}
 		out = append(out, lines[i])
 		i++
@@ -587,78 +1134,84 @@ func removeTOMLSection(text, sectionHeader string) (result string) {
 	return strings.Join(out, "\n")
 }
 
-// readFile is a tiny local I/O helper kept here so the package has no
-// application dependency.
-func readFile(path string) ([]byte, error) { return os.ReadFile(path) }
+func sectionHasScalar(lines []string, structural []bool, start, end int, key, want string) bool {
+	targetKey, ok := parseTOMLKeyPath(key)
+	if !ok {
+		targetKey = []string{key}
+	}
+	for i := start; i < end; i++ {
+		if !structural[i] {
+			continue
+		}
+		l := strings.TrimSpace(lines[i])
+		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		eq := strings.IndexByte(l, '=')
+		if eq < 0 {
+			continue
+		}
+		parts, ok := parseTOMLKeyPath(strings.TrimSpace(l[:eq]))
+		if !ok || !equalTOMLKeyPath(parts, targetKey) {
+			continue
+		}
+		if v, ok := parseTOMLScalarValue(l[eq+1:]); ok && v == want {
+			return true
+		}
+	}
+	return false
+}
 
-// The kimi fallback context below mirrors routing.DefaultModelMetadata.Context:
-// kimi-cli's LLMModel schema REQUIRES max_context_size (no default — omitting
-// it fails config validation), so the value is the same conservative default
-// the proxy uses everywhere else, taken from its routing-package owner.
-
-// removeTOMLSectionsWithURL drops every [section] whose name is semantically
-// equal (key-path parsing — quoting/whitespace tolerant) to an entry in the
-// generatedSections set AND whose body contains needle (a URL fragment).
-// Used by the mcp takeover writer to clean stale proxy-managed sections
-// before re-rendering the current surface, without touching user-defined
-// sections that happen to share the same header prefix or URL prefix.
-// Original line endings are preserved byte-for-byte (a `\r` sits inside the
-// trimmed/needle-matched region, so CRLF files need no normalization — and a
-// run that removes nothing returns the input unchanged). Multi-line
-// string/array content is skipped for header and boundary detection, so a
-// `[`-prefixed array element cannot truncate the body scan and hide a stale
-// URL, and a header-shaped string line is never a cleanup target.
 func removeTOMLSectionsWithURL(text, needle string, generatedSections map[string]bool) (result string) {
 	text, hadBOM := stripTOMBOM(text)
 	defer func() { result = restoreTOMBOM(result, hadBOM) }()
 
-	// Normalize the generated namespace to semantic key paths: the client may
-	// have rewritten our quoted headers (`mcp_servers."x"` → mcp_servers.x),
-	// and a stale proxy section that no longer matches its original spelling
-	// must still be cleaned instead of surviving to shadow the fresh write.
-	// The surface is small (one entry per gateway MCP server), so a linear
-	// scan per header line is fine.
 	targets := make([][]string, 0, len(generatedSections))
 	for name := range generatedSections {
 		if parts, ok := parseTOMLKeyPath(name); ok && len(parts) > 0 {
 			targets = append(targets, parts)
 		}
 	}
+	urlKey := []string{"url"}
 	lines := strings.Split(text, "\n")
 	structural := tomlStructuralLines(lines)
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); {
 		trimmed := strings.TrimSpace(lines[i])
-		// tomlHeaderPath alone decides what is a header: it strips a TOML-legal
-		// trailing comment (`[mcp.servers.x] # stale`) before the bracket check,
-		// so a commented stale header is still recognized as a section boundary
-		// and cleanup target. Non-header lines (comments, key/value, blank) and
-		// content lines of multi-line constructs return ok=false / are skipped
-		// and pass through untouched.
 		if structural[i] {
 			if parts, isArray, ok := tomlHeaderPath(trimmed); ok && !isArray {
 				matched := false
-				for _, t := range targets {
-					if equalTOMLKeyPath(parts, t) {
-						matched = true
-						break
-					}
-				}
-				if matched {
-					// Section runs until the next structural header line (or
-					// EOF): content lines of multi-line strings/arrays belong
-					// to the body, so the needle scan covers the whole section
-					// and a stale URL cannot hide behind a `[`-prefixed value
-					// line.
-					end := len(lines)
-					contains := false
-					for j := i + 1; j < len(lines); j++ {
-						if structural[j] && strings.HasPrefix(strings.TrimSpace(lines[j]), "[") {
-							end = j
+				if len(targets) > 0 {
+					for _, t := range targets {
+						if equalTOMLKeyPath(parts, t) {
+							matched = true
 							break
 						}
-						if strings.Contains(lines[j], needle) {
-							contains = true
+					}
+				} else {
+					matched = len(parts) == 2 && parts[0] == "mcp_servers"
+				}
+				if matched {
+					end := sectionEnd(lines, structural, i)
+					contains := false
+					for j := i + 1; j < end; j++ {
+						if !structural[j] {
+							continue
+						}
+						l := strings.TrimSpace(lines[j])
+						if l == "" || strings.HasPrefix(l, "#") {
+							continue
+						}
+						eq := strings.IndexByte(l, '=')
+						if eq < 0 {
+							continue
+						}
+						kparts, kok := parseTOMLKeyPath(strings.TrimSpace(l[:eq]))
+						if kok && equalTOMLKeyPath(kparts, urlKey) {
+							if val, vok := parseTOMLScalarValue(l[eq+1:]); vok && strings.HasPrefix(val, needle) {
+								contains = true
+								break
+							}
 						}
 					}
 					if contains {
@@ -672,4 +1225,128 @@ func removeTOMLSectionsWithURL(text, needle string, generatedSections map[string
 		i++
 	}
 	return strings.Join(out, "\n")
+}
+
+func parseTOMLScalarValue(raw string) (string, bool) {
+	trimmed := strings.TrimLeft(raw, " \t")
+	if strings.HasPrefix(trimmed, `"""`) {
+		close := indexTripleQuote(trimmed, 3, '"')
+		if close < 0 {
+			return "", false
+		}
+		rest := strings.TrimSpace(trimmed[close+3:])
+		if rest != "" && !strings.HasPrefix(rest, "#") {
+			return "", false
+		}
+		return unquoteTOMLKeyPart(`"` + trimmed[3:close] + `"`), true
+	}
+	if strings.HasPrefix(trimmed, "'''") {
+		close := strings.Index(trimmed[3:], "'''")
+		if close < 0 {
+			return "", false
+		}
+		rest := strings.TrimSpace(trimmed[3+close+3:])
+		if rest != "" && !strings.HasPrefix(rest, "#") {
+			return "", false
+		}
+		return trimmed[3 : 3+close], true
+	}
+	val := strings.TrimSpace(stripTOMLLineComment(raw))
+	if val == "" {
+		return "", false
+	}
+	if val[0] == '"' {
+		if len(val) < 2 || val[len(val)-1] != '"' {
+			return "", false
+		}
+		return unquoteTOMLKeyPart(val), true
+	}
+	if val[0] == '\'' {
+		if len(val) < 2 || val[len(val)-1] != '\'' {
+			return "", false
+		}
+		return val[1 : len(val)-1], true
+	}
+	return val, true
+}
+
+func tomlTopKeyValue(text, key string) (string, bool) {
+	text, _ = stripTOMBOM(text)
+	target, ok := parseTOMLKeyPath(key)
+	if !ok {
+		target = []string{key}
+	}
+	lines := strings.Split(text, "\n")
+	structural := tomlStructuralLines(lines)
+	for i, line := range lines {
+		if !structural[i] {
+			continue
+		}
+		l := strings.TrimSpace(line)
+		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		if strings.HasPrefix(l, "[") {
+			break
+		}
+		eq := strings.IndexByte(l, '=')
+		if eq < 0 {
+			continue
+		}
+		parts, ok := parseTOMLKeyPath(strings.TrimSpace(l[:eq]))
+		if !ok || !equalTOMLKeyPath(parts, target) {
+			continue
+		}
+		if v, ok := parseTOMLScalarValue(l[eq+1:]); ok {
+			return v, true
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func tomlSectionScalar(text, section, key string) string {
+	text, _ = stripTOMBOM(text)
+	targetSection, ok := parseTOMLKeyPath(section)
+	if !ok {
+		return ""
+	}
+	targetKey, ok := parseTOMLKeyPath(key)
+	if !ok {
+		targetKey = []string{key}
+	}
+	lines := strings.Split(text, "\n")
+	structural := tomlStructuralLines(lines)
+	inSection := false
+	for i, line := range lines {
+		if !structural[i] {
+			continue
+		}
+		l := strings.TrimSpace(line)
+		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		if strings.HasPrefix(l, "[") {
+			if parts, isArray, ok := tomlHeaderPath(l); ok && !isArray {
+				inSection = equalTOMLKeyPath(parts, targetSection)
+			} else {
+				inSection = false
+			}
+			continue
+		}
+		if !inSection {
+			continue
+		}
+		eq := strings.IndexByte(l, '=')
+		if eq < 0 {
+			continue
+		}
+		parts, ok := parseTOMLKeyPath(strings.TrimSpace(l[:eq]))
+		if !ok || !equalTOMLKeyPath(parts, targetKey) {
+			continue
+		}
+		v, _ := parseTOMLScalarValue(l[eq+1:])
+		return v
+	}
+	return ""
 }

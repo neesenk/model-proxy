@@ -6,8 +6,6 @@ import (
 	"io"
 	"model-proxy/internal/accounts"
 	configdomain "model-proxy/internal/config"
-	"model-proxy/internal/protocol"
-	"model-proxy/internal/provider"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -17,50 +15,6 @@ import (
 )
 
 // ---- protocol_responses_integration_test.go ----
-
-// TestForward_AnthropicToResponses_NonStream: an Anthropic client hitting a
-// route whose target declares protocol:responses gets its request converted to
-// a Responses body (POST /responses, input list), and the Responses JSON
-// response converted back to an Anthropic message.
-func TestForward_AnthropicToResponses_NonStream(t *testing.T) {
-	var gotReq string
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/responses" {
-			t.Errorf("backend path=%q want /responses", r.URL.Path)
-		}
-		b, _ := io.ReadAll(r.Body)
-		gotReq = string(b)
-		w.Header().Set("content-type", "application/json")
-		w.Write([]byte(`{"id":"resp_1","object":"response","status":"completed","model":"gpt-x","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello world"}]}],"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}}`))
-	}))
-	defer up.Close()
-
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"cdx": {OpenAIBaseURL: up.URL, Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"claude-x": {{Provider: "cdx", Model: "gpt-x", Protocol: "responses"}}},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["cdx"] = &testProv{key: "k"}
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	code, body := post(t, px.URL+"/v1/messages", `{"model":"claude-x","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != http.StatusOK {
-		t.Fatalf("client status = %d, want 200: %s", code, body)
-	}
-
-	// Backend received a Responses-format request (input list, no `messages`).
-	if !strings.Contains(gotReq, `"input"`) || strings.Contains(gotReq, `"messages"`) {
-		t.Errorf("backend got non-Responses request: %s", gotReq)
-	}
-	// Client received an Anthropic-format response.
-	bs := string(body)
-	for _, want := range []string{`"type":"message"`, `"text":"hello world"`, `"stop_reason":"end_turn"`} {
-		if !strings.Contains(bs, want) {
-			t.Errorf("client response missing %q: %s", want, bs)
-		}
-	}
-}
 
 // TestForward_AnthropicToResponses_AutoResolve: option B — a codex target
 // WITHOUT an explicit protocol: declaration still converts, because the forward
@@ -103,44 +57,6 @@ func TestForward_AnthropicToResponses_AutoResolve(t *testing.T) {
 	}
 	if !strings.Contains(body, `"type":"message"`) {
 		t.Errorf("client did not get an anthropic response: %s", body)
-	}
-}
-
-func TestForward_OpenAIToResponses_NonStream(t *testing.T) {
-	var gotReq string
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/responses" {
-			t.Errorf("backend path=%q want /responses", r.URL.Path)
-		}
-		b, _ := io.ReadAll(r.Body)
-		gotReq = string(b)
-		w.Header().Set("content-type", "application/json")
-		w.Write([]byte(`{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi back"}]}],"usage":{"input_tokens":2,"output_tokens":2,"total_tokens":4}}`))
-	}))
-	defer up.Close()
-
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"cdx": {OpenAIBaseURL: up.URL, Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"gpt-x": {{Provider: "cdx", Model: "gpt-x", Protocol: "responses"}}},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["cdx"] = &testProv{key: "k"}
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	code, body := post(t, px.URL+"/v1/chat/completions", `{"model":"gpt-x","messages":[{"role":"user","content":"hello"}]}`)
-	if code != http.StatusOK {
-		t.Fatalf("client status = %d, want 200: %s", code, body)
-	}
-
-	if !strings.Contains(gotReq, `"input"`) {
-		t.Errorf("backend got non-Responses request: %s", gotReq)
-	}
-	bs := string(body)
-	for _, want := range []string{`"object":"chat.completion"`, `"content":"hi back"`, `"finish_reason":"stop"`} {
-		if !strings.Contains(bs, want) {
-			t.Errorf("client response missing %q: %s", want, bs)
-		}
 	}
 }
 
@@ -363,21 +279,33 @@ func TestForward_ResponsesPreviousIDRestoresChatToolHistory(t *testing.T) {
 			io.WriteString(w, `{"id":"chat_1","model":"g","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"weather","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`)
 		case 2:
 			var req map[string]any
-			json.Unmarshal(body, &req)
+			if err := json.Unmarshal(body, &req); err != nil {
+				t.Errorf("unmarshal second request: %v: %s", err, body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			msgs, _ := req["messages"].([]any)
 			if len(msgs) != 3 {
-				t.Fatalf("restored chat messages = %d, want 3: %s", len(msgs), body)
+				t.Errorf("restored chat messages = %d, want 3: %s", len(msgs), body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
-			if len(asMap(msgs[1])["tool_calls"].([]any)) != 1 {
-				t.Fatalf("assistant tool call missing: %s", body)
+			toolCalls, _ := asMap(msgs[1])["tool_calls"].([]any)
+			if len(toolCalls) != 1 {
+				t.Errorf("assistant tool call missing: %s", body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			if asMap(msgs[2])["role"] != "tool" || asMap(msgs[2])["tool_call_id"] != "c1" {
-				t.Fatalf("tool output missing: %s", body)
+				t.Errorf("tool output missing: %s", body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			w.Header().Set("content-type", "application/json")
 			io.WriteString(w, `{"id":"chat_2","model":"g","choices":[{"message":{"role":"assistant","content":"sunny"},"finish_reason":"stop"}]}`)
 		default:
-			t.Fatalf("unexpected upstream request %d", hits.Load())
+			t.Errorf("unexpected upstream request %d", hits.Load())
+			w.WriteHeader(http.StatusBadRequest)
 		}
 	}))
 	defer up.Close()
@@ -408,7 +336,9 @@ func TestForward_ResponsesPreviousIDRestoresChatToolHistory(t *testing.T) {
 	}
 	first := post(`{"model":"g","input":"weather?","tools":[{"type":"function","name":"weather","parameters":{"type":"object"}}]}`)
 	var firstResp map[string]any
-	json.Unmarshal(first, &firstResp)
+	if err := json.Unmarshal(first, &firstResp); err != nil {
+		t.Fatalf("unmarshal first response: %v: %s", err, first)
+	}
 	if firstResp["id"] != "chat_1" {
 		t.Fatalf("first response = %s", first)
 	}
@@ -428,36 +358,57 @@ func TestForward_ResponsesStreamPreviousIDRestoresChatToolHistory(t *testing.T) 
 		body, _ := io.ReadAll(r.Body)
 		switch hits.Add(1) {
 		case 1:
-			request := unmarshalMap(t, body)
+			var request map[string]any
+			if err := json.Unmarshal(body, &request); err != nil {
+				t.Errorf("unmarshal first upstream body: %v: %s", err, body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			if request["stream"] != true {
-				t.Fatalf("first upstream stream = %v, want true: %s", request["stream"], body)
+				t.Errorf("first upstream stream = %v, want true: %s", request["stream"], body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, `data: {"id":"chat_stream_1","object":"chat.completion.chunk","model":"g","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"weather","arguments":"{}"}}]},"finish_reason":null}]}`+"\n\n")
 			_, _ = io.WriteString(w, `data: {"id":"chat_stream_1","object":"chat.completion.chunk","model":"g","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n")
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		case 2:
-			request := unmarshalMap(t, body)
+			var request map[string]any
+			if err := json.Unmarshal(body, &request); err != nil {
+				t.Errorf("unmarshal second upstream body: %v: %s", err, body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			messages, _ := request["messages"].([]any)
 			if len(messages) != 3 {
-				t.Fatalf("restored Chat messages = %d, want user + tool call + tool output: %s", len(messages), body)
+				t.Errorf("restored Chat messages = %d, want user + tool call + tool output: %s", len(messages), body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			if messages[0] == nil || asMap(messages[0])["role"] != "user" {
-				t.Fatalf("restored first message = %#v, want original user: %s", messages[0], body)
+				t.Errorf("restored first message = %#v, want original user: %s", messages[0], body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			assistant := asMap(messages[1])
 			calls, _ := assistant["tool_calls"].([]any)
 			if assistant["role"] != "assistant" || len(calls) != 1 || asMap(calls[0])["id"] != "c1" {
-				t.Fatalf("restored assistant tool call = %#v: %s", assistant, body)
+				t.Errorf("restored assistant tool call = %#v: %s", assistant, body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			tool := asMap(messages[2])
 			if tool["role"] != "tool" || tool["tool_call_id"] != "c1" || tool["content"] != "sunny" {
-				t.Fatalf("restored tool output = %#v: %s", tool, body)
+				t.Errorf("restored tool output = %#v: %s", tool, body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"id":"chat_stream_2","model":"g","choices":[{"message":{"role":"assistant","content":"sunny"},"finish_reason":"stop"}]}`)
 		default:
-			t.Fatalf("unexpected upstream request %d", hits.Load())
+			t.Errorf("unexpected upstream request %d", hits.Load())
+			w.WriteHeader(http.StatusBadRequest)
 		}
 	}))
 	defer up.Close()
@@ -592,18 +543,27 @@ func TestForward_ResponsesPreviousIDRestoresAcrossRestart(t *testing.T) {
 			io.WriteString(w, `{"id":"chat_1","model":"g","choices":[{"message":{"role":"assistant","content":"asked"},"finish_reason":"stop"}]}`)
 		case 2:
 			var req map[string]any
-			json.Unmarshal(body, &req)
+			if err := json.Unmarshal(body, &req); err != nil {
+				t.Errorf("unmarshal restart request: %v: %s", err, body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			msgs, _ := req["messages"].([]any)
 			if len(msgs) != 3 {
-				t.Fatalf("restored messages after restart = %d, want 3 (user/assistant/user): %s", len(msgs), body)
+				t.Errorf("restored messages after restart = %d, want 3 (user/assistant/user): %s", len(msgs), body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			if asMap(msgs[1])["role"] != "assistant" || !strings.Contains(fmt.Sprint(asMap(msgs[1])), "asked") {
-				t.Fatalf("restored assistant turn missing: %s", body)
+				t.Errorf("restored assistant turn missing: %s", body)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			w.Header().Set("content-type", "application/json")
 			io.WriteString(w, `{"id":"chat_2","model":"g","choices":[{"message":{"role":"assistant","content":"restored"},"finish_reason":"stop"}]}`)
 		default:
-			t.Fatalf("unexpected upstream request %d", hits.Load())
+			t.Errorf("unexpected upstream request %d", hits.Load())
+			w.WriteHeader(http.StatusBadRequest)
 		}
 	}))
 	defer up.Close()
@@ -674,31 +634,3 @@ func TestForward_Converted4xxUsesClientErrorEnvelope(t *testing.T) {
 }
 
 // ---- protocol_reasoning_integration_test.go ----
-
-// Pool virtual names (name#id) normalize to the parent's provider id before
-// the dialect lookup (providerConfig resolves via parentOf).
-func TestParity_ReasoningDialectPooledProvider(t *testing.T) {
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"zhipu": {Provider: "zhipu", OpenAIBaseURL: "https://x"}},
-	}
-	parentOf := map[string]string{"zhipu#ab12": "zhipu"}
-	prov, ok := configdomain.ProviderConfig(cfg, parentOf, "zhipu#ab12")
-	if !ok {
-		t.Fatal("configdomain.ProviderConfig did not resolve pooled virtual")
-	}
-	out, err := protocol.ConvertRequestWithOptions(
-		[]byte(`{"model":"g","reasoning":{"effort":"high"},"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`),
-		protocol.Responses,
-		protocol.OpenAI,
-		protocol.RequestOptions{
-			ImageOK:          true,
-			ReasoningDialect: protocol.ReasoningDialect(provider.ChatReasoningMode(prov.Provider)),
-		},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strOf(asMap(unmarshalMap(t, out)["thinking"])["type"]); got != "enabled" {
-		t.Errorf("pooled zhipu#ab12 → thinking = %v, want enabled (parent id zhipu)", got)
-	}
-}

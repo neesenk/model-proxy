@@ -25,7 +25,7 @@ main (OS args/streams/exit)
 `app_assembly.go`（把 serve 驱动注入 `internal/cli.Application`）、`cli_serve.go`
 （serve/daemon 角色分发、signal/listener/drain 编排）与 `version.go`
 （构建注入的版本号）。CLI 命令实现、参数解析与调度循环归 `internal/cli*`；
-组合根、Proxy 与 Web/API 适配归 `internal/app`；请求转发管线（guard/schedule/
+组合根、Proxy 与 Web/API 适配归 `internal/app`；请求转发管线（schedule/
 failover 编排与 target plan/executor 装配）归 `internal/forward`。
 
 `internal/app` 的物理布局按职责收敛：`internal/app/proxy.go` 只保留应用运行时聚合对象
@@ -50,16 +50,15 @@ generation 原子交换及交换后的持久化/刷新编排；
 detached dashboard snapshot 投影调度状态；
 `internal/app/proxy_read_endpoints.go` 只把应用层 health/cooldown/param/rate-limit 输入映射到
 runtime Manager，并保留 429 后 quota refresh 编排；
-`internal/admin` 是 Web admin 应用服务：把组合根经 `internal/app/web_adapter.go`
-注入的窄端口（copy-by-value、自带锁纪律）投影为 `internal/appapi` consumer-owned
-`ReadAPI` / `CommandAPI`，包括 JSON-safe DTO 和全部凭据/配置 mutation；
+`internal/web` 承载 Web transport（`Server`）与 admin 应用服务（`AdminService`，把组合根经 `internal/app/web_adapter.go`
+注入的窄端口 copy-by-value、自带锁纪律，投影为 `ReadAPI` / `CommandAPI`，包括 JSON-safe DTO 和全部凭据/配置 mutation）；
 `internal/app/web_adapter.go` 只装配 `internal/web.Server` 并挂载到主 mux；
 `internal/app/target_pipeline.go` 只把 captured generation/scheduling 与应用 observability
-映射到 `targetexec.State/Effects`（`proxyHealthGate` 与 `targetExecutionEffects`，经
-`forward.Services` 的 `NewHealthGate`/`NewEffects` 端口注入管线）；一次 runtime snapshot 的
+映射到 `forward.State/Effects`（`proxyState` 与 `targetExecutionEffects`，经
+`forward.Services` 的 `NewState`/`NewEffects` 端口注入管线）；一次 runtime snapshot 的
 config、parent identity、route keys 与 generation 到 `internal/routing.Planner` scheduler
-端口的绑定随管线归 `internal/forward/plan.go`；SSE/HTTP 流识别、复制和 ResponseWriter
-primitive 归 `internal/targetexec/transport.go`；
+端口的绑定、以及 SSE/HTTP 流识别、复制、ResponseWriter 与 BodyCaptureReader
+primitive 均归 `internal/forward`；
 `internal/app/runtime.go`（`Runtime`）只在配置及进程日志准备好后构造 Proxy、启动运行时服务、
 注册根 handler/Web、保存 reload 投影和 transport tasks，并以 `Close` 委派给 Proxy。
 
@@ -70,43 +69,37 @@ HTTP handler
   → RuntimeSnapshot
   → serveRequest
   → schedule / internal/routing.Planner / failover
-  → internal/targetexec.Plan
-  → internal/targetexec.Attempt
-  → internal/targetexec.Executor
+  → internal/forward.Plan
+  → internal/forward.Attempt
+  → internal/forward.Executor
   → provider.Provider
 ```
 
 - `RuntimeSnapshot`（canonical 类型 `internal/forward.Snapshot`，app 侧保留别名）：一次请求只捕获一个 reload generation 的 config、
   provider implementations、pool identity、expanded routes 和 catalog；锁纪律（单次捕获）留在 `Proxy.SnapshotRuntime`。
 - `serveRequest`：一次 schedule/failover pass 的稳定输入。
-- `internal/targetexec.Plan`：`internal/forward/plan.go` 的 `PlanTarget` 只解析同一 `Snapshot` 中的
+- `internal/forward.Plan`：`internal/forward/plan.go` 的 `PlanTarget` 只解析同一 `Snapshot` 中的
   provider implementation、backend protocol、wire verdict 与视觉能力；不可变
   的 model/body/base URL/path wire preparation 和 target/provider facts 由该
-  Plan 拥有，普通 route 与 decisions selector leg 共用。
-- `internal/targetexec.Attempt`：一个已解析上游目标的完整执行契约，只由
+  Plan 拥有。
+- `internal/forward.Attempt`：一个已解析上游目标的完整执行契约，只由
   `runtime + plan + exchange + scope + policy` 五组强类型字段组成；
-  `newTargetAttempt → targetexec.NewAttempt` 是普通 route 的唯一构造入口。Runtime 只投影 captured scheduling 与 generation，不允许用 `any` 或完整 `RuntimeSnapshot` 绕过边界。
-- `internal/targetexec.Executor`：拥有完整单目标 HTTP/retry/response pipeline，
-  只通过 generation-frozen `targetexec.State` 修改健康、参数学习和 wire state；
+  `newTargetAttempt → NewAttempt` 是唯一构造入口。Runtime 只投影 captured scheduling 与 generation，不允许用 `any` 或完整 `RuntimeSnapshot` 绕过边界。
+- `internal/forward.Executor`：拥有完整单目标 HTTP/retry/response pipeline，
+  只通过 generation-frozen `forward.State` 修改健康、并发限流和 wire state；
   metrics、tokens、request log、Responses state、events 只经 typed
-  `targetexec.Effects/Responses` 注入。`internal/forward/plan.go` 只组装这些端口（app 侧
-  `proxyHealthGate`/`targetExecutionEffects` 经 Services 端口注入），
+  `forward.Effects/Responses` 注入。`internal/forward/plan.go` 只组装这些端口（app 侧
+  `proxyState`/`targetExecutionEffects` 经 Services 端口注入），
   不执行 I/O、转换或 failover。commit 只返回布尔终态与未提交腿证据，
   不持有生命周期或异步编排能力。
-- `internal/targetexec.BufferedLeg`：Executor 的 headless 非流式对应物，面向需要
-  响应字节而非 client stream 的调用方（decisions selector leg）。拥有 URL 构建 +
-  provider rewrite + paramBlock 预应用、JSON POST 发送，以及一次性 401 auth
-  refresh / 400 参数 learn-strip 重试；circuit/metrics/rate-limit 等 effect 记录
-  留在调用方，最终 exchange 经 `Capture` 回填给调用方的 request log。
 
-`RuntimeSnapshot` 与 `internal/targetexec.Plan` 是执行器内
+`RuntimeSnapshot` 与 `internal/forward.Plan` 是执行器内
 reload-owned/config/provider/protocol 事实的唯一来源；`internal/forward` 只把 snapshot
-投影为 typed `targetexec.Runtime`，不得在普通 route 与 decisions 分支各自重算
-endpoint 或 conversion options。exchange 只承载 HTTP request/writer/body，
-scope 只承载本次请求身份与 Responses 上下文，policy 只承载
+投影为 typed `forward.Runtime`。exchange 只承载 HTTP request/writer/body，
+scope 只承载本次请求身份（直接持 `requestlog.LogCtx`）与 Responses 上下文，policy 只承载
 force/last-target/context-retry。
 `newTargetAttempt` 不负责 model rewrite、Responses history expansion 或协议转换，
-这些准备语义仍由普通 route 各自编排后再进入执行器。
+这些准备语义仍由管线编排后再进入执行器。
 
 同协议保持字节透传。`internal/protocol` 统一拥有协议
 identity（经叶子包 `internal/protocol/wire` 与 config 校验共享）、六组 pairwise codec、
@@ -115,7 +108,7 @@ request/response/SSE registry、SSE↔JSON 模式
 每个 client→backend pair 必须同时提供 request、反向 response、反向 SSE codec；
 专用 pair codec 保留 hosted tools、reasoning 方言和 namespace 等协议特有语义。
 Provider 方言和目标视觉能力由 `internal/forward/plan.go` 的 `PlanTarget` 解析后作为纯值注入
-`internal/targetexec.Plan` 的窄 request options；
+`internal/forward.Plan` 的窄 request options；
 具体 `http.ResponseWriter` 错误 envelope 仍由 transport 层负责。
 
 `internal/config` 统一拥有配置类型、YAML 加载、默认值、校验和生效值
@@ -143,16 +136,12 @@ fallback/source 策略）。`routing.Planner` 只能由
 调用注入的 schedule 端口（app: `Proxy.schedule`），策略包不得 import Proxy、runtime Manager、target executor
 或任何 I/O owner。
 
-`internal/accounts` 拥有 API-key 账号存储，通过 `internal/credstore` 访问 keychain。它负责 credential
-tuple、稳定账号 ID、plural/legacy 读取优先级、原子保存和跨进程锁。存储后端由
-config `credentials:` 选择：`file`（默认，秘密值内联在 0600 池 JSON）或
-`keychain`（api_key/access_key/secret_key 经 credstore 进 OS keychain，池文件只留
-id/label/added_at 元数据；明文池与 legacy 文件首读懒迁移，keychain 不可达时
-fail-closed 报错而非回落明文）。`credentials:` 是两类凭据的单一开关：
-config 加载点统一调 `accounts.SetProcessCredentialsMode`，同时设置池后端与
-credstore 的 OAuth blob 模式；env `MP_CRED_STORE` 仅作 OAuth 侧的显式 override
-（env 非空 > config > 默认 file），分歧由 `accounts.CredentialMismatchNote`
-在 `config check`/启动/reload 日志报出。keychain→file 切回有反向回迁：file 模式
+`internal/accounts` 拥有全部账号存储与 OS keychain 后端封装（API-key 与 OAuth 池统一落 `~/.model-proxy/<name>_apikeys.json`）。它负责 credential
+tuple、稳定账号 ID、原子保存和跨进程锁。存储后端由
+config `credentials:` 唯一选择：`file`（默认，秘密值内联在 0600 池 JSON）或
+`keychain`（api_key/access_key/secret_key/oauth blob 进 OS keychain，池文件只留
+id/label/added_at 元数据；明文池首读懒迁移，keychain 不可达时
+fail-closed 报错而非回落明文）。config 加载点统一调 `accounts.SetProcessCredentialsMode` 设置进程级后端。keychain→file 切回有反向回迁：file 模式
 读到纯元数据池时按条目从 keychain 读回秘密并原子重写明文池，缺条目的账号保留
 元数据并经 `Snapshot.ReloginNeeded` 报出需重新 login（部分回迁不整体失败），
 仅在全量恢复且 identity 与原 keychain namespace 一致时写明文；写前落一个无秘密、
@@ -164,8 +153,7 @@ Save 必须覆盖并 canonical 地恢复全部原 ID，未处理账号只能通�
 `providerbuild.BuildProviders` 以一次 `LoadSnapshot` 同时取得 pool 与来源，并在
 同一 build result 中派生 providers、pool identity 和 route-derivation 输入，
 避免二次文件探测改变同一 runtime generation 的 authority 决策。网络验证、
-交互、reload、运行时虚拟化和健康选择不进入存储包。legacy singular 路径只由
-`accounts.Store` 的读取兼容逻辑拥有，存储包之外不再导出路径 wrapper。
+交互、reload、运行时虚拟化和健康选择不进入存储包。
 
 `internal/login` 是传输中立的登录/账号核心：拥有 codex OAuth device flow
 （usercode → 轮询 → 换 token）、AQP（公司 Google SSO）网关客户端
@@ -173,99 +161,44 @@ Save 必须覆盖并 canonical 地恢复全部原 ID，未处理账号只能通�
 apikey/volcengine 池的校验→去重→写入/删除（`AddApikeyAccount` /
 `AddVolcengineAccount` / `RemoveApikeyAccount` / `ValidateKeyBearerGET` /
 `validateKeyByRealProbe` / `FetchVisibleModels` / `LatestAPIKey` / `PoolPath`）。核心只返回值与 error，
-不读 stdin、不打印；Web 层（`internal/app`）直接驱动它。`internal/cli/login`
-是交互 shell：拥有 `login` 命令编排、flag 解析、stdin 提示、终端输出、
-loopback 回调页与 serve daemon 热重载 nudge，并把核心返回值适配为终端 UX。
-`internal/login` 不得 import `cli/**`。
+不读 stdin、不打印；Web 层（`internal/app`）直接驱动它。`internal/login` 不得 import `cli/**`。`internal/cli` 的 `login.go`/`import.go` 是交互 shell：拥有 `login` 命令编排、flag 解析、stdin 提示、终端输出、loopback 回调页与 serve daemon 热重载 nudge，并把核心返回值适配为终端 UX。
 
-`internal/observe/events` 拥有实时事件的事件 DTO、最近
-200 条的有界 ring、非阻塞 fan-out、订阅快照和终态查询。`/api/events` SSE 与
+`internal/observe/counters` 拥有实时事件的事件 DTO、最近
+200 条的有界 ring、非阻塞 fan-out、订阅快照和终态查询，以及内存计数与指标快照。`/api/events` SSE 与
 keepalive 由应用层 `internal/app/proxy_http.go` 与 `internal/web/server.go` 服务；业务发布点
-显式依赖 `events.Hub`，不得重新访问 ring、subscriber map 或互斥锁。纯 ring/
+显式依赖 `counters.Hub`，不得重新访问 ring、subscriber map 或互斥锁。纯 ring/
 订阅测试归内部包，HTTP、forward 事件契约的集成测试在
 `internal/app`。
 
-`internal/observe/requestlog` 拥有请求访问日志的
-JSONL Record schema、body/header 截断与白名单、Record 编码与入队；非阻塞队列、单 writer 的轮转/
-retention/owner-only 权限由共享 `observe/logfile` sink 拥有（文件按天命名
-`requests-YYYYMMDD.log`，同日重启追加同一文件，size 轮转改名
-`requests-YYYYMMDD--HHMMSS-<seq>.log`，首次写入才懒建文件；`request_log.mcp_split`
-开启时另有独立 `mcp-` 前缀拆分流写 `mcp_dir`，`Options.FilePrefix` 参数化、
-查询侧 `QueryRecordsIn`/`QuerySummariesWithFacetsIn` 按前缀扫描，语义细节见
-`docs/architecture/observe.md` 的 Request log 节）；流式 top-K 查询（带文件级提前终止：peek 文件末尾记录
-Ts 为上界，堆满或越 From 下界的文件整文件跳过，peek 异常回退全量流扫）、list-safe
-Summary 和查询聚合仍归本包。尾随 SQLite 索引同样归本包（`index.go` 的
-`Indexer`：<dir>/index.db 派生视图、logger 写入通知驱动的 reconcile（250ms 拍、无通知时 5s 兜底；head 指纹识别轮转改名搬行而非重解析）、失效自愈、(file,offset,length)
-seek 与索引侧查询；详见 `docs/architecture/observe.md` Request log 节）；
-web 读路径经 `appapi.RequestLogQueries` 端口消费，索引不可用由 admin 适配层回落
-目录扫描。应用层 `internal/app/observe_adapters.go` 只把 `RequestLogConfig` 生效值
-适配为纯值输入（并创建 Indexer——进程级、restart-only、随 logger 启停）；`forward.LogCtx`/HTTP/RouteTarget 到 Record 的映射归
-`internal/forward.BuildRequestLogInput`；capture 在转换器外层的位置、
+`internal/observe/requestlog` 统一拥有请求访问日志的 JSONL Record schema、body/header
+截断与白名单、非阻塞队列与单 writer（按天+大小不改名轮转 `<prefix>YYYYMMDD-NNNN.log`、
+retention 过期清理、`disk_guard` 磁盘护栏、zstd 冷层归档、CLI `Prunable`/`Prune`）以及直写
+SQLite 索引（`index.go` 的 `Index`：`<dir>/index.db` 派生视图、`PRAGMA user_version` 自动重建、
+`(file, offset, length)` seek 及统一查询/聚合；`request_log.mcp_split` 开启时为 `mcp_dir`
+建立独立 `mcp-` 流与独立直写索引——非默认 `FilePrefix` 如 `mcp-` 使用
+`<filePrefix>index.db` 即 `mcp-index.db`，即使 `mcp_dir == dir` 也不与主索引冲突；详见 `docs/architecture/observe.md` Request log 节）。
+应用层 `internal/app/observe_adapters.go` 只把 `RequestLogConfig` 生效值适配为 `OpenIndex` +
+`requestlog.New`；`requestlog.LogCtx`/HTTP/`RouteTarget` 到 Record 的映射归
+`internal/observe/requestlog.BuildInput`；capture 在转换器外层的位置、
 `internal/runtime.Lifecycle` 的有限日志任务 drain 顺序、Web 参数与 CLI replay policy
 继续由应用层编排。列表必须调用强制丢弃 body/header 的 metadata API，
 detail/replay 才能查询完整 Record。
 
-`internal/observe/seclog` 是安全审计日志的叶子包：通过 modernc 纯 Go 驱动写 SQLite（与 stats
-store 和 requestlog 索引采用相同的 WAL、busy_timeout 和单连接策略），拥有审计事件 Record
-schema（kind: secret/path/drift/unblock）与**双层存储**（全量 JSONL 留痕由共享 `observe/logfile`
-sink 拥有，可查询 SQLite 库 `security.db`）。红线：`Record.Names` 只含模式类型名/路径类别名，
-秘密值永不进入 Record；应用层只注入纯值（命中名、动作、路由元数据），扫描、阈值与派发决策
-不进本包。Logger 是 reload-owned：`internal/app/observe_adapters.go` 的 `reconcileSecLog` 在
-启动与每次 reload 按当前代调和，forward 经 `RuntimeSnapshot.SecLog` 写请求自己代的 logger。
-存储、换代与取舍的权威定义见 `guard.md`「安全审计日志（seclog）」。
-
-`internal/guard` 负责出站请求体安全扫描，拥有嵌入式规则表 `rules.json` 与按生成期构建的
-不可变 `Scanner`（规则表与自定义模式、编码通道、known-secret 精确值变体集、敏感路径类别表）。
-Scanner 以 `RuntimeSnapshot.Guard` 随 generation 原子交换；known-secret 凭据值只以内存形式
-存在，永不落盘/序列化/进事件。codex/aqp 在 serve 期间原地轮转 OAuth token，因此 Proxy 另有
-一个 lifecycle 循环按 `scheduling.quota_poll_interval` 节拍重收凭据并重建 scanner
-（`provider.SecretReporter` 是 provider 凭据值的只读内存接口，只为出站扫描）。
-`internal/forward/forward.go` 在请求体完整读取后、请求画像计算与所有 forward 分支之前对共享
-body 扫描一次，按 `guard.secrets` 与 `guard.paths` 放行、替换 `[REDACTED]` 或 400 拒绝，
-命中只以模式类型名/路径类别名进入 live event、`("guard", <名>)` 计数器与 seclog 审计记录。
-Scanner 另导出 `Locate`/`RuleInfo`（`internal/guard/locate.go`）供 admin security-explain
-表面按需重扫已持久化的请求 body 定位命中；admin 不 import guard，经
-`admin.Ports.LocateGuardHits` 端口由 `internal/app/security_explain.go` 注入。扫描器构建、
-预算、动作评估与各检测通道的契约和取舍见 `guard.md`「扫描器（`internal/guard`）」
-与「动作评估（`internal/forward`）」。
-
-`internal/guard/session` 拥有分片外传检测的会话窗口 Store：按 `x-claude-code-session-id` 的
-有界 LRU，保存 redact 前请求体尾部与跨请求分片进度。窗口可能含凭据，只活在进程内存，
-永不日志/序列化/落盘/API；它是进程生命期的跨代观察态（不进 RuntimeSnapshot，reload 不清空）。
-契约与启发式边界见 `guard.md`「分片检测」与「会话身份」。
-
-`internal/adjudicate` 负责 AI 二次判定（`guard.adjudicate`），拥有判定 Job/Result 模型、
-Caller/Sink/RuntimeConfig 端口、有界任务队列 + worker + 在途去重、verdict 缓存、会话拦截表、
-high 判定 repeat 拦截索引与最近判定 ring（持久化文件只存 hash→verdict、会话→归属、命中
-字节 sha256，绝不存命中内容）。匹配内容（`Job.Hit`）只在内存中流转，永不持久化/序列化/
-进 DTO；模型调用与观测副作用分别经 Caller/Sink 端口由 `internal/app` 注入：模型调用经共享
-调度 seam `modelExchange`（`internal/app/model_call.go`——与 forward 同一条
-Manager.DecideOrder 排序 + 冷却/熔断跳过 + pin 生效），传输仍 probe.Do，不进 forward
-transport 层（guard 自递归 / request log、forward 统计污染，见
-`internal/app/guard_adjudication.go`）。服务是进程生命期的：关闭时先 drain，之后 app 才
-排空审计日志。判定语义、fail-open、拦截与解除的契约见 `guard.md`
-「AI 二次判定（`internal/adjudicate`）」。
-
-`internal/forward` 是请求转发管线包：从「snapshot + HTTP 请求」到「响应 commit 或终态错误」
-的全部编排归它——body 读取与上限、route 解析、pin/force-provider 硬选择、
-outbound guard 扫描与统一动作评估、schedule → request-aware routing →
-per-target failover（`serveOnce`）、cooldown wait-retry 与终局分类，以及
-target plan / `targetexec.Executor` / request `routing.Planner` 的装配。进程级依赖只经
-`forward.Services`（client/metrics/tokens/agents/events/sessionScan/responsesState/reqLog +
-`NewHealthGate`/`NewEffects`/`Schedule`/`ResolverState`
-端口）注入；pin/cooldown 查询只经 consumer-owned `forward.RouteState`。管线不得 import
-`internal/app`、不得持有 Proxy 或触碰 `p.mu`——单次快照红线由调用方（app 的
-`Proxy.forward` shim）拥有，异步分支只见到同一个 `forward.Snapshot`。
-
-`internal/transport/bodycapture` 负责通用响应流捕获。
-字节原样透传，只保存有界 prefix，同时统计完整长度和截断状态，并在首次 Close
-执行一次回调。Responses state 与 request log 共用这一 transport
-primitive；各自的持久化和业务判断不得反向塞进通用 reader。
+`internal/forward` 是请求转发管线与单目标执行包：从「snapshot + HTTP 请求」到「响应 commit 或终态错误」
+的全部编排与执行归它——body 读取与上限、route 解析、pin/force-provider 硬选择、
+schedule → request-aware routing → per-target failover（`serveOnce`）、
+cooldown wait-retry 与终局分类、target `Plan`/`Attempt`/`Executor`（HTTP 发送、重试、流传输与
+通用响应流捕获 `BodyCaptureReader`），以及 `routing.Planner` 装配。进程级依赖只经
+`forward.Services`（client/metrics/tokens/agents/events/responsesState/reqLog +
+`NewState`/`NewEffects`/`Schedule` 端口）注入；pin/cooldown 查询只经 consumer-owned
+`forward.RouteState`。管线不得 import `internal/app`、不得持有 Proxy 或触碰 `p.mu`——单次快照红线由调用方（app 的
+`Proxy.forward` shim）拥有，异步分支只见到同一个 `forward.Snapshot`。上游错误公共分类（`ClassifyFailure` /
+`DecideRateLimit` 及公共词表）归 `internal/provider`，供 `internal/forward` 与 `internal/probe` 共用。
 
 `internal/mcp` 拥有 MCP 网关的 wire 语义，包括有界 JSON-RPC
 帧解析（method/id/响应配对）、SSE data 帧提取、有界会话表（512 会话 × 30 分钟空闲
 TTL 的 LRU，本地 session id →（server、账号、上游 session id）；**惰性回收**——无后台
-goroutine，进程级跨代状态，永不序列化/落盘，先例 `internal/guard/session`；回收经
+goroutine，进程级跨代状态，永不序列化/落盘；回收经
 锁外 `OnEvict` 回调联动子进程 kill；路由会话态（子会话/工具粘滞/聚合缓存）只经
 `RouteXxx` 锁内拷贝方法访问）、header 转发白名单、路由纯逻辑（规范名聚合、
 tools/call 名字改写、合成响应、`FailoverStatus`）、legacy SSE `EndpointRewriter`
@@ -273,19 +206,16 @@ tools/call 名字改写、合成响应、`FailoverStatus`）、legacy SSE `Endpo
 id 解复用、Close 杀进程回收），以及 `Probe`（initialize + tools/list 握手）。
 HTTP 发送、凭据注入、request log、生命周期全部留在调用方：
 `internal/app/proxy_mcp*.go`（`/mcp/` handler、路由编排、legacy SSE 通道、stdio 注册表、
-guard 扫描、live 事件、Web 探测）与 `internal/cli/mcp`。设计见
-`docs/research/design-mcp-gateway.md`，实现契约见 `docs/architecture/mcp.md`。
+live 事件、Web 探测）与 `internal/cli`（`mcp.go`）。实现契约见 `docs/architecture/mcp.md`。
 
 `internal/probe` 拥有全仓所有探测执行：唯一的请求构造+发送配方 `probe.Do`
 （URL join → `RewriteRequest` → headers（`/v1/messages` 预置 `anthropic-version`）→
 `AuthHeaders` → `prov.Headers` → `ExtraHeaders`）、模型可调性探测
 `Callable`/`Exchange`（CLI `test`、`models refresh` 与 Web 账号测活端口共用）、
 三协议矩阵探测 `ProbeModelProtocols`（daemon 启动/reload 能力探测与
-`models refresh` 共用）、探测模型选择 `PickModel`（provider models[0] → 显式
-route target → derived target）和 max_tokens→max_completion_tokens 改名重试。
-daemon 的 wirecap/modelcaps 探测 pass 与 `wire record`（`internal/cli/diag`，
-`Accept: text/event-stream` + 64MB BodyLimit）都经 `probe.Do` 发送。该包执行
-交换并报告原始结果；上游错误的厂商/公共语义经 `targetexec.ClassifyFailure`
+`models refresh` 共用）和 max_tokens→max_completion_tokens 改名重试。
+daemon 的 wirecap/modelcaps 探测 pass 也经 `probe.Do` 发送。该包执行
+交换并报告原始结果；上游错误的厂商/公共语义经 `provider.ClassifyFailure`
 共享分类，模型协议 verdict、原因与重试策略归 `internal/runtime/wirecap`，provider
 构建与凭据绑定留在应用层。
 
@@ -295,18 +225,14 @@ leaf lock、持锁不回调应用代码）、协议选择纯策略（`ClassifySt
 `ClassifyModelStatus`/`Resolve`/`ResolveModel`）、quota_state.json 顶层
 `wire_caps` 的 JSON 表示，以及独立文件 `model_caps.json` 的格式与原子读写
 （`ModelCapsPath`/`LoadModelCapsFile`/`SaveModelCapsFile`），以及一个模型的探测腿到协议
-矩阵与 models refresh 保留判定的折叠（`ModelLegFold`——admin 的 daemon 孪生、`cli/models`
+矩阵与 models refresh 保留判定的折叠（`ModelLegFold`——web 的 daemon 孪生、`internal/cli`
 与启动/reload 探测 pass 共用的唯一实现；丢弃理由的渲染归 `internal/probe.LegsSummary`）。
 `internal/app/wirecap.go` 与 `internal/app/modelcaps.go` 只保留 Proxy 侧的探测
 编排和异步持久化。`proxyHealthGate.NoteWireResponsesMiss` 将运行时 404 归属到请求捕获的端点与能力层级。
 
 `internal/runtime.Manager` 是 config generation 内可变路由状态的唯一 owner，
 以单 mutex 统一 health、sticky、pin、model lock、paramBlock、spread、quota、
-凭据拒绝 denials、账号并发账本（在途计数与学到的上限）、schedule 决策以及 persistence/Web detached snapshot；quality 子状态（per-provider
-EWMA errRate 与 TTFT 质量惩罚，参与 schedule 排序）同样归 Manager，但经
-`atomic.Pointer` copy-on-write 发布 immutable map：写入在 `m.mu` 下整图替换，读取
-（`DecideOrder` 的 decayed projection）在锁外完成，map 分配与 EWMA 计算不进调度
-临界区。组合根负责连接 HTTP、持久化与 Web DTO。`QuotaTracker` 只执行轮询、refresh 去重和文件写入，不再拥有第二份
+凭据拒绝 denials、账号并发账本（在途计数与学到的上限）、schedule 决策以及 persistence/Web detached snapshot。组合根负责连接 HTTP、持久化与 Web DTO。`QuotaTracker` 只执行轮询、refresh 去重和文件写入，不再拥有第二份
 quota 状态。
 
 Manager 的物理文件按职责拆分，但不形成多 owner：`internal/runtime/manager.go` 只定义 owner、
@@ -314,15 +240,14 @@ Manager 的物理文件按职责拆分，但不形成多 owner：`internal/runti
 `internal/runtime/manager_quota.go`、`internal/runtime/manager_routing_state.go`、`internal/runtime/manager_health.go`、
 `internal/runtime/manager_schedule.go` 分别承载持久化投影、配额、路由选择状态、健康状态和调度；
 `internal/runtime/manager_concurrency.go` 承载账号并发账本（在途占位与释放、上限学习、等空位广播）；
-`internal/runtime/manager_quality.go` 承载 quality EWMA 状态与采样（errRate 与 TTFT 各有独立 anchor，
-样本写入带 generation gate）。
+`internal/runtime/manager_credentials.go` 与 `internal/runtime/manager_disabled.go` 分别承载转发路径凭据拒绝记录与 operator 禁用模型覆盖。
 新增可变 map 或锁必须仍回到 `Manager`，不得因文件拆分建立子状态仓库。
 
 ## 编排与异步分支
 
 - Request log 与 usage scanner 位于响应转换外层，只观察客户端协议字节。
 - Analytics 的价格目录、条件抓取、原子缓存、override 解析与成本公式由
-  `internal/pricing` 这一无主包依赖的叶子包拥有；价格端点优先级由
+  `internal/catalog` 这一叶子包拥有；价格端点优先级由
   `internal/config` 解析，应用层 `internal/app/proxy_snapshot.go` 只适配应用 HOME 路径，
   `Proxy.pricingSnapshot` 保留配置快照和并发刷新锁。
 - 统计热路径仍由 `internal/app.Proxy` 的 `MetricsStore`、`TokenCounter`、`AgentCounter` 各自拥有（三者在 `internal/observe/counters` 定义）；
@@ -334,26 +259,23 @@ Manager 的物理文件按职责拆分，但不形成多 owner：`internal/runti
 
 - `Proxy.mu`：只保护 reload-owned 对象交换（内嵌 `generationState` 整体）；请求流式期间不持有。
 - `internal/runtime.Manager`：以单锁保护 generation、health、sticky、pin、
-  model lock、paramBlock、spread、quota、凭据拒绝 denials、账号并发账本和 schedule；quality map 经
-  `atomic.Pointer` copy-on-write 发布，写入持锁、读取免锁（调度临界区外投影
-  decayed 状态）。所有返回给 persistence
+  model lock、paramBlock、spread、quota、凭据拒绝 denials、账号并发账本和 schedule。所有返回给 persistence
   或 Web 的复合结果必须在该锁内原子复制并与 generation 一起返回。
   请求排序在同一次临界区内完成 quota projection 与 health/pin/sticky/spread
   选择；Web/调试调度从同一个 detached DashboardSnapshot 做只读 preview，
   禁止为 order 二次读取 Manager。
-- `internal/runtime/wirecap.Store`/`ModelStore`、metrics/tokens/agents、stats flusher、
-  pricing 各有独立 owner/leaf lock；SQLite Store 与 wire-capability
+- `internal/runtime/wirecap.ModelStore`、metrics/tokens/agents、stats flusher、
+  catalog 缓存与刷新各有独立 owner/leaf lock；SQLite Store 与 wire-capability
   Store 均不拥有或回调应用运行时。
 - 装配层、后台裁决与状态存储的嵌套锁边见[运行态锁顺序](runtime-state.md#锁顺序)。
 
-HTTP/UI transport 归 `internal/web`：`Server` 只消费 `internal/appapi` 的
-consumer-owned `ReadAPI` / `CommandAPI`，不 import 或持有 `*Proxy`。`internal/appapi`
-拥有全部 Web/CLI 共享的 DTO 与端口契约（JSON-safe、不含凭据），不依赖任何应用运行时。`internal/admin`
-是这两个端口的唯一应用适配：它把组合根经 `internal/app/web_adapter.go` 注入的
+HTTP/UI transport 与 admin 应用服务同归 `internal/web`：`Server` 只消费包内
+consumer-owned `ReadAPI` / `CommandAPI`（JSON-safe DTO、不含凭据），不 import 或持有 `*Proxy`；
+`AdminService` 是这两个端口的唯一应用适配：它把组合根经 `internal/app/web_adapter.go` 注入的
 detached snapshot、mutation 与 active probe 能力投影到两个端口（端口闭包在 app 内捕获
-*Proxy 并持有锁纪律，admin 自身不触碰锁或 reload-owned 状态）；models refresh 的
-upstream diff 由 admin 同步准备，协议探测/重试由 `internal/web` task owner 执行，
-进度保存在 admin Ports 内的 per-Service 注册表并经 `/api/models` 投影；
+*Proxy 并持有锁纪律，`AdminService` 自身不触碰锁或 reload-owned 状态，也不依赖 HTTP transport）；models refresh 的
+upstream diff 由 `AdminService` 同步准备，协议探测/重试由 `internal/web` task owner 执行，
+进度保存在 `Ports` 内的 per-AdminService 注册表并经 `/api/models` 投影；
 `internal/app/web_adapter.go` 只负责 composition 与
 mux 挂载。账号测活只捕获一次 runtime 快照（ProbeRuntime 端口），因此配置、路由与 provider
 implementation 始终来自同一 reload generation；网络 I/O 在快照完成、锁已释放后
@@ -395,26 +317,14 @@ exit code。现阶段已知命令
 前台/worker signal 与 HTTP
 transport 生命周期；它创建 `applicationRuntime`，后者构造 Proxy、启动运行时服务、
 装配 mux/Web、执行 reload projection、持有 transport task，并以 `Close` 结束 Proxy。
-`internal/cli/serve/shutdown.go` 保留可独立测试的 HTTP drain primitive；`internal/cli/serve/supervisor.go` 拥有
+`internal/cli/shutdown.go` 保留可独立测试的 HTTP drain primitive；`internal/cli/supervisor.go` 拥有
 daemon/supervisor 的 signal 与 pid/probe 编排。child process detach 属性的平台差异归
-`internal/cli/serve/detach_unix.go` / `internal/cli/serve/detach_windows.go`。
+`internal/cli/detach_unix.go` / `internal/cli/detach_windows.go`。
 
 这是根 package main 内的真实进程装配收敛，不改变任何用户可见 CLI 或 serve 行为。
 
-`internal/cli` 本身是 registry + 进程级 shell：`app.go` 绑定命令表，
-`commands.go` 只保留调度循环、`Command` 契约与 takeover/restore 进程入口，
-`help.go` 拥有 usage/help 渲染。每个命令域拥有一个子包并导出自身的进程入口
-（`Run<Command>`，自查配置）；公共参数解析和格式化由 `cli/framework` 提供，daemon 访问、分区渲染和 `--from/--to` 时间参数解析由 `cli/clicommon` 提供。命令子包
-不得回依赖根 `cli`（DAG guard 强制）：`cli/login`（login/import）、
-`cli/models`（models/test）、`cli/doctor`（doctor）、`cli/presets`（add/presets）、
-`cli/stats`（stats/usage）、`cli/audit`（audit）、`cli/status`（serve
-status/schedule/routes）、`cli/admin`（pin/unpin/unfreeze/freeze）、`cli/guard`（guard blocks/unblock）、`cli/prune`（prune：一次性 request log 清理）、`cli/diag`
-（wire/replay/routing report）、`cli/config`（config init|print|check）、
-`cli/account`（logout）、`cli/mcp`（mcp list/test）、`cli/mcpserver`
-（`mcp-server`：随二进制内置的 stdio MCP 工具服务器，供网关 `transport: stdio`
-子进程引用）、`cli/serve`（daemon/stop/reload 编排）。
-`cli/clitest` 是纯测试支撑包：拥有子进程 harness（TestHelperProcess 分发）与共享
-fixture，只被各命令包的测试 import。
+`internal/cli` 统一拥有 CLI 命令分发、帮助文本、参数解析、格式化、daemon 访问与全部子命令实现（serve/takeover/restore/login/add/presets/provider/logout/usage/models/config/routes/schedule/pin/unpin/unfreeze/freeze/stats/doctor/prune/test/mcp/mcp-server/replay）。
+`internal/cli/clitest` 是纯测试支撑包：拥有子进程 harness（TestHelperProcess 分发）与共享 fixture，只被测试 import。
 
 ## 依赖规则
 
@@ -422,33 +332,26 @@ fixture，只被各命令包的测试 import。
 
 ```text
 transport → orchestration → target plan → target executor → provider
-internal/web → internal/appapi（ReadAPI / CommandAPI）
-internal/app/web_adapter.go → internal/admin（admin.Service）→ internal/appapi.ReadAPI / CommandAPI；Proxy 触达点经 internal/app/web_adapter.go 窄端口注入
+internal/app/web_adapter.go → internal/web（Server + AdminService）；Proxy 触达点经 web.Ports 注入
 lifecycle → background components
 conversion entrypoints → conversion registry → pair codecs
-analytics adapter → internal/pricing
+analytics adapter → internal/catalog
 config (models.dev endpoint/cache policy) / routing → internal/catalog
 request routing adapter → internal/routing → internal/catalog / internal/config / internal/protocol / internal/provider
 accounts adapter / login / provider builder → internal/accounts
-daemon boot / mutation flows / CLI 读路径 → internal/providerstore（provider 定义权威：~/.model-proxy/provider.json；
-  加载注入 effective cfg——全部 cfg.Providers 读方零改动；boot/mutation 吸收 config.yaml 残留 providers: 段并剥离；
-  Reload 只读合并不写文件，吸收收敛在 boot/mutation 的锁内 span，避免与 mutation 持锁 reload 嵌套死锁）
-live-event publishers / SSE adapter → internal/observe/events
-forward → internal/guard
-forward 分片检测会话窗口 → internal/guard/session → internal/guard
-target executor / Web / CLI → internal/observe/requestlog
-forward guard 命中审计 / audit CLI / doctor drift → internal/observe/seclog
+daemon boot / mutation flows / CLI 读路径 → internal/config（provider.json 存储 + 预设目录）
+live-event publishers / SSE adapter → internal/observe/counters
+target executor / Web / CLI → internal/observe/requestlog（轮转 JSONL、归档、磁盘护栏与直写 SQLite 索引）
 stats flusher / admin read ports → internal/observe/stats
 应用 / CLI / observe 等组件的日志调用点 → internal/observe/logx（级别过滤叶子包，serve 启动时 SetLevel 一次）
-observe/requestlog、observe/seclog 的持久化 → internal/observe/logfile（共享轮转 JSONL sink 叶子包：非阻塞队列、单 writer、按天命名+size 轮转、retention、owner-only 权限）
-target executor → internal/transport/bodycapture
-config / app / provider / providerbuild / login / pricing / CLI 出站调用 → internal/upstreamproxy（上游代理策略叶子包）
-probe 执行（daemon 探测 pass / CLI / Web 测活）→ internal/probe → config / provider / targetexec
+target executor 内联响应流捕获 BodyCaptureReader（internal/forward/bodycapture.go）
+config / app / provider / providerbuild / login / catalog / CLI 出站调用 → internal/upstreamproxy（上游代理策略叶子包）
+probe 执行（daemon 探测 pass / CLI / Web 测活）→ internal/probe → config / provider
 wire verdict / target plan → internal/runtime/wirecap（无仓库内依赖叶子包）
 schedule / health / resolver / quota adapter → internal/runtime
 target plan / target executor → internal/protocol
-composition root → internal/config → internal/pricing / internal/protocol/wire
-composition root → internal/targetexec → internal/protocol / internal/provider
+composition root → internal/config → internal/catalog / internal/upstreamproxy
+composition root → internal/forward → internal/protocol / internal/provider
 application → serveAssembly → applicationRuntime → Proxy
 ```
 
@@ -456,92 +359,49 @@ application → serveAssembly → applicationRuntime → Proxy
 该清单与 `internal/archtest/architecture_dependency_dag_contract_test.go` 的
 `internalRepositoryImportPolicy` 互为镜像——两处必须同步修改：
 
-- 叶子包（不得依赖其他 `model-proxy/*` 包）：`adjudicate`、`archtest`（纯测试包）、
-  `configedit`、`credstore`、`display`、`guard`、`httpx`、`mcp`、`testsyn`、
-  `observe/counters`、`observe/events`、`observe/logx`、`protocol/wire`、`runtime/wirecap`、
-  `upstreamproxy`、`transport/bodycapture`、`webauth`；
-- `accounts → credstore`；
-- `daemonctl → webauth`（CLI 侧凭据附着复用 token 文件格式权威）；
-- `guard/session → guard`；
-- `app → accounts, adjudicate, admin, appapi, catalog,
-  config, display, forward, guard, guard/session, httpx, login, mcp,
-  observe/counters, observe/events, observe/logx, observe/requestlog, observe/seclog, observe/stats,
-  pricing, probe, protocol, provider, providerbuild, providerstore, routing, runtime, runtime/wirecap,
-  targetexec, transport/bodycapture, upstreamproxy, web, webauth`；
-- `admin → accounts, appapi, catalog, config, configedit, credstore, login,
-  observe/counters, observe/logx, observe/requestlog, observe/seclog, observe/stats, presets, pricing, probe,
-  provider, providerstore, routing, runtime, runtime/wirecap, takeover, upstreamproxy, webauth`（Web admin 应用服务；不得回依赖 app/web/cli；
-  takeover 边是 takeover/restore 与模板管理的 daemon 孪生；upstreamproxy 只用 `Redact`——/api/config 与 /api/accounts 带出 provider 的 proxy_url 前去掉 userinfo）；
-- `appapi → adjudicate, observe/requestlog, observe/stats, presets, pricing`
-  （adjudicate 仅为其 BlockEntry/Result 快照类型提供 DTO 别名，见 appapi/types.go）；
-- `cli → cli/account, cli/admin, cli/audit, cli/config, cli/diag, cli/doctor,
-  cli/framework, cli/guard, cli/login, cli/mcp, cli/mcpserver, cli/models, cli/presets, cli/provider, cli/prune, cli/stats, cli/status, config, display, providerstore, takeover,
-  observe/logx`（registry + 进程级 shell：调度循环、help、takeover/restore）；
-- `catalog → upstreamproxy`；
-- `cli/account → accounts, cli/framework, cli/serve, config, display, login, providerbuild`（`logout`）；
-- `cli/admin → cli/framework, config, daemonctl, display`（`pin`/`unpin`/`unfreeze`/`freeze`）；
-- `cli/guard → appapi, cli/framework, config, daemonctl, display`（`guard blocks`/`guard unblock`）；
-- `cli/prune → cli/framework, config, display, observe/logfile, observe/requestlog`（`prune`：一次性 request log 清理，时龄语义同 retention sweep——`.log` 按 mtime、`.zst` 归档按文件名日戳）；
-- `cli/audit → cli/clicommon, cli/framework, config, observe/seclog`（`audit`）；
-- `cli/clicommon → appapi, daemonctl, display`；
-- `cli/clitest → accounts`（纯测试支撑：子进程 harness 与共享 fixture，生产代码不得依赖）；
-- `cli/config → accounts, cli/framework, config, display, provider, providerstore, routing, takeover`（`config init|print|check`）；
-- `cli/diag → cli/framework, cli/models, config, daemonctl, display, observe/requestlog, pricing, probe, provider`（`wire`/`replay`/`routing report`）；
-- `cli/doctor → accounts, appapi, cli/clicommon, cli/framework,
-  cli/models, config, credstore, display, protocol, providerstore, routing, takeover, observe/seclog, provider`；
-- `cli/framework → accounts, config, daemonctl, providerstore, upstreamproxy`（LoadCmdConfig 进程级接线：S2 凭据 + credentials 模式 + 全局 `proxy` 链头发布——不发则一次性 CLI 命令静默落到 env/系统代理、无视 `proxy: off`；per-provider 探测 client 也在此解析）；
-- `cli/presets → cli/framework, cli/login, cli/serve, config, login, presets, providerstore`；
-- `cli/provider → cli/framework, cli/login, cli/serve, config, presets, providerstore, upstreamproxy`（`provider add/rm/set`：custom static provider 的 CLI 添加/删除/编辑，与 Web 同一 store mutation 管线；`--proxy-url` 的校验与回显脱敏用 upstreamproxy；Web Accounts 页的 Delete Provider 走 admin 的 `DeleteProvider`——零账号守卫 + 显式路由剪枝，与 CLI `rm` 的语义不同，见 `docs/web-api.md`）；
-- `cli/stats → accounts, cli/clicommon, cli/framework, config, daemonctl, display, observe/stats, providerbuild`（`stats`/`usage`）；
-- `cli/status → appapi, cli/clicommon, cli/framework, config, daemonctl, display, routing, upstreamproxy`（`serve status`/`schedule`/`routes`；quota 段把「代理拨号失败」的同步错误解释成人话，用 upstreamproxy 的文本识别）；
-- `cli/serve → config, observe/logx`；
-- `cli/login → accounts, cli/framework, cli/serve, config, display, login, provider, providerstore`；
-- `cli/mcp → accounts, cli/framework, config, display, mcp, provider, providerbuild`（`mcp list`/`mcp test`；出站代理经 `cli/framework.ProxyClient` 解析）；
-- `cli/mcpserver → mcp`（`mcp-server` 内置 stdio MCP 工具服务器：deepseek-search，JSON-RPC 帧解析与响应构装复用 mcp 叶子包）；
-- `cli/models → cli/serve, cli/framework, accounts, catalog, config,
-  display, probe, provider, providerbuild, providerstore, routing, runtime/wirecap`；
+- 叶子包（不得依赖其他 `model-proxy/*` 包）：`accounts`、`archtest`（纯测试包）、
+  `display`、`mcp`、`testsyn`、
+  `observe/counters`、`observe/logx`、`runtime/wirecap`、
+  `upstreamproxy`、`webauth`；
+- `app → accounts, catalog,
+  config, display, forward, login, mcp,
+  observe/counters, observe/logx, observe/requestlog, observe/stats,
+  probe, protocol, provider, providerbuild, routing, runtime, runtime/wirecap,
+  upstreamproxy, web, webauth`；
+- `cli → accounts, catalog, config, display, login, mcp,
+  observe/logx, observe/requestlog, observe/stats,
+  probe, protocol, provider, providerbuild, routing, runtime/wirecap, takeover,
+  upstreamproxy, webauth`（CLI 命令注册表、全部子命令实现、serve 守护进程控制与 HTTP 客户端）；
+- `catalog → upstreamproxy`（models.dev 模型元数据 + OpenRouter 价格目录）；
+- `cli/clitest → accounts, config`（纯测试支撑：子进程 harness 与共享 fixture，生产代码不得依赖）；
 - `login → accounts, config, display, probe, provider, observe/logx, upstreamproxy`（probe/provider：无 usage_url 且 /models 免鉴权的 provider 登录时以最小真实请求探测 key 有效性）；
-- `config → catalog, pricing, protocol/wire, upstreamproxy`；
-- `providerstore → accounts, config, configedit`（provider.json 权威 store：
-  ~/.model-proxy/provider.json 的 schema/原子写/备份与 config.yaml `providers:` 段的
-  吸收迁移——yaml 条目并入 store 后从 config.yaml 剥离；凭据不进该文件，归 accounts；写路径统一挂 config.yaml flock）；
-- `forward → catalog, config, guard, guard/session, observe/counters,
-  observe/events, observe/logx, observe/requestlog, observe/seclog, protocol, provider, routing,
-  runtime/wirecap, targetexec, webauth`（请求转发管线：guard/schedule/failover 编排与 target
-  plan/executor 装配；wirecap 提供冻结的协议能力视图与纯选择策略，webauth 是请求上下文里的 forward-key id；不得回依赖 app/web/cli）；
-- `observe/analytics → observe/stats, pricing`（统一派生指标包：tokens 四桶直合 / tok-s 解码速度 /
-  cache 命中率 / err% / 加权延迟 / 等价成本，单一定义供 /api/analytics 的 totals/compare/series/point 折叠）；
-- `observe/requestlog → config, observe/logfile, observe/logx, webauth`（config 是生效值 accessor 所需的值类型；logfile 是共享持久化 sink；webauth 是 BuildInput 从请求上下文取 forward-key id）；
-- `observe/seclog → observe/logfile, observe/logx`；
-- `observe/logfile → observe/logx`（共享轮转 JSONL sink 叶子包）；
+- `config → catalog, upstreamproxy`（含 provider.json 存储与内置 preset 目录）；
+- `forward → catalog, config, observe/counters,
+  observe/logx, observe/requestlog, protocol, provider, routing,
+  runtime/wirecap, webauth`（请求转发管线与单目标执行：schedule/failover 编排、target
+  plan/attempt/executor、流传输与 `BodyCaptureReader`；wirecap 提供冻结的协议能力视图与纯选择策略，webauth 是请求上下文里的 forward-key id；不得回依赖 app/web/cli）；
+- `observe/requestlog → config, observe/logx, webauth`（config 是生效值 accessor 所需的值类型；webauth 是 BuildInput 从请求上下文取 forward-key id）；
 - `observe/stats → observe/counters, observe/logx`；
-- `presets → config, provider, providerstore`；
-- `probe → config, provider, targetexec`（targetexec.ClassifyFailure 是上游错误语义的共享入口；wirecap 仍拥有模型协议 verdict 与重试策略）；
-- `protocol → observe/logx, protocol/wire`；
-- `pricing → upstreamproxy`；
-- `provider → credstore, display, upstreamproxy, protocol`（display 是终端着色/文本格式化叶子工具包；protocol 仅消费无状态的 body 会话 id 提取 `SessionIDFromBody`，供 session 亲和 header 镜像）；
+- `probe → config, provider`（`provider.ClassifyFailure` 是上游错误语义的共享入口；wirecap 仍拥有模型协议 verdict 与重试策略）；
+- `protocol → observe/logx`；
+- `provider → display, upstreamproxy, protocol`（display 是终端着色/文本格式化叶子工具包；protocol 仅消费无状态的 body 会话 id 提取 `SessionIDFromBody`，供 session 亲和 header 镜像；含上游错误公共分类 `ClassifyFailure`/`DecideRateLimit`）；
 - `providerbuild → accounts, config, display, provider, observe/logx, upstreamproxy`；
 - `routing → catalog, config, protocol, provider`（均为值类型消费）；
 - `runtime → config, runtime/wirecap, provider, observe/logx`；
 - `takeover → catalog, config, routing, observe/logx, providerbuild, runtime/wirecap, webauth`；
-- `targetexec → config, protocol, transport/bodycapture, provider, observe/logx`；
-- `web → appapi, observe/analytics, observe/logx, observe/requestlog, observe/stats, pricing, webauth`。
+- `web → accounts, catalog, config, login,
+  observe/counters, observe/logx, observe/requestlog, observe/stats, probe,
+  provider, routing, runtime, runtime/wirecap, takeover, upstreamproxy, webauth`（Web HTTP/UI transport 与 admin 应用服务；不得回依赖 app/cli；upstreamproxy 只用 `Redact`）。
 
 `internal/display` 拥有终端 stdout/stderr 着色状态与文本格式化工具（`C`/`Green` 等
 颜色 helper、`ProgressBar`、`Money`、`Format*`、`Pad`、`Or`、`Truncate`、
 `StatusColor`）。命令和展示层通过依赖清单中许可的边使用这些能力，`internal/provider` 专注于后端实现。
 
-`internal/takeover` 拥有客户端配置的备份、模板化改写与恢复：客户端集合由
-模板解析（内嵌 `presets/*.yaml` + `~/.model-proxy/takeover-templates` 用户覆盖，
-模板契约见 `docs/client-takeover.md`），多协议 agent 的模板变体按
-`routing.NativeProtocols` 的静态原生协议覆盖度做 unified/split 两种写入
-（单协议归一 vs 按原生协议拆分配置项，让 agent 尽量走字节级透传），判定信号
-除 config 声明外还以只读方式消费 daemon 的逐模型协议探测缓存（`model_caps.json`，
-经指纹校验防陈旧）；其他输入只有 config DTO、catalog 元数据与
+`internal/takeover` 拥有 5 个内置客户端（`claude`/`codex`/`kimi`/`opencode`/`pi`）配置的备份、纯 Go 渲染改写与恢复（契约见 `docs/client-takeover.md`）：支持 `Scope`（`""`/`"all"`/`"model"`/`"mcp"`）与可选 `Models`/`MCP` 子集；独立 MCP 文件在接管前不存在时记录 `-mcp.created` 标记并在 `restore` 时删除新建文件（`codex` 一并删除 `model-proxy-models.json`）；协议选择除 config 声明外还以只读方式消费 daemon 的逐模型协议探测缓存（`internal/takeover/probecaps.go` 读 `model_caps.json`，经指纹校验防陈旧）；其他输入只有 config DTO、catalog 元数据与
 `routing.DefaultModelMetadata` 保守回落；
 route derivation、catalog 加载（`internal/config`）与 source 标记
 （`internal/routing.HydrateModels`）由本包的 `ModelFactsFor` 计算并注入
-`RunTakeover`（调用方传入 HOME seam 以定位 catalog 缓存），包内不读取
+`RunTakeoverReportOpts`（调用方传入 HOME seam 以定位 catalog 缓存），包内不读取
 应用运行时。
 
 `internal/upstreamproxy` 拥有全部出站调用的上游代理策略：解析链
@@ -553,9 +413,9 @@ http/https/socks5 URL；自动来源（env NO_PROXY / 系统代理）对 loopbac
 Windows 读注册表 Internet Settings、Linux best-effort 读 gsettings。转发流量由 app 的 `Proxy.clientFor` 按请求快照解析、按生效代理身份池化
 transport（`internal/app/proxy_transport.go`）；usage/quota/mint/models fetch 等按 provider 发起的
 账号维护调用走 `ProviderTransport(proxy_url)`（非空 `proxy_url` 与转发路径的 per-provider override
-同解析，为空落到自动链；离线 CLI 的 `test`/`models refresh`/`wire` 经 `cli/framework.ProviderClient`、
-`mcp test` 经 `cli/framework.ProxyClient`（多一层 `mcp.<name>.proxy_url` 覆盖）
-按同一顺序解析，daemon 侧按 provider 发起的探测——启动/reload 的 wire-capability 探测与 models refresh 的探测腿——经同一 `transportFor`），login、pricing、models.dev 等不带 provider override 的调用走 `AutoTransport()`
+同解析，为空落到自动链；离线 CLI 的 `test`/`models refresh` 经 `internal/cli` `ProviderClient`、
+`mcp test` 经 `internal/cli` `ProxyClient`（多一层 `mcp.<name>.proxy_url` 覆盖）
+按同一顺序解析，daemon 侧按 provider 发起的探测——启动/reload 的 wire-capability 探测与 models refresh 的探测腿——经同一 `transportFor`），login、catalog（pricing / models.dev）等不带 provider override 的调用走 `AutoTransport()`
 （config 全局值经 `SetDefaultProxy` 由组合根在启动/reload 发布）。
 
 `internal/archtest` 是架构契约测试的 owner：纯测试包、仓内零依赖，经 `repoRoot`
@@ -567,9 +427,8 @@ transport（`internal/app/proxy_transport.go`）；usage/quota/mint/models fetch
 
 模块构造入口是闭合的：`internal/app/runtime.go` 独占 serve process 的
 `NewProxy` / `StartRuntimeServices` / `NewWebServer` 装配；`internal/forward/plan.go` 构造
-`targetexec.Plan`，`internal/forward/attempt.go` 构造 `targetexec.Attempt`，
-`internal/forward/plan.go` 绑定 `targetexec.Executor`；`internal/forward/plan.go`
-构造 request `routing.Planner`；`internal/app/web_adapter.go` 构造 `internal/web.Server`。其他 `internal/app`/`internal/forward`
+`forward.Plan`、绑定 `forward.Executor` 并构造 request `routing.Planner`；
+`internal/forward/attempt.go` 构造 `forward.Attempt`；`internal/app/web_adapter.go` 构造 `internal/web.Server`。其他 `internal/app`/`internal/forward`
 文件只能消费这些 seam，
 不得建立第二套 owner。owner 符号只能通过已审查的直接形态引用（`pkg.F(...)` /
 `pkg.T{...}` / `receiver.Method(...)` / 裸标识符调用）；function value、method value、
@@ -577,18 +436,16 @@ type alias 和 method expression 都会被守卫计为新的引用点并判定�
 
 禁止：
 
-- `internal/web.Server` 持有 `*Proxy`，或 handler 绕过 `ReadAPI` / `CommandAPI`
+- `internal/web.Server` 持有 `*Proxy`，或 handler 绕过 `AdminService` / `Ports`
   直接访问应用运行态；
 - `internal/web` 用裸 `go` 启动绕过其 task owner 的后台任务；
-- `internal/admin` 承担 HTTP routing、session/task lifecycle、直接触碰锁或
-  reload-owned 状态，或 `internal/app/web_adapter.go` 恢复应用逻辑；
+- `internal/app/web_adapter.go` 恢复应用逻辑；
 - request、response、SSE 各自维护协议方向 switch；
-- `targetexec.Executor` import/持有 `Proxy`、application composition owner 或其他
+- `forward.Executor` import/持有 `Proxy`、application composition owner 或其他
   runtime aggregate；
-- `internal/forward` 重新实现 HTTP、转换或 retry 编排，或回依赖
-  `internal/app`/Proxy/`p.mu`；
+- `internal/forward` 回依赖 `internal/app`/Proxy/`p.mu`；
 - 普通 route 绕过 `newTargetAttempt` 直接拼装执行器输入；
-- `cli_serve.go` / `internal/cli/serve` / reload 绕过 `internal/runtime.Lifecycle` 启动 Proxy 级
+- `cli_serve.go` / `internal/cli` / reload 绕过 `internal/runtime.Lifecycle` 启动 Proxy 级
   goroutine；
 - `main` 函数恢复命令解析、serve/daemon 编排，或根包恢复第二个顶层命令
   分发器；
@@ -598,10 +455,10 @@ type alias 和 method expression 都会被守卫计为新的引用点并判定�
 - 应用层复制 routing 的 request profile、capability/context、cross-route 或 cooldown terminal 策略；
 - 账号存储操作绕过注入的根目录，或承担网络验证、Provider 构建、reload 与路由选择；
 - 应用层 SSE adapter 重新声明事件类型或持有 ring、fan-out 状态；
-- 应用层重新实现 request log、security log 的 Record、writer或查询，或把命中原文与秘密值送入审计记录；
+- 应用层重新实现 request log 的 Record、writer 或查询；
 - 让 bodycapture 承担日志、协议或运行态决策；
-- 应用层重新声明 wirecap 的 verdict、能力表、锁或文件格式，或复制 Manager 的 health、sticky、pin、model lock、paramBlock 与 spread 状态；
-- pricing 读取应用 YAML 或 Web 状态，协议转换读取应用运行态；
+- 应用层重新声明 wirecap 的 verdict、能力表、锁或文件格式，或复制 Manager 的 health、sticky、pin、model lock 与 spread 状态；
+- catalog 读取应用 YAML 或 Web 状态，协议转换读取应用运行态；
 - 将 config generation 内的 map 原地修改。
 
 ## 专题文档
@@ -613,12 +470,9 @@ type alias 和 method expression 都会被守卫计为新的引用点并判定�
 - 协议转换：`protocol-conversion.md`
 - Request log 与实时观测：`observe.md`
 - MCP 网关：`mcp.md`
-- 出站安全扫描、AI 二次判定与安全审计日志：`guard.md`
 - Web/API：`../web-api.md`
 
-`internal/archtest` 从生产源码检查 Web 与应用层的端口、包依赖和构造入口。DAG 检查覆盖所有生产包，并与本页的依赖清单逐项对照。
-应用装配守卫用 Go 类型信息识别 `(*app.Proxy).StartRuntimeServices`，核对启动接收者和返回的 `Runtime.Proxy` 都来自同一次 `NewProxy`。其余交互守卫检查 planner 的接收者和 executor 使用的请求代际。各守卫的正反例见[测试契约](../engineering/testing.md)。
-`Proxy` / `runtime.Manager` 的语义所有权检查
+`internal/archtest` 用 5 条宏观架构守卫保护包依赖 DAG、外部依赖准入、测试时序纪律、公共错误词表与钥匙串边界（详见[测试契约](../engineering/testing.md)）。
 合并 package 内全部生产 Go 声明，不绑定单一物理文件；adapter/facade 的精确形状
 约束仍保持 file-scoped。行为与并发验证仍按
 `docs/engineering/testing.md` 执行。

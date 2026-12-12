@@ -605,7 +605,7 @@ func TestConvertGap_AnthropicURLImageToResponses(t *testing.T) {
 func TestConvertGap_CodexStripsUnsupportedParams(t *testing.T) {
 	in := `{"model":"gpt-x","max_tokens":100,"temperature":0.5,"top_p":0.9,"messages":[{"role":"user","content":"hi"}]}`
 
-	out, err := convertRequestFor([]byte(in), "anthropic", "responses", convertReqOpts{CodexShaping: true, ImageOK: true})
+	out, err := convertRequestFor([]byte(in), "anthropic", "responses", RequestOptions{CodexShaping: true, ImageOK: true})
 	if err != nil {
 		t.Fatalf("a→r codex: %v", err)
 	}
@@ -620,7 +620,7 @@ func TestConvertGap_CodexStripsUnsupportedParams(t *testing.T) {
 	}
 
 	// Same conversion for a non-codex provider keeps everything.
-	out2, err := convertRequestFor([]byte(in), "anthropic", "responses", convertReqOpts{ReasoningDialect: ReasoningEnableThinking, ImageOK: true})
+	out2, err := convertRequestFor([]byte(in), "anthropic", "responses", RequestOptions{ReasoningDialect: ReasoningEnableThinking, ImageOK: true})
 	if err != nil {
 		t.Fatalf("a→r qwen: %v", err)
 	}

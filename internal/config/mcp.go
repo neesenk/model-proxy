@@ -15,7 +15,7 @@ import (
 // MCPServer declares one remote MCP (Model Context Protocol) backend exposed
 // by the gateway at /mcp/<name>. Credential-bearing servers reference a
 // provider's account pool (`provider:`); anonymous public servers set
-// `auth: none`. See docs/research/design-mcp-gateway.md.
+// `auth: none`. See docs/architecture/mcp.md.
 type MCPServer struct {
 	// URL is the upstream streamable-HTTP MCP endpoint. Required for http
 	// transports; must be EMPTY for transport: stdio.
@@ -205,22 +205,10 @@ func (c *Config) validateMCP() error {
 		default:
 			return fmt.Errorf("mcp %q: transport %q invalid — use `streamable` (default), `sse` (legacy HTTP+SSE) or `stdio` (local child process)", name, s.Transport)
 		}
-		switch s.Auth {
-		case "", "none", "provider":
-		default:
-			return fmt.Errorf("mcp %q: auth %q invalid — use \"provider\" or \"none\" (or omit)", name, s.Auth)
-		}
-		if s.Provider == "" && s.MCPAuthMode() == "provider" {
-			return fmt.Errorf("mcp %q: auth \"provider\" requires provider: — set a providers: entry or use auth: none", name)
-		}
-		if s.Provider != "" && s.MCPAuthMode() == "none" {
-			return fmt.Errorf("mcp %q: provider %q is set but auth is \"none\" — drop one of them (the combination must be unambiguous)", name, s.Provider)
+		if err := c.validateMCPAuth(name, s); err != nil {
+			return err
 		}
 		if s.Provider != "" {
-			if _, ok := c.Providers[s.Provider]; !ok {
-				//lint:ignore ST1005 trailing ':' echoes the YAML key providers: in this user-facing config error
-				return fmt.Errorf("mcp %q: provider %q is not defined under providers:", name, s.Provider)
-			}
 			// Custom auth headers need the raw key, which only apikey-backed
 			// providers expose (provider.KeyReporter); OAuth providers (aqp,
 			// codex) fail closed at request time — reject at load instead.
@@ -238,11 +226,8 @@ func (c *Config) validateMCP() error {
 				return fmt.Errorf("mcp %q: auth_header is meaningless with auth: none — drop it", name)
 			}
 		}
-		if s.Timeout != "" {
-			d, err := time.ParseDuration(s.Timeout)
-			if err != nil || d <= 0 {
-				return fmt.Errorf("mcp %q: timeout %q is not a valid duration (e.g. 120s, 5m)", name, s.Timeout)
-			}
+		if err := validateMCPTimeout(name, s); err != nil {
+			return err
 		}
 		if err := upstreamproxy.ValidateSetting(s.ProxyURL); err != nil {
 			return fmt.Errorf("mcp %q: proxy_url: %w", name, err)
@@ -261,20 +246,8 @@ func (c *Config) validateMCP() error {
 
 // envRefValid enforces the env:VAR indirection form for static header values.
 func envRefValid(v string) bool {
-	if !strings.HasPrefix(v, "env:") {
-		return false
-	}
-	name := strings.TrimPrefix(v, "env:")
-	if name == "" {
-		return false
-	}
-	for i, r := range name {
-		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || (i > 0 && r >= '0' && r <= '9')
-		if !ok {
-			return false
-		}
-	}
-	return true
+	name, ok := strings.CutPrefix(v, "env:")
+	return ok && envNameValid(name)
 }
 
 // ResolveMCPStdioEnv builds the child environment for a transport:stdio
@@ -415,16 +388,11 @@ func (c *Config) validateMCPStdio(name string, s MCPServer) error {
 	if s.ProxyURL != "" {
 		return fmt.Errorf("mcp %q: proxy_url is meaningless with transport stdio (no network hop)", name)
 	}
-	switch s.MCPAuthMode() {
-	case "provider":
-		if _, ok := c.Providers[s.Provider]; !ok {
-			//lint:ignore ST1005 trailing ':' echoes the YAML key providers: in this user-facing config error
-			return fmt.Errorf("mcp %q: provider %q is not defined under providers:", name, s.Provider)
-		}
-	case "none":
-		if s.Provider != "" {
-			return fmt.Errorf("mcp %q: provider %q is set but auth is \"none\" — drop one of them", name, s.Provider)
-		}
+	if err := c.validateMCPAuth(name, s); err != nil {
+		return err
+	}
+	if err := validateMCPTimeout(name, s); err != nil {
+		return err
 	}
 	for k, v := range s.Env {
 		if !envNameValid(k) {
@@ -447,6 +415,37 @@ func (c *Config) validateMCPStdio(name string, s MCPServer) error {
 			}
 		case envKeySensitive(k):
 			return fmt.Errorf("mcp %q: env[%q] has a credential-shaped name — literal values are rejected here, use ${account.api_key} or env:VAR indirection (same rule as headers:)", name, k)
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateMCPAuth(name string, s MCPServer) error {
+	switch s.Auth {
+	case "", "none", "provider":
+	default:
+		return fmt.Errorf("mcp %q: auth %q invalid — use \"provider\" or \"none\" (or omit)", name, s.Auth)
+	}
+	if s.Provider == "" && s.MCPAuthMode() == "provider" {
+		return fmt.Errorf("mcp %q: auth \"provider\" requires provider: — set a providers: entry or use auth: none", name)
+	}
+	if s.Provider != "" && s.MCPAuthMode() == "none" {
+		return fmt.Errorf("mcp %q: provider %q is set but auth is \"none\" — drop one of them (the combination must be unambiguous)", name, s.Provider)
+	}
+	if s.Provider != "" {
+		if _, ok := c.Providers[s.Provider]; !ok {
+			//lint:ignore ST1005 trailing ':' echoes the YAML key providers: in this user-facing config error
+			return fmt.Errorf("mcp %q: provider %q is not defined under providers:", name, s.Provider)
+		}
+	}
+	return nil
+}
+
+func validateMCPTimeout(name string, s MCPServer) error {
+	if s.Timeout != "" {
+		d, err := time.ParseDuration(s.Timeout)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("mcp %q: timeout %q is not a valid duration (e.g. 120s, 5m)", name, s.Timeout)
 		}
 	}
 	return nil

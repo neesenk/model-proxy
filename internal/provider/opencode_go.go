@@ -2,8 +2,8 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -70,31 +70,17 @@ func init() {
 // responses / models leg) and x-api-key (the /v1/messages anthropic leg,
 // which does not read Bearer — verified live). Overrides ApiKeyBase.AuthHeaders
 // (which only sets Bearer + deletes x-api-key).
-func (p *OpenCodeGoProvider) AuthHeaders(req *http.Request) error {
-	key, err := p.LoadKey()
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("x-api-key", key)
-	return nil
-}
+func (p *OpenCodeGoProvider) AuthHeaders(req *http.Request) error { return p.dualAuthHeaders(req) }
 
 // RewriteRequest is a no-op: pure passthrough. The proxy selects the upstream
 // base URL by protocol in proxy.forward (openai_base_url for OpenAI paths,
 // anthropic_base_url for /v1/messages).
-func (p *OpenCodeGoProvider) RewriteRequest(targetURL string, body []byte, path string) (string, []byte) {
-	return targetURL, body
-}
-
-func (p *OpenCodeGoProvider) Logout() error { return p.DeleteKey() }
-
 // FetchModels lists the Go catalog via the OpenAI-compatible /models endpoint
 // (Bearer — the endpoint is public, but the auth call keeps the shared
 // shape). If the gateway hides the list, this errors and the caller (models
 // refresh / usage display) falls back to the config models: list.
-func (p *OpenCodeGoProvider) FetchModels() ([]string, error) {
-	return fetchModelsBearer(p.cfg, p.AuthHeaders)
+func (p *OpenCodeGoProvider) FetchModels(ctx context.Context) ([]string, error) {
+	return fetchModelsBearerContext(ctx, p.cfg, p.AuthHeaders)
 }
 
 // ExtraHeaders layers the anthropic compatibility header and the session
@@ -190,13 +176,7 @@ func printableASCII(s string) string {
 // key-validation branch keys on ModelsAuthless && no usage_url (see the type
 // doc).
 func (p *OpenCodeGoProvider) usageURL() string {
-	if p.cfg.UsageURL != "" {
-		return p.cfg.UsageURL
-	}
-	if p.cfg.OpenAIBaseURL == "" {
-		return ""
-	}
-	return strings.TrimRight(p.cfg.OpenAIBaseURL, "/") + "/usage"
+	return derivedUsageURL(p.cfg, "/usage")
 }
 
 // Quota GETs /usage and parses the subscription quota envelope. On any failure
@@ -209,31 +189,15 @@ func (p *OpenCodeGoProvider) usageURL() string {
 // console's "Use balance" option is on, over-limit traffic falls back to the
 // separate Zen prepaid balance instead of blocking.
 func (p *OpenCodeGoProvider) Quota() (*QuotaSnapshot, error) {
-	url := p.usageURL()
-	if url == "" {
-		return &QuotaSnapshot{Billing: BillingUnknown, Err: "openai_base_url not set"}, nil
-	}
-	headers := map[string]string{"Accept": "application/json"}
-	for k, v := range p.cfg.Headers {
-		headers[k] = v
-	}
-	body, fail, ok := usageGet(url, p.cfg.ProxyURL, p.AuthHeaders, headers, func(code int) string {
-		switch code {
-		case 404:
-			return "HTTP 404 — usage endpoint unavailable"
-		case 401, 403:
-			return fmt.Sprintf("HTTP %d — check API key", code)
-		}
-		return fmt.Sprintf("HTTP %d", code)
-	})
-	if !ok {
-		return fail, nil
-	}
-	s, _ := ParseOpenCodeGoUsage(body, "")
-	if s == nil {
-		return quotaFormatSnapshot("not opencode-go usage format", body), nil
-	}
-	return s, nil
+	return fetchJSONQuota(
+		p.usageURL(),
+		p.cfg.ProxyURL,
+		p.AuthHeaders,
+		p.cfg.Headers,
+		"HTTP 404 — usage endpoint unavailable",
+		"not opencode-go usage format",
+		ParseOpenCodeGoUsage,
+	)
 }
 
 // Usage prints the parsed Go subscription windows (5h / weekly / monthly used
@@ -241,28 +205,19 @@ func (p *OpenCodeGoProvider) Quota() (*QuotaSnapshot, error) {
 // failure it falls back to the console pointer + config model list (qwen-plan
 // pattern) so `usage opencode-go` is never mute.
 func (p *OpenCodeGoProvider) Usage() error {
-	fmt.Printf("%s %s\n", display.Dim("Provider:  "), display.Bold(display.Blue(p.providerName)))
-	s, err := p.Quota()
-	if err != nil || s == nil || s.Billing != BillingPlan {
-		why := "unavailable"
-		if s != nil && s.Err != "" {
-			why = s.Err
-		}
-		fmt.Printf("%s %s\n", display.Dim("Usage:      "), display.Red("("+why+")"))
-		fmt.Printf("%s check usage at %s\n", display.Dim("            "), display.Cyan(opencodeGoConsoleURL))
-		listConfigModels(p.cfg.Models)
-		return nil
-	}
-	fmt.Printf("%s %s\n", display.Dim("Plan:       "), display.Magenta(display.Or(s.Plan, "OpenCode Go subscription")))
-	DecorateExhaustionEta(p.providerName, s)
-	for _, w := range s.Windows {
-		line := formatQuotaWindowLine(w)
-		if w.Ultimate {
-			line += exhaustionHint(s.ExhaustionEta, time.Now())
-		}
-		fmt.Println(line)
-	}
-	return nil
+	return printPlanUsage(
+		p.providerName,
+		"            ", "check usage at "+display.Cyan(opencodeGoConsoleURL),
+		"OpenCode Go subscription",
+		p.cfg.Models,
+		p.Quota,
+		false,
+		func(s *QuotaSnapshot) {
+			for _, w := range s.Windows {
+				printQuotaWindowLine(w, s.ExhaustionEta)
+			}
+		},
+	)
 }
 
 // openCodeGoUsageWindow is one window object of the /usage envelope. Percent
@@ -392,7 +347,7 @@ func ParseOpenCodeGoUsage(body []byte, account string) (*QuotaSnapshot, error) {
 	// degrade to BillingUnknown so the scheduler falls back to priority
 	// ordering rather than a bogus surplus; the console link keeps `usage`
 	// actionable.
-	if !hasUltimate(s.Windows) {
+	if ultimateWindow(s) == nil {
 		s.Billing = BillingUnknown
 		s.RemainingPct = -1
 		s.Notes = append(s.Notes, "Console & usage: "+opencodeGoConsoleURL)

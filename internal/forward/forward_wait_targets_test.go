@@ -6,8 +6,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"model-proxy/internal/targetexec"
 )
 
 // The 2026-12-07 all-targets-failed burst (277 terminal 502s): the head
@@ -73,15 +71,15 @@ func saturatedSiblingRoute(t *testing.T) (*harness, *fakeUpstream, *fakeUpstream
 func TestServeTriedHeadAndSaturatedSiblingWaitsForASlot(t *testing.T) {
 	h, head, busy, cfg := saturatedSiblingRoute(t)
 	gate := newFakeHealthGate()
-	h.svc.NewHealthGate = func(Snapshot) targetexec.HealthGate { return gate }
-	gate.RecordConcurrencyLimit("busy", 1, 0, 1) // a one-slot sibling
-	held, _ := gate.TakeInflight("busy")         // whose slot is taken
+	h.svc.NewState = func(Snapshot, Runtime) State { return gate }
+	gate.RecordConcurrencyLimit("busy", RateLimitDecision{ConcurrencyLimit: 1}) // a one-slot sibling
+	held, _ := gate.TakeInflight("busy")                                        // whose slot is taken
 	h.saturate("busy")
 	h.state.freeProviders = map[string]bool{"head": true} // the failed head is not what the wait is for
 	waits := 0
 	h.state.waitSlot = func(time.Duration) (bool, bool) {
 		waits++
-		gate.ReleaseInflight(held, targetexec.InflightNoVerdict) // the sibling's request completes
+		gate.ReleaseInflight(held, InflightNoVerdict) // the sibling's request completes
 		return true, false
 	}
 
@@ -182,27 +180,5 @@ func TestServeUnfitDroppedSiblingDoesNotParkTheRequest(t *testing.T) {
 	}
 	if h.state.waitSaw("busy") {
 		t.Errorf("the wait layer was asked about the unfit sibling: %v", h.state.waitQueried)
-	}
-}
-
-// TestServeGradedRouteDoesNotWaitOnSiblingOutsideTheSelectedGrade: a strict
-// grade policy admits the selected grade only. A saturated target of another
-// grade that the scheduler left out is not a candidate either.
-func TestServeGradedRouteDoesNotWaitOnSiblingOutsideTheSelectedGrade(t *testing.T) {
-	h, head, busy, cfg := saturatedSiblingRoute(t)
-	cfg.Routes["m"] = []RouteTarget{{Provider: "head", Model: "fast"}, {Provider: "busy", Model: "strong"}}
-	cfg.RoutePolicies = map[string]RoutePolicy{"m": gradePolicy("strict")}
-	h.svc.Schedule = droppingSchedule(func(t RouteTarget) bool { return t.Provider == "busy" })
-	h.saturate("busy")
-	waits := 0
-	h.state.waitSlot = func(time.Duration) (bool, bool) { waits++; return true, false }
-
-	followUp := `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"more"}]}`
-	w := h.serve(h.snapshot(cfg), "openai", "/v1/chat/completions", followUp, nil)
-	if w.Code != http.StatusBadGateway || waits != 0 || busy.hits() != 0 {
-		t.Fatalf("status = %d waits = %d busy hits = %d, want 502 with no wait and no dispatch outside the selected grade", w.Code, waits, busy.hits())
-	}
-	if head.hits() != 1 {
-		t.Errorf("selected-grade head hits = %d, want 1 (answered at the end of the first pass)", head.hits())
 	}
 }

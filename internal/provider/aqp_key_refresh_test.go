@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -60,9 +59,7 @@ func newAqpKeyRig(t *testing.T, keys ...string) (*aqpKeyRig, *AqpKeyProvider) {
 		})
 	}))
 	t.Cleanup(srv.Close)
-	store := filepath.Join(t.TempDir(), "store.json")
-	writeSSOCookie(t, store, "SSO_C=x")
-	p := NewAqpKeyProvider(srv.URL, store)
+	p := NewAqpKeyProviderWithStore(srv.URL, &memOAuthStore{blob: []byte(`{"sso_session_cookie":"SSO_C=x"}`)})
 	p.now = func() time.Time {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -215,6 +212,8 @@ func TestAqpKeyColdStartMintIsSingleFlight(t *testing.T) {
 	rig, p := newAqpKeyRig(t, "k1")
 	rig.holdMints()
 	const requests = 5
+	waiters := make(chan struct{}, requests)
+	p.onWaitMint = func() { waiters <- struct{}{} }
 	results := make(chan string, requests)
 	for i := 0; i < requests; i++ {
 		go func() {
@@ -225,7 +224,16 @@ func TestAqpKeyColdStartMintIsSingleFlight(t *testing.T) {
 			results <- got
 		}()
 	}
-	rig.awaitMint(1) // a mint is under way, held
+	rig.awaitMint(1) // 1 owner is minting
+	// Wait for the other 4 goroutines to actually block on the shared mint
+	// before releasing it, proving single-flight contention deterministically.
+	for i := 0; i < requests-1; i++ {
+		select {
+		case <-waiters:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d of %d waiters joined the shared mint", i, requests-1)
+		}
+	}
 	rig.releaseMints()
 	for i := 0; i < requests; i++ {
 		select {
@@ -293,12 +301,19 @@ func TestAqpKeyRefreshWaitsForAMintARequestOwns(t *testing.T) {
 
 	// The background pass finds no key and that mint in flight: it waits for
 	// it — it starts none of its own — and leaves when its context ends.
+	waitEntered := make(chan struct{}, 2)
+	p.onWaitMint = func() { waitEntered <- struct{}{} }
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan error, 1)
 	go func() {
 		_, err := p.RefreshKeyIfDue(ctx)
 		stopped <- err
 	}()
+	select {
+	case <-waitEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled background pass never waited on the in-flight mint")
+	}
 	cancel()
 	select {
 	case err := <-stopped:
@@ -317,6 +332,11 @@ func TestAqpKeyRefreshWaitsForAMintARequestOwns(t *testing.T) {
 		refreshed <- ok
 		failed <- err
 	}()
+	select {
+	case <-waitEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("staying background pass never joined the in-flight mint")
+	}
 	rig.releaseMints()
 	select {
 	case got := <-first:

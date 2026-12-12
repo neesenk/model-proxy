@@ -1,8 +1,6 @@
 package provider
 
 import (
-	"net/http"
-	"path/filepath"
 	"testing"
 )
 
@@ -11,7 +9,7 @@ import (
 func newTestDeepSeek(t *testing.T) *DeepSeekProvider {
 	t.Helper()
 	return &DeepSeekProvider{
-		ApiKeyBase: &ApiKeyBase{authFile: filepath.Join(t.TempDir(), "deepseek_apikey.json")},
+		ApiKeyBase: &ApiKeyBase{},
 		cfg:        &Config{OpenAIBaseURL: "https://api.deepseek.com"},
 	}
 }
@@ -44,21 +42,8 @@ func TestDeepSeekAuthHeaders_BothSchemes(t *testing.T) {
 	if err := p.SaveKey("sk-test-123"); err != nil {
 		t.Fatalf("SaveKey: %v", err)
 	}
-	for _, tc := range []struct{ name, url string }{
+	assertDualAuthHeaders(t, p, "sk-test-123", []struct{ name, url string }{
 		{"openai leg /chat/completions", "https://api.deepseek.com/chat/completions"},
 		{"anthropic leg /v1/messages", "https://api.deepseek.com/anthropic/v1/messages"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req, _ := http.NewRequest("POST", tc.url, nil)
-			if err := p.AuthHeaders(req); err != nil {
-				t.Fatalf("AuthHeaders: %v", err)
-			}
-			if got := req.Header.Get("Authorization"); got != "Bearer sk-test-123" {
-				t.Errorf("Authorization: got %q, want %q", got, "Bearer sk-test-123")
-			}
-			if got := req.Header.Get("x-api-key"); got != "sk-test-123" {
-				t.Errorf("x-api-key: got %q, want %q", got, "sk-test-123")
-			}
-		})
-	}
+	})
 }

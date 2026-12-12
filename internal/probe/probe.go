@@ -5,7 +5,7 @@
 // daemon's startup capability probing, `models refresh` and `wire record`.
 // Provider construction and credential binding stay in the application. This
 // package executes the exchanges and reads each answer's vendor/common
-// meaning (classifyProbeReply → targetexec.ClassifyFailure) into the leg's
+// meaning (classifyProbeReply → provider.ClassifyFailure) into the leg's
 // Translation; what that means for routing — model-protocol verdicts, causes
 // and retry policy — is internal/runtime/wirecap's.
 package probe
@@ -112,9 +112,8 @@ func CallableWithEvidence(ctx context.Context, client *http.Client, prov configd
 			legs = append(legs, legReq{prov.OpenAIBaseURL, "/chat/completions", provider.OpenAIProbeBody(modelID)})
 		}
 	case prov.DecisionsBaseURL != "":
-		// A pure-decisions provider (typesafe: no chat bases) is probed on its
-		// decisions base with the impl's own ProbeRequest shape (System One),
-		// never rewritten.
+		// Pure decisions-protocol provider (typesafe): probe its decisions base
+		// with the impl's own System One ProbeRequest.
 		legs = append(legs, legReq{prov.DecisionsBaseURL, pr.Path, pr.Body})
 	default:
 		// No base at all: keep the historic request shape so Do surfaces the

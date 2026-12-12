@@ -283,8 +283,8 @@ func TestSha256hex(t *testing.T) {
 // --- backupDir ---
 
 func TestBackupDir(t *testing.T) {
-	got := takeover.BackupDir("/home/user/.config/foo/config.yaml")
-	want := "/home/user/.config/foo/.model-proxy"
+	got := takeover.BackupDir(filepath.FromSlash("/home/user/.config/foo/config.yaml"))
+	want := filepath.FromSlash("/home/user/.config/foo/.model-proxy")
 	if got != want {
 		t.Errorf("backupDir=%q want %q", got, want)
 	}

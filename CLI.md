@@ -22,9 +22,9 @@
 其 `applicationRuntime` 在配置和进程日志准备后构造 `Proxy`、调用
 `startRuntimeServices`、装配 mux/Web、投影 reload、交出 transport task，并以
 `Close` 结束 Proxy 生命周期。可复用 HTTP drain primitive 留在
-`internal/cli/serve/shutdown.go`；daemon/supervisor 的 signal 与 pid/probe 编排位于
-`internal/cli/serve/supervisor.go`。child process
-detach 属性的平台差异位于 `internal/cli/serve/detach_unix.go` / `internal/cli/serve/detach_windows.go`。
+`internal/cli/shutdown.go`；daemon/supervisor 的 signal 与 pid/probe 编排位于
+`internal/cli/supervisor.go`。child process
+detach 属性的平台差异位于 `internal/cli/detach_unix.go` / `internal/cli/detach_windows.go`。
 
 这是内部装配边界的收敛，不改变命令、输出或退出码。
 
@@ -113,7 +113,7 @@ detach 属性的平台差异位于 `internal/cli/serve/detach_unix.go` / `intern
 
 ### 全局选项
 
-- `--config <PATH>` — 配置文件路径。查找顺序：显式 > `~/.model-proxy/config.yaml` > `./config.yaml`。所有命令通用。
+- `--config <PATH>`（同样接受 `-config <PATH>`、`--config=<PATH>`、`-config=<PATH>`）— 配置文件路径。查找顺序：显式 > `~/.model-proxy/config.yaml` > `./config.yaml`。所有命令通用（`serve` 的 `ParseArgs` 缺省值同样通过 `ConfigPath(nil)` 按该顺序解析）。
 - `--log-file <PATH>` — 仅 `serve`：覆盖 config 的 `log_file`。
 - `-h, --help` — 打印帮助（顶层或 `model-proxy <cmd> -h` 打印 `cmdHelp[cmd]`）。
 
@@ -121,8 +121,8 @@ detach 属性的平台差异位于 `internal/cli/serve/detach_unix.go` / `intern
 
 `listen` 非 loopback 时 daemon 两个面都要求凭据（`web.auth`，见
 `docs/web-api.md`）。CLI 与 daemon 通信（`status`/`doctor --live`/`schedule`/
-`replay`/`pin`/`stats`/`models pull`/…）由共享客户端
-`internal/daemonctl` **自动附带**：命令加载 config 时（`cliframework.LoadCmdConfig`
+`replay`/`pin`/`stats`/`models pull`/…）由 `internal/cli` 的共享 daemon 客户端
+**自动附带**：命令加载 config 时（`LoadCmdConfig`
 → `ApplyProcessConfig`；`doctor` 自管错误处理、单独调用同一接线）读取
 `web.auth.admin_token_file` / `api_keys_file` 的首个 token，按请求路径选择面——
 `/api`、`/metrics`、`/debug` 带 admin token，`/v1`、`/mcp` 带 forward key，其余
@@ -136,7 +136,7 @@ x-api-key 时永不覆盖。`replay` 的回环 `/v1/*` 转发（CLI 与 `/api/re
 ## 1. `serve` — 启动代理
 
 ```
-serve [daemon|stop|reload|status] [--config PATH] [--log-file PATH]
+serve [daemon|stop|reload|status] [--config PATH|-config PATH|--config=PATH|-config=PATH] [--log-file PATH|--log-file=PATH]
 ```
 
 ### 子命令分发（`cli_serve.go` 的 `cmdServe`）
@@ -266,7 +266,7 @@ flush）；端口按 config.yaml 的 `listen:` 替换（本仓开发机为 15722
   防护)。默认关闭:heap profile 可能携带请求数据采样,仅调试时开启,配合
   `go tool pprof` 使用。
 - serve 进程在 `GOMEMLIMIT` 未设置时默认套 1GiB 软 GC 上限
-  (`internal/cli/serve/memlimit.go`,启动日志可见);操作者显式设置的
+  (`internal/cli/serve_args.go`,启动日志可见);操作者显式设置的
   `GOMEMLIMIT`(含经 supervisor 继承的)永远优先。常驻堆仅数十 MB,正常流量
   完全碰不到上限;它是历史堆失控(request-log indexer 整批持有 body、analytics
   逐行时区加载把 RSS 顶到数 GB)的保险丝——逼近时 GC 更勤快而非进程 OOM。
@@ -276,46 +276,41 @@ flush）；端口按 config.yaml 的 `listen:` 替换（本仓开发机为 15722
 ## 2. `takeover <client>` — 接管客户端配置
 
 ```
-takeover <client>   # client = 模板名（takeover list 查看）| all
-takeover list       # 可用模板:内置预设 + ~/.model-proxy/takeover-templates 覆盖
+takeover <client>   # client = claude | codex | kimi | opencode | pi | all
+takeover list       # 列出内置客户端及其协议、格式与配置文件路径
 ```
 
-逻辑（`internal/takeover/takeover.go` 的 `RunTakeover`）：备份每个客户端配置（verbatim + sha256 meta，幂等）到 `<configDir>/.model-proxy/`，再按**模板**改写指向代理。客户端集合来自模板解析（`internal/takeover` 的内嵌 presets + `~/.model-proxy/takeover-templates/<name>.yaml` 用户覆盖/新增，同名覆盖预设），不再读 config 的 `takeover:` 块（已移除，残留即报迁移错误）。模板声明：目标 `file`、`format`（json|toml|env）、`create`（文件不存在也接管，restore 删回不存在——stepcode 的可选 models.json、zcode 的 provider_config.json）、`base_url`（bare|v1）、`provider_id`、`proxy_url`（默认 http://<listen>）、格式专属补丁（json.set / toml.top_keys+sections / env.set，支持 `{{base_url}}/{{token}}/{{provider_id}}/{{display_name}}/{{proxy_url}}` 占位）与可选 `models:` 块（opencode/pi/kimi/zcode 等模型元数据形状，hydrate models.dev）。未知 client 名是硬错误（列出可用模板）。接管/还原在首个 mutation 前把操作意图写入 `<configDir>/.model-proxy/op-journal.json`（全部成功才删除；残留即上次中断，本次以 warning 透出并收敛），改写后按模板 drift 探针做回读校验（没落 key 当场报错）——契约细节见 `docs/client-takeover.md`「机制契约」。
+逻辑（`internal/takeover/takeover.go` 的 `RunTakeover`）：备份每个客户端配置（verbatim + sha256 meta，幂等保留首次原件）到 `<configDir>/.model-proxy/`，再用内置 Go 渲染函数幂等写入模型与 MCP 配置（契约见 `docs/client-takeover.md`）。未知 client 名为硬错误。
 
 ### 输出
 
-- **stderr**（`log.Printf`，每客户端两行）：
+- **stderr**（每客户端两行）：
   ```
   takeover <client>: <FILE> (backup -> <BAKDIR>/)
     ✓ <client> done
   ```
   `restore` 对应：`restore <client>: <FILE> (from <BAKDIR>/)` -> `  ✓ <client> restored`。
-- **stderr 跳过**（仅 `all`：某客户端配置文件不存在 -> agent 未安装时，跳过该客户端继续其余）：
+- **stderr 跳过**（仅 `all`：配置文件不存在或无备份时跳过继续其余）：
   ```
     ~ <client> skipped (config not present: <FILE>)
   ```
-  `restore all` 对应：`  ~ <client> skipped (no backup in <BAKDIR>/)`。单客户端（`takeover <client>`）缺文件仍是硬错误——`create: true` 模板（stepcode 的可选 models.json、zcode 的 provider_config.json）例外：缺文件也接管，以空 `.bak` + `created: true` meta 标记代替内容备份，restore 把文件删回"不存在"（`all` 仅当父目录存在即 agent 已安装时才创建）。
-- **stderr 告警**（仅带 models: 块的模板，某个模型无 models.dev 元数据时，每个模型一行）：
+  单名客户端缺文件或无备份仍是硬错误。
+- **stderr 告警**（写入模型元数据的客户端，某个模型无 models.dev 元数据时）：
   ```
   warning: model <MODEL> at <PROVIDER>: no models.dev metadata - wrote defaults (ctx=200000 out=16384 text-only)
   ```
-- **stderr 漂移警示**（改写成功后立即对本次接管的 client 复检 proxy 指针，复用 `doctor --live` 的模板化漂移检测；仅仍有漂移时每个 client 一行）：
-  ```
-    ⚠ <client> drift detected right after takeover: <FILE> points to <CURRENT>, want <EXPECTED>
-  ```
-  `guard.audit` 开启时按 doctor 同款语义追加一条 kind=drift 安全审计记录（agent=takeover，同日同 client 去重，见 §19）；审计追加失败只 stderr 提示。漂移不影响 exit code。`restore` 不做该校验（恢复原状是预期）。
 
-失败：`log.Fatal(err)` -> stderr + exit 1（config 加载失败 / 模板解析失败 / 未知 client / 备份失败 / 改写失败）。kimi 模板写 `~/.kimi-code/config.toml`：注入 `[providers."model-proxy"]`（`type = "openai"`，base_url 带 `/v1`）+ 每个暴露模型一个 `[models."<name>"]` 块；开启 `web.auth.api_keys_file` 后需把 `PROXY_MANAGED` 占位 key 换成文件里的真实 key。
+失败：`log.Fatal(err)` -> stderr + exit 1（config 加载失败 / 未知 client / 备份失败 / 改写失败）。
 
 ---
 
 ## 3. `restore <client>` — 还原客户端配置
 
 ```
-restore <client>   # client = 模板名（takeover list 查看）| all
+restore <client>   # client = claude | codex | kimi | opencode | pi | all
 ```
 
-逻辑（`internal/takeover/takeover.go` 的 `RunRestore`）：从 `<BAKDIR>/<client>.bak` verbatim 复制回原路径。输出同 §2 的 restore 行。失败：`log.Fatal` -> stderr + exit 1（无备份 -> `no backup for <client> in <BAKDIR>: ...`）。
+逻辑（`internal/takeover/takeover.go` 的 `RunRestore` / `RunRestoreReport`）：从 `<BAKDIR>/<client>.bak`（以及独立 MCP 文件的 `<client>-mcp.bak`）verbatim 复制回原路径；对于接管前不存在、由本次接管新建的 MCP 文件（记录 `<client>-mcp.created` 标记），restore 时一并删除该 MCP 文件与标记，并清理 Codex 的 `model-proxy-models.json`。输出同 §2 的 restore 行。失败：`log.Fatal` -> stderr + exit 1（无备份与创建标记 -> `no backup for <client> in <BAKDIR>: ...`）。
 
 ---
 
@@ -326,17 +321,15 @@ login <provider> [--label <name>] [--replace]
                  [--from-env VAR [--from-env-ak VAR --from-env-sk VAR] | --from-codex]
 ```
 
-逻辑（`internal/cli/login/login.go` 的 `CmdLogin`）：经 `RunProviderLogin` 按 `provider_id` 分派。aqp=SSO、codex=OAuth device flow、static/zhipu/deepseek/kimi-code/mimo/qwen-plan/step-plan/typesafe/openrouter/opencode-go=apikey 池、volcengine=apikey+AK/SK 三元组池。成功后 `MaybeReloadDaemon`（热重载运行中的 serve，无 daemon 时静默 no-op）。`add` 命令复用同一分派。
+逻辑（`internal/cli/login.go` 的 `CmdLogin`）：经 `RunProviderLogin` 按 `provider_id` 分派。aqp=SSO、codex=OAuth device flow、static/zhipu/deepseek/kimi-code/qwen-plan/step-plan/typesafe/openrouter/opencode-go=apikey 池、volcengine=apikey+AK/SK 三元组池。成功后 `MaybeReloadDaemon`（热重载运行中的 serve，无 daemon 时静默 no-op）。`add` 命令复用同一分派。
 
-包切分：`internal/cli/login` 只是交互 shell（命令编排、flag 解析、stdin 提示、终端输出、loopback 回调页、daemon nudge）；传输中立核心在 `internal/login`（codex device flow、AQP SSO 客户端、apikey/volcengine 池的校验/去重/写入/删除），Web 层（`internal/app`）与 shell 驱动同一核心。交互式输入 API key 时终端**明文回显**是有意的：stdin 同时服务管道/脚本输入（`echo key | model-proxy login …`），`term.ReadPassword` 会破坏非终端输入；凭据不会进入日志，回显只存在于用户自己的终端缓冲。
+包切分：`internal/cli`（`login.go`/`import.go`）只是交互 shell（命令编排、flag 解析、stdin 提示、终端输出、loopback 回调页、daemon nudge）；传输中立核心在 `internal/login`（codex device flow、AQP SSO 客户端、apikey/volcengine 池的校验/去重/写入/删除），Web 层（`internal/web`）与 shell 驱动同一核心。交互式输入 API key 时终端**明文回显**是有意的：stdin 同时服务管道/脚本输入（`echo key | model-proxy login …`），`term.ReadPassword` 会破坏非终端输入；凭据不会进入日志，回显只存在于用户自己的终端缓冲。
 
 ### 凭据存储后端（config `credentials:` 统一开关 + env override）
 
-两类凭据共用一个开关：config 顶层 `credentials: file|keychain`（默认 file），同时驱动 apikey 池与 codex/aqp OAuth store。env `MP_CRED_STORE`（`file|keychain|auto`）保留为**仅 OAuth 侧的显式 override**：优先级 env 非空 > config > 默认 file；`auto` = 按 keychain 可达性探测（收敛前的旧默认，现为 opt-in）。env 与 config 不一致时 `config check` 和启动/reload 日志各打一行，列出两侧生效值与来源（env/config/default）。
+全部凭据池（apikey 与 OAuth 统一落 `<name>_apikeys.json`）由 config 顶层 `credentials: file|keychain`（默认 `file`）统一驱动：`file` 将秘密内联在 `0600` 池 JSON，`keychain` 经 `internal/accounts` 的 OS keychain 后端写入系统钥匙串、池文件只留元数据，后端不可达时 fail-closed 报错。切回 `file` 时自动按条目回迁明文并留 `.keychain-origin` 供后续删除清理。
 
-codex/aqp OAuth store 经 `credstore.Ref` 读写：`file` = 历史行为（0600 明文文件 + temp+fsync+rename 原子写）；`keychain` = 整 blob 一条 keychain 记录，后端不可达时 fail-closed 报错。keychain Save/Load 同时维护无秘密的 0600 `<path>.keychain-origin`（旧 keychain-only 条目首读补写）；首次读到遗留明文文件会懒迁移进 keychain 并把原文件改名为 `<path>.migrated.bak`（保留一代回滚）。OAuth blob 不做 keychain→file 自动回迁（与历史 env 切换一致）——切回 file 需重新 login；logout 在当前 keychain 模式或来源标记/迁移档案存在时清理 keychain，失败保留来源标记供跨模式重试，纯 file 历史不碰 keychain。
-
-apikey 池（`<name>_apikeys.json` 与遗留单账号文件）：`keychain` 模式下 `accounts.Store` 把 api_key/access_key/secret_key 逐条写入 OS keychain（经 credstore 的 entry API，service `model-proxy`，键 `<providerName>/<accountId>/<field>`），池文件只留 `{id, label, added_at}` 元数据；明文池与遗留文件在首次读取时懒迁移（池文件原地重写为纯元数据，遗留文件改名 `.migrated.bak`）。保存时先写 keychain 再写元数据；删除账号时先删 keychain 条目成功才落元数据，避免"元数据没了秘密还留钥匙串"的孤儿。keychain 不可达一律 fail-closed 报错，不静默回落明文。**反向回迁**：file 模式读到纯元数据池时按条目恢复；只有全部凭据完整且推导 ID 与原 metadata/keychain namespace 一致才写 0600 明文池，不完整 Volcengine AK/SK、缺条目或非规范 ID 均保留为 `ReloginNeeded`。普通 Save 不得遗漏尚未处理的 metadata ID；放弃账号需显式 logout。完整回迁先写无秘密、0600 的 `<pool>.keychain-origin`，读路径保留 keychain 副本；`Store.RemoveAccount`/`RemoveAllAccounts` 在 logout 时按标记清理，失败保留 pool/标记供重试，纯 file 无标记不碰 keychain。模式经 `accounts.SetProcessCredentialsMode` 在 config 加载点（`LoadCmdConfig`/`CmdLogin`/`config check`/serve 构造与 reload）同时应用到池后端与 credstore OAuth 模式，未加载 config 的调用点保持 file 默认。
+apikey 池（`<name>_apikeys.json` 与遗留单账号文件）：`keychain` 模式下 `accounts.Store` 把 api_key/access_key/secret_key 与 OAuth blob 逐条写入 OS keychain（service `model-proxy`，键 `<providerName>/<accountId>/<field>`），池文件只留 `{id, label, added_at}` 元数据；明文池与遗留文件在首次读取时懒迁移（池文件原地重写为纯元数据，遗留文件改名 `.migrated.bak`）。保存时先写 keychain 再写元数据；删除账号时先删 keychain 条目成功才落元数据，避免"元数据没了秘密还留钥匙串"的孤儿。keychain 不可达一律 fail-closed 报错，不静默回落明文。**反向回迁**：file 模式读到纯元数据池时按条目恢复；只有全部凭据完整且推导 ID 与原 metadata/keychain namespace 一致才写 0600 明文池，不完整 Volcengine AK/SK、缺条目或非规范 ID 均保留为 `ReloginNeeded`。普通 Save 不得遗漏尚未处理的 metadata ID；放弃账号需显式 logout。完整回迁先写无秘密、0600 的 `<pool>.keychain-origin`，读路径保留 keychain 副本；`Store.RemoveAccount`/`RemoveAllAccounts` 在 logout 时按标记清理，失败保留 pool/标记供重试，纯 file 无标记不碰 keychain。模式经 `accounts.SetProcessCredentialsMode` 在 config 加载点（`LoadCmdConfig`/`CmdLogin`/`config check`/serve 构造与 reload）同时应用到全部池文件，未加载 config 的调用点保持 file 默认。
 
 测试二进制默认解析为 file 模式，绝不触碰真实 keychain；keychain 语义测试用 `keyring.MockInit()` 内存 mock。
 
@@ -364,7 +357,7 @@ Once you've finished logging in (or the redirect above succeeded), come back her
 Login complete. You can now run `model-proxy serve`.
 ```
 
-### codex（OAuth device flow，`internal/cli/login/codex_login.go` 的 `runCodexLoginFlow`，由 `login.go` 的 `RunProviderLogin` 分派）
+### codex（OAuth device flow，`internal/cli/login.go` 的 `runCodexLoginFlow`，由 `login.go` 的 `RunProviderLogin` 分派）
 
 stdout：
 ```
@@ -381,10 +374,10 @@ Authorized. Exchanging code for tokens...
 You can now use codex-native models (gpt-5.5) through the proxy.
 ```
 
-### apikey 类（zhipu/deepseek/kimi-code/mimo/qwen-plan/step-plan/typesafe/openrouter/opencode-go，`runApiKeyLoginWithInput`）
+### apikey 类（zhipu/deepseek/kimi-code/qwen-plan/step-plan/typesafe/openrouter/opencode-go，`runApiKeyLoginWithInput`）
 
 - stdout 提示：`Enter API key for <PROVNAME>: `（stdin 读 key）。
-- stderr（当存在可校验端点时）：`Validating API key...`。校验端点由 `apiKeyValidationURL` 解析：配了 `usage_url` 的用它（zhipu/deepseek/**kimi-code** 均配；mimo 无计费端点故不配，回退 `/models`）；**未配 `usage_url` 的回退 `openai_base_url/models`**（qwen-plan 无公开用量接口，不配 `usage_url`；step-plan 虽有官方用量端点，默认 login 仍有意保持 `/models` 校验——`Quota()` 的 `/usage` 由 `openai_base_url` 派生、不依赖 `usage_url`，无需为此改配），openai base 也没有时回退 **`decisions_base_url/models`**（typesafe：纯 decisions provider）。校验 = GET 该端点 with `Authorization: Bearer <key>`；**401/403 或网络错误** → `login failed: validation failed: HTTP <N>: <BODY>`（exit 1，**不写池**）；其余状态码（200/404 等）= key 通过（写池）。usage 拒后的 `/models` 二次回退**只对能拒 key 的 /models 生效**：openrouter 的 `/models` 公开且忽略 Bearer（坏 key 也 200），usage 端点（`/api/v1/key`）拒了就是拒了（`provider.ModelsAuthless`，opencode-go 同列）。**`ModelsAuthless` 且无 `usage_url`**（opencode-go）时校验端点永远不能拒 key，登录跳过 Bearer GET、改用候选 key 发一次最小真实请求（provider `ProbeRequest` → `openai_base_url/chat/completions`，第一个 config 模型）：401/403/信封鉴权失败/网络错误 → `login failed: validation failed: …`（exit 1，不写池）；**429/5xx → 无法判定**（exit 1、不写池，报 `key validation inconclusive` 提示稍后重试——探测已被计费，但限流/上游故障说明不了 key 好坏）；其余状态放行——三态判定契约详见 backend-contracts.md。
+- stderr（当存在可校验端点时）：`Validating API key...`。校验端点由 `apiKeyValidationURL` 解析：配了 `usage_url` 的用它（zhipu/deepseek/**kimi-code** 均配）；**未配 `usage_url` 的回退 `openai_base_url/models`**（qwen-plan 无公开用量接口，不配 `usage_url`；step-plan 虽有官方用量端点，默认 login 仍有意保持 `/models` 校验——`Quota()` 的 `/usage` 由 `openai_base_url` 派生、不依赖 `usage_url`，无需为此改配），openai base 也没有时回退 **`decisions_base_url/models`**（typesafe：纯 decisions provider）。校验 = GET 该端点 with `Authorization: Bearer <key>`；**401/403 或网络错误** → `login failed: validation failed: HTTP <N>: <BODY>`（exit 1，**不写池**）；其余状态码（200/404 等）= key 通过（写池）。usage 拒后的 `/models` 二次回退**只对能拒 key 的 /models 生效**：openrouter 的 `/models` 公开且忽略 Bearer（坏 key 也 200），usage 端点（`/api/v1/key`）拒了就是拒了（`provider.ModelsAuthless`，opencode-go 同列）。**`ModelsAuthless` 且无 `usage_url`**（opencode-go）时校验端点永远不能拒 key，登录跳过 Bearer GET、改用候选 key 发一次最小真实请求（provider `ProbeRequest` → `openai_base_url/chat/completions`，第一个 config 模型）：401/403/信封鉴权失败/网络错误 → `login failed: validation failed: …`（exit 1，不写池）；**429/5xx → 无法判定**（exit 1、不写池，报 `key validation inconclusive` 提示稍后重试——探测已被计费，但限流/上游故障说明不了 key 好坏）；其余状态放行——三态判定契约详见 backend-contracts.md。
 - 重复 id 且非 `--replace` -> stdout 提示 `Account "<LABEL>" is already logged in. Replace its key? [y/N] `；答非 y -> `login cancelled`（exit 1）。
 - 成功 stdout：`✓ Saved account <MASKED_ID> (<LABEL>)`（绿）。
 
@@ -400,12 +393,12 @@ Volcengine Secret Access Key:
 - AK/SK 可缺省（仅 chat 账号），但**必须成对**：只填 AK 不填 SK（或反之）→ `login failed: AccessKey and SecretKey must both be set, or both be empty for a chat-only account`（exit 1，不落盘）。
 - 成功同 apikey：`✓ Saved account <MASKED_ID> (<LABEL>)`（绿）。
 
-### 凭据导入（`internal/cli/login/import.go`，免粘贴）
+### 凭据导入（`internal/cli/import.go`，免粘贴）
 
 两条非交互导入路径，成功后同样走 `MaybeReloadDaemon` 热重载。**安全约定：导入的 secret 值从不回显、不进日志/错误信息；错误只点名文件/字段/变量名；成功输出只有掩码账号 id。**
 
-- `login codex --from-codex`（`RunCodexImport`）：读取官方 codex CLI 登录态 `~/.codex/auth.json`（格式 `{"OPENAI_API_KEY", "tokens": {id_token, access_token, refresh_token, account_id}, "last_refresh"}`），三个 token 必须非空，经 `provider.WriteCodexAuthFile` 写入本代理的 `<provName>_oauth_auth.json`（`auth_mode=chatgpt`，`account_id` 缺省时从 id_token JWT 解析，`last_refresh` 沿用源文件）。仅对 `provider_id: codex` 的条目有效（其他 provider → `--from-codex is only valid for codex providers ...`，exit 1）；与 `--from-env*` 互斥。
-  - stdout：`✓ Imported codex CLI credentials → <AUTHFILE>` + `  account_id: <MASKED>` + 一行提示（导入的 access_token 可能已过期，代理在 refresh_token 有效时按需 refresh）。
+- `login codex --from-codex`（`RunCodexImport`）：读取官方 codex CLI 登录态 `~/.codex/auth.json`（格式 `{"OPENAI_API_KEY", "tokens": {id_token, access_token, refresh_token, account_id}, "last_refresh"}`），三个 token 必须非空，经 `login.AddOAuthAccount` 写入本代理的 `<provName>_apikeys.json` OAuth 池（`auth_mode=chatgpt`，`account_id` 缺省时从 id_token JWT 解析，`last_refresh` 沿用源文件）。仅对 `provider_id: codex` 的条目有效（其他 provider → `--from-codex is only valid for codex providers ...`，exit 1）；与 `--from-env*` 互斥。
+  - stdout：`✓ Imported codex CLI credentials → pool <provName> (account <MASKED>)` + 一行提示（导入的 access_token 可能已过期，代理在 refresh_token 有效时按需 refresh）。
   - 文件缺失 → `codex CLI credentials not found at <PATH> (run \`codex login\` first, ...)`；非法 JSON → `<PATH> is not valid JSON (...)`（不引用文件内容）；缺 token → `<PATH> is missing tokens.<FIELD> (...)`；apikey 模式（有 `OPENAI_API_KEY` 无 tokens）→ `<PATH> is an apikey-mode codex CLI login ...`（改用交互 device flow）。均 exit 1、不落盘。
 - `login <provider> --from-env VAR`（`runFromEnvLogin`）：apikey 类 provider 从环境变量读 key，之后与交互登录完全同路（校验、去重、`--label`/`--replace`、重复 id 的 stdin 确认）。变量不存在或为空 → `environment variable <VAR> is not set or empty`（exit 1）。codex/aqp 不支持（报错并提示 `--from-codex`/SSO）。
 - volcengine 追加 `--from-env-ak VAR` / `--from-env-sk VAR`（可选、成对，语义同交互）：三值全从环境读，**不触发 AK/SK 的 stdin 提示**（`runVolcengineLoginFromEnv`）；单独用 ak/sk flag 而无 `--from-env`、或对非 volcengine 用 ak/sk flag 均报错 exit 1。
@@ -420,10 +413,10 @@ add <preset> [--config PATH] [--label NAME] [--replace]
              [--api-key-env ENV] [--yes]
 ```
 
-逻辑（`internal/cli/presets/presets.go`）：
+逻辑（`internal/cli/presets.go`）：
 
 - 目录**派生自内置注释模板**（`configdomain.DefaultConfigYAML`），过滤到已注册实现的 provider_id；`aqp` 因内网 SSO 端点不进公共目录。模板即权威，无第二份 endpoint/模型知识。
-- `add`：① 干跑合并——算出"模板 provider 条目并入 provider store 后"的 effective 配置（`PreviewMergeBlock`，与 `MergeBlock` 同一合并逻辑）并校验，**不落盘**；② 歧义门——对合并后 effective 配置计算：preset 模型同时出现在其他已配置 provider 且无显式 `routes:` 条目时，非 TTY 拒绝 exit 1（提示 `--yes`），TTY 询问 y/N；拒绝时 store 与 config.yaml 都字节不变（无凭据的 provider 条目绝不能进入下一次 reload）；③ 门通过才经 `MergeBlock` 写入 provider.json store（同一 mutation 吸收并剥离 config.yaml 残留的 `providers:` 段；条目已存在则跳过，幂等）；④ 复用 `login.RunProviderLogin` 登录；⑤ `MaybeReloadDaemon` 热重载；⑥ 打印 `model-proxy test <首个模型>` 下一步。
+- `add`：① 干跑合并——算出"模板 provider 条目并入 provider store 后"的 effective 配置（`PreviewMergeBlock`，与 `MergeBlock` 同一合并逻辑）并校验，**不落盘**；② 歧义门——对合并后 effective 配置计算：preset 模型同时出现在其他已配置 provider 且无显式 `routes:` 条目时，带 `--yes` 直接打印 `! <msg>` 告警并放行（即使 stdin 非交互），否则交互式 TTY 先打印 `! <msg>` 告警再询问 `Proceed anyway? [y/N] `，非 TTY 则拒绝 exit 1（提示 `--yes`）；拒绝时 store 与 config.yaml 都字节不变（无凭据的 provider 条目绝不能进入下一次 reload）；③ 门通过才经 `MergeBlock` 写入 provider.json store（条目已存在则跳过，幂等）；④ 复用 `login.RunProviderLogin` 登录；⑤ `MaybeReloadDaemon` 热重载；⑥ 打印 `model-proxy test <首个模型>` 下一步。
 - `--api-key-env ENV`：从环境变量读 API key（脚本化，不落 stdin 历史）。变量为空 -> stderr 报错 exit 1。
 - 未知 preset -> stderr 列出全部可用 preset + exit 1。config.yaml 不存在 -> 提示 `config init` + exit 1。
 
@@ -461,7 +454,7 @@ logout <provider> [--label <name>] [--all]
 usage [provider]   # 无参数 = 所有已配置 provider
 ```
 
-逻辑（`internal/cli/stats/usage.go` 的 `CmdUsage` -> `PrintProviderUsage` -> `provider.Provider.Usage()`）：无参数时
+逻辑（`internal/cli/usage.go` 的 `CmdUsage` -> `PrintProviderUsage` -> `provider.Provider.Usage()`）：无参数时
 按 provider 名排序逐个打印，块间用 `usageDivider` 分隔。未知 provider -> stderr
 `unknown provider ...` + exit 1。
 
@@ -504,7 +497,6 @@ Provider:   <PROVNAME>
 | volcengine (`VolcengineProvider.Usage`) | 无 AK/SK：`Note:` 说明 + 列 config 模型；有 AK/SK：`Plan: <PLAN_TYPE>` + `AFPFiveHour/Daily/Weekly/Monthly` 各窗口 Quota/Used/Remaining/ResetTime |
 | kimi-code (`KimiCodeProvider.Usage`) | `Plan:       Kimi Code membership`；`Weekly limit`（Ultimate，7d）+ `5h limit`（Short，5h）+ 其他限额窗口（带进度条/重置时间）+ `Extra usage`/`Monthly cap` 钱包窗口（`n/a`）。取自 `/usages`。拉取失败：`Usage:      (<ERR>)`（红色；错误串为空时打印 `(unavailable)`) + 控制台提示 + 列 config 模型 |
 | step-plan (`StepPlanProvider.Usage`) | `Plan:       <套餐名>`（上游给了才打）；窗口行 `Step Plan Credit`（有 Credit 桶时；Ultimate：全部桶聚合为一条进度条，可带重置时间/耗尽 ETA）及其下的 `Usage:` 数字行；Notes：`Call eligibility: …`（调用资格及上游给的原因）、`Credit bucket <type>: <remaining> / <total> remaining[; expires at …]`（逐桶余量与到期，至多 8 条）、`Subscription expires at …`、`Plan state: …`（非 known 时）、`Usage & subscription: <控制台 URL>`（补充入口）。取自 `GET <openai_base_url>/usage`（官方 `/step_plan/v1/usage`）。拉取失败：`Usage:      (<ERR>)`（红色）+ `Details:    <控制台 URL>` + 列 config 模型 |
-| mimo (`MiMoProvider.Usage`) | `Billing:    pay-as-you-go (no API-key billing endpoint)`；`Usage:` 两行 Notes（控制台 URL）+ 列 config 模型（qwen-plan 同模式；余额端点走浏览器 SSO cookie，API key 拿不到） |
 | openrouter (`OpenRouterProvider.Usage`) | `Account:   <key label>`；`Billing:   prepaid credits (pay-as-you-go)`；窗口行：Key credit cap（可选，带剩余百分比）/ Spend (today|this week|this month)（带 UTC 重置倒计时）/ Free-model req/day；Notes：充值页 URL（+free tier 标记）。取自 `GET /api/v1/key` |
 | opencode-go (`OpenCodeGoProvider.Usage`) | `Plan:       OpenCode Go`；窗口行 `5h limit`/`Weekly limit`（Short，5h/7d）+ `Monthly limit`（Ultimate，带进度条/重置时间/耗尽 ETA）。取自 `GET <openai_base_url>/usage`（percent=已用百分比；端点未公开）。拉取失败：`Usage:      (<ERR>)`（红色；错误串为空时打印 `(unavailable)`) + 控制台提示 + 列 config 模型 |
 
@@ -544,8 +536,7 @@ stdout：`models.dev catalog refreshed: <N> unique models, etag <ETAG>`。网络
 ### `models refresh <provider> [--force]`（`cmdModels` refresh 分支 + `probeAndWriteModelsWithUpstream`）
 
 写回目标：`~/.model-proxy/provider.json`（provider store，`WriteProviderModels` →
-`providerstore.Mutate`——锁内 RMW + 整体 effective 校验 fail-closed）。同一 mutation 会
-吸收 config.yaml 残留的 `providers:` 段（并入 store 后剥离，时间戳备份），随后
+`providerstore.Mutate`——锁内 RMW + 整体 effective 校验 fail-closed），随后
 `maybeReloadDaemon` 热重载。
 
 候选集：`FetchModels()` 成功 -> `mergeModelIDs(existing, fetched)`；**`FetchModels` 失败（无 `/models` 端点 / 未登录 / 网络错）-> fallback**：stderr 通知 + `mergeStringIDs(existing, routeModelsForProvider(cfg, prov))`。然后统一走 `probeAndWriteModels`。
@@ -576,7 +567,7 @@ provider: <PROVNAME>: <N> models
 ```
 列宽：MODEL ID 26 / NAME 20 / CTX 10 / OUTPUT 8 / INPUT MODALITIES 18 / SRC 10 / PROTOCOLS 12。空集 -> stdout `(no models)`（黄）。`PROTOCOLS` 直接取本次探测刚算出的矩阵（不经文件往返），渲染规则同 `models` 列表。**NAME 列优先显示上游自报的 display name**（本次 fetch 的 live 数据，仅 ModelInfoLister provider 有），回落到 id——上游在稳定 id 背后换模型时，这里是唯一可见信号。
 
-**探测与 model_caps.json**：`checkProviderModels` 对每个候选 id 跑 3 协议矩阵探测（`probe.ProbeModelProtocols`：chat / anthropic / responses 腿，anthropic 腿仅在配置 `anthropic_base_url` 时探测），每腿经 `wirecap.ClassifyModelStatus` 归类 Yes/No/Unknown。**已配置模型任一腿 Yes 即保留；没有任何被探测腿结论 No（全部被探测腿 Unknown——瞬态 429/5xx/auth）也保留**（无否定信息不得当成不可调用写回删除——allProbeFailed 兜底只保护已配置模型，护不住单个被限流的模型；未配置 base 的腿是定义上 No，不算否定证据）；**新模型必须至少一腿 Yes 才写入**，其余 drop 或进入 pending（operator disabled 的 model 不探测且无条件保留——disable 是轮换选择不是能力事实，其已存 verdict 原样保留在 model_caps.json；探全失败的 safety net 只按被探测子集判定，disabled rider 不掩盖探测中断）。decisions 协议的 provider（typesafe，无 chat base）不走矩阵：每个候选用实现自己的 System One 探测（`probe.CallableWithEvidence`），单个探测经同一个 `ClassifyModelStatus` 归类、适用同一条保留规则——只有 No（404 / 模型级拒绝措辞）才 drop，已配置模型的瞬态 429/5xx/auth 与网络错误都是 Unknown 而保留，新模型仍须该探测答出 Yes 才写入——decisions 在 chat 矩阵里没有腿，这份肯定证据不体现在矩阵上，探测步骤另以「已证明可调用」的集合（`callable`）把它交给新模型规则与 upstream 台账的 `callable` 字段（2026-12-09 之前新模型规则从矩阵腿上读证据，decisions 的新模型因此一律进 pending、写不进配置）；且保留的模型照常进入返回矩阵与 model_caps.json（chat 三腿恒 No），不会因一次上游抖动从 `/api/models` 消失。已知限制：新 decisions 模型首次探测遇到瞬态失败（5xx/429/网络错误）时会进 pending，但台账的 `pending` 仍取自 no/no/no 矩阵、恒为 false，之后的默认 refresh 不再探测它，要 `--force` 才会重试。探测成功后把该 provider 的新鲜矩阵写入 `~/.model-proxy/model_caps.json`（fingerprint = `providerbuild.ProtocolConfigFingerprint`，best-effort：失败仅 stderr 告警，不影响 refresh；`perr` 时不写；同 fingerprint 下未知腿合并回已存结论——`wirecap.MergeOnUnknown`，瞬态 429/超时不再把已结论腿降级为 `? unknown`；provider 条目另有 `upstream` 台账（每模型的 `first_seen`/`last_seen`/`present`/`callable`/`dropped`/`pending`），供下次 diff 与默认跳过使用，fingerprint 变化时与矩阵一起失效；整文件读-改-写带 mtime 冲突守卫：写前发现文件被 daemon async persist 等并发写者改动时重新 Load 合并再写，不用旧快照覆盖别人的新 verdict），并在**模型集有变化、verdict 或 upstream 台账已成功落盘时** SIGHUP 运行中的 daemon（daemon reload 从磁盘重读 model_caps.json，否则 CLI 写入对运行中 daemon 不可见；落盘失败仅 stderr 告警且不通知——通知只会让 daemon 重读旧文件）。
+**探测与 model_caps.json**：`checkProviderModels` 对每个候选 id 跑 3 协议矩阵探测（`probe.ProbeModelProtocols`：chat / anthropic / responses 腿，anthropic 腿仅在配置 `anthropic_base_url` 时探测），每腿经 `wirecap.ClassifyModelStatus` 归类 Yes/No/Unknown。**已配置模型任一腿 Yes 即保留；没有任何被探测腿结论 No（全部被探测腿 Unknown——瞬态 429/5xx/auth）也保留**（无否定信息不得当成不可调用写回删除——allProbeFailed 兜底只保护已配置模型，护不住单个被限流的模型；未配置 base 的腿是定义上 No，不算否定证据）；**新模型必须至少一腿 Yes 才写入**，其余 drop 或进入 pending（operator disabled 的 model 不探测且无条件保留——disable 是轮换选择不是能力事实，其已存 verdict 原样保留在 model_caps.json；探全失败的 safety net 只按被探测子集判定，disabled rider 不掩盖探测中断）。探测成功后把该 provider 的新鲜矩阵写入 `~/.model-proxy/model_caps.json`（fingerprint = `providerbuild.ProtocolConfigFingerprint`，best-effort：失败仅 stderr 告警，不影响 refresh；`perr` 时不写；同 fingerprint 下未知腿合并回已存结论——`wirecap.MergeOnUnknown`，瞬态 429/超时不再把已结论腿降级为 `? unknown`；provider 条目另有 `upstream` 台账（每模型的 `first_seen`/`last_seen`/`present`/`callable`/`dropped`/`pending`），供下次 diff 与默认跳过使用，fingerprint 变化时与矩阵一起失效；整文件读-改-写带 mtime 冲突守卫：写前发现文件被 daemon async persist 等并发写者改动时重新 Load 合并再写，不用旧快照覆盖别人的新 verdict），并在**模型集有变化、verdict 或 upstream 台账已成功落盘时** SIGHUP 运行中的 daemon（daemon reload 从磁盘重读 model_caps.json，否则 CLI 写入对运行中 daemon 不可见；落盘失败仅 stderr 告警且不通知——通知只会让 daemon 重读旧文件）。
 
 **stderr 摘要（`printFilterSummary`，列表之后）**：先空行；有 drop 时：
 ```
@@ -610,7 +601,7 @@ config init|print|check
 
 **交互式向导**（仅当 stdin 是真实 TTY；管道/重定向/`/dev/null` 保持上面的静态模板行为不变，脚本无感）：依次做四件事——
 
-1. 探测本机已安装的编程客户端（各 takeover 模板声明的 config 路径存在性——预设含 claude/opencode/codex/pi/stepcode/kimi/gemini-cli，复用 takeover 包的路径知识），列出探测结果；
+1. 探测本机已安装的编程客户端（内置 `takeover.Clients()` 声明的 config 路径存在性——含 `claude`/`codex`/`kimi`/`opencode`/`pi`，复用 takeover 包的路径知识），列出探测结果；
 2. 逐个询问启用哪些 provider（清单 = 内置模板 providers ∩ provider 注册表，不硬编码第二份），提示形如 `Enable zhipu (provider=zhipu, 10 models)? [y/N] `（一律默认 N，EOF = N）；
 3. 写出**最小 config.yaml**：只含选中 provider 的块（routes 全部自动推导）；落盘前重新 validate（fail-closed）。一个都没选 -> stderr `no providers selected — config.yaml not written` + exit 1；
 4. 探测到客户端时询问 `Take over detected client configs now (...)? [y/N] `，确认则当场执行 takeover（幂等备份机制与 `takeover` 命令相同）；最后打印下一步命令：每个选中 provider 的 `model-proxy login <name>`、（未执行 takeover 时）每个探测到客户端的 `model-proxy takeover <client>`、`model-proxy serve`、`model-proxy test <model>`（首个选中 provider 的首个模型，暴露名含 alias）。
@@ -643,12 +634,8 @@ route <EXPOSED>: <N> targets
       ...
     scheduling: threshold=<T> cooldown=<D> persist=<D> rate_backoff=<D> timeout=<D> dwell=<D>
     credentials: pools=<MODE> (<SOURCE>) oauth=<MODE> (<SOURCE>)
-    guard: secrets=<ACTION> known_secrets=<BOOL> decode=<BOOL> paths=<ACTION> audit=<BOOL>
-      audit_path: <PATH>
-      patterns: built-in tables (embedded) + <N> custom (<NAME>, ...)
-      extra_paths: <N>
   ```
-  guard 段为生效值（load 默认值已应用；`RenderGuardSummary`）：内置规则表嵌入在二进制里，只报「embedded」不报条数——这样 CLI 不需要依赖 internal/guard；自定义扩展（`guard.extra_patterns` 计数 + name 列表、`guard.extra_paths` 计数）来自 config 结构。`credentials:` 行报池/OAuth 两侧各自的凭据存储模式与来源（env/config/default）；env 与 config 不一致时其后追加黄色 `⚠` 提示行。
+  `credentials:` 行报池/OAuth 两侧各自的凭据存储模式与来源（env/config/default）；env 与 config 不一致时其后追加黄色 `⚠` 提示行。
 
 ### 通用
 
@@ -680,7 +667,7 @@ routes            # 列出全部暴露模型的推导路由表
 routes <model>    # 单个模型的路由详情
 ```
 
-逻辑（`internal/cli/status/routes.go` 的 `CmdRoutes`）：纯 config 计算（`routing.RouteTable` —— provider models 按暴露名聚合，alias 改名，priority 继承 provider；显式 `routes:` 覆盖同名推导路由），不访问 daemon。
+逻辑（`internal/cli/routes.go` 的 `CmdRoutes`）：纯 config 计算（`routing.RouteTable` —— provider models 按暴露名聚合，alias 改名，priority 继承 provider；显式 `routes:` 覆盖同名推导路由），不访问 daemon。
 
 ### stdout（列表模式）
 
@@ -717,7 +704,7 @@ route kimi-k3 — 4 target(s)
 schedule   # 查询运行中 daemon 的 GET /debug/schedule
 ```
 
-逻辑（`internal/cli/status/schedule.go` 的 `CmdSchedule`）：HTTP GET `http://<LISTEN>/debug/schedule`，10s 超时，渲染 `clicommon.RenderScheduleRoutes`（`internal/cli/clicommon/common.go`，与 `serve status` 共享）。
+逻辑（`internal/cli/status.go` 的 `CmdSchedule`）：HTTP GET `http://<LISTEN>/debug/schedule`，10s 超时，渲染 `RenderScheduleRoutes`（与 `serve status` 共享）。
 
 ### stdout（`renderScheduleRoutes`，每路由一块）
 
@@ -747,10 +734,10 @@ schedule   # 查询运行中 daemon 的 GET /debug/schedule
 ## 10. `stats` — 调用统计（需 daemon + web.enabled）
 
 ```
-stats [--from TIME] [--to TIME] [--provider P] [--model M] [--bucket B] [--granularity day|month] [--cost] [--json]
+stats [--from TIME] [--to TIME] [--provider P] [--model M] [--bucket B] [--granularity day|month] [--cost] [--by-agent] [--agent A] [--json]
 ```
 
-逻辑（`internal/cli/stats/stats.go` 的 `CmdStats` -> `RenderStats`）：GET `http://<LISTEN>/api/stats?...`，10s 超时。`--from`/`--to` = 相对时长（`1h`、`7d`）/ `now` / unix 秒 / RFC3339（相对形式在 CLI 侧按调用时刻换算成 unix 秒，`--to now` 留给 daemon 自己的 now，绝对形式原样透传——`clicommon.SetTimeWindow`，形式定义与 `audit` 同源；其它拼写在 CLI 侧报错、不发请求：stderr `✗ --from "<VALUE>": use now, a duration (1h, 7d), unix seconds, or RFC3339` + exit 1）；默认 60min 前..now；`--bucket` 仅展示聚合（`1m`/`10m`/`1h`，存储恒为 1 分钟）；`--json` 原样返回。
+逻辑（`internal/cli/stats.go` 的 `CmdStats` -> `RenderStats`）：GET `http://<LISTEN>/api/stats?...`，10s 超时。`--from`/`--to` = 相对时长（`1h`、`7d`）/ `now` / unix 秒 / RFC3339（相对形式在 CLI 侧按调用时刻换算成 unix 秒，`--to now` 留给 daemon 自己的 now，绝对形式原样透传——`SetTimeWindow`，形式定义与 `audit` 同源；其它拼写在 CLI 侧报错、不发请求：stderr `✗ --from "<VALUE>": use now, a duration (1h, 7d), unix seconds, or RFC3339` + exit 1）；默认 60min 前..now；`--bucket` 仅展示聚合（`1m`/`10m`/`1h`，存储恒为 1 分钟）；`--json` 原样返回。
 
 > `--granularity day|month` 或 `--cost` 任一存在时，改走 `/api/analytics`（按自然日/月聚合，存储恒为 1 分钟），表格头与列由 `formatAnalyticsTable` 渲染（见下）。两者都省略时输出与原 `stats` 完全一致。
 
@@ -800,7 +787,7 @@ provider         model               <day|month>     reqs      input    output  
 agent / model            reqs     input     output  cache_create  cache_read     total      lat     fail
 ```
 
-每行 = `<AGENT(24)> <reqs(8)> <input(10)> <output(10)> <cache_create(12)> <cache_read(11)> <total(10)> <lat(8)> <fail(8)>`（`compactNum`；`lat` 为流式应答的平均延迟，÷ `first_byte_count`），每个 agent 行下按 token 降序缩进列出其 per-(provider, model) 分解行。`--from`/`--to`/`--bucket` 仍适用；`--provider`/`--model`/`--agent` 过滤在此模式同样生效（作为 query 参数传给 `/api/agents` 由服务端过滤）。`--json` -> stdout 原始 `/api/agents` 响应（`AgentResp`）。agent 识别见 `DetectAgent`——按 `User-Agent`：`claude-cli`/`claude-code` -> `claude-code`，`codex` -> `codex`，`opencode` -> `opencode`，`pi/` -> `pi`；完全没有 UA 时才看 `x-claude-code-session-id`（带该头记 `claude-code`，否则 `unknown`）；其余 -> UA 派生标签（产品 token，如 `curl`），纯空白 UA 才是 `other`（权威定义见 `docs/web-api.md`「agent 维度」）。
+每行 = `<AGENT(24)> <reqs(8)> <input(10)> <output(10)> <cache_create(12)> <cache_read(11)> <total(10)> <lat(8)> <fail(8)>`（`compactNum`；`lat` 为流式应答的平均延迟，÷ `first_byte_count`），每个 agent 行下按 token 降序缩进列出其 per-(provider, model) 分解行。`--from`/`--to`/`--bucket` 仍适用；`--provider`/`--model`/`--agent`（支持 `--agent A` 与 `--agent=A`）过滤在此模式同样生效（作为 query 参数传给 `/api/agents` 由服务端过滤）。`--json` -> stdout 原始 `/api/agents` 响应（`AgentResp`）。agent 识别见 `DetectAgent`——按 `User-Agent`：`claude-cli`/`claude-code` -> `claude-code`，`codex` -> `codex`，`opencode` -> `opencode`，`pi/` -> `pi`；完全没有 UA 时才看 `x-claude-code-session-id`（带该头记 `claude-code`，否则 `unknown`）；其余 -> UA 派生标签（产品 token，如 `curl`），纯空白 UA 才是 `other`（权威定义见 `docs/web-api.md`「agent 维度」）。
 
 > 解析失败时，analytics 路径的报错为 `parse analytics response: <ERR>`（与 `/api/stats` 路径的 `parse stats response: <ERR>` 对应，见下节）。
 
@@ -819,7 +806,7 @@ agent / model            reqs     input     output  cache_create  cache_read    
 serve status [--logs [N]] [--json] [--config PATH]
 ```
 
-逻辑（`internal/cli/status/status.go` 的 `CmdServeStatus` -> `RenderStatus`）：GET `/api/status` + `/api/tokens`（带 `--logs` 再加 `/api/logs?tail=N`，默认 N=20）。`--json` 合并 `{status, tokens[, logs]}` 原样输出。
+逻辑（`internal/cli/status.go` 的 `CmdServeStatus` -> `RenderStatus`）：GET `/api/status` + `/api/tokens`（带 `--logs` 再加 `/api/logs?tail=N`，默认 N=20）。`--json` 合并 `{status, tokens[, logs]}` 原样输出。
 
 ### stdout（渲染，各段由 `appendSection` 以空行分隔）
 
@@ -919,7 +906,7 @@ config 无效 -> **stdout** `✗ config invalid:  <ERR>`（红）+ exit 1（`doc
 doctor --live [--config PATH]
 ```
 
-逻辑（`internal/cli/doctor/live.go` 的 `RenderDoctorLive`）：连 daemon `GET /api/status` + `GET /api/requests?errors=1&limit=5`，叠加本地 takeover 漂移检查（`<configDir>/.model-proxy/<client>.bak` 存在 = 已接管，校验该 client 配置里的 proxy 指针是否仍等于该 takeover 模板会写入的值——模板 `base_url`/`proxy_url` 推导，默认 `http://<listen>`），输出**结论先行**报告，回答「agent 为什么不动了」。对 daemon 纯只读；唯一磁盘副作用：检出漂移的 client 在 `guard.audit` 开启时追加一条安全审计记录（见 §19）。有 `--live` 时离线报告不再输出。
+逻辑（`internal/cli/doctor_live.go` 的 `RenderDoctorLive`）：连 daemon `GET /api/status` + `GET /api/requests?errors=1&limit=5`，叠加本地 takeover 漂移检查（`takeover.CheckDrift` 检查 `<configDir>/.model-proxy/<client>.bak` / `<client>-mcp.bak` / `<client>-mcp.created` 存在性，校验已接管 client 配置里的 proxy 指针是否仍等于期待写入的值），输出**结论先行**报告，回答「agent 为什么不动了」。对 daemon 与磁盘均纯只读。有 `--live` 时离线报告不再输出。
 
 ### stdout
 
@@ -959,8 +946,7 @@ Takeover
 - 结论区按严重度排序：✗ route 全灭 -> ⚠（pin / 配额将尽 / warnings / takeover 漂移）-> ✓ 健康 route 落点；无 ✗/⚠ 时首行 `✓ no problems found`。
 - route 全灭判定：schedule `ordered` 中 `available=true` 数为 0。daemon 的 decideOrder 只返回当前可调度目标（全灭时 `ordered` 为空），故 target 数与恢复时间候选由 CLI 端从生效路由表（推导 + 显式 routes）+ 池展开推导；`<CAUSE>` = `quota cooldown` / `daily cooldown` / `rate-limit cooldown` / `circuit breaker` / `model lock`，跨目标取最早恢复（模型锁按 target 的 model 精确匹配，数据源为 `/api/status` 的 `model_locks`）。
 - `request_log` 未开启时 Recent failures 节是一行 dim 提示（`request_log disabled — …`），不算错误；无任何失败记录时显示 `none recorded`。
-- takeover 三态：`not taken over`（无 .bak）/ `✓`（指针相符）/ `✗ drift`（指针不符、文件丢失或不可读；漂移细节进结论区）。漂移检查覆盖全部 takeover 模板，各 client 期望值与 takeover 写入完全一致：claude `env.ANTHROPIC_BASE_URL`、opencode `provider[<pid>].options.baseURL`（含 `/v1` 后缀）、codex `model_provider` + `[model_providers."<pid>"]` 的 `base_url`、pi/stepcode `providers[<pid>].baseUrl`（同 pi 形状）、zcode 规则数组里按 providerId 匹配到的 provider 规则的 `config.api.baseUrl`、hermes（`~/.hermes/config.yaml`）`providers.<pid>.base_url`、workbuddy 自定义模型数组里按 vendor 匹配到的条目 `url`、gemini-cli `GOOGLE_GEMINI_BASE_URL`（带 `/v1` 后缀）、kimi（`~/.kimi-code/config.toml`）`providers."<pid>".base_url`；mcp-only 模板（claude-mcp）无漂移探针，豁免漂移判定（`(no drift probe)`）。
-- 漂移审计：`guard.audit` 开启（默认）时，每个漂移 client 追加一条 `kind=drift`、`agent=doctor` 的安全审计记录（`seclog.AppendSync`），`detail` 只含 `client=<名> expected=<期望host> actual=<实际host>`——`net/url` 解析取 `Host`，永不含 URL 路径与查询串；无 scheme 的指针（`evil-host:8317/v1` 会被误解析为 scheme）回退取第一个 `/` 前的部分（过滤控制字符），非 URL 占位值（含空格/括号的 `(file missing)` 等）归一为 `(no-url)`。**同一 client 当天已有 drift 记录则不重复追加**（漂移通常持续到用户修复；去重查询失败不阻断追加）。`guard.audit: false` 不写；append 失败只降级为 stderr `⚠ security audit append failed: <ERR>`，doctor 输出与 exit code 不变。
+- takeover 三态：`not taken over`（无备份或创建标记）/ `✓`（指针相符）/ `✗ drift`（指针不符、文件丢失或不可读；漂移细节进结论区）。漂移检查覆盖全部 5 个内置客户端，各 client 期望值与 takeover 写入完全一致：claude `env.ANTHROPIC_BASE_URL`、opencode `provider[<pid>].options.baseURL`（含 `/v1` 后缀）、codex `model_provider` + `[model_providers."<pid>"]` 的 `base_url`、pi `providers[<pid>].baseUrl`、kimi（`~/.kimi-code/config.toml`）`providers."<pid>".base_url`；仅 MCP 接管的客户端（无 `<client>.bak` 只有 `<client>-mcp.bak` 或 `<client>-mcp.created`）豁免模型指针漂移判定。
 
 ### 失败（stderr `✗ <ERR>` + exit 1）
 
@@ -974,7 +960,7 @@ Takeover
 test <model> [--config PATH]
 ```
 
-逻辑（`internal/cli/models/test.go` 的 `CmdTest`）：离线解析 `<model>` 的路由目标（生效路由表 = 推导聚合 + 显式 routes 覆盖，按 priority 升序），对**每个**目标由 `probeRouteTarget` 调用 `internal/probe.Exchange` 发一次真实最小上游请求（复用 `models refresh` 的 per-provider base/path/auth 接线）。不查询/不改动运行态。
+逻辑（`internal/cli/models_test_cmd.go` 的 `CmdTest`）：离线解析 `<model>` 的路由目标（生效路由表 = 推导聚合 + 显式 routes 覆盖，按 priority 升序），对**每个**目标由 `probeRouteTarget` 调用 `internal/probe.Exchange` 发一次真实最小上游请求（复用 `models refresh` 的 per-provider base/path/auth 接线）。不查询/不改动运行态。
 
 ### stdout（每目标一行）
 
@@ -994,7 +980,7 @@ mcp test <name> [--config PATH]
 ```
 
 管理 config `mcp:` 节声明的 MCP 网关服务器（daemon 经 `/mcp/<name>` 暴露，见
-`docs/research/design-mcp-gateway.md`）。实现：`internal/cli/mcp`；握手（initialize +
+`docs/architecture/mcp.md`）。实现：`internal/cli/mcp.go`；握手（initialize +
 notifications/initialized + tools/list，JSON 与 SSE 分帧响应都支持）归
 `internal/mcp.Probe`。出站代理与 daemon 转发同一解析顺序：`mcp.<name>.proxy_url` → 所属 provider 的
 `proxy_url` → 全局链（同 `/mcp/<name>` 的 `mcpClientFor`，规则见 `docs/architecture/mcp.md`「CLI」）。
@@ -1036,7 +1022,7 @@ mcp-server <name>
 JSON-RPC 2.0）。设计用途是网关的 `transport: stdio` 子进程：config 以
 `command: [<model-proxy 路径>, mcp-server, <name>]` 引用**同一份已部署二进制**，
 凭据经 `env: {…: "${account.api_key}"}` 模板注入——不引入 npx/node 外部运行时，
-普通二进制重建即随车更新。实现：`internal/cli/mcpserver`；它直接持有注入的
+普通二进制重建即随车更新。实现：`internal/cli/deepseek.go` 的 `RunServer`；它直接持有注入的
 stdin/stdout（不经 `ProcessCommand` 适配器，网关交互契约测试对这类流式绑定持显式
 白名单）。
 
@@ -1064,7 +1050,7 @@ pin [<route> <provider>] [--ttl DUR] [--config PATH]
 unpin <route> [--config PATH]
 ```
 
-逻辑（`internal/cli/admin/pin.go` 的 `CmdPin`）：不改 yaml，临时把某路由钉到一个 provider。`pin` 经 `POST /api/pin` 由 `internal/web` transport 的 `CommandAPI` 写入 daemon 的 `internal/runtime.Manager`；`Manager.DecideOrder` 在 availability 过滤前对该路由做独占过滤——**只保留被钉 provider 的 target，不故障转移**（池化 provider 按父名钉，如 `zhipu` 钉住所有 `zhipu#<id>` 虚拟）。`--ttl` 到期 / `unpin` / daemon 重启即失效（纯内存）；operator pin 有意跨 config reload 保留。`pin`（无参数）`GET /api/pin` 列出活跃 pin；`unpin` `DELETE /api/pin?route=`。活跃 pin 在 `schedule` / `/debug/schedule` 每路由块标 `pinned: <PROVIDER> (<expires in …>)`。
+逻辑（`internal/cli/pin_health.go` 的 `CmdPin`）：不改 yaml，临时把某路由钉到一个 provider。`pin` 经 `POST /api/pin` 由 `internal/web` transport 的 `CommandAPI` 写入 daemon 的 `internal/runtime.Manager`；`Manager.DecideOrder` 在 availability 过滤前对该路由做独占过滤——**只保留被钉 provider 的 target，不故障转移**（池化 provider 按父名钉，如 `zhipu` 钉住所有 `zhipu#<id>` 虚拟）。`--ttl` 到期 / `unpin` / daemon 重启即失效（纯内存）；operator pin 有意跨 config reload 保留。`pin`（无参数）`GET /api/pin` 列出活跃 pin；`unpin` `DELETE /api/pin?route=`。活跃 pin 在 `schedule` / `/debug/schedule` 每路由块标 `pinned: <PROVIDER> (<expires in …>)`。
 
 ### stdout
 
@@ -1084,7 +1070,7 @@ unpin <route> [--config PATH]
 replay <id> --to <provider> [--config PATH]
 ```
 
-逻辑（`internal/cli/diag/replay.go` 的 `CmdReplay`）：从 daemon 的 `GET /api/requests/<id>` 取回原请求（method/path/body，需 `request_log.enabled`），再以 `x-mp-force-provider: <provider>` 头把同一 body 重发到 proxy（该头对**这一条请求**做一次性 provider 钉死，不动全局 pin），把新后端的响应写 stdout，用于并排对比。只能重放仍在可查窗口内的记录（热窗 `request_log.hot_retention`，见 `docs/web-api.md` 的 `/api/requests` 行）；全链失败（代理回 502/429）的请求其终态行同样保存请求体，可以重放。
+逻辑（`internal/cli/replay.go` 的 `CmdReplay`）：从 daemon 的 `GET /api/requests/<id>` 取回原请求（method/path/body，需 `request_log.enabled`），再以 `x-mp-force-provider: <provider>` 头把同一 body 重发到 proxy（该头对**这一条请求**做一次性 provider 钉死，不动全局 pin），把新后端的响应写 stdout，用于并排对比。只能重放仍在可查窗口内的记录（热窗 `request_log.hot_retention`，见 `docs/web-api.md` 的 `/api/requests` 行）；全链失败（代理回 502/429）的请求其终态行同样保存请求体，可以重放。
 
 ### stdout
 
@@ -1101,8 +1087,6 @@ replay <id> --to <provider> [--config PATH]
 - 记录无 body：`record <ID> has no captured request body`
 - 上游 ≥400：`✗ <BODY_TRUNC_400>`
 
-> 历史兼容：旧 request log 可能包含 `shadow:true`、`request_id: shadow-<原id>` 的记录。它们仍可在 Requests 页查看，`GET /api/requests` 继续支持 `shadow=only|exclude` 过滤，但 `replay` 会拒绝这些记录。顶层 Shadow 转发与聚合报告已移除，不再产生新的 Shadow 记录。
-
 ---
 
 ## 17. `unfreeze` / `freeze` — 清理 / 手动冻结 provider 状态（需 daemon + web.enabled）
@@ -1112,9 +1096,9 @@ unfreeze [provider] [--config PATH]
 freeze <provider> [--config PATH]
 ```
 
-逻辑（`internal/cli/admin/unfreeze.go` 的 `CmdUnfreeze`）：经 `POST /api/health/reset`（`internal/web` transport 的 `CommandAPI`）清 daemon 内存里的**冻结运行态**——熔断开路冷却、429 限频冷却（含 quota/daily 类的长冷却）、模型级锁定（model lockout）、学到的并发上限（上游明说的与推断的都清，在途计数不动）——目标 provider 下次请求立即重试，不再等冷却到期。不带参数清全部 provider；池化父名清其全部虚拟账号（同 pin 的匹配语义）。**不清** sticky、pin、已学习的剥参 blocklist（请求体知识，非冻结态），也不清转发路径的凭据拒绝记录（unfreeze 是「现在重试」，凭据并没有恢复——横幅、Accounts 标记与 Schedule 徽标常驻到该账号下一次 2xx，见 `docs/architecture/runtime-state.md`）。用于异常边界：账号已充值、429 误分类、上游窗口提前重置、并发上限学错等。请求体为空=清全部；**畸形 JSON 返回 400（防误清全部）**；清理后**同步落盘成功才返回 200**（否则 500）——持久化在 `quota_state.json` 的冻结态同步被清后状态覆盖，不会在下轮配额落盘前因重启复活。
+逻辑（`internal/cli/pin_health.go` 的 `CmdUnfreeze`）：经 `POST /api/health/reset`（`internal/web` transport 的 `CommandAPI`）清 daemon 内存里的**冻结运行态**——熔断开路冷却、429 限频冷却（含 quota/daily 类的长冷却）、模型级锁定（model lockout）、学到的并发上限（上游明说的与推断的都清，在途计数不动）——目标 provider 下次请求立即重试，不再等冷却到期。不带参数清全部 provider；池化父名清其全部虚拟账号（同 pin 的匹配语义）。**不清** sticky、pin、已学习的剥参 blocklist（请求体知识，非冻结态），也不清转发路径的凭据拒绝记录（unfreeze 是「现在重试」，凭据并没有恢复——横幅、Accounts 标记与 Schedule 徽标常驻到该账号下一次 2xx，见 `docs/architecture/runtime-state.md`）。用于异常边界：账号已充值、429 误分类、上游窗口提前重置、并发上限学错等。请求体为空=清全部；**畸形 JSON 返回 400（防误清全部）**；清理后**同步落盘成功才返回 200**（否则 500）——持久化在 `quota_state.json` 的冻结态同步被清后状态覆盖，不会在下轮配额落盘前因重启复活。
 
-`freeze`（`internal/cli/admin/freeze.go` 的 `CmdFreeze`，经 `POST /api/health/freeze`）是反向操作：把 provider 显式标记为 operator-frozen，调度永远跳过它，直到 `unfreeze` 清除。与熔断/限频不同，该冻结**无到期时间、成功/失败/限频记录均不清除**，并随 `quota_state.json` 的 `health` 段（`frozen: true`）落盘、按同一 config 指纹门控跨重启恢复。**freeze 必须显式指定 provider**（池化父名冻结其全部虚拟账号；也可直接冻结单个虚拟账号 `provider#id`）——没有 freeze-all（全冻结路由 = 自我断供，逃生口 unfreeze 才保留 no-arg = all）；不带参数是 usage 错误（exit 1），API 空/缺 `provider` 返回 400 `provider is required`。从未失败过的 provider（无 health 条目）也可冻结（惰性建条目）。**不动** sticky、pin、quota、模型锁与剥参 blocklist；unknown provider 名匹配为空。与 unfreeze 同样：畸形 JSON 返回 400，落盘成功才返回 200（否则 500，内存态已生效但持久化滞后）。全冻结路由的请求按既有 all-down 分类终局 502（frozen 不是 rate-limit 类 down 原因，无等待重试）。**MCP 网关同一语义**：`provider:` 型 server / 路由 target / Web 探测的账号选号都排除冻结账号（限速/熔断同样排除新流量）；已绑定会话的账号被冻结 → 清会话答 410 重新 initialize（瞬态冷却不打断绑定）；池全冻结答 503、路由工具声明者全冻结答 -32000（均点名 frozen，详见 `docs/architecture/mcp.md`）。
+`freeze`（`internal/cli/pin_health.go` 的 `CmdFreeze`，经 `POST /api/health/freeze`）是反向操作：把 provider 显式标记为 operator-frozen，调度永远跳过它，直到 `unfreeze` 清除。与熔断/限频不同，该冻结**无到期时间、成功/失败/限频记录均不清除**，并随 `quota_state.json` 的 `health` 段（`frozen: true`）落盘、按同一 config 指纹门控跨重启恢复。**freeze 必须显式指定 provider**（池化父名冻结其全部虚拟账号；也可直接冻结单个虚拟账号 `provider#id`）——没有 freeze-all（全冻结路由 = 自我断供，逃生口 unfreeze 才保留 no-arg = all）；不带参数是 usage 错误（exit 1），API 空/缺 `provider` 返回 400 `provider is required`。从未失败过的 provider（无 health 条目）也可冻结（惰性建条目）。**不动** sticky、pin、quota、模型锁与剥参 blocklist；unknown provider 名匹配为空。与 unfreeze 同样：畸形 JSON 返回 400，落盘成功才返回 200（否则 500，内存态已生效但持久化滞后）。全冻结路由的请求按既有 all-down 分类终局 502（frozen 不是 rate-limit 类 down 原因，无等待重试）。**MCP 网关同一语义**：`provider:` 型 server / 路由 target / Web 探测的账号选号都排除冻结账号（限速/熔断同样排除新流量）；已绑定会话的账号被冻结 → 清会话答 410 重新 initialize（瞬态冷却不打断绑定）；池全冻结答 503、路由工具声明者全冻结答 -32000（均点名 frozen，详见 `docs/architecture/mcp.md`）。
 
 ### stdout
 
@@ -1131,144 +1115,6 @@ freeze <provider> [--config PATH]
 
 ---
 
-## 18. `wire record` — 录制上游 SSE 黄金流（离线，凭据来自 login）
-
-```
-wire record <provider> [--model M] [--prompt P] [--out DIR]
-```
-
-逻辑（`internal/cli/diag/wire.go` 的 `CmdWireRecord`）：对 provider 的三个端点各发 `stream=true` 最小请求（`/responses`、`/chat/completions` 走 `openai_base_url`；`/v1/messages` 走 `anthropic_base_url`，缺省回落 `openai_base_url`），把**原始响应字节**写入 `<out>/<proto>_<provider><scenario>.sse`（`--out` 默认 `testdata/wire/`，供 `internal/protocol/convert_golden_test.go` 回放）。每端点录 3 个场景：**text**（无后缀，prompt 一句话）、**`_tool`**（工具调用：`get_weather` 工具 + 祈使句 prompt，`tool_choice` 保持 `auto`——强制值会被 thinking-mode 后端 400）、**`_thinking`**（开启推理：responses 用 `reasoning.effort:low`、chat 用 `reasoning_effort:low`、anthropic 用 `thinking.budget_tokens`）——后两个覆盖工具调用/思考流这些纯文本流碰不到的转换硬路径，不支持的场景按失败写 `.err`。请求构造与 forward 同序：RewriteRequest → AuthHeaders → 配置 `headers` → ExtraHeaders（`/v1/messages` 预置 `anthropic-version`）；单请求 30s 超时；`--model` 缺省取 provider 首个模型/首个路由目标。responses 请求的两个特殊性：input 用 list 形式（codex 拒绝字符串简写）、不带 `max_output_tokens`（codex 400）。
-
-### stdout / stderr
-
-- 成功：`  ✓ <proto> → <out>/<proto>_<provider>.sse (<N> bytes)`
-- 端点无 base url：`  - <proto>: skipped (no base url)`
-- 非 2xx：状态码 + body 摘录（≤4KiB）写入 `<proto>_<provider>.err`，stderr `✗ <proto>: HTTP <status> — wrote <ERRFILE> (existing .sse untouched)`；**不覆盖已有 .sse**。任一端点失败则 exit 1。
-
-凭据来自 `login`（providerImplFor）；录制文件只含响应字节，但 prompt/模型输出仍可能敏感——提交前人工审查。
-
----
-
-## 19. `audit` — 安全审计日志（离线，不需 daemon）
-
-```
-audit [--stats] [--from TIME] [--to TIME] [--kind KIND] [--limit N] [--json] [--config PATH]
-```
-
-逻辑（`internal/cli/audit/audit.go` 的 `CmdAudit` -> `RenderAudit`）：离线直读 seclog 目录——`guard.audit_path`（默认 `~/.model-proxy/log/security/security.log`）取 `filepath.Dir`，查询其中的 `security.db`（SQLite，审计的唯一查询面；daemon 不在也能查，同 `doctor` 离线语义）。同目录的 `security-*.log` 全量 JSONL 留痕不参与查询。config 加载失败 -> `log.Fatal`（stderr）+ exit 1（同 `stats`）。
-
-- `--from` / `--to`：`now`、时长（`1h`/`30m`，表示"多久之前"；另接受整数天数后缀 `7d`）、unix 秒、RFC3339；默认不限（闭区间，毫秒精度）。负时长（如 `-1h`/`-7d`）报错；`--from` 晚于 `--to` -> `✗ --from is after --to (empty window)` + exit 1。
-- `--kind`：`secret` | `path` | `drift`；其他值 -> stderr `✗ invalid --kind "<V>": must be secret, path, or drift` + exit 1。
-- `--limit N`：只保留最新 N 条（默认 50；`0` = 全部；负数/非整数 -> stderr `✗ invalid --limit: must be a non-negative integer (default 50, 0 = no cap)` + exit 1；`--stats` 下忽略）。
-- `--stats`：聚合视图替代原始记录——对**过滤后的全集**统计（忽略 `--limit`，改用内部上限 10000 条，超出按最新优先截断）：总数 + 按 kind 命中数、命中名（`names` 展开）top 10、agent top 10、按 action 计数。可与 `--from`/`--to`/`--kind` 组合。
-- `--json`：stdout 为 records 数组原样 JSON（`seclog.Record`，最新在前；空结果为 `[]`），供 jq。与 `--stats` 组合时输出聚合对象：`{"from":ms,"to":ms,"total":N,"by_kind":{...},"by_action":{...},"top_names":[{"name","count"}],"top_agents":[...]}`（`from`/`to` 为查询窗口，`0`/不限则省略；列表按 count 降序、name 升序）。
-- 未识别 flag/位置参数 -> `✗ unknown flag "<A>"` + exit 1；`--from`/`--to`/`--kind`/`--limit` 缺值 -> `✗ <FLAG> requires a value` + exit 1（`--config` 及其值由 configPath 消费，不算未知）。
-
-### stdout（表格，`FormatAuditTable`）
-
-```
-time           kind    agent         route             names                 action  detail
-<MM-DD HH:MM:SS(14)> <kind(7)> <agent(12)> <exposed(16)> <逗号连接(20)> <action(7)> <detail>
-```
-
-记录按时间倒序（最新在前）。表格列：`time kind agent route names action verdict detail`——`verdict` 仅 AI 二次判定（`guard.adjudicate`）来源的记录有值：`high`＝模型判真实泄露；`medium`＝形似风险但窗口内无法确证（只记录、不拉黑）；`error`/`skipped`＝判定调用失败/队列满等，fail-open 回到经典立即记录；`low`（忽略档）只写全量 JSONL、不进 SQLite，CLI 永远查不到；经典立即记录（精确匹配拦截、drift）为空。判定记录的模型判断在独立字段 `reason`（判定逻辑，≤200 字符）与 `evidence`（事实依据，≤300 字符），两者均经 scrub（控制字符过滤 + 命中内容掩码为 `[MASKED]`），随 `--json` 输出可见；表格 `detail` 列渲染的是 `Record.Detail`（drift 归因、精确匹配拦截的凭据溯源等自由文本）。空结果 -> `(no security audit records in <DIR>)`；目录不存在 -> `(no security audit records yet — <DIR> does not exist)`（均 exit 0）。查询直读 SQLite，一行要么是一条完整记录要么不存在——`Skipped` 恒为 0（`(<N> unreadable line(s) skipped)` 输出分支仅为兼容保留，实际不会打印）。detail 列渲染前过滤控制字符（`\n`/`\t`/ANSI 转义等 -> 空格），防生产者破坏表格。
-
-### stdout（`--stats` 聚合，`FormatAuditStats`）
-
-```
-security audit stats  range: <YYYY-MM-DD HH:MM:SS|-> .. <同上|->  total: <N> record(s)
-
-by kind
-  <kind>      <count(右对齐6)>
-top names (top 10)
-  <name>      <count>
-top agents (top 10)
-  <agent>     <count>
-by action
-  <action>    <count>
-```
-
-首行 range 是查询窗口（不限显示 `-`，非数据 min/max）。各段按 count 降序、name 升序；空段（如无 action）整段省略。`total` 为 0 时只输出首行 + `(no security audit records in <DIR>)`。
-
----
-
-## 20. `guard` — AI 二次判定会话拦截管理（需 daemon）
-
-```
-guard blocks [--json] [--config PATH]
-guard unblock <session-id> [--config PATH]
-guard allowed [--json] [--config PATH]
-guard disallow <content-hash> [--config PATH]
-```
-
-`guard.adjudicate` 开启且 `block_session: true` 时，pattern 命中被指定模型判为 **high** 的会话会被拉黑（400 拒绝该会话后续请求，直至显式解除）；拉黑状态持久化（`~/.model-proxy/guard_blocks.json`）跨重启保留。本命令是解除面之一（另一面是 WebUI Security 页的 Blocked sessions 表）。
-
-**unblock 即终审**：拉黑条目记录判定背后的内容哈希，解除会话时级联把 repeat 拦截索引条目移入操作员豁免表（`~/.model-proxy/guard_allowed.json`，只存 hash）——同样字节不再被拦截、也不再送判（判定模型不翻操作员的案），verdict 缓存对应键同步删除；豁免可审计/可撤销。无哈希的旧条目（升级前创建）只放行会话，下次 repeat 重新拉黑时新条目即带哈希。
-
-- `guard blocks`：GET `/api/security/blocks`，按时间新到旧列出（session、rule、kind、ts、reason、request、model、解除命令提示）；空表输出 `• no adjudicated-blocked sessions`。`--json` 原样输出数组。
-- `guard unblock <session-id>`：DELETE `/api/security/blocks/<id>`，成功输出 `✓ unblocked session <id> — requests are admitted again; the verdict's content joins the operator override table`；未知会话 404（exit 1）。
-- `guard allowed`：GET `/api/security/allowed`，列出操作员内容豁免（hash、rule、kind、source、ts、撤销命令提示）；空表输出 `• no operator content overrides`。`--json` 原样输出数组。
-- `guard disallow <content-hash>`：DELETE `/api/security/allowed/<hash>`，撤销一条豁免——后续同字节回归逐次新判；未知 hash 404（exit 1）。
-- 错误路径：daemon 不可达 / HTTP 非 200 → `✗ <message>` exit 1；无子命令或未知子命令 → usage exit 1。
-- 实现与锁定测试：`internal/cli/guard/guard.go`、`guard_cli_test.go`；判定链路本体见 `internal/adjudicate`，契约见 `docs/architecture/guard.md`「AI 二次判定（`internal/adjudicate`）」，用法见 README「出站安全扫描与审计」。
-
----
-
-## 21. `routing report` — 路由策略离线对账（离线，不需 daemon）
-
-```
-routing report [--route NAME] [--since DUR|TIME] [--retry-window DUR] [--json] [--config PATH]
-```
-
-逻辑（`internal/cli/diag/routing_report.go` 的 `CmdRouting` -> `CmdRoutingReport`）：经 `requestlog.QueryIndexedMetadata` 离线只读请求日志索引（`<request_log.dir>/index.db`），不访问 daemon；CLI 不直接持有 SQLite schema 或 JSONL seek 逻辑。索引只覆盖热窗（`request_log.hot_retention`），`--since` 超出热窗的部分没有数据。输出四类报告：
-
-1. **弱标签成功率**：按 (route, grade) 汇总 `ok`（HTTP 200 + response_size>0 + 无错误类 diagnostics）、`no_retry`（同 SessionID+TurnKey 在 retry-window 内无重发）、`no_escalation`（同 SessionID 后续未触发 latch 升级）；三者全过 = `weak_ok`。
-2. **Selector 混淆矩阵**：预测档（`routing.selector.choice`） vs 实际生效档（`routing.grade`），按 difficulty 分桶（low<0.3 / mid<0.7 / high≥0.7），`enforced=true` 与 shadow 分组。
-3. **成本基线**：用 `internal/pricing` 价格表计算实际成本 vs「全走该 route 最贵档」基线，未定价部分列为 `unknown`。
-4. **判定开销**：`route-select-*` decisions 调用次数、延迟、token 占比。
-
-### stdout（表格）
-
-表头分四段输出：
-
-```
-Weak labels by route/grade
-ROUTE            GRADE           SAMPLES       OK   NO_RETRY   NO_ESC   WEAK_OK
-
-Selector enforce matrix / Selector shadow matrix
-DIFF       PREDICTED        ACTUAL           GRADE            SAMPLES   WEAK_OK
-
-Cost baseline
-ROUTE            SAMPLES     ACTUAL    BASELINE    UNKNOWN
-
-Decision overhead
-decision requests: N
-total latency: N ms (avg N ms)
-decision tokens: N (X.XX% of all tokens)
-```
-
-- 无请求日志目录 -> stdout `(no request log directory — enable request_log to collect routing data)` + exit 0。
-- 有日志目录但尚无索引 -> stdout `(no request log index yet — routing data will appear after the indexer runs)` + exit 0。
-- 窗口内无业务请求 -> stdout `(no routing business requests in range)` + exit 0。
-- 末尾固定打印弱标签偏差免责说明：
-  ```
-  Note: weak labels are biased — users may not retry even when dissatisfied.
-  Low-confidence / low weak-ok regions should be calibrated with independent labels.
-  ```
-
-### `--json`
-
-原样输出聚合后的结构化 JSON（`routingReport` 结构；字段无 json tag → **PascalCase**：`WeakLabelSummary`、`SelectorMatrix`、`Cost`、`Overhead`、`WindowStart`、`WindowEnd` 等）。
-
-### 失败（stderr `✗ <ERR>` + exit 1）
-
-- 索引无法打开：`cannot open request log index: <ERR>`
-- 索引查询失败：`query request log index: <ERR>`
-
-锁定测试：`internal/cli/diag/routing_report_test.go`（弱标签聚合、混淆矩阵、成本基线、空窗/无数据路径、JSON 结构）。
-
----
-
 ## 22. `provider` — provider.json store 的增删改（离线写 + daemon 热重载）
 
 ```
@@ -1281,9 +1127,9 @@ provider set <name> [--base-url URL] [--anthropic-url URL] [--usage-url URL]
                [--proxy-url URL|off|inherit]
 ```
 
-逻辑（`internal/cli/provider`）：custom OpenAI 兼容端点的一等添加面（provider_id 恒 `static`——厂商协议走 `presets add`/模板；与 Web Accounts 页 Add Provider 的 custom 模式同底座）。
+逻辑（`internal/cli/provider.go`）：custom OpenAI 兼容端点的一等添加面（provider_id 恒 `static`——厂商协议走 `presets add`；与 Web Accounts 页 Add Provider 的 custom 模式同底座）。
 
-- **add**：写 provider.json store（`providerstore.Mutate`：锁内 RMW + 整体 effective 校验 fail-closed + 吸收 config.yaml 残留 `providers:` 段）→ 凭据步骤（`--api-key-env VAR` 脚本式 / TTY 交互 prompt（复用 `login` 流程）/ 非 TTY 无凭据时提示后跳过，`--no-login` 显式跳过）→ `MaybeReloadDaemon` 热重载。歧义门与 `presets add` 同款：新模型与既有 provider 重叠且无显式 route 时，非 TTY 需 `--yes`、TTY 询问 y/N。重名报错并指向 `provider set`。`--model` 可重复。
+- **add**：写 provider.json store（`providerstore.Mutate`：锁内 RMW + 整体 effective 校验 fail-closed）→ 凭据步骤（`--api-key-env VAR` 脚本式 / TTY 交互 prompt（复用 `login` 流程）/ 非 TTY 无凭据时提示后跳过，`--no-login` 显式跳过）→ `MaybeReloadDaemon` 热重载。歧义门与 `presets add` 同款：新模型与既有 provider 重叠且无显式 route 时，非 TTY 需 `--yes`、TTY 询问 y/N。重名报错并指向 `provider set`。`--model` 可重复。
 - **rm**：确认（TTY y/N / 非 TTY 需 `--yes`）后从 store 删除；有 route 仍引用该 provider 时整体校验拒绝（错误原文指出具体 route）。**凭据池保留**（`logout <name>` 才清凭据），退出提示说明。Web Accounts 页的 Delete Provider（`DELETE /api/providers/<name>`）是另一条路径：要求零账号（否则 409），并自动从显式路由剪掉该 provider 的 target（剪空的路由整条删除），见 `docs/web-api.md`。
 - **set**：只改显式给出的 flag；`--model M ...` 整体替换模型列表（`models refresh` 之外的程序化维护口）。
 - **`--proxy-url <URL|off|inherit>`**（`add`/`set`）：该 provider 出站代理的三态——`URL`（http/https/socks5）经该代理、`off` 显式直连、`inherit`（仅 `set`）清除该键、回到继承全局链（顶层 `proxy` → 环境变量 → 系统代理 → 直连）。`set` 对任意已存在的 provider 生效（含 aqp/codex 这类厂商 provider）；校验与落盘走同一条 `providerstore.Mutate` 管线。`set` 成功后在 `✓ updated provider` 下另打一行结果（URL 去掉 userinfo），形如 `proxy_url = http://127.0.0.1:7897` / `proxy_url = off (direct)` / `proxy_url cleared — follows the global proxy setting`；`add` 落盘后不回显 proxy_url。Web 端的对应入口是 Accounts 页 provider 行的 ⚙ 设置浮层（`docs/frontend.md`）。
@@ -1297,7 +1143,7 @@ stdout/stderr 归属：交互提示与结果走 stdout；✗ 错误走 stderr + 
 
 `prune <days> [--dry-run] [--config PATH]`
 
-一次性删除 request log 目录（`request_log.dir` 与 `request_log.mcp_dir`，存在即清理）里早于 N 天的轮转文件（`requests-*` / `mcp-*`）与其 `.log.zst` 冷层归档，时龄语义与 daemon 自动 retention sweep 相同：`.log` 按 mtime，`.zst` 归档按文件名 YYYYMMDD 日戳（其 mtime 是压缩时刻）；日戳无法解析的 `.zst` 不删也不列，在途的 `.zst.tmp` 同样不删不列（`--dry-run` 也不列）；当天活跃文件永不删，`index.db` 及非日志文件不碰。**不影响配置**——不读也不改 `request_log.retention`，自动清理照常运行；这是手动的一次性空间回收。尾部 SQLite 索引自行一致：daemon 的 reconcile（或下次启动重建）会删掉已消失文件对应的行。`--dry-run` 只列出待删文件与体积，不删除。days 必须为正整数；request-log 目录不存在时 exit 1。
+一次性删除 request log 目录（`request_log.dir` 与 `request_log.mcp_dir`，存在即清理）里早于 N 天的轮转文件（`requests-*` / `mcp-*`）与其 `.log.zst` 冷层归档，时龄语义与 daemon 自动 retention sweep 相同：`.log` 按 mtime，`.zst` 归档按文件名 YYYYMMDD 日戳（其 mtime 是压缩时刻）；日戳无法解析的 `.zst` 不删也不列，在途的 `.zst.tmp` 同样不删不列（`--dry-run` 也不列）；当天活跃文件永不删，`index.db` / `mcp-index.db` 及非日志文件不碰。**不影响配置**——不读也不改 `request_log.retention`，自动清理照常运行；这是手动的一次性空间回收。尾部 SQLite 索引自行一致：daemon 的 reconcile（或下次启动重建）会删掉已消失文件对应的行。`--dry-run` 只列出待删文件与体积，不删除。days 必须为正整数；request-log 目录不存在时 exit 1。
 
 ---
 
@@ -1305,16 +1151,13 @@ stdout/stderr 归属：交互提示与结果走 stdout；✗ 错误走 stderr + 
 
 改契约时，除更新本文档外，还需同步这些测试断言（`strings.Contains` 精确文案）：
 
-- `internal/cli/models/models_cli_test.go`：`models refresh` 的 `config: added/removed ...`、fallback 通知、`models pull`；`internal/cli/cli_takeover_test.go`：takeover/restore。
-- `internal/cli/models/models_cli_test.go`：`models refresh` 未知/无参数 provider；`internal/cli/config/subcommand_test.go`：`config` 子命令。
-- `internal/cli/models/models_check_test.go`：`PrintKeptModels` / `PrintFilterSummary` 输出。
+- `internal/cli/models_cli_test.go`：`models refresh` 的 `config: added/removed ...`、fallback 通知、`models pull`、未知/无参数 provider；`internal/cli/config_takeover_test.go`：`config` 子命令与 takeover/restore。
+- `internal/cli/models_check_test.go`：`PrintKeptModels` / `PrintFilterSummary` 输出。
 - `internal/cli` 的 serve status / stats `render*` 函数均有 httptest 单测锁文案。
 - `internal/provider/*_test.go`：`usage` 展示的 `Provider:` 首行 + 配额窗口标记。
-- `internal/cli/audit/audit_cli_test.go`：`audit` 表格/`--json` 输出、flag 与时间解析错误文案；`internal/cli/doctor/doctor_drift_audit_test.go`：漂移审计记录（host-only detail、当日去重、audit 关闭）。
-- `internal/cli/stats/r6_time_window_test.go`：`stats`/analytics/agents 三条读路径实际发出的 `from`/`to`；`internal/cli/clicommon/r6_timearg_test.go`：时间参数形式定义。
-- `internal/cli/diag/routing_report_test.go`：`routing report` 弱标签聚合、selector 混淆矩阵、成本基线、判定开销、空窗/无数据路径、`--json` 结构。
-- `internal/cli/status/routes_cmd_test.go`：`routes` 列表/详情/未知模型输出；`internal/cli/help_sync_test.go`：命令注册表 ↔ `-h` 清单/`Help` map/CLI.md 章节/测试子进程分发的双向同步契约；`internal/archtest` 的 `NewApplication` 注册数 ↔ `Commands` 字面量条目数自洽契约（ProcessCommand 均匀绑定 + 流式直绑白名单 `streamBoundCommands`）。
-- `internal/cli/mcpserver/deepseek_test.go`：deepseek-search 工具面、参数契约违规 -32602 且零出站、上游失败 isError 文案、凭据 env 契约；`deepseek_child_test.go`：自孵化子进程端到端（initialize/通知静默/tools/call + `${account.api_key}` 注入键直达 API 的 Authorization）；`r6_frame_limit_test.go`：超限结果截断 + 网关 conn 端到端；`r6_frame_bound_test.go`：写出收敛点的帧上界守卫。
+- `internal/cli/stats_window_test.go`：`stats`/analytics/agents 三条读路径实际发出的 `from`/`to`。
+- `internal/cli/routes_schedule_probe_test.go`：`routes` 列表/详情/未知模型输出；`internal/cli/app_boundary_test.go`：命令注册表 ↔ `-h` 清单/`Help` map/CLI.md 章节/测试子进程分发的双向同步契约。
+- `internal/cli/deepseek_mcp_server_test.go`：deepseek-search 工具面、参数契约违规 -32602 且零出站、上游失败 isError 文案、凭据 env 契约、自孵化子进程端到端、超限结果截断与写出帧上界守卫。
 - `internal/app/web_config_test.go` + `internal/web/jstests/contract.test.mjs`：`GET /api/config` 文档键 ↔ `appapi.ConfigDocument` 字段 ↔ 前端 `configCache` 读取字段的同步契约。
 
 新增列/字段允许（追加式，向后兼容）；改动既有列宽、既有文案、退出码、stdout/stderr 归属**需先与用户确认**。

@@ -6,8 +6,6 @@ import (
 	"model-proxy/internal/display"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -141,7 +139,7 @@ func TestCodexFetchModels_LiveQuery(t *testing.T) {
 		OpenAIBaseURL: srv.URL + "/backend-api/codex",
 		ClientVersion: "0.144.1",
 	}, auth: fakeAuth{key: "tok-abc"}}
-	ids, err := p.FetchModels()
+	ids, err := p.FetchModels(context.Background())
 	if err != nil {
 		t.Fatalf("FetchModels: %v", err)
 	}
@@ -168,7 +166,7 @@ func TestCodexFetchModels_ErrorOnNon200(t *testing.T) {
 		OpenAIBaseURL: srv.URL + "/codex",
 		ClientVersion: "0.144.1",
 	}, auth: fakeAuth{key: "k"}}
-	_, err := p.FetchModels()
+	_, err := p.FetchModels(context.Background())
 	if err == nil {
 		t.Fatal("expected error on HTTP 403, got nil")
 	}
@@ -179,20 +177,14 @@ func TestCodexFetchModels_ErrorOnNon200(t *testing.T) {
 
 // --- P7: apikey AuthHeaders reads key from file + Bearer injection ---
 
-func TestApiKeyBase_AuthHeadersFromFile(t *testing.T) {
-	dir := t.TempDir()
-	authFile := filepath.Join(dir, "test_apibase.json")
-	keyJSON, _ := json.Marshal(map[string]string{"api_key": "file-key"})
-	if err := os.WriteFile(authFile, keyJSON, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	b := &ApiKeyBase{authFile: authFile}
+func TestApiKeyBase_AuthHeadersBound(t *testing.T) {
+	b := NewApiKeyBaseWithKey("zhipu", "bound-key")
 	req, _ := http.NewRequest("GET", "https://x", nil)
 	if err := b.AuthHeaders(req); err != nil {
 		t.Fatal(err)
 	}
-	if got := req.Header.Get("Authorization"); got != "Bearer file-key" {
-		t.Errorf("Authorization=%q want Bearer file-key", got)
+	if got := req.Header.Get("Authorization"); got != "Bearer bound-key" {
+		t.Errorf("Authorization=%q want Bearer bound-key", got)
 	}
 	if req.Header.Get("x-api-key") != "" {
 		t.Error("x-api-key should be deleted by ApiKeyBase (Bearer-only)")
@@ -202,57 +194,13 @@ func TestApiKeyBase_AuthHeadersFromFile(t *testing.T) {
 // --- P8: apikey AuthHeaders errors when not logged in ---
 
 func TestApiKeyBase_NotLoggedIn(t *testing.T) {
-	b := &ApiKeyBase{authFile: filepath.Join(t.TempDir(), "missing.json")}
+	b := &ApiKeyBase{}
 	req, _ := http.NewRequest("GET", "https://x", nil)
 	err := b.AuthHeaders(req)
 	if err == nil {
-		t.Error("AuthHeaders on missing auth file: want error, got nil")
+		t.Error("AuthHeaders on empty ApiKeyBase: want error, got nil")
 	}
 }
-
-// --- P9: apikey SaveKey → LoadKey round-trip + caching ---
-
-func TestApiKeyBase_SaveLoadCache(t *testing.T) {
-	dir := t.TempDir()
-	b := &ApiKeyBase{authFile: filepath.Join(dir, "k.json")}
-	if err := b.SaveKey("my-key"); err != nil {
-		t.Fatal(err)
-	}
-	got, err := b.LoadKey()
-	if err != nil || got != "my-key" {
-		t.Fatalf("LoadKey after SaveKey: got %q err=%v want my-key", got, err)
-	}
-	// Delete the file; cached value should still be returned.
-	os.Remove(b.authFile)
-	got, err = b.LoadKey()
-	if err != nil || got != "my-key" {
-		t.Errorf("LoadKey after delete (cached): got %q err=%v want my-key (cached)", got, err)
-	}
-	// Refresh clears cache; next LoadKey must error (file gone).
-	if err := b.Refresh(); err != nil {
-		t.Fatal(err)
-	}
-	_, err = b.LoadKey()
-	if err == nil {
-		t.Error("LoadKey after Refresh (file deleted): want error, got nil")
-	}
-}
-
-// --- P10: apikey DeleteKey is idempotent ---
-
-func TestApiKeyBase_DeleteKeyIdempotent(t *testing.T) {
-	b := &ApiKeyBase{authFile: filepath.Join(t.TempDir(), "k.json")}
-	// Deleting a non-existent file must not error.
-	if err := b.DeleteKey(); err != nil {
-		t.Errorf("DeleteKey on missing file: want nil, got %v", err)
-	}
-}
-
-// --- P11/P12: deleted — exact twins of TestDeepSeekAuthHeaders_BothSchemes
-// (deepseek_test.go) and TestVolcengineAuthHeaders_BothSchemes
-// (volcengine_test.go): same production AuthHeaders, same exact-value
-// assertions. The keepers now cover BOTH protocol legs per the auth-header
-// contract (docs/engineering/testing.md). ---
 
 // --- P13: zhipu FetchModels hits the configured /models endpoint ---
 
@@ -268,7 +216,7 @@ func TestZhipuFetchModels_FromEndpoint(t *testing.T) {
 		ApiKeyBase: NewApiKeyBaseWithKey("zhipu", "zk"),
 		cfg:        &Config{OpenAIBaseURL: srv.URL},
 	}
-	got, err := p.FetchModels()
+	got, err := p.FetchModels(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,10 +245,10 @@ func TestNew_UnknownProviderID(t *testing.T) {
 
 func TestStaticProvider_NotSupported(t *testing.T) {
 	p := &StaticProvider{cfg: &Config{}}
-	if err := p.Usage(); err == nil {
-		t.Error("StaticProvider.Usage: want error, got nil")
+	if err := PrintUsage(p); err == nil {
+		t.Error("PrintUsage(StaticProvider): want error, got nil")
 	}
-	if _, err := p.FetchModels(); err == nil {
+	if _, err := p.FetchModels(context.Background()); err == nil {
 		t.Error("StaticProvider.FetchModels: want error, got nil")
 	}
 }
@@ -317,38 +265,6 @@ func TestSurplus_NilAndNonPlan(t *testing.T) {
 	}
 }
 
-func mustMarshal(v any) []byte {
-	b, _ := json.Marshal(v)
-	return b
-}
-
-// --- P17: codex/deepseek Logout/Surplus (Login was removed from the interface;
-// Usage()/Quota() are direct impls exercised by the fetch/display tests) ---
-
-func TestProviderDelegates_Callbacks(t *testing.T) {
-	cfg := &Config{}
-	// codex: Logout is provider-owned (file removal, Phase 5); Usage()/Quota()
-	// are direct impls - exercised by the fetch/display tests, not here.
-	codex := &CodexProvider{cfg: cfg}
-	mustNoErr(t, codex.Logout())
-}
-
-// --- P18: deleted in Phase 2 (QuotaOrUnknown/QuotaFn removed; each provider
-// implements Quota() directly - see TestStaticProviderQuota_Unknown in
-// quota_test.go for the BillingUnknown path). ---
-
-// --- P19: NewApiKeyBase + AuthFilePath ---
-
-func TestNewApiKeyBase_Path(t *testing.T) {
-	b := NewApiKeyBase("zhipu-work")
-	if !strings.HasSuffix(b.authFile, "zhipu-work_apikey.json") {
-		t.Errorf("NewApiKeyBase authFile=%q want suffix zhipu-work_apikey.json", b.authFile)
-	}
-	if !strings.Contains(b.AuthFilePath(), ".model-proxy") {
-		t.Errorf("AuthFilePath=%q want .model-proxy dir", b.AuthFilePath())
-	}
-}
-
 // --- P20: fetchModelsBearer error paths (non-200, parse error) ---
 
 func TestFetchModelsBearer_Errors(t *testing.T) {
@@ -358,7 +274,7 @@ func TestFetchModelsBearer_Errors(t *testing.T) {
 		w.Write([]byte(`unauthorized`))
 	}))
 	defer srv.Close()
-	_, err := fetchModelsBearer(&Config{OpenAIBaseURL: srv.URL}, fakeAuth{key: "k"}.Inject)
+	_, err := fetchModelsBearerContext(context.Background(), &Config{OpenAIBaseURL: srv.URL}, fakeAuth{key: "k"}.Inject)
 	if err == nil || !strings.Contains(err.Error(), "401") {
 		t.Errorf("fetchModelsBearer 401: err=%v want HTTP 401", err)
 	}
@@ -368,7 +284,7 @@ func TestFetchModelsBearer_Errors(t *testing.T) {
 		w.Write([]byte(`not-json`))
 	}))
 	defer srv2.Close()
-	_, err = fetchModelsBearer(&Config{OpenAIBaseURL: srv2.URL}, fakeAuth{key: "k"}.Inject)
+	_, err = fetchModelsBearerContext(context.Background(), &Config{OpenAIBaseURL: srv2.URL}, fakeAuth{key: "k"}.Inject)
 	if err == nil {
 		t.Error("fetchModelsBearer non-JSON: want parse error, got nil")
 	}
@@ -409,9 +325,6 @@ func TestStaticProvider_FullSurface(t *testing.T) {
 	if url, body := p.RewriteRequest("https://x/m", []byte(`b`), "/m"); url != "https://x/m" || string(body) != "b" {
 		t.Errorf("static RewriteRequest=(%q,%q) want passthrough", url, body)
 	}
-	if err := p.Logout(); err == nil {
-		t.Error("static Logout: want errNotSupported, got nil")
-	}
 	// Quota -> BillingUnknown (static provider has no measurable quota).
 	q, err := p.Quota()
 	if err != nil || q.Billing != BillingUnknown {
@@ -448,26 +361,22 @@ func TestCodexAuthRefresh_Delegate(t *testing.T) {
 
 func TestAqpProvider_Delegates(t *testing.T) {
 	cfg := &Config{}
-	p := &AqpProvider{cfg: cfg, auth: fakeAuth{key: "k"}}
+	auth := &countingAuth{}
+	p := &AqpProvider{cfg: cfg, auth: auth}
 	mustNoErr(t, p.Refresh())
-	mustNoErr(t, p.Logout())
+	if auth.refreshes != 1 {
+		t.Errorf("aqp Refresh refreshes=%d want 1", auth.refreshes)
+	}
 }
 
-// --- P25: deepseek/zhipu Logout/Quota/Surplus (Login removed from interface) ---
+// --- P25: deepseek/zhipu Quota ---
 
 func TestDeepSeekProvider_Delegates(t *testing.T) {
 	cfg := &Config{}
-	dir := t.TempDir()
-	authFile := filepath.Join(dir, "ds.json")
-	os.WriteFile(authFile, mustMarshal(map[string]string{"api_key": "k"}), 0o600)
-	p := &DeepSeekProvider{ApiKeyBase: &ApiKeyBase{authFile: authFile}, cfg: cfg}
-	mustNoErr(t, p.Logout())
-	// zhipu RewriteRequest is a no-op passthrough.
-	zp := &ZhipuProvider{ApiKeyBase: &ApiKeyBase{authFile: authFile}, cfg: cfg}
+	zp := &ZhipuProvider{ApiKeyBase: NewApiKeyBaseWithKey("zhipu", "k"), cfg: cfg}
 	if url, body := zp.RewriteRequest("https://x/m", []byte(`b`), "/m"); url != "https://x/m" || string(body) != "b" {
 		t.Errorf("zhipu RewriteRequest=(%q,%q) want passthrough", url, body)
 	}
-	mustNoErr(t, zp.Logout())
 	if q, err := zp.Quota(); err != nil || q.Billing != BillingUnknown {
 		t.Errorf("zhipu Quota (nil fn)=%v err=%v", q, err)
 	}
@@ -480,12 +389,8 @@ func TestVolcengineProvider_Delegates(t *testing.T) {
 	cfg := &Config{
 		FetchModelsFn: func(context.Context) ([]string, error) { fetchCalled = true; return []string{"m"}, nil },
 	}
-	dir := t.TempDir()
-	authFile := filepath.Join(dir, "v.json")
-	os.WriteFile(authFile, mustMarshal(map[string]string{"api_key": "k"}), 0o600)
-	p := &VolcengineProvider{ApiKeyBase: &ApiKeyBase{authFile: authFile}, cfg: cfg}
-	mustNoErr(t, p.Logout())
-	got, err := p.FetchModels()
+	p := &VolcengineProvider{ApiKeyBase: NewApiKeyBaseWithKey("volcengine", "k"), cfg: cfg}
+	got, err := p.FetchModels(context.Background())
 	if err != nil || !fetchCalled || len(got) != 1 {
 		t.Errorf("volcengine FetchModels got=%v err=%v called=%v", got, err, fetchCalled)
 	}

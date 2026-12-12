@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"model-proxy/internal/observe/requestlog"
-	"model-proxy/internal/targetexec"
 )
 
 // The 2026-12-09 19:08 burst (13 terminal 502s, each within 1–2 s of its first
@@ -57,7 +56,7 @@ type slotRace struct {
 	head  *fakeUpstream
 	busy  *fakeUpstream
 	cfg   *Config
-	held  targetexec.InflightSlot
+	held  InflightSlot
 	// waits is every bound the pipeline parked with, in order.
 	waits []time.Duration
 }
@@ -67,7 +66,7 @@ func newSlotRace(t *testing.T, busyAnswer http.HandlerFunc) *slotRace {
 	h, rows := newTerminalLogHarness(t)
 	r := &slotRace{h: h, rows: rows, logs: r6CaptureLogs(t), clock: newSlotClock(), gate: newFakeHealthGate()}
 	h.svc.Now = r.clock.Now
-	h.svc.NewHealthGate = func(Snapshot) targetexec.HealthGate { return r.gate }
+	h.svc.NewState = func(Snapshot, Runtime) State { return r.gate }
 	r.head = newFakeUpstream(t, unavailable)
 	r.busy = newFakeUpstream(t, busyAnswer)
 	r.cfg = &Config{
@@ -78,8 +77,8 @@ func newSlotRace(t *testing.T, busyAnswer http.HandlerFunc) *slotRace {
 		Routes:     map[string][]RouteTarget{"m": {{Provider: "head", Model: "real-model"}, {Provider: "busy", Model: "real-model"}}},
 		Scheduling: Scheduling{RetryWait: "3s"},
 	}
-	r.gate.RecordConcurrencyLimit("busy", 1, 0, 1) // a one-slot sibling
-	r.held, _ = r.gate.TakeInflight("busy")        // whose slot is taken
+	r.gate.RecordConcurrencyLimit("busy", RateLimitDecision{ConcurrencyLimit: 1}) // a one-slot sibling
+	r.held, _ = r.gate.TakeInflight("busy")                                       // whose slot is taken
 	h.saturate("busy")
 	h.state.freeProviders = map[string]bool{"head": true} // the failed head is not what the wait is for
 	return r
@@ -90,7 +89,7 @@ func newSlotRace(t *testing.T, busyAnswer http.HandlerFunc) *slotRace {
 // gets to it — the lost race of every slot wait with a queue behind it.
 func (r *slotRace) park(lose bool) (bool, bool) {
 	r.clock.Advance(time.Second)
-	r.gate.ReleaseInflight(r.held, targetexec.InflightNoVerdict)
+	r.gate.ReleaseInflight(r.held, InflightNoVerdict)
 	if lose {
 		r.held, _ = r.gate.TakeInflight("busy")
 	}
@@ -232,15 +231,15 @@ func TestServeAllSaturatedSlotBudgetEndsIn429(t *testing.T) {
 	h.svc.Now = clock.Now
 	up := newFakeUpstream(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTooManyRequests) })
 	gate := newFakeHealthGate()
-	h.svc.NewHealthGate = func(Snapshot) targetexec.HealthGate { return gate }
-	gate.RecordConcurrencyLimit("up", 1, 0, 1)
+	h.svc.NewState = func(Snapshot, Runtime) State { return gate }
+	gate.RecordConcurrencyLimit("up", RateLimitDecision{ConcurrencyLimit: 1})
 	held, _ := gate.TakeInflight("up")
 	allSaturated(h)
 	var waits []time.Duration
 	h.state.waitSlot = func(max time.Duration) (bool, bool) {
 		waits = append(waits, max)
 		clock.Advance(time.Second)
-		gate.ReleaseInflight(held, targetexec.InflightNoVerdict)
+		gate.ReleaseInflight(held, InflightNoVerdict)
 		held, _ = gate.TakeInflight("up") // a competitor takes the freed slot every time
 		return true, false
 	}
@@ -306,7 +305,7 @@ func TestServeSlotWaitNonSaturatedSkipSpendsARetryRound(t *testing.T) {
 	r.h.state.waitSlot = func(max time.Duration) (bool, bool) {
 		r.waits = append(r.waits, max)
 		r.clock.Advance(time.Second)
-		r.gate.ReleaseInflight(r.held, targetexec.InflightNoVerdict)
+		r.gate.ReleaseInflight(r.held, InflightNoVerdict)
 		r.gate.mu.Lock()
 		r.gate.modelLockedSet["busy/real-model"] = true
 		r.gate.mu.Unlock()
@@ -339,14 +338,14 @@ func TestServeSlotRetryTakesATargetThatBecameAvailable(t *testing.T) {
 	available := false
 	h.svc.Schedule = droppingSchedule(func(t RouteTarget) bool { return t.Provider == "late" && !available })
 	gate := newFakeHealthGate()
-	h.svc.NewHealthGate = func(Snapshot) targetexec.HealthGate { return gate }
-	gate.RecordConcurrencyLimit("busy", 1, 0, 1)
+	h.svc.NewState = func(Snapshot, Runtime) State { return gate }
+	gate.RecordConcurrencyLimit("busy", RateLimitDecision{ConcurrencyLimit: 1})
 	held, _ := gate.TakeInflight("busy")
 	h.saturate("busy")
 	h.state.freeProviders = map[string]bool{"head": true}
 	h.state.waitSlot = func(time.Duration) (bool, bool) {
 		available = true // a third account recovers while the request is parked
-		gate.ReleaseInflight(held, targetexec.InflightNoVerdict)
+		gate.ReleaseInflight(held, InflightNoVerdict)
 		held, _ = gate.TakeInflight("busy") // … and the sibling's slot goes to someone else
 		return true, false
 	}

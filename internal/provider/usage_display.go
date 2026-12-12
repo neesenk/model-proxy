@@ -15,17 +15,79 @@ import (
 // stdout (side-effecting, returns (nil, nil) on success) and starts with the
 // "Provider:  <name>" line (the usage-display contract).
 
+// UsagePrinter is the optional CLI display seam implemented by providers with
+// a human-readable `usage` view. Callers invoke PrintUsage(p), which returns
+// errNotSupported when the provider has no usage surface (e.g. StaticProvider).
+type UsagePrinter interface {
+	Usage() error
+}
+
+// PrintUsage renders p's CLI usage summary when p implements UsagePrinter, or
+// returns errNotSupported otherwise.
+func PrintUsage(p Provider) error {
+	if up, ok := p.(UsagePrinter); ok {
+		return up.Usage()
+	}
+	return errNotSupported
+}
+
+// printPlanUsage prints a plan-backed provider's CLI usage from its Quota()
+// snapshot, falling back to the inline error + console pointer + config models
+// when the reading is unavailable.
+func printPlanUsage(
+	providerName string,
+	fallbackLabel, fallbackText string,
+	defaultPlan string,
+	models []string,
+	fetch func() (*QuotaSnapshot, error),
+	stampNow bool,
+	render func(*QuotaSnapshot),
+) error {
+	fmt.Printf("%s %s\n", display.Dim("Provider:  "), display.Bold(display.Blue(providerName)))
+	s, err := fetch()
+	if err != nil || s == nil || s.Err != "" || s.Billing != BillingPlan {
+		why := "unavailable"
+		if err != nil {
+			why = err.Error()
+		} else if s != nil && s.Err != "" {
+			why = s.Err
+		}
+		fmt.Printf("%s %s\n", display.Dim("Usage:      "), display.Red("("+why+")"))
+		fmt.Printf("%s %s\n", display.Dim(fallbackLabel), fallbackText)
+		listConfigModels(models)
+		return nil
+	}
+	plan := s.Plan
+	if plan == "" {
+		plan = defaultPlan
+	}
+	if plan != "" {
+		fmt.Printf("%s %s\n", display.Dim("Plan:       "), display.Magenta(plan))
+	}
+	if stampNow {
+		s.AsOf = time.Now()
+	}
+	render(s)
+	return nil
+}
+
 // --- shared display helpers ---
+
+// printQuotaWindowLine prints one QuotaWindow line with the optional exhaustion
+// ETA suffix appended to the ultimate window.
+func printQuotaWindowLine(w QuotaWindow, eta time.Time) {
+	line := formatQuotaWindowLine(w)
+	if w.Ultimate {
+		line += exhaustionHint(eta, time.Now())
+	}
+	fmt.Println(line)
+}
 
 // printQuotaSnapshot renders a QuotaSnapshot for the `usage` CLI. Output mirrors
 // the per-provider formatters (bars, percentages, reset strings, detail labels).
 func printQuotaSnapshot(s *QuotaSnapshot) {
 	for _, w := range s.Windows {
-		line := formatQuotaWindowLine(w)
-		if w.Ultimate {
-			line += exhaustionHint(s.ExhaustionEta, time.Now())
-		}
-		fmt.Println(line)
+		printQuotaWindowLine(w, s.ExhaustionEta)
 		if w.Total > 0 {
 			fmt.Printf("%s %.0f used / %.0f total (%.0f remaining)\n",
 				display.Dim(display.Pad("Usage:", 18)), w.Used, w.Total, w.Total-w.Used)
@@ -43,21 +105,24 @@ func printQuotaSnapshot(s *QuotaSnapshot) {
 	}
 }
 
+func formatUsageBar(rem float64) (bar, pctStr string) {
+	if rem < 0 {
+		return display.Gray("n/a"), display.Gray("unmeasured")
+	}
+	usedPct := (1 - rem) * 100
+	if usedPct < 0 {
+		usedPct = 0
+	}
+	return display.ProgressBar(int(usedPct), 16), display.UsageRatioColor(rem, 1, fmt.Sprintf("%.1f%% used", usedPct))
+}
+
 // formatQuotaWindowLine renders the shared "<label>: [<bar>] <pct> · resets
 // <dur>(at <time>)" line used by every provider's usage display. Returns the
 // full line without a trailing newline. Shared so kimi-code (which omits the
 // absolute Usage line for its 0-100 token windows) renders the bar identically
 // to printQuotaSnapshot.
 func formatQuotaWindowLine(w QuotaWindow) string {
-	var bar, pctStr string
-	if w.RemainingPct < 0 {
-		bar = display.Gray("n/a")
-		pctStr = display.Gray("unmeasured")
-	} else {
-		usedPct := (1 - w.RemainingPct) * 100
-		bar = display.ProgressBar(int(usedPct), 16)
-		pctStr = display.UsageRatioColor(w.RemainingPct, 1, fmt.Sprintf("%.1f%% used", usedPct))
-	}
+	bar, pctStr := formatUsageBar(w.RemainingPct)
 	resetStr := ""
 	if !w.ResetsAt.IsZero() {
 		dur := display.FormatDuration(int(time.Until(w.ResetsAt) / time.Second))
@@ -68,22 +133,7 @@ func formatQuotaWindowLine(w QuotaWindow) string {
 
 // printAFPWindow renders one Volcengine AFP quota window.
 func printAFPWindow(label string, w AfpWindow) {
-	rem := remainingRatio(w.Quota-w.Used, w.Quota)
-	var bar, pctStr string
-	if rem < 0 {
-		// Unmeasured (no quota, or an upstream magnitude that overflows the
-		// ratio) renders as the shared "n/a / unmeasured" style instead of a
-		// bogus "0.0% used" bar.
-		bar = display.Gray("n/a")
-		pctStr = display.Gray("unmeasured")
-	} else {
-		usedPct := (1 - rem) * 100
-		if usedPct < 0 {
-			usedPct = 0
-		}
-		bar = display.ProgressBar(int(usedPct), 16)
-		pctStr = display.UsageRatioColor(rem, 1, fmt.Sprintf("%.1f%% used", usedPct))
-	}
+	bar, pctStr := formatUsageBar(remainingRatio(w.Quota-w.Used, w.Quota))
 	reset := "-"
 	if w.ResetTime > 0 {
 		dur := display.FormatDuration(int((w.ResetTime - time.Now().UnixMilli()) / 1000))
@@ -152,7 +202,7 @@ func printUsageFields(m map[string]any, indent int) {
 
 func (p *AqpProvider) Usage() error {
 	fmt.Printf("%s %s\n", display.Dim("Provider:  "), display.Bold(display.Blue("aqp")))
-	a, err := LoadAqpAccount(p.cfg.OAuthAuthFile)
+	a, err := p.loadAccount()
 	if err != nil {
 		fmt.Println(display.Red("Error: " + err.Error()))
 		return nil
@@ -172,7 +222,6 @@ func (p *AqpProvider) Usage() error {
 	} else {
 		fmt.Printf("%s %s\n", display.Dim("Usage:      "), aqpUsageLine(mu))
 	}
-	fmt.Printf("%s %s\n", display.Dim("Store:      "), display.Gray(p.cfg.OAuthAuthFile))
 	return nil
 }
 
@@ -183,39 +232,7 @@ func (p *CodexProvider) Usage() error {
 	if !ok {
 		return nil
 	}
-	var u struct {
-		Email    string `json:"email"`
-		PlanType string `json:"plan_type"`
-		Credits  *struct {
-			HasCredits bool    `json:"has_credits"`
-			Unlimited  bool    `json:"unlimited"`
-			Balance    *string `json:"balance"`
-		} `json:"credits"`
-		RateLimit *struct {
-			Allowed       bool `json:"allowed"`
-			LimitReached  bool `json:"limit_reached"`
-			PrimaryWindow *struct {
-				UsedPercent     int `json:"used_percent"`
-				LimitWindowSecs int `json:"limit_window_seconds"`
-				ResetAfterSecs  int `json:"reset_after_seconds"`
-			} `json:"primary_window"`
-			SecondaryWindow *struct {
-				UsedPercent     int `json:"used_percent"`
-				LimitWindowSecs int `json:"limit_window_seconds"`
-				ResetAfterSecs  int `json:"reset_after_seconds"`
-			} `json:"secondary_window"`
-		} `json:"rate_limit"`
-		SpendControl *struct {
-			Reached         bool `json:"reached"`
-			IndividualLimit *struct {
-				Used        string `json:"used"`
-				Limit       string `json:"limit"`
-				Remaining   string `json:"remaining"`
-				UsedPercent int    `json:"used_percent"`
-				ResetAfter  int    `json:"reset_after_seconds"`
-			} `json:"individual_limit"`
-		} `json:"spend_control"`
-	}
+	var u codexWhamUsage
 	// Display-only view: an unparseable body renders "(unknown)" fields.
 	_ = json.Unmarshal(body, &u)
 	fmt.Printf("%s %s\n", display.Dim("Account:   "), display.Bold(display.Cyan(display.Or(u.Email, "(unknown)"))))
@@ -290,7 +307,6 @@ func bigmodelUsageHeaderAndQuota(providerName, usageURL, proxyURL string, auth f
 		if s.Level != "" {
 			fmt.Printf("%s %s\n", display.Dim("Level:     "), display.Magenta(s.Level))
 		}
-		DecorateExhaustionEta(providerName, s)
 		printQuotaSnapshot(s)
 		return body, true
 	}
@@ -391,13 +407,33 @@ func (p *VolcengineProvider) Usage() error {
 	return nil
 }
 
-func (p *QwenPlanProvider) Usage() error {
-	fmt.Printf("%s %s\n", display.Dim("Provider:  "), display.Bold(display.Blue(p.providerName)))
-	fmt.Printf("%s Credits (5h + 7d windows; Lite/Standard/Pro — either hitting the cap pauses service)\n", display.Dim("Billing:    "))
-	fmt.Printf("%s %s\n", display.Dim("Usage:      "), display.Gray("(console-only; no public Credits API)"))
-	fmt.Printf("%s %s\n", display.Dim("Details:    "), display.Cyan(qwenPlanConsoleURL))
-	listConfigModels(p.cfg.Models)
+func printConsoleOnlyUsage(name, billing, usageNote, detailsURL string, models []string) error {
+	fmt.Printf("%s %s\n", display.Dim("Provider:  "), display.Bold(display.Blue(name)))
+	fmt.Printf("%s %s\n", display.Dim("Billing:    "), billing)
+	fmt.Printf("%s %s\n", display.Dim("Usage:      "), display.Gray(usageNote))
+	fmt.Printf("%s %s\n", display.Dim("Details:    "), display.Cyan(detailsURL))
+	listConfigModels(models)
 	return nil
+}
+
+func (p *QwenPlanProvider) Usage() error {
+	return printConsoleOnlyUsage(
+		p.providerName,
+		"Credits (5h + 7d windows; Lite/Standard/Pro — either hitting the cap pauses service)",
+		"(console-only; no public Credits API)",
+		qwenPlanConsoleURL,
+		p.cfg.Models,
+	)
+}
+
+func (p *TypeSafeProvider) Usage() error {
+	return printConsoleOnlyUsage(
+		p.cfg.ProviderName,
+		"System One decisions (input $0.042/M tokens, output free)",
+		"(console-only; no public billing API)",
+		"https://console.typesafe.ai",
+		p.cfg.Models,
+	)
 }
 
 // Usage renders the live official Step Plan measurement — plan, the Credit
@@ -407,38 +443,15 @@ func (p *QwenPlanProvider) Usage() error {
 // back to the failure reason, the console link and the config models, and
 // still returns nil: like every Usage(), a failed read is reported inline.
 func (p *StepPlanProvider) Usage() error {
-	fmt.Printf("%s %s\n", display.Dim("Provider:  "), display.Bold(display.Blue(p.providerName)))
-	s, err := p.Quota()
-	if err != nil || s == nil || s.Err != "" || s.Billing != BillingPlan {
-		why := "unavailable"
-		if err != nil {
-			why = err.Error()
-		} else if s != nil && s.Err != "" {
-			why = s.Err
-		}
-		fmt.Printf("%s %s\n", display.Dim("Usage:      "), display.Red("("+why+")"))
-		fmt.Printf("%s %s\n", display.Dim("Details:    "), display.Cyan(stepPlanConsoleURL))
-		listConfigModels(p.cfg.Models)
-		return nil
-	}
-	if s.Plan != "" {
-		fmt.Printf("%s %s\n", display.Dim("Plan:       "), display.Magenta(s.Plan))
-	}
 	// The daemon stamps its persisted snapshots with the LOCAL poll time, so
-	// the live reading must be read on the same clock. The parser sets AsOf to
-	// the upstream's observed_at_ms: an observation lagging behind the last
-	// poll would shrink the prediction, or erase it once it predates it.
-	s.AsOf = time.Now()
-	DecorateExhaustionEta(p.providerName, s)
-	printQuotaSnapshot(s)
-	return nil
-}
-
-func (p *TypeSafeProvider) Usage() error {
-	fmt.Printf("%s %s\n", display.Dim("Provider:  "), display.Bold(display.Blue(p.cfg.ProviderName)))
-	fmt.Printf("%s System One decisions (input $0.042/M tokens, output free)\n", display.Dim("Billing:    "))
-	fmt.Printf("%s %s\n", display.Dim("Usage:      "), display.Gray("(console-only; no public billing API)"))
-	fmt.Printf("%s %s\n", display.Dim("Details:    "), display.Cyan("https://console.typesafe.ai"))
-	listConfigModels(p.cfg.Models)
-	return nil
+	// the live reading must be read on the same clock (stampNow=true).
+	return printPlanUsage(
+		p.providerName,
+		"Details:    ", display.Cyan(stepPlanConsoleURL),
+		"",
+		p.cfg.Models,
+		p.Quota,
+		true,
+		printQuotaSnapshot,
+	)
 }

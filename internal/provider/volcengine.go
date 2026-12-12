@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"time"
 
-	"model-proxy/internal/credstore"
 	"model-proxy/internal/upstreamproxy"
 )
 
@@ -51,27 +50,9 @@ func init() {
 // AuthHeaders injects the API key as BOTH Authorization: Bearer (OpenAI endpoint)
 // and x-api-key (Anthropic-compatible endpoint), so one provider config serves
 // both protocols. Overrides ApiKeyBase.AuthHeaders (Bearer only).
-func (p *VolcengineProvider) AuthHeaders(req *http.Request) error {
-	key, err := p.LoadKey()
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("x-api-key", key)
-	return nil
-}
+func (p *VolcengineProvider) AuthHeaders(req *http.Request) error { return p.dualAuthHeaders(req) }
 
-// RewriteRequest is a no-op: the proxy selects the upstream base URL by protocol.
-func (p *VolcengineProvider) RewriteRequest(targetURL string, body []byte, path string) (string, []byte) {
-	return targetURL, body
-}
-
-func (p *VolcengineProvider) Logout() error { return p.DeleteKey() }
-func (p *VolcengineProvider) FetchModels() ([]string, error) {
-	return p.FetchModelsContext(context.Background())
-}
-
-func (p *VolcengineProvider) FetchModelsContext(ctx context.Context) ([]string, error) {
+func (p *VolcengineProvider) FetchModels(ctx context.Context) ([]string, error) {
 	if p.cfg.FetchModelsFn != nil {
 		return p.cfg.FetchModelsFn(ctx)
 	}
@@ -173,14 +154,6 @@ func ParseVolcengineQuota(u *AfpUsage) *QuotaSnapshot {
 	return s
 }
 
-// volcengineCredsFile mirrors the legacy <name>_apikey.json contents: the Ark
-// API Key (chat) plus the Volcengine AK/SK (GetAFPUsage).
-type volcengineCredsFile struct {
-	APIKey    string `json:"api_key"`
-	AccessKey string `json:"access_key"`
-	SecretKey string `json:"secret_key"`
-}
-
 // getAFPUsage calls the Volcengine signed OpenAPI GetAFPUsage and returns the
 // 5h/daily/weekly/monthly AFP quota windows.
 func getAFPUsage(ak, sk, proxyURL string) (*AfpUsage, error) {
@@ -228,39 +201,13 @@ func ValidateVolcengineAKSK(ak, sk string) error {
 	return err
 }
 
-// resolveVolcengineAKSK picks the AccessKey/SecretKey to sign GetAFPUsage with.
-// Bound keys (cfg.AccessKey/SecretKey, the pool-bound path) are used EXCLUSIVELY
-// - the on-disk store is never consulted, preserving per-account isolation (a
-// sibling virtual's file must not leak into this account's quota call). A pooled
-// virtual (cfg.BoundAPIKey set) that carries no AK/SK is the legal chat-only
-// shape: it reports "AK/SK not configured" instead of falling back to the
-// legacy single-account file, whose keys belong to a DIFFERENT account
-// (cross-account credential overreach + quota attributed to the wrong account).
-// Only the unbound single-account path (BoundAPIKey empty, explicit
-// VolcengineCredFile) reads the legacy store for backward compatibility —
-// through credstore, so keychain mode covers this path too (lazy migration
-// applies).
+// resolveAKSK returns the pool-bound AccessKey/SecretKey pair for GetAFPUsage,
+// or an error for chat-only accounts without AK/SK.
 func (p *VolcengineProvider) resolveAKSK() (ak, sk string, err error) {
 	if p.cfg.AccessKey != "" && p.cfg.SecretKey != "" {
 		return p.cfg.AccessKey, p.cfg.SecretKey, nil
 	}
-	if p.cfg.BoundAPIKey != "" {
-		// Pool virtual without its own AK/SK (chat-only): never borrow the
-		// legacy single-account file's keys.
-		return "", "", fmt.Errorf("AK/SK not configured")
-	}
-	if p.cfg.VolcengineCredFile == "" {
-		return "", "", fmt.Errorf("AK/SK not configured")
-	}
-	b, err := credstore.NewRef(p.cfg.VolcengineCredFile).Load()
-	if err != nil {
-		return "", "", fmt.Errorf("AK/SK not configured")
-	}
-	var c volcengineCredsFile
-	if err := json.Unmarshal(b, &c); err != nil || c.AccessKey == "" || c.SecretKey == "" {
-		return "", "", fmt.Errorf("AK/SK not configured")
-	}
-	return c.AccessKey, c.SecretKey, nil
+	return "", "", fmt.Errorf("AK/SK not configured")
 }
 
 // Quota calls GetAFPUsage (signed, AK/SK) and parses the AFP windows. When
@@ -277,4 +224,26 @@ func (p *VolcengineProvider) Quota() (*QuotaSnapshot, error) {
 		return &QuotaSnapshot{Billing: BillingUnknown, Err: err.Error()}, nil
 	}
 	return ParseVolcengineQuota(u), nil
+}
+
+// VolcengineErrorTranslator renders Volcengine Ark's error dialect into the common faults.
+// VolcengineProvider embeds it; the forward path reaches it through ErrorTranslator
+// and never names the vendor.
+type VolcengineErrorTranslator struct{}
+
+// volcengineDeveloperRoleRe reads the body of a chat dialect that predates the OpenAI
+// developer role (the bytes recorded on the wire, commit 3588991b).
+var volcengineDeveloperRoleRe = regexp.MustCompile(`(?i)invalid value: ?["'` + "`" + `]?developer`)
+
+// TranslateError maps one Volcengine Ark answer to the common fault it means:
+//
+//   - a chat body carrying the OpenAI developer role is rejected 400 with
+//     "The parameter `messages.role` specified in the request are not valid:
+//     invalid value: `developer`, supported values are [...]" → the
+//     developer-role lesson.
+func (VolcengineErrorTranslator) TranslateError(reply UpstreamReply) (Translation, bool) {
+	if !requestShapeStatus(reply.Status) || !volcengineDeveloperRoleRe.Match(reply.Body) {
+		return Translation{}, false
+	}
+	return Translation{Fault: FaultDeveloperRole}, true
 }

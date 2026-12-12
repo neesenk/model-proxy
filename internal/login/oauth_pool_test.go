@@ -2,78 +2,17 @@ package login
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 
-	"model-proxy/internal/accounts"
 	"model-proxy/internal/provider"
 )
 
-// oauthTestHome isolates HOME and returns the legacy OAuth file path helper.
+// oauthTestHome isolates HOME for pool tests.
 func oauthTestHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	return home
-}
-
-func writeLegacyAqpFile(t *testing.T, home, name string, a provider.AqpAccountData) {
-	t.Helper()
-	dir := filepath.Join(home, ".model-proxy")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := provider.SaveAqpAccount(accounts.AuthFilePath(name, "oauth_auth"), &a); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// TestAddOAuthAccount_AbsorbsLegacyAsFirstEntry pins the first-write contract:
-// adding a SECOND aqp account absorbs the legacy single-account file as pool
-// entry #1 (identity anchored on its upstream email), so the historical
-// account keeps serving without a manual migration step.
-func TestAddOAuthAccount_AbsorbsLegacyAsFirstEntry(t *testing.T) {
-	home := oauthTestHome(t)
-	writeLegacyAqpFile(t, home, "aqp", provider.AqpAccountData{
-		AccountID:        "old@x.com",
-		Email:            "old@x.com",
-		ProjectID:        "proj",
-		SSOSessionCookie: "SSO_C=old",
-	})
-
-	newSeed := OAuthAccountSeed{
-		UpstreamID: "new@x.com",
-		Email:      "new@x.com",
-		Blob:       []byte(`{"account_id":"new@x.com","sso_session_cookie":"SSO_C=new"}`),
-	}
-	id, err := AddOAuthAccount("aqp", "aqp", newSeed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if id != accounts.OAuthAccountID("new@x.com") {
-		t.Fatalf("returned id = %q", id)
-	}
-
-	pool, err := accountStoreEnv().Load("aqp", "aqp")
-	if err != nil || len(pool.Accounts) != 2 {
-		t.Fatalf("pool = %+v, %v (want legacy + new)", pool, err)
-	}
-	byID := map[string]accounts.Account{}
-	for _, a := range pool.Accounts {
-		byID[a.ID] = a
-	}
-	legacy := byID[accounts.OAuthAccountID("old@x.com")]
-	if !accounts.IsOAuthAccount(legacy) || legacy.Email != "old@x.com" {
-		t.Fatalf("absorbed legacy entry = %+v", legacy)
-	}
-	var data provider.AqpAccountData
-	if err := json.Unmarshal(legacy.OAuth, &data); err != nil || data.SSOSessionCookie != "SSO_C=old" || data.ProjectID != "proj" {
-		t.Fatalf("absorbed legacy blob = %s (%v)", legacy.OAuth, err)
-	}
-	if _, ok := byID[id]; !ok {
-		t.Fatalf("new account missing: %+v", pool.Accounts)
-	}
 }
 
 // TestAddOAuthAccount_SilentReplaceKeepsIdentity pins the re-authorization

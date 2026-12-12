@@ -10,13 +10,11 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-
-	"model-proxy/internal/protocol/wire"
 )
 
 // refusedFixtures carries one minimal request body per (client protocol,
 // feature) that triggers the scanner's rejection for the pair under test.
-// Feature names match unsupportedConversionError.Feature exactly.
+// Feature names match UnsupportedError.Feature exactly.
 var refusedFixtures = map[string]string{
 	// openai (chat) client fixtures
 	"openai|cache_retention": `{"prompt_cache_retention":"1h","messages":[]}`,
@@ -73,7 +71,7 @@ func TestCapabilityMatrixRefusalsEnforced(t *testing.T) {
 					t.Errorf("pair %s→%s has no request entry to refuse with", pair.client, pair.backend)
 					continue
 				}
-				if _, err := conversion.request([]byte(`{"x":1}`), convertReqOpts{}); err == nil {
+				if _, err := conversion.request([]byte(`{"x":1}`), RequestOptions{}); err == nil {
 					t.Errorf("pair %s→%s declared whole-protocol refusal but a plain body converted", pair.client, pair.backend)
 				}
 				continue
@@ -88,9 +86,9 @@ func TestCapabilityMatrixRefusalsEnforced(t *testing.T) {
 				t.Errorf("pair %s→%s declares refused feature %s but the scanner let the fixture through", pair.client, pair.backend, feature)
 				continue
 			}
-			unsupported, ok := asUnsupportedConversion(err)
+			unsupported, ok := AsUnsupported(err)
 			if !ok {
-				t.Errorf("pair %s→%s feature %s: scanner error is not an unsupportedConversionError: %v", pair.client, pair.backend, feature, err)
+				t.Errorf("pair %s→%s feature %s: scanner error is not an UnsupportedError: %v", pair.client, pair.backend, feature, err)
 				continue
 			}
 			if unsupported.Feature != feature {
@@ -135,8 +133,8 @@ func TestCapabilityMatrixDirectionalConditionals(t *testing.T) {
 // loop: the fixture converts toward the other backend, so the matrix must
 // not declare it there.
 func TestCapabilityMatrixRefusalsBidirectional(t *testing.T) {
-	for _, client := range []wire.Protocol{protocolAnthropic, protocolOpenAI, protocolResponses} {
-		for _, backend := range []wire.Protocol{protocolAnthropic, protocolOpenAI, protocolResponses} {
+	for _, client := range []Protocol{protocolAnthropic, protocolOpenAI, protocolResponses} {
+		for _, backend := range []Protocol{protocolAnthropic, protocolOpenAI, protocolResponses} {
 			if client == backend {
 				continue
 			}
@@ -147,12 +145,12 @@ func TestCapabilityMatrixRefusalsBidirectional(t *testing.T) {
 			}
 			for key, fixture := range refusedFixtures {
 				protoFeature := strings.SplitN(key, "|", 2)
-				if wire.Protocol(protoFeature[0]) != client {
+				if Protocol(protoFeature[0]) != client {
 					continue
 				}
 				feature := protoFeature[1]
 				err := validateConversionCapabilities([]byte(fixture), string(client), string(backend))
-				unsupported, refused := asUnsupportedConversion(err)
+				unsupported, refused := AsUnsupported(err)
 				if refused && unsupported.Feature != feature {
 					t.Errorf("%s→%s: fixture for %s triggered refusal of a different feature %q — fixture drift", client, backend, feature, unsupported.Feature)
 					continue
@@ -208,14 +206,14 @@ func TestRefusedFixtureVocabularyIsClosed(t *testing.T) {
 // TestConversionCapabilitiesAccessor: the exported view answers per pair and
 // reports same-protocol directions as absent.
 func TestConversionCapabilitiesAccessor(t *testing.T) {
-	entry, ok := ConversionCapabilities(wire.Protocol("openai"), wire.Protocol("anthropic"))
+	entry, ok := ConversionCapabilities(Protocol("openai"), Protocol("anthropic"))
 	if !ok || len(entry.Refused) == 0 {
 		t.Fatalf("openai→anthropic accessor = %+v ok=%v, want declared refusals", entry, ok)
 	}
 	if !strings.Contains(strings.Join(entry.Lossy, " "), "thinking") {
 		t.Errorf("openai→anthropic lossy = %v, want the thinking-replay degradation named", entry.Lossy)
 	}
-	if _, ok := ConversionCapabilities(wire.Protocol("openai"), wire.Protocol("openai")); ok {
+	if _, ok := ConversionCapabilities(Protocol("openai"), Protocol("openai")); ok {
 		t.Error("same-protocol direction must report absent")
 	}
 }

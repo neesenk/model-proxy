@@ -279,15 +279,7 @@ func (m *Manager) anyWaitableLocked(targets []Target, now time.Time, quotaMaxAge
 // bounded wait, and parks on exactly these — a target with a free slot is not
 // what such a wait is for.
 func (m *Manager) SlotWaitTargets(targets []Target, now time.Time, quotaMaxAge time.Duration) []Target {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var waitable []Target
-	for _, target := range targets {
-		if m.waitableLocked(target, now, quotaMaxAge) {
-			waitable = append(waitable, target)
-		}
-	}
-	return waitable
+	return m.EvaluateWaitState(targets, nil, now, quotaMaxAge).Waitable
 }
 
 // schedulableLocked reports whether nothing but a full slot-set keeps the

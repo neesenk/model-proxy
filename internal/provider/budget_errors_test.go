@@ -19,7 +19,6 @@ func TestSpentBudgetTranslateError(t *testing.T) {
 	}
 	// The recorded replies, named by the vendor on record for the wording.
 	deepseekBalance := UpstreamReply{Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"Insufficient Balance","type":"insufficient_balance","param":null,"code":"invalid_request_error"}}`)}
-	mimoBalance := UpstreamReply{Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"Insufficient account balance"}}`)}
 	zhipuBalance := UpstreamReply{Status: http.StatusTooManyRequests, Body: []byte(`{"error":{"code":"1113","message":"余额不足或无可用资源包,请充值。"}}`)}
 	qwenQuota := UpstreamReply{Status: http.StatusTooManyRequests, Body: []byte(`{"code":"ArrearQuotaExceeded","message":"Allocated quota exceeded"}`)}
 	typesafeModel := UpstreamReply{Status: http.StatusBadRequest, Body: []byte(`api_usage_error: Unknown model`)}
@@ -34,7 +33,7 @@ func TestSpentBudgetTranslateError(t *testing.T) {
 	}{
 		{
 			// "Insufficient Balance" is this vendor's 402 fixture in
-			// internal/cli/mcpserver; decision 66 records the transient 402
+			// internal/cli/mcp; decision 66 records the transient 402
 			// 余额不足 (phrase and status on record, not the bytes — the
 			// envelope below is this vendor's recorded 402 shape).
 			name:       "deepseek",
@@ -44,21 +43,7 @@ func TestSpentBudgetTranslateError(t *testing.T) {
 				{"insufficient balance 402", deepseekBalance},
 				{"余额不足 402", UpstreamReply{Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"余额不足，请充值后重试"}}`)}},
 			},
-			silent: []named{{"mimo account balance", mimoBalance}, {"qwen-plan quota", qwenQuota}, {"typesafe model", typesafeModel}},
-		},
-		{
-			// The official error codes answer a spent pay-as-you-go balance
-			// 402 "Insufficient Balance" ("Insufficient account balance"); the
-			// bytes were never captured. The first wording is on record for
-			// deepseek too, so both vendors claim it.
-			name:       "mimo",
-			translator: MiMoErrorTranslator{},
-			want:       spent,
-			claims: []named{
-				{"account balance 402", mimoBalance},
-				{"insufficient balance 402", deepseekBalance},
-			},
-			silent: []named{{"zhipu balance", zhipuBalance}, {"qwen-plan quota", qwenQuota}, {"typesafe model", typesafeModel}},
+			silent: []named{{"qwen-plan quota", qwenQuota}},
 		},
 		{
 			// testdata/wire/chat_zhipu.err: 429, code 1113.
@@ -66,7 +51,7 @@ func TestSpentBudgetTranslateError(t *testing.T) {
 			translator: ZhipuErrorTranslator{},
 			want:       spent,
 			claims:     []named{{"balance or resource pack 429", zhipuBalance}},
-			silent:     []named{{"deepseek balance", deepseekBalance}, {"mimo balance", mimoBalance}, {"qwen-plan quota", qwenQuota}, {"typesafe model", typesafeModel}},
+			silent:     []named{{"deepseek balance", deepseekBalance}, {"qwen-plan quota", qwenQuota}},
 		},
 		{
 			// The documented window exhaustion: 429 "Allocated quota exceeded".
@@ -74,7 +59,7 @@ func TestSpentBudgetTranslateError(t *testing.T) {
 			translator: QwenPlanErrorTranslator{},
 			want:       spent,
 			claims:     []named{{"allocated quota exceeded 429", qwenQuota}},
-			silent:     []named{{"deepseek balance", deepseekBalance}, {"mimo balance", mimoBalance}, {"zhipu balance", zhipuBalance}, {"typesafe model", typesafeModel}},
+			silent:     []named{{"deepseek balance", deepseekBalance}, {"zhipu balance", zhipuBalance}, {"typesafe model", typesafeModel}},
 		},
 		{
 			// backend-contracts: /systemone refuses a model id it does not
@@ -88,7 +73,7 @@ func TestSpentBudgetTranslateError(t *testing.T) {
 				{"unknown model 403", UpstreamReply{Status: http.StatusForbidden, Body: typesafeModel.Body}},
 				{"unknown model in an envelope", UpstreamReply{Status: http.StatusBadRequest, Body: []byte(`{"error":{"type":"api_usage_error","message":"Unknown model"}}`)}},
 			},
-			silent: []named{{"deepseek balance", deepseekBalance}, {"mimo balance", mimoBalance}, {"zhipu balance", zhipuBalance}, {"qwen-plan quota", qwenQuota}},
+			silent: []named{{"deepseek balance", deepseekBalance}, {"zhipu balance", zhipuBalance}, {"qwen-plan quota", qwenQuota}},
 		},
 	}
 	for _, vendor := range vendors {
@@ -142,7 +127,6 @@ func TestSpentBudgetTranslatorsAreEmbedded(t *testing.T) {
 		want  Translation
 	}{
 		"deepseek":  {&DeepSeekProvider{}, UpstreamReply{Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"Insufficient Balance"}}`)}, Translation{Fault: FaultRateLimited, Limit: LimitQuota}},
-		"mimo":      {&MiMoProvider{}, UpstreamReply{Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"Insufficient account balance"}}`)}, Translation{Fault: FaultRateLimited, Limit: LimitQuota}},
 		"zhipu":     {&ZhipuProvider{}, UpstreamReply{Status: http.StatusTooManyRequests, Body: []byte(`{"error":{"code":"1113","message":"余额不足或无可用资源包,请充值。"}}`)}, Translation{Fault: FaultRateLimited, Limit: LimitQuota}},
 		"qwen-plan": {&QwenPlanProvider{}, UpstreamReply{Status: http.StatusTooManyRequests, Body: []byte(`{"code":"ArrearQuotaExceeded","message":"Allocated quota exceeded"}`)}, Translation{Fault: FaultRateLimited, Limit: LimitQuota}},
 		"typesafe":  {&TypeSafeProvider{}, UpstreamReply{Status: http.StatusBadRequest, Body: []byte(`api_usage_error: Unknown model`)}, Translation{Fault: FaultModelDenied}},

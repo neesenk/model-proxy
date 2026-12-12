@@ -4,8 +4,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -38,12 +36,8 @@ func (quotaErrAuth) Refresh() error             { return nil }
 
 // --- codex ---
 
-func TestCodexProvider_Quota_Parsed(t *testing.T) {
-	body := `{"email":"a@b.com","plan_type":"pro",` +
-		`"rate_limit":{"allowed":true,"limit_reached":false,` +
-		`"primary_window":{"used_percent":30,"limit_window_seconds":18000,"reset_after_seconds":12000},` +
-		`"secondary_window":{"used_percent":60,"limit_window_seconds":604800,"reset_after_seconds":300000}},` +
-		`"spend_control":{"reached":false,"individual_limit":{"used":"5","limit":"20","remaining":"15","used_percent":25,"reset_after_seconds":2500000}}}`
+func newCodexWhamUsageServer(t *testing.T, body string) *httptest.Server {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/wham/usage" {
 			t.Errorf("codex path=%q want /wham/usage", r.URL.Path)
@@ -59,7 +53,17 @@ func TestCodexProvider_Quota_Parsed(t *testing.T) {
 		}
 		w.Write([]byte(body))
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestCodexProvider_Quota_Parsed(t *testing.T) {
+	body := `{"email":"a@b.com","plan_type":"pro",` +
+		`"rate_limit":{"allowed":true,"limit_reached":false,` +
+		`"primary_window":{"used_percent":30,"limit_window_seconds":18000,"reset_after_seconds":12000},` +
+		`"secondary_window":{"used_percent":60,"limit_window_seconds":604800,"reset_after_seconds":300000}},` +
+		`"spend_control":{"reached":false,"individual_limit":{"used":"5","limit":"20","remaining":"15","used_percent":25,"reset_after_seconds":2500000}}}`
+	srv := newCodexWhamUsageServer(t, body)
 	p := &CodexProvider{cfg: &Config{OpenAIBaseURL: srv.URL + "/codex"}, auth: codexRequestAuth{}}
 	s, err := p.Quota()
 	if err != nil {
@@ -275,22 +279,9 @@ func TestDeepSeekProvider_Quota_NotLoggedIn(t *testing.T) {
 
 // --- aqp ---
 
-// writeAqpStore writes an aqp account store (SSO cookie + project_id) for the
-// fetch tests. Returns the store path.
-func writeAqpStore(t *testing.T, path, projectID string) {
-	t.Helper()
-	if err := SaveAqpAccount(path, &AqpAccountData{
-		Email:            "a@b.com",
-		ProjectID:        projectID,
-		SSOSessionCookie: "SSO_C=fake",
-	}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// TestAqpProvider_Quota_NotLoggedIn: no store file -> BillingUnknown "not logged in".
+// TestAqpProvider_Quota_NotLoggedIn: empty store -> BillingUnknown "not logged in".
 func TestAqpProvider_Quota_NotLoggedIn(t *testing.T) {
-	p := &AqpProvider{cfg: &Config{OAuthAuthFile: filepath.Join(t.TempDir(), "nope.json")}}
+	p := &AqpProvider{cfg: &Config{OAuthStore: &memOAuthStore{}}}
 	s, err := p.Quota()
 	if err != nil {
 		t.Fatal(err)
@@ -303,9 +294,7 @@ func TestAqpProvider_Quota_NotLoggedIn(t *testing.T) {
 // TestAqpProvider_Quota_NoProjectID: store present but project_id empty ->
 // BillingUnknown "no project_id" (no network call).
 func TestAqpProvider_Quota_NoProjectID(t *testing.T) {
-	store := filepath.Join(t.TempDir(), "aqp_oauth_auth.json")
-	writeAqpStore(t, store, "")
-	p := &AqpProvider{cfg: &Config{OAuthAuthFile: store}}
+	p := &AqpProvider{cfg: &Config{OAuthStore: aqpMemStore("")}}
 	s, _ := p.Quota()
 	if s.Billing != BillingUnknown || s.Err == "" {
 		t.Errorf("got %+v want BillingUnknown with non-empty Err", s)
@@ -319,9 +308,7 @@ func TestAqpProvider_Quota_HTTPError(t *testing.T) {
 		w.Write([]byte(`{"retcode":1,"message":"denied"}`))
 	}))
 	defer srv.Close()
-	store := filepath.Join(t.TempDir(), "aqp_oauth_auth.json")
-	writeAqpStore(t, store, "proj-1")
-	p := &AqpProvider{cfg: &Config{OAuthAuthFile: store, AqpBaseURL: srv.URL}}
+	p := &AqpProvider{cfg: &Config{OAuthStore: aqpMemStore("proj-1"), AqpBaseURL: srv.URL}}
 	s, err := p.Quota()
 	if err != nil {
 		t.Fatal(err)
@@ -342,9 +329,7 @@ func TestAqpProvider_Quota_SessionExpired(t *testing.T) {
 		w.Write([]byte(`{"message":"Session expired"}`))
 	}))
 	defer srv.Close()
-	store := filepath.Join(t.TempDir(), "aqp_oauth_auth.json")
-	writeAqpStore(t, store, "proj-1")
-	p := &AqpProvider{cfg: &Config{OAuthAuthFile: store, AqpBaseURL: srv.URL}}
+	p := &AqpProvider{cfg: &Config{OAuthStore: aqpMemStore("proj-1"), AqpBaseURL: srv.URL}}
 	s, err := p.Quota()
 	if err != nil {
 		t.Fatal(err)
@@ -375,9 +360,7 @@ func TestAqpProvider_Quota_Parsed(t *testing.T) {
 		w.Write([]byte(`{"retcode":0,"data":{"project_id":"proj-1","selected_year":2026,"selected_month":7,"total_amount":100,"usage":30,"balance":70,"plan":"CQP"}}`))
 	}))
 	defer srv.Close()
-	store := filepath.Join(t.TempDir(), "aqp_oauth_auth.json")
-	writeAqpStore(t, store, "proj-1")
-	p := &AqpProvider{cfg: &Config{OAuthAuthFile: store, AqpBaseURL: srv.URL}}
+	p := &AqpProvider{cfg: &Config{OAuthStore: aqpMemStore("proj-1"), AqpBaseURL: srv.URL}}
 	s, err := p.Quota()
 	if err != nil {
 		t.Fatal(err)
@@ -400,9 +383,7 @@ func TestAqpProvider_Quota_Gateway403ErrorSingleLine(t *testing.T) {
 		w.Write([]byte(page))
 	}))
 	defer srv.Close()
-	store := filepath.Join(t.TempDir(), "aqp_oauth_auth.json")
-	writeAqpStore(t, store, "proj-1")
-	p := &AqpProvider{cfg: &Config{OAuthAuthFile: store, AqpBaseURL: srv.URL}}
+	p := &AqpProvider{cfg: &Config{OAuthStore: aqpMemStore("proj-1"), AqpBaseURL: srv.URL}}
 	s, err := p.Quota()
 	if err != nil {
 		t.Fatal(err)
@@ -460,68 +441,17 @@ func TestVolcengineProvider_ResolveAKSK_Bound(t *testing.T) {
 	}
 }
 
-func TestVolcengineProvider_ResolveAKSK_FileFallback(t *testing.T) {
-	// No bound keys; write a legacy cred file and point at it.
-	dir := t.TempDir()
-	credFile := filepath.Join(dir, "volcengine_apikey.json")
-	os.WriteFile(credFile, []byte(`{"api_key":"ark","access_key":"AKf","secret_key":"SKf"}`), 0o600)
-	p := &VolcengineProvider{cfg: &Config{VolcengineCredFile: credFile}}
-	ak, sk, err := p.resolveAKSK()
-	if err != nil || ak != "AKf" || sk != "SKf" {
-		t.Errorf("resolveAKSK file: ak=%q sk=%q err=%v", ak, sk, err)
-	}
-}
-
-func TestVolcengineProvider_ResolveAKSK_FileMissing(t *testing.T) {
-	p := &VolcengineProvider{cfg: &Config{VolcengineCredFile: filepath.Join(t.TempDir(), "nope.json")}}
-	if _, _, err := p.resolveAKSK(); err == nil {
-		t.Error("resolveAKSK missing file: want error, got nil")
-	}
-}
-
-func TestVolcengineProvider_ResolveAKSK_EmptyFileField(t *testing.T) {
-	p := &VolcengineProvider{cfg: &Config{}} // no keys, no file path
-	if _, _, err := p.resolveAKSK(); err == nil {
-		t.Error("resolveAKSK no keys/file: want error, got nil")
-	}
-}
-
-// TestVolcengineProvider_Quota_PooledChatOnly_IgnoresLegacyFile (A06
-// regression): a pooled chat-only virtual (BoundAPIKey set, AK/SK empty) is a
-// legal shape, and the legacy single-account cred file may still exist on disk
-// (pre-pool leftover) — its AK/SK belong to a DIFFERENT account and must never
-// be borrowed to sign GetAFPUsage. Quota reports not-configured, the legacy
-// marker key never enters any error string, and no signed call leaves the
-// process (the injected OpenAPI base fails the test if reached).
-func TestVolcengineProvider_Quota_PooledChatOnly_IgnoresLegacyFile(t *testing.T) {
-	dir := t.TempDir()
-	credFile := filepath.Join(dir, "volcengine_apikey.json")
-	if err := os.WriteFile(credFile,
-		[]byte(`{"api_key":"ark","access_key":"AKLEGACY-MARKER","secret_key":"SKLEGACY-MARKER"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	orig := volcengineOpenAPIBase
-	defer func() { volcengineOpenAPIBase = orig }()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Error("GetAFPUsage signed call must not happen for a chat-only pooled virtual")
-	}))
-	defer srv.Close()
-	volcengineOpenAPIBase = srv.URL
-
-	p := &VolcengineProvider{cfg: &Config{BoundAPIKey: "ark-chat-key", VolcengineCredFile: credFile}}
+func TestVolcengineProvider_ResolveAKSK_Unset(t *testing.T) {
+	p := &VolcengineProvider{cfg: &Config{BoundAPIKey: "ark-chat-key"}}
 	s, err := p.Quota()
 	if err != nil {
-		t.Fatalf("Quota() error=%v want nil (snapshot carries the failure)", err)
+		t.Fatalf("Quota() error=%v want nil", err)
 	}
 	if s.Billing != BillingUnknown || s.Err != "AK/SK not configured" {
 		t.Errorf("got %+v want BillingUnknown/AK/SK not configured", s)
 	}
-	if strings.Contains(s.Err, "AKLEGACY-MARKER") {
-		t.Errorf("error must not carry the legacy file's access key marker: %q", s.Err)
-	}
-	ak, sk, rerr := p.resolveAKSK()
-	if rerr == nil || ak != "" || sk != "" {
-		t.Errorf("resolveAKSK pooled chat-only: ak=%q sk=%q err=%v want empty + error", ak, sk, rerr)
+	if ak, sk, rerr := p.resolveAKSK(); rerr == nil || ak != "" || sk != "" {
+		t.Errorf("resolveAKSK chat-only: ak=%q sk=%q err=%v want empty + error", ak, sk, rerr)
 	}
 }
 

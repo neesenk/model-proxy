@@ -97,14 +97,8 @@ test('the MCP Analytics 30s tick gates at entry and at commit time', () => {
   assert.ok(show.includes('mcpAnalyticsMaybeAutoRefresh();'), 'entering the analytics sub-tab must arm the ticker');
 });
 
-test('the Security and Accounts 30s ticks gate, guard and stop cleanly', () => {
-  // Security: interval tick passes through the gate and only while active.
-  const sec = fnBody(appJs, 'securityMaybeAutoRefresh');
-  assert.ok(sec.includes("classList.contains('active')"), 'the security tick must no-op off-tab');
-  assert.ok(count(sec, 'deferAutoRefresh(panel') >= 1, 'the security tick must pass through the gate');
-  const secStop = fnBody(appJs, 'securityStopAutoRefresh');
-  assert.ok(secStop.includes('cancelAutoRefreshHold'), 'stopping security auto-refresh must drop the pending hold refresh');
-  // Accounts: same gate/active discipline plus the mid-operation guard —
+test('the Accounts 30s tick gates, guards and stops cleanly', () => {
+  // Accounts: gate/active discipline plus the mid-operation guard —
   // probes/quota polls/Test All disable their buttons, and a background
   // re-render would wipe their progress.
   const acc = fnBody(appJs, 'accountsMaybeAutoRefresh');
@@ -119,15 +113,12 @@ test('the Security and Accounts 30s ticks gate, guard and stop cleanly', () => {
     'background account loads must gate the landing render');
   assert.ok(load.includes("staleDataText('refresh failed'"),
     'background account failures must keep old data and use the stale banner');
-  // Leaving either tab (either activator) stops both tickers — and the
-  // stop names must MATCH the definitions (a wrong name is a runtime
+  // Leaving the tab (either activator) stops the ticker — and the
+  // stop name must MATCH the definition (a wrong name is a runtime
   // ReferenceError the syntax check cannot catch).
-  assert.ok(appJs.includes('function securityStopAutoRefresh()'), 'securityStopAutoRefresh must be defined');
   assert.ok(appJs.includes('function accountsStopAutoRefresh()'), 'accountsStopAutoRefresh must be defined');
   for (const activator of ['activateTab', 'activateTabSilent']) {
     const body = fnBody(appJs, activator);
-    assert.ok(body.includes('securityStopAutoRefresh();'),
-      activator + ' must stop the security ticker when leaving the tab');
     assert.ok(body.includes('accountsStopAutoRefresh();'),
       activator + ' must stop the accounts ticker when leaving the tab');
   }

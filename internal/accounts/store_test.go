@@ -132,98 +132,23 @@ func TestSaveRejectsInvalidPoolWithoutReplacingExistingFile(t *testing.T) {
 	}
 }
 
-func TestLoadPoolSingularFallback(t *testing.T) {
+func TestLoadPoolPluralParseError(t *testing.T) {
 	dir := t.TempDir()
 	store := newTestStore(t, dir)
-	// Legacy single-key file, no plural pool.
-	singular := filepath.Join(dir, ".model-proxy", "zhipu_apikey.json")
-	os.WriteFile(singular, []byte(`{"api_key":"legacy-key"}`), 0o600)
-
-	snapshot, err := store.LoadSnapshot("zhipu", "zhipu")
-	if err != nil {
+	if err := os.WriteFile(store.PoolPath("zhipu"), []byte(`{`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Source != SourceLegacy {
-		t.Fatalf("source = %v, want SourceLegacy", snapshot.Source)
+
+	snapshot, err := store.LoadSnapshot("zhipu", "zhipu")
+	if err == nil {
+		t.Fatal("corrupt plural pool should fail")
 	}
-	pool := snapshot.Pool
-	if len(pool.Accounts) != 1 {
-		t.Fatalf("fallback len = %d, want 1", len(pool.Accounts))
+	if snapshot.Source != SourcePlural {
+		t.Fatalf("source = %v, want SourcePlural", snapshot.Source)
 	}
-	if pool.Accounts[0].APIKey != "legacy-key" {
-		t.Fatalf("fallback key = %q", pool.Accounts[0].APIKey)
+	if len(snapshot.Pool.Accounts) != 0 {
+		t.Fatalf("corrupt plural pool returned credentials: %+v", snapshot.Pool.Accounts)
 	}
-	// id derived from the key.
-	if pool.Accounts[0].ID != AccountID("zhipu", Credentials{APIKey: "legacy-key"}) {
-		t.Fatalf("fallback id not derived from key")
-	}
-}
-
-func TestLoadPoolPluralPrecedenceAndParseErrors(t *testing.T) {
-	t.Run("valid plural wins over valid legacy", func(t *testing.T) {
-		dir := t.TempDir()
-		store := newTestStore(t, dir)
-		if err := os.WriteFile(store.LegacyPath("zhipu"), []byte(`{"api_key":"legacy"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Save("zhipu", "zhipu", Pool{Accounts: []Account{{
-			ID: "plural-id", APIKey: "plural",
-		}}}); err != nil {
-			t.Fatal(err)
-		}
-
-		snapshot, err := store.LoadSnapshot("zhipu", "zhipu")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if snapshot.Source != SourcePlural {
-			t.Fatalf("source = %v, want SourcePlural", snapshot.Source)
-		}
-		pool := snapshot.Pool
-		if len(pool.Accounts) != 1 || pool.Accounts[0].APIKey != "plural" {
-			t.Fatalf("Load() = %+v, want only plural credential", pool.Accounts)
-		}
-	})
-
-	t.Run("corrupt plural never falls back to legacy", func(t *testing.T) {
-		dir := t.TempDir()
-		store := newTestStore(t, dir)
-		if err := os.WriteFile(store.LegacyPath("zhipu"), []byte(`{"api_key":"legacy"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(store.PoolPath("zhipu"), []byte(`{`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		snapshot, err := store.LoadSnapshot("zhipu", "zhipu")
-		if err == nil {
-			t.Fatal("corrupt plural pool should fail")
-		}
-		if snapshot.Source != SourcePlural {
-			t.Fatalf("source = %v, want SourcePlural", snapshot.Source)
-		}
-		if len(snapshot.Pool.Accounts) != 0 {
-			t.Fatalf("corrupt plural pool returned legacy credentials: %+v", snapshot.Pool.Accounts)
-		}
-	})
-
-	t.Run("corrupt legacy reports its own path", func(t *testing.T) {
-		dir := t.TempDir()
-		store := newTestStore(t, dir)
-		if err := os.WriteFile(store.LegacyPath("deepseek"), []byte(`{`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		snapshot, err := store.LoadSnapshot("deepseek", "deepseek")
-		if err == nil {
-			t.Fatal("corrupt legacy pool should fail")
-		} else if got := err.Error(); got == "" || !strings.Contains(got, store.LegacyPath("deepseek")) {
-			t.Fatalf("Load() error = %q, want legacy path %q", got, store.LegacyPath("deepseek"))
-		}
-		if snapshot.Source != SourceLegacy {
-			t.Fatalf("source = %v, want SourceLegacy", snapshot.Source)
-		}
-	})
 }
 
 func TestLoadSnapshotRejectsInvalidAccounts(t *testing.T) {
@@ -309,21 +234,6 @@ func TestLoadSnapshotDuplicateErrorDoesNotExposeIdentifier(t *testing.T) {
 	}
 }
 
-func TestLoadSnapshotRejectsEmptyLegacyKey(t *testing.T) {
-	dir := t.TempDir()
-	store := newTestStore(t, dir)
-	if err := os.WriteFile(store.LegacyPath("zhipu"), []byte(`{"api_key":""}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	snapshot, err := store.LoadSnapshot("zhipu", "zhipu")
-	if err == nil || !strings.Contains(err.Error(), "api_key is empty") {
-		t.Fatalf("LoadSnapshot() error = %v, want empty api_key", err)
-	}
-	if snapshot.Source != SourceLegacy || len(snapshot.Pool.Accounts) != 0 {
-		t.Fatalf("invalid legacy snapshot = %+v, want empty SourceLegacy", snapshot)
-	}
-}
-
 func TestLoadPoolEmpty(t *testing.T) {
 	dir := t.TempDir()
 	store := newTestStore(t, dir)
@@ -398,6 +308,14 @@ func TestWithPoolLock_MutualExclusion(t *testing.T) {
 	const name = "zhipu"
 	var mu sync.Mutex
 	var inCS, maxCS int
+	var contended atomic.Int32
+	firstEntered := make(chan struct{})
+	contendedCh := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce, contendedOnce, releaseOnce sync.Once
+	freeFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(freeFirst)
+
 	fn := func() error {
 		mu.Lock()
 		inCS++
@@ -405,9 +323,14 @@ func TestWithPoolLock_MutualExclusion(t *testing.T) {
 			maxCS = inCS
 		}
 		mu.Unlock()
-		// Hold long enough that another goroutine is very likely waiting at the
-		// O_EXCL create when this one releases — proves serialization, not luck.
-		time.Sleep(20 * time.Millisecond)
+		isFirst := false
+		firstOnce.Do(func() {
+			isFirst = true
+			close(firstEntered)
+		})
+		if isFirst {
+			<-releaseFirst
+		}
 		mu.Lock()
 		inCS--
 		mu.Unlock()
@@ -418,11 +341,25 @@ func TestWithPoolLock_MutualExclusion(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := store.WithLock(name, fn); err != nil {
+			err := store.withLock(name, fn, func(d time.Duration) {
+				contended.Add(1)
+				contendedOnce.Do(func() { close(contendedCh) })
+				time.Sleep(time.Millisecond)
+			}, 0, 0)
+			if err != nil {
 				t.Errorf("withPoolLock: %v", err)
 			}
 		}()
 	}
+	<-firstEntered
+	// Wait until at least one sibling deterministically hits O_EXCL contention
+	// before releasing the first holder — proves serialization without sleep guesswork.
+	select {
+	case <-contendedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("siblings never contended on O_EXCL lock before release")
+	}
+	freeFirst()
 	wg.Wait()
 	if maxCS != 1 {
 		t.Fatalf("critical section overlapped: peak concurrency = %d, want 1", maxCS)
@@ -633,9 +570,18 @@ func TestWithLockHeartbeatKeepsAgedLockFromBeingStolen(t *testing.T) {
 	holderEntered := make(chan struct{})
 	releaseHolder := make(chan struct{})
 	holderDone := make(chan error, 1)
+	holderExited := make(chan struct{})
 	var once sync.Once
-	t.Cleanup(func() { once.Do(func() { close(releaseHolder) }) })
+	var contenderExited chan struct{}
+	t.Cleanup(func() {
+		once.Do(func() { close(releaseHolder) })
+		<-holderExited
+		if contenderExited != nil {
+			<-contenderExited
+		}
+	})
 	go func() {
+		defer close(holderExited)
 		holderDone <- store.withLock(name, func() error {
 			close(holderEntered)
 			<-releaseHolder
@@ -667,8 +613,10 @@ func TestWithLockHeartbeatKeepsAgedLockFromBeingStolen(t *testing.T) {
 
 	contenderEntered := make(chan struct{}, 1)
 	contenderDone := make(chan error, 1)
+	contenderExited = make(chan struct{})
 	var contenderPolls atomic.Int32
 	go func() {
+		defer close(contenderExited)
 		contenderDone <- store.withLock(name, func() error {
 			contenderEntered <- struct{}{}
 			return nil

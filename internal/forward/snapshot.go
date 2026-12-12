@@ -2,8 +2,6 @@ package forward
 
 import (
 	"model-proxy/internal/catalog"
-	"model-proxy/internal/guard"
-	"model-proxy/internal/observe/seclog"
 	"model-proxy/internal/provider"
 	"model-proxy/internal/runtime/wirecap"
 )
@@ -17,7 +15,6 @@ import (
 type Snapshot struct {
 	Cfg            *Config
 	Generation     uint64
-	WireCaps       wirecap.ProviderView
 	ModelCaps      wirecap.ModelView
 	Providers      map[string]provider.Provider
 	PoolIndex      map[string][]string
@@ -25,13 +22,4 @@ type Snapshot struct {
 	ExpandedRoutes map[string][]RouteTarget
 	RouteKeys      map[string]bool
 	Catalog        *catalog.Catalog
-	// Guard is this generation's outbound secret/path scanner (immutable,
-	// swapped atomically with cfg/providers on reload). It carries known-secret
-	// values in memory: NEVER serialize, log, or expose it via any DTO/Web API.
-	Guard *guard.Scanner
-	// SecLog is this generation's security audit logger (nil when guard.audit
-	// is off). Swapped with the generation like Guard: a request audits against
-	// the logger of its own generation, and an old logger is drained+stopped at
-	// swap time, so late enqueues from in-flight requests may be dropped.
-	SecLog *seclog.Logger
 }

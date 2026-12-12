@@ -1,7 +1,6 @@
 package accounts
 
 import (
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -56,14 +55,19 @@ func TestSetLabel(t *testing.T) {
 	if err := store.SetLabel("legacy", "zhipu", idA, "x"); err == nil {
 		t.Error("legacy-singular rename accepted, want failure")
 	}
-	if _, err := store.LoadSnapshot("legacy", "zhipu"); err != nil {
+	snapLegacy, err := store.LoadSnapshot("legacy", "zhipu")
+	if err != nil {
 		t.Fatalf("legacy snapshot after failed rename: %v", err)
 	}
+	if snapLegacy.Source != SourceMissing {
+		t.Errorf("legacy source = %v, want SourceMissing", snapLegacy.Source)
+	}
 	// The rename never touches other pools' files.
-	if _, err := store.LoadSnapshot("other", "zhipu"); err != nil {
+	snapOther, err := store.LoadSnapshot("other", "zhipu")
+	if err != nil {
 		t.Fatalf("unrelated pool: %v", err)
 	}
-	if _, err := filepath.Abs(store.PoolPath("other")); err != nil {
-		t.Fatal(err)
+	if snapOther.Source != SourceMissing {
+		t.Errorf("unrelated pool source = %v, want SourceMissing", snapOther.Source)
 	}
 }

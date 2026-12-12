@@ -2,55 +2,87 @@ package forward
 
 import (
 	"net/http"
-	"time"
 
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/observe/requestlog"
-	"model-proxy/internal/targetexec"
+	"model-proxy/internal/protocol"
 )
 
-// LogCtx is the request-log observation scope for one attempt. It travels from
-// the pipeline into targetexec.Scope.Log and back out through the app's
-// targetexec.Effects adapter, so the data-plane mapping
-// (internal/observe/requestlog) stays decoupled from pipeline vocabulary.
-type LogCtx struct {
-	RequestID string
-	SessionID string
-	Attempt   int
-	Exposed   string
-	Agent     string
-	OrigBody  []byte
-	// Diagnostics of THIS attempt's request conversion (empty on passthrough)
-	Diagnostics []targetexec.ConversionDiagnostic
-	// Routing records the route-tier policy decision for this request.
-	Routing *configdomain.RoutingDecision
-	// Schedule names the engine that produced this pass's try order
-	// (requestlog.ScheduleDecision; runtime.ScheduleSource* vocabulary plus
-	// forward's force override). Nil omits the field.
-	Schedule *requestlog.ScheduleDecision
-	// Profile is the request-derived routing profile for the request log
-	// (targetexec vocabulary; BuildRequestLogInput projects it onto the
-	// persisted requestlog shape). Nil omits the field.
-	Profile *targetexec.RequestProfile
+// Runtime contains only the reload-scoped facts consumed by one target
+// execution. Scheduling and generation are copied from the request's snapshot.
+type Runtime struct {
+	Scheduling configdomain.Scheduling
+	Generation uint64
 }
 
-// newTargetAttempt is the single target-execution assembly point. Request
-// rewriting, state expansion, and protocol conversion deliberately remain
-// outside this factory because those operations have caller-specific semantics
-// and may fail before an attempt can be executed.
+// Exchange is the prepared HTTP exchange for one target. Body has already
+// undergone model rewriting, Responses history expansion, and request
+// conversion before the attempt is assembled.
+type Exchange struct {
+	Request *http.Request
+	Writer  http.ResponseWriter
+	Body    []byte
+}
+
+// Scope contains request identity and protocol state that is neither target
+// planning nor scheduling policy. Log carries the canonical requestlog.LogCtx
+// directly without intermediate vocabulary copies.
+type Scope struct {
+	CalledModel      string
+	Agent            string
+	Log              requestlog.LogCtx
+	ResponseContext  protocol.ResponseContext
+	ResponsesHistory []any
+	ResponsesSession string
+}
+
+// Policy contains the few scheduling decisions used during one execution.
+// ContextRetry is deliberately typed in terms of the config-domain value,
+// rather than a root alias, so the executor can preserve the current rule:
+// only abandon the upstream 4xx when a larger compatible target really exists.
+type Policy struct {
+	Force        bool
+	LastTarget   bool
+	ContextRetry func() []configdomain.RouteTarget
+}
+
+// Attempt is the complete target-execution contract. Its five groups have one
+// source each and can only be assembled through NewAttempt.
+type Attempt struct {
+	runtime  Runtime
+	plan     Plan
+	exchange Exchange
+	scope    Scope
+	policy   Policy
+}
+
+func NewAttempt(runtime Runtime, plan Plan, exchange Exchange, scope Scope, policy Policy) Attempt {
+	return Attempt{
+		runtime:  runtime,
+		plan:     plan,
+		exchange: exchange,
+		scope:    scope,
+		policy:   policy,
+	}
+}
+
+// newTargetAttempt is the single target-execution assembly point from a
+// captured Snapshot. Request rewriting, state expansion, and protocol
+// conversion deliberately remain outside this factory because those operations
+// have caller-specific semantics and may fail before an attempt can be executed.
 func newTargetAttempt(
 	runtime Snapshot,
-	plan targetexec.Plan,
-	exchange targetexec.Exchange,
-	scope targetexec.Scope,
-	policy targetexec.Policy,
-) targetexec.Attempt {
+	plan Plan,
+	exchange Exchange,
+	scope Scope,
+	policy Policy,
+) Attempt {
 	var scheduling Scheduling
 	if runtime.Cfg != nil {
 		scheduling = runtime.Cfg.Scheduling
 	}
-	return targetexec.NewAttempt(
-		targetexec.Runtime{
+	return NewAttempt(
+		Runtime{
 			Scheduling: scheduling,
 			Generation: runtime.Generation,
 		},
@@ -61,79 +93,56 @@ func newTargetAttempt(
 	)
 }
 
-// scheduleDecisionSource projects the optional ScheduleDecision onto the
-// executor's plain-string log vocabulary (targetexec must not import the
-// observation package).
-func scheduleDecisionSource(d *requestlog.ScheduleDecision) string {
-	if d == nil {
-		return ""
-	}
-	return d.Source
-}
+func (attempt Attempt) Runtime() Runtime   { return attempt.runtime }
+func (attempt Attempt) Plan() Plan         { return attempt.plan }
+func (attempt Attempt) Exchange() Exchange { return attempt.exchange }
+func (attempt Attempt) Scope() Scope       { return attempt.scope }
+func (attempt Attempt) Policy() Policy     { return attempt.policy }
 
-// scheduleDecisionNote projects the optional ScheduleDecision's request-aware
-// reroute trace onto the executor's log vocabulary.
-func scheduleDecisionNote(d *requestlog.ScheduleDecision) string {
-	if d == nil {
-		return ""
-	}
-	return d.Note
-}
+// Outcome classifies an uncommitted attempt for the root terminal-status
+// decision: pure rate limits end as 429, while any hard failure yields 502.
+type Outcome int
 
-// BuildRequestLogInput adapts the pipeline's LogCtx vocabulary to
-// requestlog.BuildInput.
-func BuildRequestLogInput(
-	context LogCtx,
-	request *http.Request,
-	protocol string,
-	calledModel string,
-	target RouteTarget,
-	response *http.Response,
-	startedAt time.Time,
-	upstreamRequestBody []byte,
-) requestlog.Input {
-	diags := make([]requestlog.ConversionDiagnostic, 0, len(context.Diagnostics))
-	for _, d := range context.Diagnostics {
-		diags = append(diags, requestlog.ConversionDiagnostic{Code: d.Code, Detail: d.Detail})
-	}
-	var schedule *requestlog.ScheduleDecision
-	if context.Schedule != nil && context.Schedule.Source != "" {
-		schedule = &requestlog.ScheduleDecision{Source: context.Schedule.Source, Note: context.Schedule.Note}
-	}
-	var profile *requestlog.RequestProfile
-	if context.Profile != nil {
-		profile = &requestlog.RequestProfile{
-			EstimatedTokens: context.Profile.EstimatedTokens,
-			Image:           context.Profile.Image,
-			Tools:           context.Profile.Tools,
-			FollowUp:        context.Profile.FollowUp,
-			Roles: requestlog.RoleCounts{
-				System:    context.Profile.System,
-				User:      context.Profile.User,
-				Assistant: context.Profile.Assistant,
-				Tool:      context.Profile.Tool,
-			},
-		}
-	}
-	return requestlog.BuildInput(
-		requestlog.LogCtx{
-			RequestID:   context.RequestID,
-			SessionID:   context.SessionID,
-			Attempt:     context.Attempt,
-			Exposed:     context.Exposed,
-			Agent:       context.Agent,
-			OrigBody:    context.OrigBody,
-			Diagnostics: diags,
-			Routing:     context.Routing,
-			Schedule:    schedule,
-			Profile:     profile,
-		},
-		request,
-		protocol,
-		calledModel,
-		target,
-		response,
-		startedAt,
-		upstreamRequestBody,
-	)
+const (
+	OutcomeNone Outcome = iota
+	OutcomeFailedHard
+	OutcomeRateLimited
+	// OutcomeClientGone: the caller abandoned the request (disconnect or its
+	// own deadline) before the upstream answered. It is not a provider verdict
+	// — no circuit-breaker tick, no failover effects — and orchestration stops
+	// the failover loop instead of burning the remaining targets on a dead
+	// request context.
+	OutcomeClientGone
+	// OutcomeSkipped: a pre-dispatch gate denied the target (model lock from
+	// an earlier zero-byte 200, or an open circuit refusing a half-open probe
+	// slot). No network contact happened and no provider verdict exists — no
+	// circuit tick, no failure count — so this is routing telemetry, not a
+	// failure. SkipReason names the gate for serve.log and the request-log
+	// leg row; without it the leg surfaces as a bare status 0 that no log
+	// line explains (observed live 2026-11-16: 57 such legs).
+	OutcomeSkipped
+)
+
+// SkipReasonSaturated is the SkipReason of a target the concurrency gate
+// refused: every learned slot of the account is taken. The wait-retry loop
+// keys on it to tell a lost slot race — the request was woken for a slot and a
+// competitor took it first — from a skip that says something new.
+const SkipReasonSaturated = "concurrency saturated"
+
+// Result keeps scheduling outside the executor while making the target-level
+// outcome explicit.
+type Result struct {
+	Committed bool
+	Retried   []configdomain.RouteTarget
+	Outcome   Outcome
+	// AttemptStatus/AttemptBody carry the observed status and a bounded body
+	// peek of a NON-committed failover leg (429 / >=500 / auth / transport
+	// error), so the pipeline can write an attempt_only request-log row for
+	// the leg. Zero status = no observation (synthesize upstream-side).
+	AttemptStatus int
+	AttemptBody   []byte
+	// SkipReason names the denying gate for an OutcomeSkipped result ("model
+	// locked", "circuit open (no half-open probe slot)"). It rides the leg's
+	// serve.log line and request-log evidence body; empty for other outcomes.
+	SkipReason string
 }

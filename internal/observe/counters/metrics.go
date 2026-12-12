@@ -22,11 +22,6 @@ const (
 	EvFailovers      MetricsEvent = "failovers"
 	EvRateLimited429 MetricsEvent = "rate_limited_429"
 	EvFailures       MetricsEvent = "failures"
-	// Guard (DLP-lite) secret-scan hits reuse the same trick: counted under the
-	// virtual key ("guard", <pattern type name>) so /api/stats gets a hit time
-	// series with zero schema change. The model column holds the pattern TYPE
-	// NAME only — matched secret bytes never reach any counter, log, or event.
-	EvGuardHits MetricsEvent = "guard_hits"
 	// Upstream attempt outcomes, counted under the virtual key ("attempts",
 	// <outcome>): ok = committed 2xx, hard = failure-class attempt, rate_limited
 	// = 429. attempts.ok − requests ≈ zero and attempts − ok = retry overhead;
@@ -40,29 +35,25 @@ const (
 	// sample per observation, no first byte) is the mean scheduling+planning
 	// time — the proxy's own overhead, separate from upstream TTFT.
 	EvRoutingObserved MetricsEvent = "routing_observed"
-	// Routing selector observations, counted under the virtual key
-	// ("routing", "selector"): one per route-level decisions selector call.
-	EvRoutingSelectorObserved MetricsEvent = "routing_selector_observed"
 )
 
-// VirtualProviders names the counter namespaces that share the (provider,
-// model) key space with upstream usage but are NOT upstream providers: guard
-// hits, attempt outcomes and routing-decision latency. The legacy fusion entry
-// only keeps historical rows out of token/cost projections. They are meaningful
-// in the /api/stats per-minute time series (the
-// "virtual key" trick documented above), but must never be projected as token
-// usage or billable models by /api/tokens or /api/analytics.
-var VirtualProviders = map[string]struct{}{
+// virtualProviders names the counter namespaces that share the (provider,
+// model) key space with upstream usage but are NOT upstream providers: attempt
+// outcomes, routing-decision latency, and legacy guard rows kept out of
+// token/cost projections. They are meaningful in the /api/stats per-minute
+// time series (the "virtual key" trick documented above), but must never be
+// projected as token usage or billable models by /api/tokens or
+// /api/analytics.
+var virtualProviders = map[string]struct{}{
 	"guard":    {},
 	"attempts": {},
 	"routing":  {},
-	"fusion":   {},
 }
 
 // IsVirtualProvider reports whether provider is a virtual counter namespace
-// (see VirtualProviders) rather than a real upstream provider.
+// (see virtualProviders) rather than a real upstream provider.
 func IsVirtualProvider(provider string) bool {
-	_, ok := VirtualProviders[provider]
+	_, ok := virtualProviders[provider]
 	return ok
 }
 
@@ -150,10 +141,7 @@ func (s *MetricsStore) Inc(provider, model string, ev MetricsEvent) {
 		pm.RateLimited429.Add(1)
 	case EvFailures:
 		pm.Failures.Add(1)
-	case EvGuardHits:
-		pm.Requests.Add(1)
-		pm.LastRequestAt.Store(time.Now().Unix())
-	case EvAttemptOK, EvAttemptHard, EvAttemptRateLimited, EvRoutingObserved, EvRoutingSelectorObserved:
+	case EvAttemptOK, EvAttemptHard, EvAttemptRateLimited, EvRoutingObserved:
 		pm.Requests.Add(1)
 		pm.LastRequestAt.Store(time.Now().Unix())
 	}
@@ -266,56 +254,4 @@ func (s *MetricsStore) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.m = map[PMKey]*ProviderMetrics{}
-}
-
-// adoptProviderKey re-keys every (from, model) entry onto the matching
-// (to, model) key, ADDING values into any existing target entry — the
-// in-memory half of a runtime provider-key rename (legacy bare name → pooled
-// virtual key) on a live pipeline. It returns the number of entries moved.
-// Callers run it at reload boundaries where from-key writers have stopped
-// (the generation swap precedes it); a straggler increment racing the move
-// lands on the detached from-entry and is lost — the same degradation the
-// durable rename tolerates for in-flight old-generation commits.
-func (s *MetricsStore) AdoptProviderKey(from, to string) int {
-	if from == "" || to == "" || from == to {
-		return 0
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	moved := 0
-	for k, src := range s.m {
-		if k.Provider != from {
-			continue
-		}
-		delete(s.m, k)
-		dstKey := PMKey{Provider: to, Model: k.Model}
-		dst := s.m[dstKey]
-		if dst == nil {
-			dst = &ProviderMetrics{}
-			s.m[dstKey] = dst
-		}
-		dst.Requests.Add(src.Requests.Load())
-		dst.Failovers.Add(src.Failovers.Load())
-		dst.RateLimited429.Add(src.RateLimited429.Load())
-		dst.Failures.Add(src.Failures.Load())
-		// LastRequestAt is a unix timestamp, not a sum: keep the max. A plain
-		// Store could regress it behind a concurrent hot-path Store of "now",
-		// so take it with a CAS loop.
-		for {
-			old := dst.LastRequestAt.Load()
-			if src.LastRequestAt.Load() <= old {
-				break
-			}
-			if dst.LastRequestAt.CompareAndSwap(old, src.LastRequestAt.Load()) {
-				break
-			}
-		}
-		dst.LatencySum.Add(src.LatencySum.Load())
-		dst.TTFTSum.Add(src.TTFTSum.Load())
-		dst.FirstByteCount.Add(src.FirstByteCount.Load())
-		dst.DurationSum.Add(src.DurationSum.Load())
-		dst.GenerationSum.Add(src.GenerationSum.Load())
-		moved++
-	}
-	return moved
 }

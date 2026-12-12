@@ -25,9 +25,22 @@ func decisionsAndChatConfig() *config.Config {
 	}
 }
 
-func TestModelFactsFor_ExcludesDecisionsOnlyModels(t *testing.T) {
+func offlineHome(t *testing.T) string {
+	t.Helper()
 	home := t.TempDir()
-	facts := takeover.ModelFactsFor(decisionsAndChatConfig(), "", home, "", takeover.ModeUnified, nil)
+	dir := filepath.Join(home, ".model-proxy")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "models_catalog.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return home
+}
+
+func TestModelFactsFor_ExcludesDecisionsOnlyModels(t *testing.T) {
+	home := offlineHome(t)
+	facts := takeover.ModelFactsFor(decisionsAndChatConfig(), home, nil)
 	if _, ok := facts.Routes["jev-1.13.0"]; ok {
 		t.Errorf("decisions-only model must be dropped from facts.Routes: %v", facts.Routes)
 	}
@@ -53,7 +66,7 @@ func TestModelFactsFor_ExcludesOperatorDisabledModels(t *testing.T) {
 			"resell": {OpenAIBaseURL: "https://r/v1", Models: []string{"glm-4.7", "glm-4.6"}},
 		},
 	}
-	facts := takeover.ModelFactsFor(cfg, "", t.TempDir(), "", takeover.ModeUnified,
+	facts := takeover.ModelFactsFor(cfg, offlineHome(t),
 		map[string][]string{"zhipu": {"glm-5.3", "glm-4.7"}, "resell": {"glm-4.7"}})
 	if _, ok := facts.Routes["glm-5.3"]; ok {
 		t.Errorf("fully disabled model must be dropped from facts.Routes: %v", facts.Routes)
@@ -71,7 +84,7 @@ func TestModelFactsFor_ExcludesOperatorDisabledModels(t *testing.T) {
 	}
 
 	// Partial disable: one live target keeps the route.
-	facts = takeover.ModelFactsFor(cfg, "", t.TempDir(), "", takeover.ModeUnified,
+	facts = takeover.ModelFactsFor(cfg, offlineHome(t),
 		map[string][]string{"zhipu": {"glm-4.7"}})
 	if _, ok := facts.Routes["glm-4.7"]; !ok {
 		t.Errorf("partially disabled model must stay (live target remains): %v", facts.Routes)
@@ -132,7 +145,7 @@ func TestDisabledModelsForHome(t *testing.T) {
 // TakeoverReport.Warnings) while the run still writes the models a healthy
 // store might have disabled.
 func TestModelFactsFor_CorruptDisabledStoreWarns(t *testing.T) {
-	home := t.TempDir()
+	home := offlineHome(t)
 	t.Setenv("HOME", home)
 	if err := os.MkdirAll(filepath.Join(home, ".model-proxy"), 0o700); err != nil {
 		t.Fatal(err)
@@ -158,7 +171,7 @@ func TestModelFactsFor_CorruptDisabledStoreWarns(t *testing.T) {
 	if disabled := takeover.DisabledModelsForHome(home); disabled != nil {
 		t.Fatalf("corrupt store = %v, want nil (unfiltered)", disabled)
 	}
-	facts := takeover.ModelFactsFor(cfg, "kimi", home, "", takeover.ModeUnified, takeover.DisabledModelsForHome(home))
+	facts := takeover.ModelFactsFor(cfg, home, takeover.DisabledModelsForHome(home))
 	// …the degradation is recorded for the warnings channel…
 	if facts.DisabledStoreWarning == "" {
 		t.Fatal("corrupt disabled store must record facts.DisabledStoreWarning")
@@ -169,7 +182,7 @@ func TestModelFactsFor_CorruptDisabledStoreWarns(t *testing.T) {
 		t.Errorf("fail-open must keep the model routed: %v", facts.Routes)
 	}
 
-	report, err := takeover.RunTakeoverReport(cfg, "kimi", filepath.Join(home, ".mp"), facts, home, takeover.ModeUnified, takeover.ScopeAll)
+	report, err := takeover.RunTakeoverReport(cfg, "kimi", filepath.Join(home, ".mp"), facts, takeover.ScopeAll)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,8 +208,8 @@ func TestModelFactsFor_CorruptDisabledStoreWarns(t *testing.T) {
 // store at all) records no degradation warning — the warnings channel stays
 // clean on the normal path.
 func TestModelFactsFor_HealthyDisabledStoreNoWarning(t *testing.T) {
-	home := t.TempDir()
-	if facts := takeover.ModelFactsFor(decisionsAndChatConfig(), "", home, "", takeover.ModeUnified, nil); facts.DisabledStoreWarning != "" {
+	home := offlineHome(t)
+	if facts := takeover.ModelFactsFor(decisionsAndChatConfig(), home, nil); facts.DisabledStoreWarning != "" {
 		t.Errorf("missing store must not warn: %q", facts.DisabledStoreWarning)
 	}
 	dir := filepath.Join(home, ".model-proxy")
@@ -208,7 +221,7 @@ func TestModelFactsFor_HealthyDisabledStoreNoWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An override was supplied (the store loaded) — no re-check, no warning.
-	if facts := takeover.ModelFactsFor(decisionsAndChatConfig(), "", home, "", takeover.ModeUnified,
+	if facts := takeover.ModelFactsFor(decisionsAndChatConfig(), home,
 		map[string][]string{"zhipu": {"glm-5.3"}}); facts.DisabledStoreWarning != "" {
 		t.Errorf("healthy store must not warn: %q", facts.DisabledStoreWarning)
 	}
@@ -222,15 +235,15 @@ func TestModelFactsFor_HealthyDisabledStoreNoWarning(t *testing.T) {
 // A model with ANY authenticated target survives; when NOTHING is logged in
 // the prune abstains (fresh `config init` still writes model lists).
 func TestModelFactsFor_ExcludesNotLoggedInProviders(t *testing.T) {
-	home := t.TempDir()
+	home := offlineHome(t)
 	t.Setenv("HOME", home)
-	// Log zhipu in (legacy singular key file) so the authenticated set is
-	// non-empty and the prune engages.
+	// Log zhipu in (plural pool) so the authenticated set is non-empty and the
+	// prune engages.
 	if err := os.MkdirAll(filepath.Join(home, ".model-proxy"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(home, ".model-proxy", "zhipu_apikey.json"),
-		[]byte(`{"api_key":"SOLO"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, ".model-proxy", "zhipu_apikeys.json"),
+		[]byte(`{"version":1,"accounts":[{"id":"1111111111111111","label":"solo","api_key":"SOLO","added_at":"2026-07-08"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{
@@ -240,7 +253,7 @@ func TestModelFactsFor_ExcludesNotLoggedInProviders(t *testing.T) {
 			"ghost": {OpenAIBaseURL: "https://g/v1", Provider: "opencode-go", Models: []string{"grok-only", "shared"}},
 		},
 	}
-	facts := takeover.ModelFactsFor(cfg, "", home, "", takeover.ModeUnified, nil)
+	facts := takeover.ModelFactsFor(cfg, home, nil)
 	if _, ok := facts.Routes["grok-only"]; ok {
 		t.Errorf("model served only by a not-logged-in provider must be dropped: %v", facts.Routes)
 	}
@@ -257,9 +270,9 @@ func TestModelFactsFor_ExcludesNotLoggedInProviders(t *testing.T) {
 	// Fresh-setup abstain: with NO provider logged in anywhere, the model
 	// list is kept whole (`config init` writes configs before the first
 	// login; login + re-takeover fills them).
-	fresh := t.TempDir()
+	fresh := offlineHome(t)
 	t.Setenv("HOME", fresh)
-	facts = takeover.ModelFactsFor(cfg, "", fresh, "", takeover.ModeUnified, nil)
+	facts = takeover.ModelFactsFor(cfg, fresh, nil)
 	for _, m := range []string{"grok-only", "shared", "glm-5.3"} {
 		if _, ok := facts.Routes[m]; !ok {
 			t.Errorf("fresh setup must keep %q (no logins yet): %v", m, facts.Routes)
@@ -296,7 +309,7 @@ func TestPruneUnauthenticatedRoutes_UnknownProviderDrops(t *testing.T) {
 // the operator disabled at every target — before the prune it rode the
 // model list as a dead entry the proxy 404s.
 func TestPreviewWrites_OperatorDisabledModelExcluded(t *testing.T) {
-	home := t.TempDir()
+	home := offlineHome(t)
 	t.Setenv("HOME", home)
 	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent"), 0o755); err != nil {
 		t.Fatal(err)
@@ -311,10 +324,10 @@ func TestPreviewWrites_OperatorDisabledModelExcluded(t *testing.T) {
 			"zhipu": {OpenAIBaseURL: "https://z/v1", Models: []string{"glm-5.3", "glm-4.7"}},
 		},
 	}
-	facts := takeover.ModelFactsFor(cfg, "pi", home, "", takeover.ModeUnified,
+	facts := takeover.ModelFactsFor(cfg, home,
 		map[string][]string{"zhipu": {"glm-4.7"}})
 
-	writes, err := takeover.PreviewWrites(cfg, "pi", "", takeover.ModeUnified, facts, false, takeover.ScopeAll)
+	writes, err := takeover.PreviewWritesOpts(cfg, "pi", takeover.TakeoverOptions{}, facts, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +353,7 @@ func TestPreviewWrites_OperatorDisabledModelExcluded(t *testing.T) {
 // never the decisions-only jev — before the filter it rode the default
 // variant's model list as a dead entry.
 func TestPreviewWrites_DecisionsOnlyModelExcluded(t *testing.T) {
-	home := t.TempDir()
+	home := offlineHome(t)
 	t.Setenv("HOME", home)
 	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent"), 0o755); err != nil {
 		t.Fatal(err)
@@ -350,9 +363,9 @@ func TestPreviewWrites_DecisionsOnlyModelExcluded(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := decisionsAndChatConfig()
-	facts := takeover.ModelFactsFor(cfg, "pi", home, "", takeover.ModeUnified, nil)
+	facts := takeover.ModelFactsFor(cfg, home, nil)
 
-	writes, err := takeover.PreviewWrites(cfg, "pi", "", takeover.ModeUnified, facts, false, takeover.ScopeAll)
+	writes, err := takeover.PreviewWritesOpts(cfg, "pi", takeover.TakeoverOptions{}, facts, false)
 	if err != nil {
 		t.Fatal(err)
 	}

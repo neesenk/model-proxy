@@ -235,12 +235,6 @@ func (p *Proxy) serveMCPStdio(w http.ResponseWriter, r *http.Request, name strin
 		http.Error(w, "mcp: request body too large or unreadable", http.StatusRequestEntityTooLarge)
 		return
 	}
-	var ok bool
-	body, ok = p.mcpGuardScan(snap, name, requestID, body)
-	if !ok {
-		http.Error(w, "mcp: request blocked by outbound guard", http.StatusBadRequest)
-		return
-	}
 	frame := mcpkg.ParseFrame(body)
 
 	// initialize: spawn + handshake with the client's own initialize body,

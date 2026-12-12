@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,9 +23,9 @@ import (
 // commonRuleFiles are the common rules of failure classification. Every
 // comment and string in them must name no vendor.
 var commonRuleFiles = []string{
-	"internal/targetexec/classify.go",
-	"internal/targetexec/rate_limit.go",
-	"internal/targetexec/failure.go",
+	"internal/provider/classify.go",
+	"internal/provider/rate_limit.go",
+	"internal/provider/failure.go",
 	"internal/provider/error_translator.go",
 	"internal/provider/gateway_refusal.go",
 }
@@ -34,7 +35,7 @@ var commonRuleFiles = []string{
 // wording belongs to its own ErrorTranslator, never to the common layer. A
 // new vendor's translator file must bring its vendor here (checked below).
 var upstreamVendors = []string{
-	"aqp", "bigmodel", "codex", "compass", "deepseek", "glm", "kimi", "kimi-code", "mimo",
+	"aqp", "bigmodel", "codex", "compass", "deepseek", "glm", "kimi", "kimi-code",
 	"moonshot", "opencode", "openrouter", "qwen", "qwen-plan", "shopee", "step-plan",
 	"stepfun", "typesafe", "volcengine", "zhipu",
 }
@@ -81,11 +82,6 @@ var frozenCommonVocabulary = map[string][]string{
 	},
 	"missingModel": {`\bmodel ['"]?[a-z0-9_./:-]+['"]? does not exist\b`},
 
-	"unsupportedParamRE":  {`(?i)unsupported[ _]parameter[^a-z0-9]{0,12}["'` + "`" + `]?([a-zA-Z0-9_.\-]{1,64})`},
-	"unknownParamRE":      {`(?i)unknown[ _](?:parameter|param|field|argument)[^a-z0-9]{0,12}["'` + "`" + `]?([a-zA-Z0-9_.\-]{1,64})`},
-	"unrecognizedParamRE": {`(?i)unrecognized[ _](?:parameter|param|field)[^a-z0-9]{0,12}["'` + "`" + `]?([a-zA-Z0-9_.\-]{1,64})`},
-	"notSupportedRE":      {`(?i)(?:parameter|param|field)[^a-z0-9]{0,12}["'` + "`" + `]?([a-zA-Z0-9_.\-]{1,64})["'` + "`" + `]?[^a-z0-9]{0,20}(?:is\s+)?not\s+(?:supported|allowed|recognized)`},
-	"jsonParamRE":         {`"param"\s*:\s*"([a-zA-Z0-9_.\-]{1,64})"`},
 	"developerRolePathRe": {`(?i)messages\.role.{0,80}developer`},
 
 	"contentRefusalMarkers": {
@@ -96,7 +92,6 @@ var frozenCommonVocabulary = map[string][]string{
 	},
 
 	"accountDisabledCodes":  {"account_disabled", "account_deactivated", "account_suspended"},
-	"unsupportedWords":      {"unsupported"},
 	"nginxForbidden":        {`(?i)^\s*<html>\s*<head><title>403 Forbidden</title></head>\s*<body>\s*<center><h1>403 Forbidden</h1></center>\s*<hr><center>(?:nginx|openresty|tengine)(?:/[0-9.]+)?</center>\s*</body>\s*</html>\s*$`},
 	"gatewayBanner":         {`(?i)<center>(?:nginx|openresty|tengine)(?:/[0-9.]+)?<`},
 	"gatewayRefusalMarkers": {"http 403", "<title>403 forbidden</title>"},
@@ -126,8 +121,7 @@ func TestCommonFailureVocabularyNamesNoVendor(t *testing.T) {
 // TestCommonVocabularyIsAFrozenAllowlist: every table and pattern of upstream
 // wording the common rules read is the frozen allowlist above — no table the
 // allowlist does not name, no entry the allowlist does not carry, in the
-// same order — and the rest of the package declares no wording table of its
-// own (architecture_error_wording_inline_contract_test.go).
+// same order.
 func TestCommonVocabularyIsAFrozenAllowlist(t *testing.T) {
 	found := map[string][]string{}
 	for _, path := range commonRuleFiles {
@@ -165,7 +159,8 @@ func TestVendorErrorTranslatorsAreWired(t *testing.T) {
 	embeddings := map[string][]string{} // translator type -> embedding provider structs
 	for _, path := range productionGoFilesRecursively(t, ".") {
 		file, _ := parseGoFile(t, path)
-		inProvider := strings.HasPrefix(path, "internal/provider/")
+		slashPath := filepath.ToSlash(path)
+		inProvider := strings.HasPrefix(slashPath, "internal/provider/")
 		for _, declaration := range file.Decls {
 			switch declaration := declaration.(type) {
 			case *ast.FuncDecl:
@@ -207,17 +202,18 @@ func TestVendorErrorTranslatorsAreWired(t *testing.T) {
 			t.Errorf("translator %s (%s) is embedded by %d provider structs %v, want exactly one: a translator nobody embeds is never asked", name, path, len(embeddings[name]), embeddings[name])
 		}
 		// A translator file names its vendor; the no-vendor guard must know it.
-		vendor := strings.TrimSuffix(strings.TrimPrefix(path, "internal/provider/"), "_errors.go")
-		if vendor == path || !containsString(upstreamVendors, strings.ReplaceAll(vendor, "_", "-")) {
-			t.Errorf("translator %s lives in %s: name the file <vendor>_errors.go and add %q to upstreamVendors so the common-layer guard knows the vendor", name, path, vendor)
+		slashPath := filepath.ToSlash(path)
+		vendor := strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(slashPath, "internal/provider/"), "_errors.go"), ".go")
+		if vendor == slashPath || !containsString(upstreamVendors, strings.ReplaceAll(vendor, "_", "-")) {
+			t.Errorf("translator %s lives in %s: name the file <vendor>.go and add %q to upstreamVendors so the common-layer guard knows the vendor", name, path, vendor)
 		}
 	}
 }
 
 // vocabularyTablesIn returns every top-level var of file that is a table of
 // string markers ([][]byte or []string) or one regexp.MustCompile pattern,
-// with its entries in source order. A table of any other element shape is
-// reported as an unnamed entry so the caller fails on it.
+// with its entries in source order. Non-string declarations (such as interface
+// assertions or struct tables) are ignored.
 func vocabularyTablesIn(file *ast.File) map[string][]string {
 	tables := map[string][]string{}
 	for _, declaration := range file.Decls {

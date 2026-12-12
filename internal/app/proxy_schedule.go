@@ -24,14 +24,6 @@ func declaredBillingClass(pconf configdomain.Provider) provider.BillingClass {
 	return provider.BillingUnknown
 }
 
-// pinEntry is a manual route→provider pin (model-proxy pin <route> <provider>
-// --ttl). expiresAt zero = no expiry (until unpin). The runtime Manager owns
-// storage; this private value is the application/Web compatibility projection.
-type pinEntry struct {
-	provider  string
-	expiresAt time.Time
-}
-
 // schedule returns targets in try-order using quota-aware ranking:
 //
 //	tier: plan < unknown < payg (pay-as-you-go is strict last-resort)
@@ -47,9 +39,9 @@ type pinEntry struct {
 // for this one request. The third return names the provider the (session,
 // route) slot was bound to, "" when nothing was written — forward re-stamps
 // it at the request's end (proxyRouteState.RefreshSticky).
-func (p *Proxy) schedule(cfg *configdomain.Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []configdomain.RouteTarget, routeKeys map[string]bool, generations ...uint64) ([]configdomain.RouteTarget, string, string) {
+func (p *Proxy) schedule(cfg *configdomain.Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []configdomain.RouteTarget, routeKeys map[string]bool, generation uint64) ([]configdomain.RouteTarget, string, string) {
 	now := time.Now()
-	ordered, stickyToSet, source := p.decideOrder(cfg, parentOf, exposed, sessionKey, targets, now, true, stickyOff, routeKeys, generations...)
+	ordered, stickyToSet, source := p.decideOrder(cfg, parentOf, exposed, sessionKey, targets, now, true, stickyOff, routeKeys, generation)
 	if stickyToSet != "" {
 		// Commit sticky on the (session, route) key (fallback to the exposed
 		// model for non-session clients), so one conversation parks on one
@@ -57,7 +49,7 @@ func (p *Proxy) schedule(cfg *configdomain.Config, parentOf map[string]string, e
 		p.runtimeState.SetSticky(
 			runtimestate.StickyKey(sessionKey, exposed),
 			runtimestate.Sticky{Provider: stickyToSet, Since: now},
-			runtimestate.GenerationArg(generations),
+			generation,
 		)
 	}
 	return ordered, source, stickyToSet
@@ -79,7 +71,7 @@ func (p *Proxy) refreshSticky(exposed, sessionKey, provider string, scheduledAt,
 // expiry (pin until clearPin). The provider must be a target of the route (after
 // virtual/pool expansion) or setPin returns false — a pin to a provider the route
 // can't reach would silently do nothing, so reject it up front with a clear error.
-func (p *Proxy) setPin(route, provider string, ttl time.Duration) (pinEntry, bool) {
+func (p *Proxy) setPin(route, provider string, ttl time.Duration) (runtimestate.Pin, bool) {
 	now := time.Now()
 	p.mu.RLock()
 	expanded := p.expandedRoutes
@@ -87,7 +79,7 @@ func (p *Proxy) setPin(route, provider string, ttl time.Duration) (pinEntry, boo
 	p.mu.RUnlock()
 	targets, ok := expanded[route]
 	if !ok {
-		return pinEntry{}, false
+		return runtimestate.Pin{}, false
 	}
 	matches := false
 	for _, t := range targets {
@@ -97,16 +89,13 @@ func (p *Proxy) setPin(route, provider string, ttl time.Duration) (pinEntry, boo
 		}
 	}
 	if !matches {
-		return pinEntry{}, false
+		return runtimestate.Pin{}, false
 	}
-	pe := pinEntry{provider: provider}
+	pe := runtimestate.Pin{Provider: provider}
 	if ttl > 0 {
-		pe.expiresAt = now.Add(ttl)
+		pe.ExpiresAt = now.Add(ttl)
 	}
-	p.runtimeState.SetPin(route, runtimestate.Pin{
-		Provider:  pe.provider,
-		ExpiresAt: pe.expiresAt,
-	})
+	p.runtimeState.SetPin(route, pe)
 	return pe, true
 }
 
@@ -116,14 +105,8 @@ func (p *Proxy) clearPin(route string) bool {
 }
 
 // listPins returns the active pins (provider + expiry), dropping expired ones.
-func (p *Proxy) listPins() map[string]pinEntry {
-	now := time.Now()
-	pins := p.runtimeState.Pins(now)
-	out := make(map[string]pinEntry, len(pins))
-	for route, pin := range pins {
-		out[route] = pinEntry{provider: pin.Provider, expiresAt: pin.ExpiresAt}
-	}
-	return out
+func (p *Proxy) listPins() map[string]runtimestate.Pin {
+	return p.runtimeState.Pins(time.Now())
 }
 
 // fullRuntimeTargets projects config route targets into the runtime
@@ -175,10 +158,8 @@ func scheduleInput(cfg *configdomain.Config, exposed string, targets []runtimest
 		DwellForRoute: func(route string) time.Duration {
 			return cfg.Scheduling.DwellFor(cfg.RouteStrategyFor(route))
 		},
-		SwitchMargin:      cfg.Scheduling.SwitchMargin(),
-		Now:               now,
-		QualityErrWeight:  cfg.Scheduling.QualityErrorWeightValue(),
-		QualityTTFTWeight: cfg.Scheduling.QualityTTFTWeightValue(),
+		SwitchMargin: cfg.Scheduling.SwitchMargin(),
+		Now:          now,
 	}
 }
 
@@ -206,13 +187,13 @@ func (p *Proxy) pinForces(exposed string, ordered []configdomain.RouteTarget, pa
 // for a read-only peek. parentOf resolves pooled virtual ids to their parent's
 // config (billing/peak are parent-level, not per-account) AND drives per-parent
 // round-robin assignment of new sessions.
-func (p *Proxy) decideOrder(cfg *configdomain.Config, parentOf map[string]string, exposed, sessionKey string, targets []configdomain.RouteTarget, now time.Time, commit, stickyOff bool, routeKeys map[string]bool, generations ...uint64) (ordered []configdomain.RouteTarget, stickyToSet, source string) {
+func (p *Proxy) decideOrder(cfg *configdomain.Config, parentOf map[string]string, exposed, sessionKey string, targets []configdomain.RouteTarget, now time.Time, commit, stickyOff bool, routeKeys map[string]bool, generation uint64) (ordered []configdomain.RouteTarget, stickyToSet, source string) {
 	input := scheduleInput(cfg, exposed, fullRuntimeTargets(cfg, parentOf, targets, now), routeKeys, now)
 	input.SessionKey = sessionKey
 	input.IgnoreSticky = stickyOff
 	input.QuotaMaxAge = p.quotaFreshnessMaxAge(cfg)
 	input.Commit = commit
-	input.Generation = runtimestate.GenerationArg(generations)
+	input.Generation = generation
 	result := p.runtimeState.DecideOrder(input)
 	ordered = make([]configdomain.RouteTarget, 0, len(result.Order))
 	for _, index := range result.Order {
@@ -315,11 +296,8 @@ func scheduleStatusFromSnapshot(
 		Priority   int     `json:"priority"`
 		Tier       string  `json:"tier"`
 		Surplus    float64 `json:"surplus"`
-		// QualityPenalty is subtracted from Surplus for ordering — surfacing it
-		// explains WHY a quota-rich but degrading provider sank in the order.
-		QualityPenalty float64 `json:"quality_penalty"`
-		Available      bool    `json:"available"`
-		Peak           bool    `json:"peak"`
+		Available  bool    `json:"available"`
+		Peak       bool    `json:"peak"`
 		// Credential badges a node whose most recent quota sync failed with a
 		// CREDENTIAL-class error ("session-expired" / "not-logged-in" /
 		// "auth", classified by runtime.CredentialErrClass from the tracker's
@@ -467,7 +445,6 @@ func scheduleStatusFromSnapshot(
 				Priority:        t.Priority,
 				Tier:            billingClassName(decision.Facts[targetIndex].Billing),
 				Surplus:         decision.Facts[targetIndex].Surplus,
-				QualityPenalty:  decision.Facts[targetIndex].QualityPenalty,
 				Available:       avail(t.Provider),
 				Peak:            pconf.PeakMultiplier(now) > 1,
 				Credential:      credErrs[t.Provider],

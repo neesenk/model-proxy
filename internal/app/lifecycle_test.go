@@ -1,10 +1,9 @@
 package app
 
 import (
-	"context"
 	"errors"
 	"io"
-	cliserve "model-proxy/internal/cli/serve"
+	cliserve "model-proxy/internal/cli"
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/observe/requestlog"
 	"model-proxy/internal/protocol"
@@ -46,10 +45,16 @@ func TestProxyCloseWaitsForOwnedTasksAndRejectsNewWork(t *testing.T) {
 		p.Close()
 		close(closed)
 	}()
+	// Synchronize deterministically on BeginStop() instead of sleeping 20ms.
+	select {
+	case <-p.lifecycle.StopChannel():
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close never began stopping lifecycle")
+	}
 	select {
 	case <-closed:
 		t.Fatal("Close returned before the owned task finished")
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
 	if p.lifecycle.Run(func(<-chan struct{}) {}) {
 		t.Fatal("lifecycle admitted new work after shutdown began")
@@ -67,10 +72,9 @@ func TestProxyCloseWaitsForOwnedTasksAndRejectsNewWork(t *testing.T) {
 }
 
 // TestProxyRequestLogIndexLifecycle wires the request log the way
-// StartRuntimeServices does: initRequestLog must create the tailing index
-// alongside the logger, the lifecycle-admitted loop must tail a committed
-// record into the index while running, and Close must shut the indexer down
-// (final reconcile + db close) after the logger drains.
+// StartRuntimeServices does: initRequestLog must create the write-through
+// index alongside the logger, enqueued records must appear in the index while
+// running, and Close must drain the logger and close the index cleanly.
 func TestProxyRequestLogIndexLifecycle(t *testing.T) {
 	p := newTestProxy(t, &configdomain.Config{})
 	logDir := t.TempDir()
@@ -79,33 +83,20 @@ func TestProxyRequestLogIndexLifecycle(t *testing.T) {
 		t.Fatal("initRequestLog did not create the logger")
 	}
 	if p.reqLogIndex == nil {
-		t.Fatal("initRequestLog did not create the tailing index")
+		t.Fatal("initRequestLog did not create the index")
 	}
 	p.reqLogStarted = p.lifecycle.Run(func(<-chan struct{}) {
 		p.reqLog.Run()
 	})
-	p.reqLogIndexStarted = p.lifecycle.Run(func(<-chan struct{}) {
-		p.reqLogIndex.Run()
-	})
-	if !p.reqLogStarted || !p.reqLogIndexStarted {
-		t.Fatal("request log loops were not started")
-	}
-	// The record must arrive AFTER the indexer's boot pass, so only a later
-	// pass can index it.
-	bootCtx, cancelBoot := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelBoot()
-	if err := p.reqLogIndex.WaitReconciled(bootCtx); err != nil {
-		t.Fatalf("indexer boot pass: %v", err)
+	if !p.reqLogStarted {
+		t.Fatal("request log loop was not started")
 	}
 
 	p.reqLog.Enqueue(p.reqLog.BuildRecord(requestlog.Input{
 		Timestamp: time.Date(2026, 7, 28, 1, 0, 0, 0, time.UTC),
-		RequestID: "indexed-live", ResponseBody: []byte(`{"usage":{"input_tokens":2,"output_tokens":1}}`),
+		RequestID: "indexed-live",
+		Usage:     &requestlog.Usage{Input: 2, Output: 1},
 	}))
-	// Poll (bounded): the logger's change hook wakes the running indexer on
-	// its next beat. The bound stays below the indexer's idle bound (20 beats
-	// = 5s): a logger whose writes do not notify the index would only be
-	// picked up by the idle pass, and fails here instead of passing slowly.
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		summaries, _, err := p.reqLogIndex.SummariesWithFacets(requestlog.Filter{Limit: 10, UsageOnly: true})
@@ -116,7 +107,7 @@ func TestProxyRequestLogIndexLifecycle(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("indexer never tailed the committed record: %+v", summaries)
+			t.Fatalf("writer never indexed the committed record: %+v", summaries)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -125,8 +116,6 @@ func TestProxyRequestLogIndexLifecycle(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(logDir, "index.db")); err != nil {
 		t.Fatalf("index.db missing after Close: %v", err)
 	}
-	// The database is closed with the indexer: queries now fail instead of
-	// serving stale reads.
 	if _, _, err := p.reqLogIndex.SummariesWithFacets(requestlog.Filter{Limit: 1}); err == nil {
 		t.Error("index query after Close unexpectedly succeeded (db should be closed)")
 	}
@@ -160,7 +149,12 @@ func TestProxyCloseDrainsOwnedRequestLogger(t *testing.T) {
 	}))
 
 	p.Close()
-	records, err := requestlog.QueryRecords(logDir, requestlog.Filter{RequestID: "before-close"})
+	idx, err := requestlog.OpenIndex(logDir, "")
+	if err != nil {
+		t.Fatalf("open index: %v", err)
+	}
+	defer idx.Close()
+	records, err := idx.Records(requestlog.Filter{RequestID: "before-close"})
 	if err != nil {
 		t.Fatalf("query drained request log: %v", err)
 	}
@@ -313,7 +307,12 @@ func TestServeHTTPUntilShutdownDrainsHandlerBeforeProxyFinalFlush(t *testing.T) 
 		t.Fatal(msg)
 	default:
 	}
-	records, err := requestlog.QueryRecords(logDir, requestlog.Filter{RequestID: "req-inflight"})
+	idx, err := requestlog.OpenIndex(logDir, "")
+	if err != nil {
+		t.Fatalf("open index: %v", err)
+	}
+	defer idx.Close()
+	records, err := idx.Records(requestlog.Filter{RequestID: "req-inflight"})
 	if err != nil {
 		t.Fatalf("query request log after final flush: %v", err)
 	}

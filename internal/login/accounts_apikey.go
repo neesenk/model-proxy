@@ -65,7 +65,7 @@ func openAIModelsURL(prov configdomain.Provider) string {
 // replace=false on an existing id returns "login cancelled" without modifying
 // the pool — callers surface that error as appropriate (CLI prints, the web
 // layer maps it to a 400).
-func AddApikeyAccount(cfg *configdomain.Config, name string, prov configdomain.Provider, cred accountCred, label string, replace bool) (string, error) {
+func AddApikeyAccount(cfg *configdomain.Config, name string, prov configdomain.Provider, cred accounts.Credentials, label string, replace bool) (string, error) {
 	key := strings.TrimSpace(cred.APIKey)
 	if key == "" {
 		return "", fmt.Errorf("empty API key")
@@ -99,8 +99,8 @@ func AddApikeyAccount(cfg *configdomain.Config, name string, prov configdomain.P
 			return "", err
 		}
 	}
-	id := accounts.AccountID(prov.Provider, accountCred{APIKey: key})
-	return id, upsertPoolAccount(name, prov, id, label, replace, func(a *poolAccount) {
+	id := accounts.AccountID(prov.Provider, accounts.Credentials{APIKey: key})
+	return id, upsertPoolAccount(name, prov, id, label, replace, func(a *accounts.Account) {
 		a.APIKey = key
 	})
 }
@@ -111,7 +111,7 @@ func AddApikeyAccount(cfg *configdomain.Config, name string, prov configdomain.P
 // verbatim), otherwise appends. mutate applies the provider's credential
 // fields to a zero entry, so the apikey and volcengine (extra AK/SK) flows
 // share one state machine.
-func upsertPoolAccount(name string, prov configdomain.Provider, id, label string, replace bool, mutate func(a *poolAccount)) error {
+func upsertPoolAccount(name string, prov configdomain.Provider, id, label string, replace bool, mutate func(a *accounts.Account)) error {
 	return withPoolLock(name, func() error {
 		pool, err := LoadPool(name, prov.Provider)
 		if err != nil {
@@ -135,7 +135,7 @@ func upsertPoolAccount(name string, prov configdomain.Provider, id, label string
 			}
 			pool.Accounts[idx].AddedAt = now
 		} else {
-			var a poolAccount
+			var a accounts.Account
 			mutate(&a)
 			a.ID = id
 			a.Label = label

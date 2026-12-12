@@ -3,6 +3,7 @@ package upstreamproxy
 import (
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 )
@@ -163,6 +164,11 @@ func TestAutoTransportHonorsChain(t *testing.T) {
 	}
 
 	SetDefaultProxy("")
+	prevEnvProxy := envProxyFunc
+	envProxyFunc = func(req *http.Request) (*url.URL, error) {
+		return url.Parse(os.Getenv("HTTPS_PROXY"))
+	}
+	t.Cleanup(func() { envProxyFunc = prevEnvProxy })
 	t.Setenv("HTTPS_PROXY", "http://env-proxy:3128")
 	if got := proxyOf("https://api.example.com"); got == nil || got.String() != "http://env-proxy:3128" {
 		t.Fatalf("with env proxy, proxy = %v, want http://env-proxy:3128", got)

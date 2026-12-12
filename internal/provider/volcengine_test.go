@@ -3,7 +3,6 @@ package provider
 import (
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -13,7 +12,7 @@ import (
 func newTestVolcengine(t *testing.T) *VolcengineProvider {
 	t.Helper()
 	return &VolcengineProvider{
-		ApiKeyBase: &ApiKeyBase{authFile: filepath.Join(t.TempDir(), "volcengine_apikey.json")},
+		ApiKeyBase: &ApiKeyBase{},
 		cfg:        &Config{OpenAIBaseURL: "https://ark.cn-beijing.volces.com/api/plan/v3"},
 	}
 }
@@ -44,23 +43,10 @@ func TestVolcengineAuthHeaders_BothSchemes(t *testing.T) {
 	if err := p.SaveKey("ark-test-key"); err != nil {
 		t.Fatalf("SaveKey: %v", err)
 	}
-	for _, tc := range []struct{ name, url string }{
+	assertDualAuthHeaders(t, p, "ark-test-key", []struct{ name, url string }{
 		{"openai leg /chat/completions", "https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions"},
 		{"anthropic leg /v1/messages", "https://ark.cn-beijing.volces.com/api/plan/v1/messages"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req, _ := http.NewRequest("POST", tc.url, nil)
-			if err := p.AuthHeaders(req); err != nil {
-				t.Fatalf("AuthHeaders: %v", err)
-			}
-			if got := req.Header.Get("Authorization"); got != "Bearer ark-test-key" {
-				t.Errorf("Authorization: got %q, want %q", got, "Bearer ark-test-key")
-			}
-			if got := req.Header.Get("x-api-key"); got != "ark-test-key" {
-				t.Errorf("x-api-key: got %q, want %q", got, "ark-test-key")
-			}
-		})
-	}
+	})
 }
 
 // TestValidateVolcengineAKSK exercises the AK/SK validation wrapper's full

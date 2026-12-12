@@ -3,8 +3,6 @@ package web
 import (
 	"strings"
 	"testing"
-
-	"model-proxy/internal/appapi"
 )
 
 // escapeLabel follows the Prometheus text-exposition rules: ONLY backslash,
@@ -31,8 +29,8 @@ func TestEscapeLabelPrometheusRules(t *testing.T) {
 // parseable exposition line — raw tab, escaped quote/backslash.
 func TestRenderPrometheusEscapesProviderLabel(t *testing.T) {
 	name := "evil\t\"\\provider"
-	v := appapi.Dashboard{
-		Counters: map[string]appapi.Metrics{
+	v := Dashboard{
+		Counters: map[string]Metrics{
 			name: {Requests: 7, LatencySum: 70, TTFTSum: 35, FirstByteCount: 7},
 		},
 	}
@@ -56,8 +54,8 @@ func TestRenderPrometheusEscapesProviderLabel(t *testing.T) {
 // HELP text must name that denominator — "sum / requests_total" silently
 // understates it for any provider with buffered answers.
 func TestRenderPrometheusFirstByteSamples(t *testing.T) {
-	v := appapi.Dashboard{
-		Counters: map[string]appapi.Metrics{
+	v := Dashboard{
+		Counters: map[string]Metrics{
 			"p": {Requests: 7, LatencySum: 70, TTFTSum: 35, FirstByteCount: 2},
 		},
 	}
@@ -80,8 +78,8 @@ func TestRenderPrometheusFirstByteSamples(t *testing.T) {
 // passing through raw.
 func TestRenderPrometheusEscapesNewlineAndUnicodeLabel(t *testing.T) {
 	name := "智谱\nAI"
-	v := appapi.Dashboard{
-		Counters: map[string]appapi.Metrics{
+	v := Dashboard{
+		Counters: map[string]Metrics{
 			name: {Requests: 3, LatencySum: 30, FirstByteCount: 3},
 		},
 	}

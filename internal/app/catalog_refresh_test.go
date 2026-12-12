@@ -232,9 +232,10 @@ func TestACatalogThatReachesItsTTLIsRefreshedWithoutARestart(t *testing.T) {
 	leakCheckAfterClose(t, "catalog refresh loop after Close")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	// Fresh for a few milliseconds more: the boot installs it as it is, and
-	// it reaches its TTL while the loop is running.
-	writeApplicationCatalogFetchedAt(t, home, time.Now().Add(-catalog.DefaultTTL+40*time.Millisecond), "test-model", 4096)
+	// Fresh for a bounded window: boot installs it as-is, and it reaches its
+	// TTL while the background loop is running (250ms headroom avoids racing
+	// slow startup under -race).
+	writeApplicationCatalogFetchedAt(t, home, time.Now().Add(-catalog.DefaultTTL+250*time.Millisecond), "test-model", 4096)
 	fresh := freshApplicationCatalog(t, "fresh-model", 8192)
 	p := newTestProxy(t, proxyTestConfig(""))
 	p.catalogBeat = 5 * time.Millisecond

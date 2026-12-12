@@ -12,7 +12,6 @@
 package protocol
 
 import (
-	"fmt"
 	"io"
 	"sort"
 	"strings"
@@ -22,7 +21,7 @@ import (
 )
 
 // sseEmit appends one SSE-formatted event (event: T\ndata: J\n\n) to dst.
-func sseEmit(dst *[]byte, event string, payload map[string]any) {
+func sseEmit(dst *[]byte, event string, payload any) {
 	b, _ := sonic.Marshal(payload)
 	*dst = append(*dst, []byte("event: "+event+"\n")...)
 	*dst = append(*dst, []byte("data: ")...)
@@ -32,7 +31,7 @@ func sseEmit(dst *[]byte, event string, payload map[string]any) {
 
 // sseEmitData appends a data-only SSE line (data: J\n\n), for OpenAI-style
 // streams that omit the `event:` line.
-func sseEmitData(dst *[]byte, payload map[string]any) {
+func sseEmitData(dst *[]byte, payload any) {
 	b, _ := sonic.Marshal(payload)
 	*dst = append(*dst, []byte("data: ")...)
 	*dst = append(*dst, b...)
@@ -127,8 +126,7 @@ type responsesSSEToAnthropicSSE struct {
 	hasToolUse  bool
 	pendArgs    map[string]string // early arguments deltas (before added/done)
 	itemsSeen   bool              // any output item frame (added/done/delta) was processed
-	idMap       map[string]string // raw tool_call id → sanitized tool_use id (per-stream pairing memo)
-	usedNorm    map[string]bool   // sanitized ids already taken (collision suffixing)
+	toolIDs     *toolIDNormalizer // raw tool_call id → sanitized tool_use id (per-stream pairing memo)
 }
 
 func newResponsesToAnthropicSSE(r io.Reader, model string) *responsesSSEToAnthropicSSE {
@@ -137,28 +135,37 @@ func newResponsesToAnthropicSSE(r io.Reader, model string) *responsesSSEToAnthro
 		model:            model, id: "msg_conv",
 		blocks: map[int]*rsBlock{}, curTextOut: -1, curThinkOut: -1,
 		pendArgs: map[string]string{},
-		idMap:    map[string]string{}, usedNorm: map[string]bool{},
+		toolIDs:  newToolIDNormalizer(),
 	}
 	t.self = t
 	return t
 }
 
-// normToolID sanitizes a Responses call_id into the anthropic tool_use id
-// charset (^[a-zA-Z0-9_-]+$) with a per-stream memo: the SAME raw id always
-// maps to the SAME sanitized id across start/delta/paired frames, and two
-// different raw ids that sanitize to the same string get _2/_3 suffixes (same
-// semantics as the request-side normID in convert.go).
 func (t *responsesSSEToAnthropicSSE) normToolID(id string) string {
-	if n, ok := t.idMap[id]; ok {
-		return n
+	return t.toolIDs.use(id)
+}
+
+func (t *responsesSSEToAnthropicSSE) emitScalarBlockDelta(outIdx int, kind, deltaType, field, text string) {
+	t.ensureStart()
+	b := t.blocks[outIdx]
+	if b == nil {
+		b = &rsBlock{kind: kind, idx: t.nextIdx}
+		t.nextIdx++
+		t.blocks[outIdx] = b
 	}
-	n := sanitizeToolUseID(id)
-	for i := 2; t.usedNorm[n]; i++ {
-		n = fmt.Sprintf("%s_%d", sanitizeToolUseID(id), i)
+	if !b.opened {
+		b.opened = true
+		t.emit("content_block_start", map[string]any{
+			"type":          "content_block_start",
+			"index":         b.idx,
+			"content_block": map[string]any{"type": kind, field: ""},
+		})
 	}
-	t.usedNorm[n] = true
-	t.idMap[id] = n
-	return n
+	t.emit("content_block_delta", map[string]any{
+		"type":  "content_block_delta",
+		"index": b.idx,
+		"delta": map[string]any{"type": deltaType, field: text},
+	})
 }
 
 func (t *responsesSSEToAnthropicSSE) ensureStart() {
@@ -441,27 +448,7 @@ func (t *responsesSSEToAnthropicSSE) handle(event string, data map[string]any) {
 		// refusal.delta carries refusal text — stream it as plain text
 		// (anthropic has no refusal block; stop_reason carries the semantics,
 		// aligned with the convert.go refusal→text fix).
-		t.ensureStart()
-		outIdx := intOf(data["output_index"])
-		b := t.blocks[outIdx]
-		if b == nil {
-			b = &rsBlock{kind: "text", idx: t.nextIdx}
-			t.nextIdx++
-			t.blocks[outIdx] = b
-		}
-		if !b.opened {
-			b.opened = true
-			t.emit("content_block_start", map[string]any{
-				"type":          "content_block_start",
-				"index":         b.idx,
-				"content_block": map[string]any{"type": "text", "text": ""},
-			})
-		}
-		t.emit("content_block_delta", map[string]any{
-			"type":  "content_block_delta",
-			"index": b.idx,
-			"delta": map[string]any{"type": "text_delta", "text": strOf(data["delta"])},
-		})
+		t.emitScalarBlockDelta(intOf(data["output_index"]), "text", "text_delta", "text", strOf(data["delta"]))
 	case "response.output_text.annotation.added":
 		// Anthropic structured web citations require an encrypted_index that
 		// Responses does not expose. Preserve the source visibly as a text
@@ -508,27 +495,7 @@ func (t *responsesSSEToAnthropicSSE) handle(event string, data map[string]any) {
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		// reasoning_text.delta: OpenRouter-style dialect (reasoning streams as
 		// content parts, not summary) — same payload shape, same handling.
-		t.ensureStart()
-		outIdx := intOf(data["output_index"])
-		b := t.blocks[outIdx]
-		if b == nil {
-			b = &rsBlock{kind: "thinking", idx: t.nextIdx}
-			t.nextIdx++
-			t.blocks[outIdx] = b
-		}
-		if !b.opened {
-			b.opened = true
-			t.emit("content_block_start", map[string]any{
-				"type":          "content_block_start",
-				"index":         b.idx,
-				"content_block": map[string]any{"type": "thinking", "thinking": ""},
-			})
-		}
-		t.emit("content_block_delta", map[string]any{
-			"type":  "content_block_delta",
-			"index": b.idx,
-			"delta": map[string]any{"type": "thinking_delta", "thinking": strOf(data["delta"])},
-		})
+		t.emitScalarBlockDelta(intOf(data["output_index"]), "thinking", "thinking_delta", "thinking", strOf(data["delta"]))
 	case "response.output_item.done":
 		outIdx := intOf(data["output_index"])
 		item := asMap(data["item"])
@@ -701,13 +668,7 @@ func (t *responsesSSEToAnthropicSSE) readUsage(resp map[string]any) {
 	if u == nil {
 		return
 	}
-	t.inTok = intOf(u["input_tokens"])
-	t.outTok = intOf(u["output_tokens"])
-	t.cachedTok = intOf(asMap(u["input_tokens_details"])["cached_tokens"])
-	t.createTok = intOf(u["cache_creation_input_tokens"])
-	if t.createTok == 0 {
-		t.createTok = intOf(asMap(u["input_tokens_details"])["cache_write_tokens"])
-	}
+	t.inTok, t.outTok, t.cachedTok, t.createTok, _ = extractResponsesUsage(u)
 }
 
 func (t *responsesSSEToAnthropicSSE) finish() {
@@ -728,21 +689,10 @@ func (t *responsesSSEToAnthropicSSE) finish() {
 		// responses input_tokens is inclusive of cached AND cache-write;
 		// anthropic's excludes both (split out, clamped ≥0) — same convention
 		// as the chat→a stream.
-		inTok := t.inTok - t.cachedTok - t.createTok
-		if inTok < 0 {
-			inTok = 0
-		}
-		usage := map[string]any{"input_tokens": inTok, "output_tokens": t.outTok}
-		if t.cachedTok > 0 {
-			usage["cache_read_input_tokens"] = t.cachedTok
-		}
-		if t.createTok > 0 {
-			usage["cache_creation_input_tokens"] = t.createTok
-		}
 		t.emit("message_delta", map[string]any{
 			"type":  "message_delta",
 			"delta": map[string]any{"stop_reason": t.stopRsn},
-			"usage": usage,
+			"usage": anthropicUsageMap(t.inTok, t.outTok, t.cachedTok, t.createTok),
 		})
 		t.emit("message_stop", map[string]any{"type": "message_stop"})
 	}
@@ -1133,14 +1083,7 @@ func (t *responsesSSEToOpenAISSE) readUsage(resp map[string]any) {
 	if u == nil {
 		return
 	}
-	t.inTok = intOf(u["input_tokens"])
-	t.outTok = intOf(u["output_tokens"])
-	t.cachedTok = intOf(asMap(u["input_tokens_details"])["cached_tokens"])
-	t.createTok = intOf(u["cache_creation_input_tokens"])
-	if t.createTok == 0 {
-		t.createTok = intOf(asMap(u["input_tokens_details"])["cache_write_tokens"])
-	}
-	t.reasoningTok = intOf(asMap(u["output_tokens_details"])["reasoning_tokens"])
+	t.inTok, t.outTok, t.cachedTok, t.createTok, t.reasoningTok = extractResponsesUsage(u)
 }
 
 // finish finalizes the chat chunk stream (called on EOF, completed, incomplete).
@@ -1162,20 +1105,6 @@ func (t *responsesSSEToOpenAISSE) emitFinish() {
 		}
 	}
 	if !t.errored {
-		usage := map[string]any{"prompt_tokens": t.inTok, "completion_tokens": t.outTok, "total_tokens": t.inTok + t.outTok}
-		details := map[string]any{}
-		if t.cachedTok > 0 {
-			details["cached_tokens"] = t.cachedTok
-		}
-		if t.createTok > 0 {
-			details["cache_write_tokens"] = t.createTok
-		}
-		if len(details) > 0 {
-			usage["prompt_tokens_details"] = details
-		}
-		if t.reasoningTok > 0 {
-			usage["completion_tokens_details"] = map[string]any{"reasoning_tokens": t.reasoningTok}
-		}
 		// include_usage contract: the finish chunk carries NO usage; usage
 		// arrives in a separate final chunk with an empty choices array,
 		// immediately before data: [DONE].
@@ -1184,7 +1113,7 @@ func (t *responsesSSEToOpenAISSE) emitFinish() {
 		})
 		t.emitChunk(map[string]any{
 			"choices": []any{},
-			"usage":   usage,
+			"usage":   chatUsageMap(t.inTok, t.outTok, t.cachedTok, t.createTok, t.reasoningTok),
 		})
 		sseDone(&t.out)
 	}

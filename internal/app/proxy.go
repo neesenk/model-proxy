@@ -5,19 +5,13 @@ import (
 	"context"
 	"fmt"
 	"model-proxy/internal/accounts"
-	"model-proxy/internal/adjudicate"
 	"model-proxy/internal/catalog"
 	configdomain "model-proxy/internal/config"
-	"model-proxy/internal/guard"
-	guardsession "model-proxy/internal/guard/session"
 	mcpkg "model-proxy/internal/mcp"
 	obscounters "model-proxy/internal/observe/counters"
-	observeevents "model-proxy/internal/observe/events"
 	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/observe/requestlog"
-	"model-proxy/internal/observe/seclog"
 	observestats "model-proxy/internal/observe/stats"
-	"model-proxy/internal/pricing"
 	"model-proxy/internal/protocol"
 	"model-proxy/internal/provider"
 	"model-proxy/internal/providerbuild"
@@ -41,25 +35,13 @@ type generationState struct {
 	cfg       *configdomain.Config
 	providers map[string]provider.Provider // provider name → Provider (shared)
 
-	guardScanner      *guard.Scanner         // reload-owned immutable outbound secret/path scanner; never serialized or logged
-	guardPoolSecrets  []providerbuild.Secret // reload-owned: current generation's Build.PoolSecrets (base for OAuth re-syncs)
-	guardOAuthSecrets []providerbuild.Secret // reload-owned: OAuth + provider memory-reported known-secret values in guardScanner; refreshed in place on the poll beat
-	secLog            *seclog.Logger         // security audit log (guard hit records); reload-owned, swapped by reconcileSecLog; nil = audit off for this generation
-	secLogRunning     bool                   // current generation's secLog Run goroutine is live (lifecycle-admitted); guards Close's drain
-
 	// Credential-pool unrolling (buildProviders). For a pooled parent,
 	// poolIndex[parent] = its sorted virtual ids ("name#<id>") and parentOf is
-	// the inverse; poolAccounts[parent] carries the per-account identity
-	// metadata (id, added_at — no credential material) used to attribute
-	// legacy bare-name history to an account (startup key migration).
-	// Not-logged-in (file-backed) providers appear in none of these maps
-	// (their id == the plain name). Guards: same as generationState — all
-	// three are rebuilt on reload under p.mu; pool spread is owned by
-	// runtimeState.
-	poolIndex      map[string][]string                    // parent name → sorted virtual ids
-	parentOf       map[string]string                      // virtual id → parent name
-	poolAccounts   map[string][]providerbuild.PoolAccount // parent name → runnable account metadata
-	expandedRoutes map[string][]configdomain.             // exposed model → expanded targets (explicit + derived)
+	// the inverse. Guards: same as generationState — rebuilt on reload under
+	// p.mu; pool spread is owned by runtimeState.
+	poolIndex      map[string][]string        // parent name → sorted virtual ids
+	parentOf       map[string]string          // virtual id → parent name
+	expandedRoutes map[string][]configdomain. // exposed model → expanded targets (explicit + derived)
 			RouteTarget
 	routeKeys     map[string]bool            // key set of expandedRoutes; generation-owned, shared by the scheduling hot path
 	derivedRoutes map[string][]configdomain. // exposed model → targets auto-aggregated from provider model lists (for names not in cfg.Routes)
@@ -77,30 +59,28 @@ type generationState struct {
 // Embedded in Proxy so promoted selectors (p.metrics, p.reqLog, ...) stay
 // unchanged.
 type processServices struct {
-	lifecycle          *runtimestate.Lifecycle
-	runtimeState       runtimestate.Manager
-	client             *http.Client
-	quota              *runtimestate.QuotaTracker    // background quota poller; nil only in degenerate tests
-	metrics            *obscounters.MetricsStore     // request counters (atomic); nil only in degenerate tests
-	tokens             *obscounters.TokenCounter     // SSE-scanned token usage; nil only in degenerate tests
-	agents             *obscounters.AgentCounter     // per-agent (UA) request/token counters; nil only in degenerate tests
-	stats              *observestats.Store           // SQLite persistence for per-minute buckets; nil in tests (runtime services open it)
-	flusher            *observestats.Flusher         // per-minute diff loop; nil in tests (runProxy starts it)
-	reqLog             *requestlog.Logger            // per-request access log (full bodies); nil = disabled (default) or init failure
-	reqLogStarted      bool                          // lifecycle owns loop/shutdown only when started by startRuntimeServices
-	reqLogIndex        *requestlog.Indexer           // tailing SQLite index over the request log (web read path); nil = request log disabled or index open failed (reads fall back to directory scans)
-	reqLogIndexStarted bool                          // lifecycle owns the indexer loop/shutdown only when started alongside reqLog
-	mcpReqLog          *requestlog.Logger            // split MCP stream (kind="mcp" records) when request_log.mcp_split is on; nil = MCP records share reqLog
-	mcpReqLogStarted   bool                          // lifecycle owns the split stream's loop/shutdown only when started by startRuntimeServices
-	sessionScan        *guardsession.Store           // split-exfiltration session windows; process-lifetime (survives reload like metrics), never serialized or logged
-	mcpSessions        *mcpkg.SessionTable           // /mcp/ gateway session table (local→upstream session + pinned account); process-lifetime cross-generation state, lazy expiry, never serialized or logged
-	mcpRR              atomic.Uint64                 // /mcp/ account round-robin counter for sessionless requests
-	mcpStdio           *mcpStdioRegistry             // /mcp/ stdio children (one per session/sub-session); killed on session eviction and Close
-	mcpStats           *obscounters.MCPStats         // /mcp/ per-name call counters (process-lifetime in-memory counters, also fed to the persistent mcp_buckets flusher; deliberately separate from the LLM metrics pipeline)
-	adjudication       *adjudicate.Service           // AI second-opinion channel for guard pattern hits; process-lifetime, persisted verdict cache + session blocks
-	responsesState     *protocol.ResponsesStateStore // previous_response_id replay for Responses clients bridged to stateless backends
-	events             *observeevents.Hub            // live request monitor fan-out hub (SSE /api/events); always non-nil
-	catalog            *catalog.Catalog              // models.dev metadata (context window + modalities) for request-aware routing; survives reload; refreshed async best-effort; nil = unavailable, degrade gracefully
+	lifecycle        *runtimestate.Lifecycle
+	runtimeState     runtimestate.Manager
+	client           *http.Client
+	quota            *runtimestate.QuotaTracker    // background quota poller; nil only in degenerate tests
+	metrics          *obscounters.MetricsStore     // request counters (atomic); nil only in degenerate tests
+	tokens           *obscounters.TokenCounter     // SSE-scanned token usage; nil only in degenerate tests
+	agents           *obscounters.AgentCounter     // per-agent (UA) request/token counters; nil only in degenerate tests
+	stats            *observestats.Store           // SQLite persistence for per-minute buckets; nil in tests (runtime services open it)
+	flusher          *observestats.Flusher         // per-minute diff loop; nil in tests (runProxy starts it)
+	reqLog           *requestlog.Logger            // per-request access log (full bodies); nil = disabled (default) or init failure
+	reqLogStarted    bool                          // lifecycle owns loop/shutdown only when started by startRuntimeServices
+	reqLogIndex      *requestlog.Index             // write-through SQLite index over the request log; nil = disabled or open failed
+	mcpReqLog        *requestlog.Logger            // split MCP stream (kind="mcp" records) when request_log.mcp_split is on; nil = MCP records share reqLog
+	mcpReqLogIndex   *requestlog.Index             // write-through SQLite index over the split MCP stream; nil = mcp_split off or open failed
+	mcpReqLogStarted bool                          // lifecycle owns the split stream's loop/shutdown only when started by startRuntimeServices
+	mcpSessions      *mcpkg.SessionTable           // /mcp/ gateway session table (local→upstream session + pinned account); process-lifetime cross-generation state, lazy expiry, never serialized or logged
+	mcpRR            atomic.Uint64                 // /mcp/ account round-robin counter for sessionless requests
+	mcpStdio         *mcpStdioRegistry             // /mcp/ stdio children (one per session/sub-session); killed on session eviction and Close
+	mcpStats         *obscounters.MCPStats         // /mcp/ per-name call counters (process-lifetime in-memory counters, also fed to the persistent mcp_buckets flusher; deliberately separate from the LLM metrics pipeline)
+	responsesState   *protocol.ResponsesStateStore // previous_response_id replay for Responses clients bridged to stateless backends
+	events           *obscounters.Hub              // live request monitor fan-out hub (SSE /api/events); always non-nil
+	catalog          *catalog.Catalog              // models.dev metadata (context window + modalities) for request-aware routing; survives reload; refreshed async best-effort; nil = unavailable, degrade gracefully
 	// Catalog refresh state, guarded by p.mu like catalog: the background
 	// refresh's single-flight flag, when a failed refresh may be retried, and
 	// how many in a row failed — for the line that reports the streak's end.
@@ -112,7 +92,7 @@ type processServices struct {
 	// disk cache seeded at boot — the background refresh's single-flight
 	// flag, the failure backoff, and the refresh description (endpoint, cache
 	// file, TTL) that state was computed for. Never fetched on a request.
-	pricing           *pricing.Catalog
+	pricing           *catalog.PriceCatalog
 	pricingRefreshing bool
 	pricingRetryAt    time.Time
 	pricingKey        string
@@ -124,9 +104,6 @@ type processServices struct {
 	transportsMu  sync.Mutex
 	transports    map[string]*http.Transport
 
-	// Runtime wire capabilities have their own leaf Store. The Store never
-	// calls back into Proxy while locked and survives reload generations.
-	wireCaps  runtimewire.Store
 	wireProbe bool
 	// keyRefreshBeat is the provider key refresh loop's beat (zero = the
 	// providerKeyRefreshBeat constant; tests shorten it). Set before
@@ -199,9 +176,9 @@ type Proxy struct {
 	// it lives here like mu.
 	pricingMu sync.Mutex
 	// pricingLoader refreshes the pricing catalog OFF the request path
-	// (production: pricing.EnsureFresh; hand-built test proxies leave it nil
+	// (production: catalog.EnsureFreshPricing; hand-built test proxies leave it nil
 	// and stay offline, like catalogLoader).
-	pricingLoader func(pricing.RefreshOptions) (*pricing.Catalog, error)
+	pricingLoader func(catalog.RefreshOptions) (*catalog.PriceCatalog, error)
 	closeOnce     sync.Once
 	// catalogLoader loads the models.dev catalog off the request path (boot,
 	// and reload's best-effort refresh). Production wiring is
@@ -266,50 +243,13 @@ func NewProxy(cfg *configdomain.Config) *Proxy {
 func NewProxyWithStatePath(cfg *configdomain.Config, qpath string) *Proxy {
 	// Apply the configured credentials mode (`credentials:`) before any pool
 	// I/O: the account store and the web/login save paths resolve stores through
-	// the accounts process default, and OAuth blob storage follows credstore's
-	// process mode. Reload re-applies both per config. A non-empty
-	// MP_CRED_STORE overriding only the OAuth side gets one visible line.
+	// the accounts process default. Reload re-applies per config.
 	accounts.SetProcessCredentialsMode(cfg.CredentialsMode())
-	if note := accounts.CredentialMismatchNote(cfg.Credentials); note != "" {
-		logx.Warnf("[startup] ⚠ %s", note)
-	}
 	// Publish the config-level global proxy for the automatic chain
 	// (env → system → direct) used by non-forwarding outbound calls
 	// (usage/quota/login/pricing). Reload re-publishes it per generation.
 	upstreamproxy.SetDefaultProxy(cfg.Proxy)
 	built := providerbuild.BuildProviders(cfg, accounts.NewStore(accounts.HomeDir()), providerbuild.BuildOpts())
-	// Re-key legacy bare-name history onto the pool's virtual keys before any
-	// state consumer loads: the quota tracker's Load filters to the live key
-	// set (see migrateLegacyProviderKeys), and runtime services' Bootstrap
-	// renames stats rows before restoring the cumulative baseline.
-	migrateLegacyProviderKeys(built, qpath)
-	// Same scanner entry point as Reload: startup and reload build identical
-	// generations. An error is only reachable with an unvalidated Config
-	// (validate rejects bad guard.extra_patterns at load) — degrade to the
-	// embedded table + known secrets rather than start without any guard.
-	guardScanner, err := buildGuardScanner(cfg, built.Secrets)
-	if err != nil {
-		logx.Warnf("[startup] guard scanner: %v; falling back to built-in rules + known secrets", err)
-		// The fallback can only fail if the embedded rule table itself is
-		// broken (custom patterns are nil here, so config cannot be the cause).
-		// Degrade to nil — forward skips the guard entirely — rather than run
-		// a scanner we no longer trust; the warning makes the loss loud.
-		fallback := make([]guard.KnownSecret, 0, len(built.Secrets))
-		if cfg.Guard.KnownSecretsEnabled() {
-			for _, sec := range built.Secrets {
-				fallback = append(fallback, guard.KnownSecret{Value: sec.Value, Label: sec.Label})
-			}
-		}
-		guardScanner, err = guard.NewScannerWithOptions(nil, fallback, cfg.Guard.ExtraPaths, guard.Options{Decode: cfg.Guard.DecodeEnabled()})
-		if err != nil {
-			// Errorf, not Warnf: this announces a security control is OFF, so
-			// it must survive even log_level: error (level filtering, 063b2f9).
-			// The sibling warn above keeps a working fallback scanner, so it
-			// stays level-filtered.
-			logx.Errorf("[startup] guard fallback scanner failed: %v; outbound guard scanning is DISABLED for this process", err)
-			guardScanner = nil
-		}
-	}
 	// http.DefaultTransport pools at most 2 idle connections per host; concurrent
 	// streams to one upstream would re-dial TLS after the first two close. The
 	// proxy fans out to a handful of upstream hosts, so pool generously instead.
@@ -318,11 +258,10 @@ func NewProxyWithStatePath(cfg *configdomain.Config, qpath string) *Proxy {
 	transport.MaxIdleConnsPerHost = 100
 	p := &Proxy{
 		generationState: generationState{
-			cfg:          cfg,
-			providers:    built.Providers,
-			poolIndex:    built.PoolIndex,
-			parentOf:     built.ParentOf,
-			poolAccounts: built.PoolAccounts,
+			cfg:       cfg,
+			providers: built.Providers,
+			poolIndex: built.PoolIndex,
+			parentOf:  built.ParentOf,
 		},
 		processServices: processServices{
 			lifecycle:     runtimestate.NewLifecycle(),
@@ -333,38 +272,19 @@ func NewProxyWithStatePath(cfg *configdomain.Config, qpath string) *Proxy {
 		// Read once here (not per request): MP_PPROF=1 turns on /debug/pprof/.
 		pprofEnabled:  os.Getenv("MP_PPROF") == "1",
 		catalogLoader: catalog.EnsureFresh,
-		pricingLoader: pricing.EnsureFresh,
+		pricingLoader: catalog.EnsureFreshPricing,
 	}
 	p.runtimeState.ReplaceGeneration(1, providerKeySet(built.Providers))
 	p.configGeneration.Store(1)
-	// Reload-owned: assigned before any request/goroutine can read it, swapped
-	// under p.mu on reload.
-	p.guardScanner = guardScanner
 	p.applyAuthSources(cfg)
-	// Split-exfiltration session windows: cross-generation observation state
-	// (like p.metrics below), NOT reload-owned — reload must not wipe in-flight
-	// session context. Never logged or persisted (see internal/guard/session).
-	p.sessionScan = guardsession.NewStore()
-	// MCP gateway session table: same cross-generation discipline as
-	// sessionScan — reload must not drop live client sessions; entries pin
-	// their account by id and fail closed later if a new generation removes it.
+	// MCP gateway session table: reload must not drop live client sessions;
+	// entries pin their account by id and fail closed later if a new generation removes it.
 	p.mcpSessions = mcpkg.NewSessionTable(512, 30*time.Minute)
 	// Stdio children die with their session (TTL/LRU/DELETE) via the table's
 	// eviction callback; Proxy.Close reaps the rest.
 	p.mcpStdio = newMCPStdioRegistry()
 	p.mcpSessions.SetOnEvict(p.mcpOnMCPSessionEvict)
 	p.mcpStats = obscounters.NewMCPStats()
-	// AI second-opinion channel for guard pattern hits: process-lifetime
-	// (workers idle while guard.adjudicate is off; persisted session blocks
-	// stay enforced regardless). State derives from the injected state path
-	// (same directory as quota/cache state) so every Proxy owns isolated
-	// adjudication files. Drained in Close before the audit log.
-	p.startAdjudication(adjudicationStateDir(qpath))
-	// The OAuth subset is tracked separately so the refresh loop can re-sync it
-	// (OAuth tokens rotate in place during serve) without re-running a full
-	// BuildProviders pass; the pool subset is the stable base of every rebuild.
-	p.guardPoolSecrets = built.PoolSecrets
-	p.guardOAuthSecrets = built.OAuthSecrets
 	p.derivedRoutes = routing.DeriveRoutesFrom(cfg)
 	p.expandedRoutes = p.buildExpandedRoutes(authNotReady(built.Providers))
 	p.routeKeys = routeKeySet(p.expandedRoutes)
@@ -387,13 +307,6 @@ func NewProxyWithStatePath(cfg *configdomain.Config, qpath string) *Proxy {
 	p.quota.Generation = p.configGeneration.Load
 	p.quota.FullSnapshot = p.snapshotPersistedState
 	p.quota.Start()
-	// Guard OAuth known-secret re-sync: codex/aqp providers rotate their tokens
-	// in place during serve (rewriting <name>_oauth_auth.json), which would
-	// otherwise leave the boot-time scanner matching stale values until the
-	// next reload. The loop re-collects the OAuth files on the quota-poll beat
-	// and swaps the scanner in place, generation-consistent. Lifecycle-admitted
-	// like the other loops: stopped and waited by Close.
-	p.lifecycle.Run(p.guardSecretRefreshLoop)
 	p.metrics = obscounters.NewMetricsStore()
 	// SSE token counter. Persistence (baseline restore + per-minute flush) is
 	// projected by statsFlusher into internal/observe/stats.Store, opened only
@@ -406,7 +319,7 @@ func NewProxyWithStatePath(cfg *configdomain.Config, qpath string) *Proxy {
 	p.modelCapsPath = runtimewire.ModelCapsPath(qpath)
 	// Live request monitor hub (SSE /api/events). Always on — empty unless a Web
 	// UI client subscribes; publish is non-blocking so it never stalls forward.
-	p.events = observeevents.NewHub()
+	p.events = obscounters.NewHub()
 	// Seed the operator disabled-model override from disabled_models.json
 	// (same state directory as the quota state). This is the restart/refresh
 	// survival path for the Web Status→Models toggles: reload keeps the set in
@@ -443,11 +356,6 @@ func NewProxyWithStatePath(cfg *configdomain.Config, qpath string) *Proxy {
 	if loaded := p.quota.LoadedHealth; len(loaded) > 0 && p.quota.LoadedHealthFP != "" && p.quota.LoadedHealthFP == fp {
 		p.runtimeState.RestoreHealth(loaded, time.Now(), cfg.Scheduling.Threshold())
 	}
-	// Restore wire capability verdicts (independent of the health fingerprint:
-	// capabilities are endpoint properties). A verdict is honored only while
-	// its recorded base_url still matches the current config — an endpoint
-	// change invalidates it and triggers a re-probe at the next boot probe.
-	p.wireCaps.RestoreMatching(p.quota.LoadedWireCaps, providerBaseURLs(cfg))
 	if loaded, err := runtimewire.LoadModelCapsFile(p.modelCapsPath); err != nil {
 		logx.Warnf("[modelcaps] %v; starting empty", err)
 	} else if len(loaded) > 0 {

@@ -512,14 +512,9 @@ func appendMediaPlaceholder(txt string) string {
 	return txt + "\n" + mediaOmittedPlaceholder
 }
 
-// convertAnthropicRequestToOpenAI transforms an Anthropic /v1/messages body into
-// an OpenAI /v1/chat/completions body (full tools support).
-func convertAnthropicRequestToOpenAI(body []byte) ([]byte, error) {
-	return convertAnthropicRequestToOpenAIV(body, true, nil)
-}
-
-// convertAnthropicRequestToOpenAIV is convertAnthropicRequestToOpenAI with the
-// target model's vision capability (media reinjection gate).
+// convertAnthropicRequestToOpenAIV transforms an Anthropic /v1/messages body
+// into an OpenAI /v1/chat/completions body with the target model's vision
+// capability (media reinjection gate).
 func convertAnthropicRequestToOpenAIV(body []byte, imageOK bool, d *Diagnostics) ([]byte, error) {
 	var src map[string]any
 	if err := sonic.Unmarshal(body, &src); err != nil {
@@ -1240,14 +1235,9 @@ func convertOpenAIRequestToAnthropic(body []byte, d *Diagnostics) ([]byte, error
 	return sonic.Marshal(out)
 }
 
-// convertRequest converts a request body from the client protocol to the target
-// protocol. Returns the original body unchanged when no conversion is needed.
-func convertRequest(body []byte, clientProto, targetProto string) ([]byte, error) {
-	return convertRequestFor(body, clientProto, targetProto, convertReqOpts{ImageOK: true})
-}
-
-// convertRequestFor is convertRequest with per-target options.
-func convertRequestFor(body []byte, clientProto, targetProto string, opts convertReqOpts) ([]byte, error) {
+// convertRequestFor converts a request body from the client protocol to the
+// target protocol with per-target options.
+func convertRequestFor(body []byte, clientProto, targetProto string, opts RequestOptions) ([]byte, error) {
 	if err := validateConversionCapabilities(body, clientProto, targetProto); err != nil {
 		return nil, err
 	}
@@ -1277,7 +1267,7 @@ func convertRequestFor(body []byte, clientProto, targetProto string, opts conver
 			// Reuse the capability-scanner error channel: the forward path
 			// skips this target and, when no target converts, answers with
 			// the 400 unsupported envelope (no proxy changes needed).
-			return out, &unsupportedConversionError{
+			return out, &UnsupportedError{
 				ClientProto: clientProto, TargetProto: targetProto,
 				Feature: "strict_lossy:" + strings.Join(codes, ","),
 				Detail:  "conversion.strict_lossy refuses lossy-but-degradable mappings",
@@ -1642,17 +1632,7 @@ func convertOpenAIResponseToAnthropic(body []byte) ([]byte, error) {
 	if cacheCreate == 0 {
 		cacheCreate = src.Usage.PromptDetails.CacheWriteTokens
 	}
-	inTok := src.Usage.PromptTokens - cached - cacheCreate
-	if inTok < 0 {
-		inTok = 0
-	}
-	usage := map[string]any{"input_tokens": inTok, "output_tokens": src.Usage.CompletionTokens}
-	if cached > 0 {
-		usage["cache_read_input_tokens"] = cached
-	}
-	if cacheCreate > 0 {
-		usage["cache_creation_input_tokens"] = cacheCreate
-	}
+	usage := anthropicUsageMap(src.Usage.PromptTokens, src.Usage.CompletionTokens, cached, cacheCreate)
 	out := map[string]any{
 		"id":          "msg_" + src.ID,
 		"type":        "message",
@@ -1755,24 +1735,7 @@ func convertAnthropicResponseToOpenAI(body []byte) ([]byte, error) {
 	// anthropic counts cache reads/creation separately from input_tokens; openai
 	// folds them into prompt_tokens (cache reads surfaced via prompt_tokens_details).
 	promptTok := src.Usage.InputTokens + src.Usage.CacheReadInputTokens + src.Usage.CacheCreationInputTokens
-	usage := map[string]any{
-		"prompt_tokens":     promptTok,
-		"completion_tokens": src.Usage.OutputTokens,
-		"total_tokens":      promptTok + src.Usage.OutputTokens,
-	}
-	// Both cache shares ride inside the inclusive prompt_tokens; the details
-	// spelling surfaces them so the usage scanners can split the buckets back
-	// out (cache_write_tokens mirrors the converters' read-side convention).
-	details := map[string]any{}
-	if src.Usage.CacheReadInputTokens > 0 {
-		details["cached_tokens"] = src.Usage.CacheReadInputTokens
-	}
-	if src.Usage.CacheCreationInputTokens > 0 {
-		details["cache_write_tokens"] = src.Usage.CacheCreationInputTokens
-	}
-	if len(details) > 0 {
-		usage["prompt_tokens_details"] = details
-	}
+	usage := chatUsageMap(promptTok, src.Usage.OutputTokens, src.Usage.CacheReadInputTokens, src.Usage.CacheCreationInputTokens, 0)
 	out := map[string]any{
 		"id":      strings.TrimPrefix(src.ID, "msg_"),
 		"object":  "chat.completion",
@@ -1784,18 +1747,8 @@ func convertAnthropicResponseToOpenAI(body []byte) ([]byte, error) {
 	return sonic.Marshal(out)
 }
 
-// convertResponse converts a BACKEND response body (in targetProto) back into the
-// CLIENT protocol (clientProto). The conversion direction is target→client (the
-// reverse of convertRequest), so the function chosen is the one named for that
-// direction, NOT the client->target key.
-func convertResponse(body []byte, clientProto, targetProto string) ([]byte, error) {
-	return convertResponseNS(body, clientProto, targetProto, r2cCtx{})
-}
-
-// convertResponseNS is convertResponse with an r2cCtx (namespace restore map
-// + custom tool set) for the responses→chat/anthropic directions — built by
-// r2cCtxFor when the client speaks responses and the backend is chat or
-// anthropic; the zero value (nil maps) makes every consumer a no-op.
+// convertResponseNS converts a BACKEND response body (in targetProto) back into
+// the CLIENT protocol (clientProto) with an r2cCtx.
 func convertResponseNS(body []byte, clientProto, targetProto string, r2c r2cCtx) ([]byte, error) {
 	conversion, ok := lookupProtocolConversion(clientProto, targetProto)
 	if !ok {
@@ -1821,15 +1774,7 @@ func backendPath(backendProto string) string {
 	}
 }
 
-// convertSSEReader wraps an upstream SSE body reader with the right streaming
-// transformer for the conversion direction. The transformer reads the BACKEND
-// stream (targetProto) and emits the CLIENT stream (clientProto); caller has
-// verified needsConversion.
-func convertSSEReader(r io.Reader, clientProto, targetProto, model string) io.Reader {
-	return convertSSEReaderNS(r, clientProto, targetProto, model, r2cCtx{})
-}
-
-// convertSSEReaderNS is convertSSEReader with an r2cCtx (namespace restore
+// convertSSEReaderNS wraps an upstream SSE body reader with the right streaming
 // map + custom tool set) for the responses→chat/anthropic directions — built
 // by r2cCtxFor when the client speaks responses and the backend is chat or
 // anthropic; the zero value (nil maps) makes every consumer a no-op.

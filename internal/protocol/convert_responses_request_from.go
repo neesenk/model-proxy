@@ -616,12 +616,8 @@ func responsesToolChoiceToOpenAI(tc any) any {
 	return tcm
 }
 
-func convertResponsesRequestToOpenAI(body []byte) ([]byte, error) {
-	return convertResponsesRequestToOpenAIFor(body, convertReqOpts{ImageOK: true})
-}
-
-// convertResponsesRequestToOpenAIFor is convertResponsesRequestToOpenAI with
-// per-target options (reasoning-effort dialect + vision gate for media
+// convertResponsesRequestToOpenAIFor converts a Responses request to OpenAI Chat
+// with per-target options (reasoning-effort dialect + vision gate for media
 // reinjection).
 // r2chatWalk carries the chat-message list being built while walking
 // Responses input items (the r→chat direction), plus the pending-reasoning
@@ -836,7 +832,7 @@ func (w *r2chatWalk) finish(reasoningDialect ReasoningDialect) []map[string]any 
 // shape from ReasoningDialect, plus the provider effort-enum layer from
 // ReasoningEffortEnum/ReasoningEffortOnly), output caps, response_format and
 // sampling params.
-func applyResponsesRequestChatFields(d *Diagnostics, out, src map[string]any, reasoningDialect ReasoningDialect, opts convertReqOpts) error {
+func applyResponsesRequestChatFields(d *Diagnostics, out, src map[string]any, reasoningDialect ReasoningDialect, opts RequestOptions) error {
 	if tools := responsesRequestTools(src); len(tools) > 0 {
 		ot, err := nsFlattenResponsesTools(d, tools)
 		if err != nil {
@@ -940,7 +936,7 @@ func applyResponsesRequestChatFields(d *Diagnostics, out, src map[string]any, re
 	return nil
 }
 
-func convertResponsesRequestToOpenAIFor(body []byte, opts convertReqOpts) ([]byte, error) {
+func convertResponsesRequestToOpenAIFor(body []byte, opts RequestOptions) ([]byte, error) {
 	reasoningDialect := opts.ReasoningDialect
 	if reasoningDialect == "" {
 		reasoningDialect = ReasoningEffort

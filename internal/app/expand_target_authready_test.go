@@ -46,22 +46,18 @@ func loginOAuthFixture(t *testing.T, name, providerID string) {
 	t.Helper()
 	home := t.TempDir()
 	setPoolHome(t, home)
-	dir := filepath.Join(home, ".model-proxy")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	var body string
+	var upstreamID, body string
 	switch providerID {
 	case "aqp":
+		upstreamID = "a"
 		body = `{"account_id":"a","sso_session_cookie":"SSO_C=fixture"}`
 	case "codex":
+		upstreamID = "acct"
 		body = `{"tokens":{"access_token":"at-fixture","refresh_token":"rt-fixture","id_token":"it-fixture","account_id":"acct"}}`
 	default:
 		t.Fatalf("no OAuth fixture shape for provider id %q", providerID)
 	}
-	if err := os.WriteFile(filepath.Join(dir, name+"_oauth_auth.json"), []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeOAuthPoolFile(t, name, providerID, upstreamID, upstreamID, body)
 }
 
 // authReadyTestConfig: "zhipu" is a REAL apikey provider id (its impl embeds
@@ -105,8 +101,8 @@ func TestExpandTargetDropsCredentiallessProviders(t *testing.T) {
 	px := httptest.NewServer(http.HandlerFunc(p.Handler))
 	defer px.Close()
 
-	if _, ok := p.providers["zhipu"]; !ok {
-		t.Fatal("credential-less zhipu must still be BUILT (usage/models-refresh surfaces); only routing drops it")
+	if _, ok := p.providers["zhipu"]; ok {
+		t.Fatal("credential-less zhipu must not be built without a pool")
 	}
 	if targets := p.expandedRoutes["m"]; len(targets) != 1 || targets[0].Provider != "single" {
 		t.Fatalf("mixed route targets = %+v, want only [single] (credential-less zhipu dropped)", targets)
@@ -140,7 +136,7 @@ func TestExpandTargetDropsCredentiallessProviders(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	if err := p.Reload(cfgPath); err != nil {
+	if err := reloadWithFixtures(t, p, cfgPath); err != nil {
 		t.Fatalf("reload after login: %v", err)
 	}
 	if targets := p.expandedRoutes["m"]; len(targets) != 2 {

@@ -32,34 +32,28 @@ func (p *CodexProvider) AuthReady() bool {
 	return err == nil && af != nil && (af.Tokens.AccessToken != "" || af.Tokens.RefreshToken != "")
 }
 
-// loadAuthFile reads the OAuth store through the seam (pooled virtual) or the
-// legacy single-account file.
+// loadAuthFile reads the OAuth store through the per-account seam.
 func (p *CodexProvider) loadAuthFile() (*CodexAuthFile, error) {
-	if p.cfg.OAuthStore != nil {
-		blob, err := p.cfg.OAuthStore.Load()
-		if err != nil {
-			return nil, err
-		}
-		if len(blob) == 0 {
-			return nil, nil
-		}
-		var af CodexAuthFile
-		if err := json.Unmarshal(blob, &af); err != nil {
-			return nil, fmt.Errorf("parse codex oauth store: %w", err)
-		}
-		return &af, nil
+	if p.cfg.OAuthStore == nil {
+		return nil, nil
 	}
-	return LoadCodexAuthFile(p.cfg.OAuthAuthFile)
+	blob, err := p.cfg.OAuthStore.Load()
+	if err != nil {
+		return nil, err
+	}
+	if len(blob) == 0 {
+		return nil, nil
+	}
+	var af CodexAuthFile
+	if err := json.Unmarshal(blob, &af); err != nil {
+		return nil, fmt.Errorf("parse codex oauth store: %w", err)
+	}
+	return &af, nil
 }
 
 func init() {
 	Register("codex", func(cfg *Config, providerName string) (Provider, error) {
-		var oauth *CodexOAuthProvider
-		if cfg.OAuthStore != nil {
-			oauth = NewCodexOAuthProviderWithStore(cfg.OAuthAuthFile, cfg.OAuthStore)
-		} else {
-			oauth = NewCodexOAuthProvider(cfg.OAuthAuthFile)
-		}
+		oauth := NewCodexOAuthProviderWithStore(cfg.OAuthStore)
 		oauth.proxyURL = cfg.ProxyURL
 		return &CodexProvider{cfg: cfg, auth: cfg.authOrDefault(oauth)}, nil
 	})
@@ -72,16 +66,6 @@ func (p *CodexProvider) Refresh() error {
 	return p.auth.Refresh()
 }
 
-// ReportSecrets implements SecretReporter by delegating to the auth injector
-// when it reports in-memory secrets (the real CodexOAuthProvider reports its
-// cached access_token; test fakes report nothing). Values feed the guard
-// known-secret scanner only — memory only, never serialized or logged.
-func (p *CodexProvider) ReportSecrets() []string {
-	if r, ok := p.auth.(SecretReporter); ok {
-		return r.ReportSecrets()
-	}
-	return nil
-}
 func (p *CodexProvider) RewriteRequest(targetURL string, body []byte, path string) (string, []byte) {
 	// codex backend requires store:false in the request body. It is stateless
 	// (no server-side response storage), so reasoning.encrypted_content must
@@ -90,15 +74,6 @@ func (p *CodexProvider) RewriteRequest(targetURL string, body []byte, path strin
 	body = ensureJSONField(body, "store", false)
 	body = ensureJSONArrayItem(body, "include", "reasoning.encrypted_content")
 	return targetURL, body
-}
-
-// Logout removes this account's OAuth store: the seam's own slot for pooled
-// virtuals, the legacy single-account file otherwise. Absence is success.
-func (p *CodexProvider) Logout() error {
-	if p.cfg.OAuthStore != nil {
-		return p.cfg.OAuthStore.Delete()
-	}
-	return removeAuthFile(p.cfg.OAuthAuthFile)
 }
 
 // Quota GETs /backend-api/wham/usage (derived from OpenAIBaseURL by stripping
@@ -148,11 +123,7 @@ func (p *CodexProvider) ProbeRequest(modelID string) ProbeRequest {
 // ...}]} shape rather than OpenAI's {data:[]}, so it cannot reuse
 // fetchModelsBearer. client_version is resolved by the main package (config >
 // codex CLI > ~/.codex cache > baked constant) and passed in via cfg.ClientVersion.
-func (p *CodexProvider) FetchModels() ([]string, error) {
-	return p.FetchModelsContext(context.Background())
-}
-
-func (p *CodexProvider) FetchModelsContext(ctx context.Context) ([]string, error) {
+func (p *CodexProvider) FetchModels(ctx context.Context) ([]string, error) {
 	url := strings.TrimRight(p.cfg.OpenAIBaseURL, "/") + "/models"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -191,6 +162,38 @@ func (p *CodexProvider) FetchModelsContext(ctx context.Context) ([]string, error
 	return ids, nil
 }
 
+type codexRateWindow struct {
+	UsedPercent     int `json:"used_percent"`
+	LimitWindowSecs int `json:"limit_window_seconds"`
+	ResetAfterSecs  int `json:"reset_after_seconds"`
+}
+
+type codexWhamUsage struct {
+	Email    string `json:"email"`
+	PlanType string `json:"plan_type"`
+	Credits  *struct {
+		HasCredits bool    `json:"has_credits"`
+		Unlimited  bool    `json:"unlimited"`
+		Balance    *string `json:"balance"`
+	} `json:"credits"`
+	RateLimit *struct {
+		Allowed         bool             `json:"allowed"`
+		LimitReached    bool             `json:"limit_reached"`
+		PrimaryWindow   *codexRateWindow `json:"primary_window"`
+		SecondaryWindow *codexRateWindow `json:"secondary_window"`
+	} `json:"rate_limit"`
+	SpendControl *struct {
+		Reached         bool `json:"reached"`
+		IndividualLimit *struct {
+			Used        string `json:"used"`
+			Limit       string `json:"limit"`
+			Remaining   string `json:"remaining"`
+			UsedPercent int    `json:"used_percent"`
+			ResetAfter  int    `json:"reset_after_seconds"`
+		} `json:"individual_limit"`
+	} `json:"spend_control"`
+}
+
 // ParseCodexQuota parses codex /backend-api/wham/usage into a QuotaSnapshot.
 // Windows: primary(5h) + secondary(weekly) + spend(monthly $). Credits/rate-limit
 // status go to Notes for display.
@@ -199,39 +202,7 @@ func (p *CodexProvider) FetchModelsContext(ctx context.Context) ([]string, error
 // the $ spend budget, so they're not marked Short (peak-burn share undefined);
 // their exhaustion is handled reactively via 429. Ultimate = monthly spend.
 func ParseCodexQuota(body []byte, account, plan string) (*QuotaSnapshot, error) {
-	var u struct {
-		Email    string `json:"email"`
-		PlanType string `json:"plan_type"`
-		Credits  *struct {
-			HasCredits bool    `json:"has_credits"`
-			Unlimited  bool    `json:"unlimited"`
-			Balance    *string `json:"balance"`
-		} `json:"credits"`
-		RateLimit *struct {
-			Allowed       bool `json:"allowed"`
-			LimitReached  bool `json:"limit_reached"`
-			PrimaryWindow *struct {
-				UsedPercent     int `json:"used_percent"`
-				LimitWindowSecs int `json:"limit_window_seconds"`
-				ResetAfterSecs  int `json:"reset_after_seconds"`
-			} `json:"primary_window"`
-			SecondaryWindow *struct {
-				UsedPercent     int `json:"used_percent"`
-				LimitWindowSecs int `json:"limit_window_seconds"`
-				ResetAfterSecs  int `json:"reset_after_seconds"`
-			} `json:"secondary_window"`
-		} `json:"rate_limit"`
-		SpendControl *struct {
-			Reached         bool `json:"reached"`
-			IndividualLimit *struct {
-				Used        string `json:"used"`
-				Limit       string `json:"limit"`
-				Remaining   string `json:"remaining"`
-				UsedPercent int    `json:"used_percent"`
-				ResetAfter  int    `json:"reset_after_seconds"`
-			} `json:"individual_limit"`
-		} `json:"spend_control"`
-	}
+	var u codexWhamUsage
 	if err := json.Unmarshal(body, &u); err != nil {
 		return nil, err
 	}

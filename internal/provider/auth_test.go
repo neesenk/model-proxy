@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,29 +19,11 @@ import (
 
 // --- codex OAuth ---
 
-// writeCodexAuth builds a fake codex auth.json with a JWT access_token expiring at exp.
-func writeCodexAuth(t *testing.T, path, refresh string, exp time.Time) {
-	t.Helper()
-	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, exp.Unix())))
-	jwt := "head." + payload + ".sig"
-	af := CodexAuthFile{}
-	af.AuthMode = "chatgpt"
-	af.Tokens.AccessToken = jwt
-	af.Tokens.RefreshToken = refresh
-	af.Tokens.AccountID = "acct-1"
-	b, _ := json.MarshalIndent(af, "", "  ")
-	if err := os.WriteFile(path, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestCodexOAuth_InjectValidToken(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "auth.json")
 	// One shared timestamp: computing time.Now() twice can straddle a second
 	// boundary and flake the exact-match assertion below.
 	exp := time.Now().Add(time.Hour)
-	writeCodexAuth(t, path, "rt", exp)
-	p := NewCodexOAuthProvider(path)
+	p := NewCodexOAuthProviderWithStore(codexMemStore("rt", exp))
 	req, _ := http.NewRequest("POST", "http://x", nil)
 	if err := p.Inject(req); err != nil {
 		t.Fatal(err)
@@ -78,10 +58,8 @@ func TestCodexOAuth_RefreshRotatesToken(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	path := filepath.Join(t.TempDir(), "auth.json")
-	writeCodexAuth(t, path, "rt-old", time.Now().Add(-time.Minute)) // expired
-	p := NewCodexOAuthProvider(path)
-	p.tokenURL = srv.URL // point at the mock
+	p := NewCodexOAuthProviderWithStore(codexMemStore("rt-old", time.Now().Add(-time.Minute))) // expired
+	p.tokenURL = srv.URL                                                                       // point at the mock
 
 	if err := p.Refresh(); err != nil {
 		t.Fatalf("refresh: %v", err)
@@ -103,10 +81,8 @@ func TestCodexOAuth_RefreshRotatesToken(t *testing.T) {
 }
 
 func TestCodexOAuth_MissingRefreshToken(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "auth.json")
 	// no refresh token, expired access token
-	writeCodexAuth(t, path, "", time.Now().Add(-time.Minute))
-	p := NewCodexOAuthProvider(path)
+	p := NewCodexOAuthProviderWithStore(codexMemStore("", time.Now().Add(-time.Minute)))
 	req, _ := http.NewRequest("POST", "http://x", nil)
 	err := p.Inject(req)
 	if err == nil {
@@ -141,77 +117,6 @@ func idTokenWithEmail(t *testing.T, email, accountID string) string {
 	return "head." + payload + ".sig"
 }
 
-// TestLoadCodexAccount verifies the Web-UI account projection reads the codex
-// auth file (CodexAuthFile shape) and surfaces account_id + email, NOT any
-// token. account_id prefers the stored tokens.account_id, else parses the
-// id_token JWT; email is parsed from the id_token's `email` claim. This is the
-// regression guard for the bug where the account list used LoadAqpAccount (the
-// wrong shape) and so always showed codex as "No account configured".
-func TestLoadCodexAccount(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "codex_oauth_auth.json")
-
-	// Case 1: stored account_id wins; email parsed from id_token.
-	af := CodexAuthFile{AuthMode: "chatgpt"}
-	af.Tokens.AccessToken = "atk-secret"
-	af.Tokens.RefreshToken = "rtk-secret"
-	af.Tokens.IDToken = idTokenWithEmail(t, "u@x.com", "acct-from-jwt")
-	af.Tokens.AccountID = "acct-stored"
-	b, _ := json.MarshalIndent(af, "", "  ")
-	if err := os.WriteFile(path, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err := LoadCodexAccount(path)
-	if err != nil || got == nil {
-		t.Fatalf("LoadCodexAccount=%v,%v", got, err)
-	}
-	if got.AccountID != "acct-stored" {
-		t.Errorf("AccountID=%q want acct-stored (stored must win)", got.AccountID)
-	}
-	if got.Email != "u@x.com" {
-		t.Errorf("Email=%q want u@x.com", got.Email)
-	}
-
-	// Case 2: no stored account_id -> fall back to parsing the id_token JWT.
-	af.Tokens.AccountID = ""
-	b, _ = json.MarshalIndent(af, "", "  ")
-	if err := os.WriteFile(path, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err = LoadCodexAccount(path)
-	if err != nil || got == nil {
-		t.Fatalf("LoadCodexAccount=%v,%v", got, err)
-	}
-	if got.AccountID != "acct-from-jwt" {
-		t.Errorf("AccountID=%q want acct-from-jwt (parsed from id_token)", got.AccountID)
-	}
-	if got.Email != "u@x.com" {
-		t.Errorf("Email=%q want u@x.com", got.Email)
-	}
-
-	// Case 3: absent file -> nil, nil (not an error).
-	got, err = LoadCodexAccount(filepath.Join(dir, "missing.json"))
-	if err != nil || got != nil {
-		t.Errorf("absent file: got=%v,err=%v want nil,nil", got, err)
-	}
-
-	// Case 4: no id_token AND no stored account_id -> empty AccountID (the
-	// caller's guard skips emitting a bogus empty entry).
-	af.Tokens.IDToken = ""
-	af.Tokens.AccountID = ""
-	b, _ = json.MarshalIndent(af, "", "  ")
-	if err := os.WriteFile(path, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err = LoadCodexAccount(path)
-	if err != nil || got == nil {
-		t.Fatalf("LoadCodexAccount=%v,%v", got, err)
-	}
-	if got.AccountID != "" || got.Email != "" {
-		t.Errorf("degenerate file: AccountID=%q Email=%q want empty", got.AccountID, got.Email)
-	}
-}
-
 // TestEmailFromIDToken covers the email-claim parser directly: present claim,
 // absent claim, and malformed JWT.
 func TestEmailFromIDToken(t *testing.T) {
@@ -232,37 +137,10 @@ func TestEmailFromIDToken(t *testing.T) {
 
 // --- aqp key minting ---
 
-// writeSSOCookie writes a store file with an sso_session_cookie.
-func writeSSOCookie(t *testing.T, path, cookie string) {
-	t.Helper()
-	b, _ := json.Marshal(map[string]string{"sso_session_cookie": cookie})
-	if err := os.WriteFile(path, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestReadSSOCookie(t *testing.T) {
-	dir := t.TempDir()
-	good := filepath.Join(dir, "store.json")
-	writeSSOCookie(t, good, "SSO_C=x")
-	if got, err := ReadSSOCookie(good); err != nil || got != "SSO_C=x" {
-		t.Errorf("ReadSSOCookie(good)=%q err=%v", got, err)
-	}
-	if _, err := ReadSSOCookie(filepath.Join(dir, "nope")); err == nil {
-		t.Error("ReadSSOCookie(missing): want error, got nil")
-	}
-	empty := filepath.Join(dir, "empty.json")
-	writeSSOCookie(t, empty, "")
-	if _, err := ReadSSOCookie(empty); err == nil {
-		t.Error("ReadSSOCookie(empty cookie): want error, got nil")
-	}
-	if _, err := ReadSSOCookie(""); err == nil {
-		t.Error("ReadSSOCookie(empty path): want error, got nil")
-	}
-}
-
 func TestAqpKeyProvider_MintAndCache(t *testing.T) {
+	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		if r.Header.Get("Cookie") != "SSO_C=x" {
 			t.Errorf("mint Cookie=%q want SSO_C=x", r.Header.Get("Cookie"))
 		}
@@ -272,10 +150,7 @@ func TestAqpKeyProvider_MintAndCache(t *testing.T) {
 		})
 	}))
 	defer srv.Close()
-	dir := t.TempDir()
-	store := filepath.Join(dir, "store.json")
-	writeSSOCookie(t, store, "SSO_C=x")
-	p := NewAqpKeyProvider(srv.URL, store)
+	p := NewAqpKeyProviderWithStore(srv.URL, aqpCookieStore("SSO_C=x"))
 	req, _ := http.NewRequest("POST", "http://x", nil)
 	if err := p.Inject(req); err != nil {
 		t.Fatal(err)
@@ -286,13 +161,16 @@ func TestAqpKeyProvider_MintAndCache(t *testing.T) {
 	if req.Header.Get("x-api-key") != "" {
 		t.Error("x-api-key should be cleared")
 	}
-	// Second Inject is served from cache (server would 2nd-call; assert same key).
+	// Second Inject must be served from cache without hitting the mint endpoint again.
 	req2, _ := http.NewRequest("POST", "http://x", nil)
 	if err := p.Inject(req2); err != nil {
 		t.Fatal(err)
 	}
 	if got := req2.Header.Get("Authorization"); got != "Bearer minted-key" {
 		t.Errorf("cached Authorization=%q want Bearer minted-key", got)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("mint endpoint hits = %d, want 1 (second Inject must hit cache)", got)
 	}
 }
 
@@ -306,10 +184,7 @@ func TestAqpKeyProvider_Non200(t *testing.T) {
 		w.Write([]byte(longBody))
 	}))
 	defer srv.Close()
-	dir := t.TempDir()
-	store := filepath.Join(dir, "store.json")
-	writeSSOCookie(t, store, "SSO_C=x")
-	p := NewAqpKeyProvider(srv.URL, store)
+	p := NewAqpKeyProviderWithStore(srv.URL, aqpCookieStore("SSO_C=x"))
 	req, _ := http.NewRequest("POST", "http://x", nil)
 	err := p.Inject(req)
 	if err == nil {
@@ -333,10 +208,7 @@ func TestAqpKeyProvider_Mint401CarriesObservedStatus(t *testing.T) {
 		w.Write([]byte(`{"message":"Session expired"}`))
 	}))
 	defer srv.Close()
-	dir := t.TempDir()
-	store := filepath.Join(dir, "store.json")
-	writeSSOCookie(t, store, "SSO_C=x")
-	p := NewAqpKeyProvider(srv.URL, store)
+	p := NewAqpKeyProviderWithStore(srv.URL, aqpCookieStore("SSO_C=x"))
 	req, _ := http.NewRequest("POST", "http://x", nil)
 	err := p.Inject(req)
 	if err == nil {
@@ -378,9 +250,7 @@ func TestAuthHTTPStatusExtraction(t *testing.T) {
 }
 
 func TestAqpKeyProvider_NoSSOCookie(t *testing.T) {
-	dir := t.TempDir()
-	store := filepath.Join(dir, "store.json") // not written
-	p := NewAqpKeyProvider("https://x", store)
+	p := NewAqpKeyProviderWithStore("https://x", &memOAuthStore{})
 	req, _ := http.NewRequest("POST", "http://x", nil)
 	if err := p.Inject(req); err == nil {
 		t.Error("expected error when no SSO cookie")
@@ -409,9 +279,7 @@ func TestAqpKeyProvider_MintFailureNegativeCache(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	store := filepath.Join(t.TempDir(), "store.json")
-	writeSSOCookie(t, store, "SSO_C=x")
-	p := NewAqpKeyProvider(srv.URL, store)
+	p := NewAqpKeyProviderWithStore(srv.URL, aqpCookieStore("SSO_C=x"))
 	now := time.Now()
 	p.now = func() time.Time { return now }
 
@@ -477,9 +345,7 @@ func TestCodexOAuth_RefreshFailureNegativeCache(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	path := filepath.Join(t.TempDir(), "auth.json")
-	writeCodexAuth(t, path, "rt-old", time.Now().Add(-time.Minute)) // expired -> refresh path
-	p := NewCodexOAuthProvider(path)
+	p := NewCodexOAuthProviderWithStore(codexMemStore("rt-old", time.Now().Add(-time.Minute))) // expired -> refresh path
 	p.tokenURL = srv.URL
 	now := time.Now()
 	p.now = func() time.Time { return now }
@@ -522,69 +388,6 @@ func TestCodexOAuth_RefreshFailureNegativeCache(t *testing.T) {
 	}
 }
 
-// --- SecretReporter (in-memory credentials for the guard known-secret set) ---
-
-// The aqp minted key lives only in memory: ReportSecrets must return nothing
-// before the first mint, the cached key after minting, and only the NEW key
-// after a Refresh re-mint (the retired value must drop out).
-func TestAqpKeyProvider_ReportSecrets(t *testing.T) {
-	key := "minted-key-v1"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]any{
-			"retcode": 0,
-			"data":    map[string]any{"api_key": key, "project_id": "p1"},
-		})
-	}))
-	defer srv.Close()
-	store := filepath.Join(t.TempDir(), "store.json")
-	writeSSOCookie(t, store, "SSO_C=x")
-	p := NewAqpKeyProvider(srv.URL, store)
-
-	if got := p.ReportSecrets(); len(got) != 0 {
-		t.Errorf("pre-mint ReportSecrets = %v, want empty", got)
-	}
-
-	req, _ := http.NewRequest("POST", "http://x", nil)
-	if err := p.Inject(req); err != nil {
-		t.Fatal(err)
-	}
-	got := p.ReportSecrets()
-	if len(got) != 1 || got[0] != "minted-key-v1" {
-		t.Fatalf("post-mint ReportSecrets = %v, want [minted-key-v1]", got)
-	}
-
-	// Refresh clears the cache and re-mints: only the rotated value is reported.
-	key = "minted-key-v2"
-	if err := p.Refresh(); err != nil {
-		t.Fatal(err)
-	}
-	got = p.ReportSecrets()
-	if len(got) != 1 || got[0] != "minted-key-v2" {
-		t.Fatalf("post-Refresh ReportSecrets = %v, want [minted-key-v2]", got)
-	}
-}
-
-// codex: nothing before any token load, the cached access_token afterwards.
-func TestCodexOAuthProvider_ReportSecrets(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "auth.json")
-	exp := time.Now().Add(time.Hour)
-	writeCodexAuth(t, path, "rt", exp)
-	p := NewCodexOAuthProvider(path)
-
-	if got := p.ReportSecrets(); len(got) != 0 {
-		t.Errorf("pre-load ReportSecrets = %v, want empty", got)
-	}
-	req, _ := http.NewRequest("POST", "http://x", nil)
-	if err := p.Inject(req); err != nil {
-		t.Fatal(err)
-	}
-	jwt := "head." + base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, exp.Unix()))) + ".sig"
-	got := p.ReportSecrets()
-	if len(got) != 1 || got[0] != jwt {
-		t.Fatalf("post-load ReportSecrets = %v, want the cached access_token", got)
-	}
-}
-
 // TestAqpKeyProviderMintHonorsProviderProxy pins the account-maintenance half
 // of providers.<name>.proxy_url: with the override set, the mint POST must
 // travel via that proxy (absolute-form request to the proxy host) and the
@@ -614,11 +417,7 @@ func TestAqpKeyProviderMintHonorsProviderProxy(t *testing.T) {
 	}))
 	defer proxySrv.Close()
 
-	dir := t.TempDir()
-	store := filepath.Join(dir, "store.json")
-	writeSSOCookie(t, store, "SSO_C=x")
-
-	proxied := NewAqpKeyProvider(mint.URL, store)
+	proxied := NewAqpKeyProviderWithStore(mint.URL, aqpCookieStore("SSO_C=x"))
 	proxied.proxyURL = proxySrv.URL
 	req, _ := http.NewRequest("POST", "http://x", nil)
 	if err := proxied.Inject(req); err != nil {

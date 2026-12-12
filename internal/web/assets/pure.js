@@ -685,13 +685,11 @@ export function configSummaryHTML(cfg, mcp) {
   const modelCount = Object.values(pm).reduce((n, l) => n + (Array.isArray(l) ? l.length : 0), 0);
   const aliasCount = Object.values(meta).reduce((n, m) => n + Object.keys((m && m.alias) || {}).length, 0);
   const eff = (v, def) => (v === undefined || v === null || v === '' || v === 0 ? `${def} (default)` : String(v));
-  const onoff = (b) => (b ? 'on' : 'off');
   const tile = (k, v, d) =>
     `<div class="kpi"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div>${d ? `<div class="d">${esc(d)}</div>` : ''}</div>`;
   const item = sumItemHTML;
   const rl = settings.request_log || {};
   const st = settings.stats || {};
-  const g = settings.guard || {};
   const mcpServers = (mcp && mcp.servers) || [];
   const mcpRoutes = (mcp && mcp.routes) || [];
   const mcpEnabled = (list) => list.filter((x) => x && x.enabled).length;
@@ -704,7 +702,6 @@ export function configSummaryHTML(cfg, mcp) {
     item('log', '', `${settings.log_level || 'info'} → ${settings.log_file || '/tmp/model-proxy.log'}`) +
     item('request_log', rl.enabled ? 'on' : 'off', rl.enabled ? eff(rl.dir, '~/.model-proxy/log/requests') : '—') +
     item('stats', '', eff(st.db_path, '~/.model-proxy/stats.db')) +
-    item('guard', '', `secrets ${g.secrets || 'log'} · paths ${g.paths || 'log'} · known ${onoff(g.known_secrets)} · decode ${onoff(g.decode)}`) +
     item('mcp', mcp ? (mcpConfigured ? 'on' : 'off') : '', mcpConfigured
       ? `${mcpEnabled(mcpServers)}/${mcpServers.length} servers · ${mcpEnabled(mcpRoutes)}/${mcpRoutes.length} routes enabled`
       : '—') +
@@ -1073,44 +1070,6 @@ export function providerCapsSummary(entry) {
     responses += yes(m.responses);
   }
   return { models: models.length, chat, anthropic, responses };
-}
-
-// ruleHitsLeaderboard folds the Security feed into per-rule hit counts for
-// the rule-ops card: every audit record counts once per name it carries, and
-// the adjudication ring's LOW verdicts count too — suppressed lows leave no
-// audit record, yet they are exactly the benign noise the leaderboard's
-// "enable adjudicate" hint is about. Rows come back hits-desc (ties: newer
-// last hit, then name asc). adjudicable marks the channels the AI second
-// opinion can defer (pattern rules and path categories; the known_secret*
-// exact channels never defer — zero false positives by construction).
-export function ruleHitsLeaderboard(records, adjudications) {
-  const rows = new Map();
-  const bump = (name, kind, ts) => {
-    if (!name) return;
-    const key = kind + '\u0000' + name;
-    const row = rows.get(key) || {
-      name, kind,
-      hits: 0,
-      lastTs: 0,
-      adjudicable: !name.startsWith('known_secret'),
-    };
-    row.hits++;
-    const t = Number(ts || 0);
-    if (t > row.lastTs) row.lastTs = t;
-    rows.set(key, row);
-  };
-  for (const r of records || []) {
-    if (!r) continue;
-    // The unblock trail is operator action history, not rule hits — counting
-    // it here would inflate the hit rates the leaderboard ranks by.
-    if (r.kind === 'unblock') continue;
-    for (const n of r.names || []) bump(n, r.kind, r.ts);
-  }
-  for (const a of adjudications || []) {
-    if (a && a.verdict === 'low') bump(a.rule, a.kind, a.ts);
-  }
-  return [...rows.values()].sort((x, y) =>
-    y.hits - x.hits || y.lastTs - x.lastTs || x.name.localeCompare(y.name));
 }
 
 // TOKEN_RANGES: the preset dimensions of the Status tab's token-usage time
@@ -1642,20 +1601,9 @@ export function formatJSONLoose(text) {
   return lines.join('\n');
 }
 
-// jsonToHTML pretty-prints `text` and tokenizes it into escaped HTML with
-// span classes (j-key / j-str / j-num / j-lit). Returns null for non-JSON, so
-// callers fall back to a plain <pre>. Every slice — token or separator — is
-// escaped before interpolation: the result is safe for innerHTML. Callers with
-// a very large body should use prettyJSON + highlightJSON directly so they can
-// skip the span explosion while keeping the formatting.
-export function jsonToHTML(text) {
-  const pretty = prettyJSON(text);
-  return pretty === null ? null : highlightJSON(pretty);
-}
-
 // highlightJSON tokenizes already-pretty JSON text into escaped HTML spans.
 // Input must be valid JSON (prettyJSON output); anything else is escaped
-// verbatim. Kept separate from jsonToHTML so the Requests view can format a
+// verbatim. Kept separate from prettyJSON so the Requests view can format a
 // multi-MB body without wrapping every token in a span.
 export function highlightJSON(pretty) {
   if (typeof pretty !== 'string') return '';
@@ -1752,16 +1700,6 @@ export function splitLinesByBudget(text, maxChars) {
   }
   if (start < text.length) chunks.push(text.slice(start));
   return chunks;
-}
-
-// fmtGuardDetail humanizes a guard event's raw detail string for display
-// ("paths=proxy_creds action=log" → "sensitive paths: proxy_creds · action: log").
-export function fmtGuardDetail(s) {
-  return String(s || '')
-    .replace(/\bpaths=/g, 'sensitive paths: ')
-    .replace(/\bsecrets=/g, 'secrets: ')
-    .replace(/\s*\baction=/g, ' · action: ')
-    .trim();
 }
 
 // fmtProgressBytes renders a byte count as a compact human label.
@@ -2592,7 +2530,6 @@ export function mergeLiveAndPersistedRow(live, persisted) {
   if (persisted.provider === FAILOVER_PROVIDER) base.provider = FAILOVER_PROVIDER;
   if (live.model != null && live.model !== '' && live.model !== '—') base.model = live.model;
   if (live.inFlight != null) base.inFlight = live.inFlight;
-  if (live.guardHits && live.guardHits.length) base.guardHits = live.guardHits;
   if (live.progressText != null) base.progressText = live.progressText;
   if (live.progressBytes != null) base.progressBytes = live.progressBytes;
   // Agent/model: live wins when present; otherwise inherit persisted.
@@ -2676,7 +2613,6 @@ export function liveSessionSummary(rows, agg) {
   return {
     requests: hasAgg ? num(a.requests) : list.length,
     errors: hasAgg ? num(a.errors) : list.filter((r) => num(r.status) >= 400).length,
-    shadow: num(a.shadow_requests),
     input: hasAgg ? num(usage.Input ?? usage.input) : sum(list.map((r) => r.input)),
     output: hasAgg ? num(usage.Output ?? usage.output) : sum(list.map((r) => r.output)),
     cacheRead: hasAgg ? num(usage.CacheRead ?? usage.cache_read) : sum(list.map((r) => r.cacheRead)),
@@ -2710,12 +2646,11 @@ export function sessionHealthSummary(rows) {
         cacheRead: Number(r.cacheRead) || 0,
         provider: String(r.provider || '').trim(),
         model: String(r.model || '').trim(),
-        shadow: !!r.shadow,
       };
     })
     .filter((r) => r.ts != null)
     .sort((a, b) => a.ts - b.ts);
-  const out = { spanMs: 0, activeMs: 0, p50Ms: null, p95Ms: null, ttftP50Ms: null, failovers: 0, cacheHitPct: null, tokPerSec: null, models: [], shadow: 0 };
+  const out = { spanMs: 0, activeMs: 0, p50Ms: null, p95Ms: null, ttftP50Ms: null, failovers: 0, cacheHitPct: null, tokPerSec: null, models: [] };
   if (!list.length) return out;
   out.spanMs = Math.max(list[list.length - 1].ts - list[0].ts, 0);
   // Active time counts only inter-request gaps under the idle threshold —
@@ -2740,10 +2675,10 @@ export function sessionHealthSummary(rows) {
   const denom = cacheRead + input;
   if (denom > 0) out.cacheHitPct = Math.round((cacheRead / denom) * 100);
   // tok/s over the GENERATION window: per row, call time minus the
-  // pre-first-token wait; output is counted over the same rows. Mirrors the
-  // server's stats/generation.go rule (LegacyGenerationWindowMs): a row whose
-  // TTFT is absent or swallows the call contributes its full call time, and a
-  // window implying an implausible decode rate (>2000 tok/s — a transfer
+  // pre-first-token wait; output is counted over the same rows. Mirrors
+  // stats.GenerationWindowMs: a row whose TTFT is absent or swallows the call
+  // contributes its full call time, and a window implying an implausible decode
+  // rate (>2000 tok/s — a transfer tail) falls back to full call time.
   let output = 0, genMs = 0;
   for (const r of list) {
     if (!(Number.isFinite(r.latencyMs) && r.latencyMs > 0)) continue;
@@ -2756,330 +2691,7 @@ export function sessionHealthSummary(rows) {
   const counts = new Map();
   for (const r of list) if (r.model) counts.set(r.model, (counts.get(r.model) || 0) + 1);
   out.models = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([model, n]) => ({ model, n }));
-  out.shadow = list.filter((r) => r.shadow).length;
   return out;
-}
-
-// ---------- Security tab (guard audit log) ----------
-
-// pathStrengthFromAction maps a path-kind audit action to the strong/weak
-// structural classification (decision 23): the configured action fires only
-// on strong hits (path inside a tool INVOCATION — tool_use.input / function
-// arguments, an agent asking to access the file). Weak mentions (prose and
-// tool result content) are no longer persisted; log-weak rows survive only
-// in logs written before that change. Secret-kind rows have no strength
-// dimension (callers pass their action but ignore a "" result).
-export function pathStrengthFromAction(action) {
-  if (action === 'log-weak') return 'weak';
-  if (!action) return '';
-  return 'strong';
-}
-
-// SECURITY_KIND_HELP / SECURITY_ACTION_HELP back the legend on the Security
-// tab — the audit table shows terse names only, so the meanings live here.
-export const SECURITY_KIND_HELP = [
-  { name: 'secret', text: 'A secret pattern matched the request body: a built-in rule (e.g. openai_api_key), a guard.extra_patterns custom rule, or a credential configured on this proxy (known_secret*).' },
-  { name: 'path', text: 'The request referenced a sensitive, credential-bearing location (e.g. ~/.ssh, ~/.aws/credentials, ~/.kube/config, .env) in a tool INVOCATION (tool_use.input / function arguments) — an agent asking to access the file. Address mentions in prose or tool RESULT content (docs, source, error text) are not security issues by themselves: they are ignored entirely, never recorded.' },
-  { name: 'drift', text: 'doctor/takeover detected a client config pointer drift — the client no longer points at this proxy.' },
-];
-
-export const SECURITY_ACTION_HELP = [
-  { name: 'log', text: 'recorded; the request was forwarded unchanged' },
-  { name: 'redact', text: 'forwarded with every match replaced by [REDACTED]' },
-  { name: 'block', text: 'rejected with 400 — nothing was sent upstream' },
-  { name: 'log-weak', text: 'weak path signal (plain-text mention); no longer persisted — only older logs carry these' },
-];
-
-// SECURITY_RANGES: the Security Activity feed's audit-window presets. 'all'
-// sends no from bound (the whole 30d retention); every other preset maps to
-// a from=<unix-seconds> rolling window computed at query time (client and
-// daemon are the same machine — see TOKEN_RANGES for the same convention).
-export const SECURITY_RANGES = [
-  { value: 'all', label: 'All Time', secs: 0 },
-  { value: '24h', label: 'Last 24h', secs: 86400 },
-  { value: '7d', label: 'Last 7d', secs: 7 * 86400 },
-  { value: '30d', label: 'Last 30d', secs: 30 * 86400 },
-];
-
-// securityRangeFromSecs resolves a preset to the unix-seconds `from` query
-// value (null = no bound). now is unix milliseconds, injectable for tests.
-export function securityRangeFromSecs(value, nowMs = Date.now()) {
-  const r = SECURITY_RANGES.find((x) => x.value === value);
-  if (!r || !r.secs) return null;
-  return Math.floor(nowMs / 1000) - r.secs;
-}
-
-// securityFilterQuery projects the Security tab's filter onto URL-hash params
-// (only non-default values — an unfiltered tab stays a clean #security).
-// securityFilterFromQuery reads them back: null when the hash carries no
-// filter keys (a bare #security must not clobber an in-memory filter), junk
-// enum values dropping back to their defaults. 'low' is not a valid verdict
-// filter: the feed never renders low rows, so a stale verdict=low link
-// degrades to the unfiltered view.
-export function securityFilterQuery(f) {
-  if (!f) return '';
-  const q = new URLSearchParams();
-  if (f.kind) q.set('kind', f.kind);
-  if (f.verdict) q.set('verdict', f.verdict);
-  if (f.range && f.range !== 'all') q.set('range', f.range);
-  if (f.rule) q.set('rule', f.rule);
-  return q.toString();
-}
-
-export function securityFilterFromQuery(params) {
-  if (!params) return null;
-  const has = params.kind || params.verdict || params.rule ||
-    (params.range && params.range !== 'all');
-  if (!has) return null;
-  return {
-    kind: ['secret', 'path', 'drift'].includes(params.kind) ? params.kind : '',
-    verdict: ['high', 'medium', 'error', 'skipped'].includes(params.verdict) ? params.verdict : '',
-    range: ['24h', '7d', '30d'].includes(params.range) ? params.range : 'all',
-    rule: params.rule || '',
-  };
-}
-
-// mergeSecurityFeed merges audit records and AI adjudication results into
-// one chronological feed (newest first). The projection normalizes both
-// sources onto one row shape: audit rows carry agent/exposed/action/strength,
-// AI rows carry verdict/model/reason/session. kind filtering is the caller's
-// business (audit kinds secret|path|drift|unblock; AI rows are secret|path).
-//
-// A fresh (uncached) verdict lands in BOTH sources — the adjudication sink
-// writes the persistent audit record (with verdict+reason) and the ring holds
-// the per-occurrence entry — so a ring entry that matches an audit row by
-// request_id + kind + verdict + rule is folded INTO that audit row (judge
-// model / cached / session id ride along) instead of rendering a second
-// near-identical row. Ring-only rows (cached occurrences, pre-restart ring
-// leftovers) keep their ai· row — suppressed low verdicts are visible in the
-// feed and nowhere else.
-export function mergeSecurityFeed(records, adjudications) {
-  const rows = [];
-  const byVerdictKey = new Map();
-  for (const r of records || []) {
-    const row = {
-      ts: r.ts, src: 'audit', kind: r.kind, names: r.names || [],
-      action: r.action || '', verdict: r.verdict || '',
-      agent: r.agent || '', exposed: r.exposed || '',
-      detail: r.detail || '', requestId: r.request_id || '',
-      reason: r.reason || '', evidence: r.evidence || '',
-      strength: r.kind === 'path' ? pathStrengthFromAction(r.action) : '',
-      judge: r.model || '', cached: false, sessionId: r.session_id || '',
-    };
-    rows.push(row);
-    if (row.verdict && row.requestId) {
-      for (const n of row.names) {
-        byVerdictKey.set(`${row.requestId}\u0000${row.kind}\u0000${row.verdict}\u0000${n}`, row);
-      }
-    }
-  }
-  for (const a of adjudications || []) {
-    const dup = a.rule && a.request_id
-      ? byVerdictKey.get(`${a.request_id}\u0000${a.kind}\u0000${a.verdict}\u0000${a.rule}`)
-      : null;
-    if (dup) {
-      dup.judge = a.model || dup.judge;
-      dup.cached = dup.cached || !!a.cached;
-      dup.sessionId = dup.sessionId || a.session_id || '';
-      dup.reason = dup.reason || a.reason || '';
-      dup.evidence = dup.evidence || a.evidence || '';
-      continue;
-    }
-    rows.push({
-      ts: a.ts, src: 'ai', kind: a.kind, names: [a.rule].filter(Boolean),
-      action: a.action || '', verdict: a.verdict || '',
-      agent: '', exposed: a.model || '',
-      detail: a.reason || '', requestId: a.request_id || '',
-      reason: a.reason || '', evidence: a.evidence || '',
-      sessionId: a.session_id || '', cached: !!a.cached, strength: '',
-      judge: a.model || '',
-    });
-  }
-  // One request may hit several rules whose verdicts land as separate audit
-  // records / ring entries (the adjudication sink is rule-granular). The
-  // DISPLAY merges them into ONE row per request per channel (kind): the
-  // worst verdict headlines the row, the per-rule verdicts/reasons ride as
-  // in-row segments (securitySegmentsHTML). The operator reads one security
-  // event per request per channel, never one row per rule. Rows without a
-  // request id (drift, headless hits) never merge; the audit store keeps
-  // per-rule records — explain's name-granular drill and the repeat index
-  // are unaffected.
-  const vRank = { high: 5, error: 4, medium: 3, skipped: 2, low: 1, '': 0 };
-  const groups = new Map();
-  const merged = [];
-  for (const row of rows) {
-    if (!row.requestId) { merged.push(row); continue; }
-    const seg = {
-      names: [...row.names], verdict: row.verdict, reason: row.reason,
-      evidence: row.evidence, judge: row.judge, cached: !!row.cached, action: row.action,
-    };
-    const k = row.requestId + '\u0000' + row.kind;
-    const i = groups.get(k);
-    if (i === undefined) {
-      groups.set(k, merged.length);
-      merged.push({ ...row, names: [...row.names], segments: [seg] });
-      continue;
-    }
-    const g = merged[i];
-    for (const n of row.names) {
-      if (!g.names.includes(n)) g.names.push(n);
-    }
-    if ((row.ts || 0) > (g.ts || 0)) g.ts = row.ts;
-    g.sessionId = g.sessionId || row.sessionId;
-    g.src = g.src === 'audit' || row.src === 'audit' ? 'audit' : g.src;
-    g.cached = g.cached || !!row.cached;
-    if ((vRank[row.verdict] || 0) > (vRank[g.verdict] || 0)) {
-      // The new worst verdict headlines the merged row.
-      g.verdict = row.verdict;
-      g.reason = row.reason;
-      g.evidence = row.evidence;
-      g.detail = row.detail || g.detail;
-      g.action = row.action || g.action;
-    } else {
-      g.evidence = g.evidence || row.evidence;
-      g.detail = g.detail || row.detail;
-      g.action = g.action || g.action;
-    }
-    g.judge = g.judge || row.judge;
-    g.segments.push(seg);
-  }
-  merged.sort((x, y) => (y.ts || 0) - (x.ts || 0));
-  return merged;
-}
-
-// securitySegmentsHTML renders the per-rule breakdown of a merged feed row
-// (one line per rule: verdict badge + rule + its own judgment reason). Empty
-// for single-segment rows — the row's own verdict/reason already say it.
-export function securitySegmentsHTML(row) {
-  const segs = row && row.segments;
-  if (!segs || segs.length < 2) return '';
-  const vBadge = { high: 'err', medium: 'warn', low: 'ok', error: 'warn', skipped: 'muted' };
-  return segs.map((sg) => `<div class="sec-seg"><span class="badge ${vBadge[sg.verdict] || ''}">${esc(sg.verdict || '—')}</span>` +
-    `<code>${esc((sg.names || []).join(', ') || '—')}</code>${sg.cached ? ' <span class="badge muted">cached</span>' : ''}` +
-    ` <span>${esc(sg.reason || sg.evidence || '')}</span></div>`).join('');
-}
-
-// securityKpisHTML renders the Security page's summary stat row with the
-// shared KPI tile component (.kpi-grid/.kpi — the same design-system idiom
-// the Dashboard and Analytics pages render). Verdict counts are the
-// SERVER-side aggregation over the same audit window (/api/security counts:
-// SQL GROUP BY in the SQLite store) — they must NOT be counted from the
-// client-merged feed: that blend included the in-memory ring's cached-replay
-// rows and drifted on every restart. The low tier is deliberately absent
-// (suppressed noise; it still counts in Rule hits and the JSONL trail). The
-// LLM-usage stats render only when the adjudication channel is (or was)
-// active; a disabled channel shows one "off" tile instead of two permanent
-// zeros. When the server reports countsError (the verdict aggregation query
-// failed while records loaded), the verdict tiles render '—' as unavailable
-// instead of misleading zeros.
-export function securityKpisHTML(blocks, counts, stats, adjudicationOn, countsError) {
-  const bl = blocks || [];
-  const c = counts || {};
-  const num = (v) => Number(v) || 0;
-  const st = stats || {};
-  const inTok = Number(st.input_tokens) || 0;
-  const outTok = Number(st.output_tokens) || 0;
-  const tile = (k, v, err, d) =>
-    `<div class="kpi"><div class="k">${esc(k)}</div><div class="v${err ? ' err' : ''}">${v}</div>${d ? `<div class="d">${esc(d)}</div>` : ''}</div>`;
-  const verdictTile = (k, v, errOn, d) => countsError
-    ? tile(k, '—', false, countsError)
-    : tile(k, fmtNum(v), errOn, d);
-  const llm = adjudicationOn || (Number(st.calls) || 0) > 0
-    ? tile('llm calls', fmtNum(st.calls || 0), false, 'cache hits free') +
-      tile('llm tokens', fmtCompact(inTok + outTok), false, `in ${fmtCompact(inTok)} · out ${fmtCompact(outTok)}`)
-    : tile('llm adjudication', 'off', false, 'guard.adjudicate not configured');
-  return `<div class="kpi-grid">` +
-    tile('blocked sessions', fmtNum(bl.length), bl.length > 0) +
-    verdictTile('high verdicts', num(c.high), num(c.high) > 0) +
-    verdictTile('medium verdicts', num(c.medium), false, 'no session block') +
-    verdictTile('errors', num(c.error) + num(c.skipped), num(c.error) + num(c.skipped) > 0) +
-    llm +
-    `</div>`;
-}
-
-// securityLegendHTML renders the collapsible kind/action legend.
-export function securityLegendHTML() {
-  const kinds = SECURITY_KIND_HELP.map((k) => `<li><span class="badge">${esc(k.name)}</span> ${esc(k.text)}</li>`).join('');
-  const actions = SECURITY_ACTION_HELP.map((a) => `<li><code>${esc(a.name)}</code> — ${esc(a.text)}</li>`).join('');
-  return `<details class="sec-legend"><summary>What do these records mean?</summary>` +
-    `<ul>${kinds}</ul><div class="hint">action:</div><ul>${actions}</ul>` +
-    `<div class="hint">Matched content is never stored in the audit log (deliberate). Click a row to re-scan the original request and locate each hit.</div></details>`;
-}
-
-// SECURITY_EXPLAIN_STATUS_NOTES maps /api/security/explain statuses to the
-// hint shown when the hits cannot be re-located.
-export const SECURITY_EXPLAIN_STATUS_NOTES = {
-  no_request_log: 'Request log is disabled — the original request body is not available to analyze.',
-  not_found: 'The original request is no longer in the online request log: the retention window passed, or it rolled out of the hot window (request_log.hot_retention) into an offline .log.zst archive — still on disk, but not readable from the UI.',
-  redacted: 'This request was logged after redaction (guard.secrets=redact): the matched bytes were replaced by [REDACTED] before persistence and cannot be recovered.',
-  cross_request: 'Cross-request detection (split-exfiltration): the credential was fragmented across several requests of one session, so no single request body contains it.',
-  scanner_unavailable: 'The current generation has no guard scanner (guard disabled or scanner build failed).',
-};
-
-// explainCacheKey is the stable identity of one analyze expansion — the
-// explain endpoint's query triple (request_id, kind, names), name-order
-// normalized so the same audit/AI row yields one key across re-renders.
-// app.js keys the open-expansion set and the explain cache by it.
-export function explainCacheKey(requestId, kind, names) {
-  const ns = Array.isArray(names) ? [...names] : [names];
-  ns.sort();
-  return `${requestId || ''}\u0000${kind || ''}\u0000${ns.join(',')}`;
-}
-
-// securityExplainHTML renders one /api/security/explain result: the LLM
-// adjudication summary first (the "why" of the verdict), then one card per
-// rule name — rule identity (name + strength + explanation + regex/source)
-// once, followed by each located occurrence with the hit highlighted in its
-// context window (numbered when a rule fired more than once; the backend
-// caps occurrences per name). Matches arrive offset-sorted, so occurrences
-// of different rules interleave — grouping is done here. The window arrives
-// pre-split (pre/hit/post strings) — never byte offsets, which would not
-// survive the Go-bytes → JS-UTF-16 boundary. Every interpolated value is
-// escaped.
-export function securityExplainHTML(result) {
-  if (!result || typeof result !== 'object') return '';
-  const note = SECURITY_EXPLAIN_STATUS_NOTES[result.status];
-  let out = note ? `<div class="msg hint">${esc(note)}</div>` : '';
-  const adj = Array.isArray(result.adjudications) ? result.adjudications : [];
-  if (adj.length) {
-    const vBadge = { high: 'err', medium: 'warn', low: 'ok', error: 'warn', skipped: 'muted' };
-    out += `<div class="sec-explain-adj"><div class="hint">LLM adjudication:</div>` + adj.map((a) =>
-      `<div class="sec-explain-adj-row"><span class="badge ${vBadge[a.verdict] || ''}">${esc(a.verdict)}</span>` +
-      `<code>${esc(a.rule)}</code>` +
-      `${a.cached ? '<span class="badge muted">cached</span>' : ''}` +
-      `${a.model ? `<span class="hint">${esc(a.model)}</span>` : ''}` +
-      `${a.reason ? `<span class="sec-explain-reason">${esc(a.reason)}</span>` : ''}</div>` +
-      `${a.evidence ? `<div class="sec-explain-note">evidence: ${esc(a.evidence)}</div>` : ''}`).join('') + `</div>`;
-  }
-  const matches = Array.isArray(result.matches) ? result.matches : [];
-  if (!matches.length && !note) return '<div class="msg hint">Nothing to show.</div>';
-  const groups = new Map();
-  for (const m of matches) {
-    if (!m || typeof m !== 'object') continue;
-    const g = groups.get(m.name);
-    if (g) g.push(m);
-    else groups.set(m.name, [m]);
-  }
-  for (const [name, occ] of groups) {
-    const first = occ[0];
-    const strength = first.strength ? ` <span class="badge ${first.strength === 'strong' ? 'warn' : 'muted'}">${esc(first.strength)}</span>` : '';
-    const rule = first.regex ? `<div class="hint">regex <code>${esc(first.regex)}</code>${first.source ? ` · source: ${esc(first.source)}` : ''}</div>` : '';
-    const explanation = first.explanation ? `<div class="sec-explain-note">${esc(first.explanation)}</div>` : '';
-    let occs = '';
-    occ.forEach((m, i) => {
-      let body = '';
-      if (m.located && (m.pre !== undefined || m.hit !== undefined)) {
-        body = `<pre class="log-pre body-pre sec-snippet">${esc(m.pre)}<mark>${esc(m.hit)}</mark>${esc(m.post)}</pre>`;
-      } else if (!m.located) {
-        body = '<div class="hint">not re-located in the stored request body</div>';
-      }
-      if (!body) return;
-      const label = occ.length > 1 ? `<span class="sec-explain-occ-n">#${i + 1}</span>` : '';
-      occs += `<div class="sec-explain-occ">${label}${body}</div>`;
-    });
-    out += `<div class="sec-explain-rule"><div class="sec-explain-rule-head"><code>${esc(name)}</code>${strength}</div>${explanation}${rule}${occs}</div>`;
-  }
-  return `<div class="sec-explain">${out}</div>`;
 }
 
 // ===========================================================================
@@ -3775,79 +3387,6 @@ export function requestTableHeadHTML(opts) {
 }
 
 
-// guardMarksHTML renders a request's guard/adjudication annotations (the
-// security-audit join riding /api/requests summaries) as compact badges:
-// synchronous interceptions (⚑ block), LLM verdicts (judge·high…) and
-// unblock trail entries. Titles carry the scrubbed judgment logic /
-// attribution. Capped at three badges plus an overflow count so dense rows
-// stay readable.
-// groupGuardMarks merges the marks of ONE request that share the same
-// channel and verdict (kind + verdict) into a single mark with joined
-// names — the ROW BADGE idiom: one badge per verdict, counted (`×N`), the
-// per-rule reasons joined into the tooltip. A request hitting several rules
-// reads as one event per verdict, not one badge per rule.
-export function groupGuardMarks(marks) {
-  if (!marks || marks.length <= 1) return marks || [];
-  const key = (m) => (m.kind || '') + '\u0000' + (m.verdict || '');
-  const out = [];
-  const idx = new Map();
-  for (const m of marks) {
-    const k = key(m);
-    const i = idx.get(k);
-    if (i === undefined) {
-      idx.set(k, out.length);
-      out.push({ ...m, names: [...(m.names || [])] });
-      continue;
-    }
-    const g = out[i];
-    for (const n of m.names || []) {
-      if (n && !g.names.includes(n)) g.names.push(n);
-    }
-    // Per-rule reasons join into the tooltip (newline-separated, deduped).
-    if (m.reason && !(g.reason || '').includes(m.reason)) {
-      g.reason = g.reason ? g.reason + '\n' + m.reason : m.reason;
-    }
-    if (!g.model && m.model) g.model = m.model;
-    if ((m.ts || 0) > (g.ts || 0)) g.ts = m.ts;
-  }
-  return out;
-}
-
-// guardMarksHTML renders a request's guard/adjudication annotations (the
-// security-audit join riding /api/requests summaries) as compact badges,
-// ONE per verdict (groupGuardMarks merges the rules of a verdict into a
-// counted badge; the per-rule reasons ride the tooltip): synchronous
-// interceptions (⚑ block), LLM verdicts (judge·high…) and unblock entries.
-// Capped at three badges plus an overflow count so dense rows stay
-// readable.
-export function guardMarksHTML(marks) {
-  const ms = groupGuardMarks(marks);
-  if (!ms.length) return '';
-  const cls = { high: 'err', medium: 'warn', error: 'warn', low: 'muted', skipped: 'muted' };
-  const parts = ms.slice(0, 3).map((m) => {
-    const n = (m.names || []).length;
-    // Single rule: name it; several rules under one verdict: count them.
-    const one = n === 1 ? ' ' + esc(m.names[0]) : '';
-    const many = n > 1 ? ` ×${n}` : '';
-    if (m.kind === 'unblock') {
-      return `<span class="badge ok" title="${esc(m.detail || 'block removed')}">unblocked</span>`;
-    }
-    // Priority: an interception (action=block) is a BLOCK even when the
-    // record carries a verdict — repeat-interception records ride the
-    // original verdict as attribution, and rendering them as judge·verdict
-    // would hide that this request was rejected.
-    if (m.action === 'block') {
-      return `<span class="badge err" title="${esc(m.reason || m.detail || '')}">⚑ block${one || many}</span>`;
-    }
-    if (m.verdict) {
-      return `<span class="badge ${cls[m.verdict] || ''}" title="${esc(m.reason || m.evidence || '')}">judge·${esc(m.verdict)}${m.cached ? '·cached' : ''}${many}</span>`;
-    }
-    return `<span class="badge warn" title="${esc(m.detail || m.reason || '')}">⚑ guard${one || many}</span>`;
-  });
-  if (ms.length > 3) parts.push(`<span class="badge muted">+${ms.length - 3}</span>`);
-  return ' ' + parts.join(' ');
-}
-
 export function requestMetaHTML(r, rel, o) {
   const provLabel = o && o.providerLabel;
   const groups = [];
@@ -3923,78 +3462,6 @@ export function requestMetaHTML(r, rel, o) {
   return `<div class="req-meta">${groups.join('')}</div>`;
 }
 
-// guardMarksDetailHTML renders the request's guard/adjudication trail as a
-// FLAT extension of the meta strip: ONE row per channel (kind) — the worst
-// verdict of the channel leads, per-rule judgment reasons render as their
-// own lines beneath when they differ (a single shared reason renders once).
-// The full text of every segment rides the row tooltip. Empty string when
-// the request has no guard trail.
-export function guardMarksDetailHTML(marks) {
-  if (!marks || !marks.length) return '';
-  const vBadge = { high: 'err', medium: 'warn', low: 'ok', error: 'warn', skipped: 'muted' };
-  const vRank = { high: 5, error: 4, medium: 3, skipped: 2, low: 1, '': 0 };
-  const byKind = new Map();
-  for (const m of marks) {
-    if (!byKind.has(m.kind)) byKind.set(m.kind, []);
-    byKind.get(m.kind).push(m);
-  }
-  const rows = [...byKind.entries()].map(([kind, group]) => {
-    let head = group[0];
-    let newest = group[0];
-    for (const m of group) {
-      if ((vRank[m.verdict] || 0) > (vRank[head.verdict] || 0)) head = m;
-      if ((m.ts || 0) > (newest.ts || 0)) newest = m;
-    }
-    // An interception leads with the block badge; its verdict (repeat
-    // interception carries the original high) rides right beside it.
-    let lead;
-    if (kind === 'unblock') lead = '<span class="badge ok">unblocked</span>';
-    else if (head.action === 'block') lead = '<span class="badge err">⚑ block</span>';
-    else if (head.verdict) lead = `<span class="badge ${vBadge[head.verdict] || ''}">${esc(head.verdict)}</span>`;
-    else lead = '<span class="badge warn">⚑ hit</span>';
-    if (head.action === 'block' && head.verdict) {
-      lead += ` <span class="badge ${vBadge[head.verdict] || ''}">${esc(head.verdict)}</span>`;
-    }
-    const names = [];
-    for (const m of group) for (const n of m.names || []) if (!names.includes(n)) names.push(n);
-    const trail = [];
-    const judgeModel = group.map((m) => m.model).filter(Boolean)[0] || '';
-    if (judgeModel) trail.push(`judge ${esc(judgeModel)}`);
-    if (group.some((m) => m.cached)) trail.push('<span class="badge muted">cached</span>');
-    if (head.action && kind !== 'unblock') trail.push(esc(head.action));
-    trail.push(esc(kind));
-    const tip = group.flatMap((m) => {
-      const who = (m.names || []).join(', ');
-      return [m.reason, m.evidence ? `evidence: ${m.evidence}` : '', m.detail]
-        .filter(Boolean).map((x) => (who ? `[${who}] ` : '') + x);
-    }).join('\n');
-    // One visible line per judgment: a single line when every segment of the
-    // channel shares verdict+reason, one per rule otherwise.
-    const same = group.every((m) => m.verdict === group[0].verdict && m.reason === group[0].reason);
-    let lines = '';
-    if (same && group[0].reason) {
-      lines = `<div class="req-guard-line" title="${esc(tip)}">${esc(group[0].reason)}</div>`;
-    } else if (!same) {
-      lines = group.filter((m) => m.reason).map((m) =>
-        `<div class="req-guard-line" title="${esc(tip)}"><span class="badge ${vBadge[m.verdict] || ''}">${esc(m.verdict || '—')}</span> <code>${esc((m.names || []).join(', '))}</code> ${esc(m.reason)}</div>`).join('');
-    }
-    return `<div class="req-guard-row"${tip ? ` title="${esc(tip)}"` : ''}>${lead}` +
-      (names.length ? `<code>${esc(names.join(', '))}</code>` : '') +
-      `<span class="hint">${trail.join(' · ')}</span>` +
-      `<span class="req-guard-time">${esc(fmtMsLocal(newest.ts))}</span></div>${lines}`;
-  });
-  return `<div class="req-meta req-meta-guard"><div class="req-meta-g">` +
-    `<div class="req-meta-k">⚑ guard</div><div class="req-meta-v">${rows.join('')}</div></div></div>`;
-}
-
-// Local ms formatter for guard marks (app.js's fmtMs is not importable here —
-// pure.js is the dependency leaf).
-function fmtMsLocal(ts) {
-  const n = Number(ts);
-  if (!Number.isFinite(n)) return '';
-  return new Date(n).toLocaleTimeString();
-}
-
 export function requestRowHTML(row, opts) {
   const o = opts || {};
   const r = row || {};
@@ -4050,9 +3517,9 @@ export function requestRowHTML(row, opts) {
     <td class="mono${dim}">${esc(r.agent || '—')}</td>
     ${sess}
     <td class="st">${statusBadgeHTML(r.inFlight ? null : r.status, r.inFlight)}${hopBadge}${r.attemptOnly ? '<span class="badge muted">failover leg</span>' : ''}</td>
-    <td class="cell-model" title="${esc(r.model || '')}">${esc(r.model || '—')}${o.modelNote || ''}${guardMarksHTML(r.guardMarks)}</td>
+    <td class="cell-model" title="${esc(r.model || '')}">${esc(r.model || '—')}${o.modelNote || ''}</td>
     ${toolCell}
-    <td class="mono${dim}">${esc(o.providerLabel ? o.providerLabel(r.provider || '') : providerCell)}${r.shadow ? ' <span class="badge muted">shadow</span>' : ''}</td>
+    <td class="mono${dim}">${esc(o.providerLabel ? o.providerLabel(r.provider || '') : providerCell)}</td>
     <td class="num${slow ? ' warn' : ''}">${lat}</td>
     ${o.mcp ? '' : `<td class="num"${tkTitle ? ` title="${esc(tkTitle)}"` : ''}>${tk}</td>`}
   </tr>`;
@@ -4624,7 +4091,6 @@ export function requestsFilterQuery(f) {
   if (f.model) q.set('model', f.model);
   if (f.provider) q.set('provider', f.provider);
   if (f.errors) q.set('errors', '1');
-  if (f.shadow) q.set('shadow', f.shadow);
   // time 只存用户意图（级联编码值），from/to 在请求时由
   // requestTimeBounds 派生 —— 派生值不进 hash。
   if (f.time) q.set('time', f.time);
@@ -4638,7 +4104,7 @@ export function requestsFilterFromQuery(params) {
   const time = parseRequestTimeValue(params.time || '') ? (params.time || '') : '';
   const has =
     params.session || params.agent || params.model ||
-    params.provider || params.errors || params.shadow || time;
+    params.provider || params.errors || time;
   if (!has) return null;
   return {
     // stream is segment-owned (it stays '' here — the hashchange/boot
@@ -4649,7 +4115,6 @@ export function requestsFilterFromQuery(params) {
     model: params.model || '',
     provider: params.provider || '',
     errors: params.errors === '1' || params.errors === 'true',
-    shadow: params.shadow === 'only' || params.shadow === 'exclude' ? params.shadow : '',
     time,
   };
 }
@@ -4739,20 +4204,6 @@ export function highlightTOML(text) {
   }).join('\n');
 }
 
-// highlightEnv tokenizes KEY=VALUE lines with # comments.
-export function highlightEnv(text) {
-  return String(text).split('\n').map((line) => {
-    const [code, comment] = hlSplitComment(line);
-    let out = comment ? `<span class="j-com">${esc(comment)}</span>` : '';
-    const kv = code.match(/^(\s*)([A-Za-z_][\w]*)(\s*=)(\s*.*)$/);
-    if (kv) {
-      return out + esc(kv[1]) +
-        `<span class="j-key">${esc(kv[2])}</span>` + esc(kv[3]) + hlValueTokens(kv[4]);
-    }
-    return out + (code ? hlValueTokens(code) : '');
-  }).join('\n');
-}
-
 // highlightConfig dispatches on the client config format (json reuses the
 // existing highlightJSON; anything unknown is escaped plain).
 export function highlightConfig(text, fmt) {
@@ -4760,157 +4211,42 @@ export function highlightConfig(text, fmt) {
     case 'json': return highlightJSON(String(text));
     case 'yaml': return highlightYAML(text);
     case 'toml': return highlightTOML(text);
-    case 'env': return highlightEnv(text);
     default: return esc(String(text));
   }
 }
 
-// takeoverFamilyGroups buckets the takeover surface by client family (the
-// table renders one header row per family with its variants listed under
-// it). Aggregates drive the family header: installed (any variant), taken
-// (variant list with a backup marker), drift (taken but off-proxy).
-export function takeoverFamilyGroups(clients) {
-  const byFamily = new Map();
-  for (const c of clients || []) {
-    const f = c.family || c.name;
-    if (!byFamily.has(f)) byFamily.set(f, []);
-    byFamily.get(f).push(c);
-  }
-  return [...byFamily.entries()]
-    .sort((a, b) => (a[0] < b[0] ? -1 : 1))
-    .map(([family, variants]) => ({
-      family,
-      variants,
-      multi: variants.length > 1,
-      installed: variants.some((c) => c.installed),
-      taken: variants.filter((c) => c.taken_over),
-      drift: variants.some((c) => c.taken_over && !c.drift_ok),
-      mcp: variants.some((c) => c.has_mcp),
-    }));
-}
-
-// takeoverFamilyBadge aggregates one family's state for its row: drift wins
-// over taken over, a family with no installed variant is not installed, and
-// ANY taken variant reads as "taken over" (the tooltip names which variants
-// carry a backup marker). Ambiguous states carry a plain-language tooltip.
-export function takeoverFamilyBadge(g) {
-  if (!g || !g.installed) {
+// takeoverClientBadge renders one built-in client's status badge: drift wins
+// over taken over; missing config file reads as not installed.
+export function takeoverClientBadge(c) {
+  if (!c || !c.installed) {
     return '<span class="badge muted" title="no config file found on disk for this agent">not installed</span>';
   }
-  if (g.drift) {
-    return '<span class="badge err" title="the config file was changed outside model-proxy since the takeover — Restore brings back the proxy-managed version">changed externally</span>';
+  if (c.taken_over && !c.drift_ok) {
+    const detail = (c.current || c.expected)
+      ? ` (current: ${c.current || '(none)'}, expected: ${c.expected || '(none)'})`
+      : '';
+    return `<span class="badge err" title="${esc(`the config file was changed outside model-proxy since the takeover${detail} — Re-takeover re-applies the proxy-managed version; Restore brings back the pre-takeover backup`)}">changed externally</span>`;
   }
-  if (g.taken && g.taken.length) {
-    return `<span class="badge ok" title="${g.taken.map((c) => esc(c.name)).join(', ')}">taken over</span>`;
+  if (c.taken_over) {
+    return `<span class="badge ok" title="${esc(c.name)}">taken over</span>`;
   }
   return '<span class="badge muted">not taken over</span>';
 }
 
-// TAKEOVER_TEMPLATE_EXAMPLES are the New Template starter skeletons, one per
-// format (the modal's Format select swaps them in). They double as living
-// documentation of the placeholder set — keep in sync with the engine
-// (internal/takeover/template.go) and docs/client-takeover.md.
-export const TAKEOVER_TEMPLATE_EXAMPLES = {
-  json: `# Takeover template — writes this agent's config so it talks to model-proxy.
-# Docs: docs/client-takeover.md · overrides live in <templates_dir>/<name>.yaml
-description: my agent via model-proxy
-file: ~/.myagent/config.json   # client config path (~ expanded)
-format: json                   # json | toml | env
-client: myagent                # agent family: variants of one agent share this id
-protocol: openai               # wire protocol this variant writes (multi-variant families: distinct)
-base_url: bare                 # bare | v1 (append /v1 to the proxy URL)
-provider_id: model-proxy       # distinct per variant writing the same file
-json:
-  set:
-    providers.{{provider_id}}:
-      baseUrl: "{{base_url}}"
-      apiKey: "{{token}}"
-    defaultProvider: "{{provider_id}}"
-  drift_path: providers.{{provider_id}}.baseUrl
-# models:                      # per-model metadata (shape opencode|pi) — writes
-#   shape: opencode            # a rendered collection at json_path
-#   json_path: provider.{{provider_id}}.models
-# mcp:                         # gateway MCP surface as client MCP entries
-#   json_path: mcpServers
-#   json_entry:
-#     url: "{{mcp.url}}"
-#     command: "{{mcp.name}}"
-`,
-  toml: `# Takeover template (TOML client config) — docs: docs/client-takeover.md
-description: my toml agent via model-proxy
-file: ~/.myagent/config.toml
-format: toml
-client: myagent-toml
-protocol: openai
-base_url: bare
-toml:
-  top_keys:
-    model_provider: '"{{provider_id}}"'   # value written verbatim after substitution (quote strings!)
-  sections:
-    - name: 'model_providers."{{provider_id}}"'
-      body: |
-        name = "{{display_name}}"
-        base_url = "{{base_url}}"
-        api_key = "{{token}}"
-# models:                      # per-model TOML sections (shape kimi)
-#   shape: kimi
-#   toml_section: 'models."{{model.id}}"'
-#   toml_body: |
-#     provider = "{{provider_id}}"
-#     max_context_size = {{model.context}}
-#     capabilities = {{model.capabilities}}
-#     {{model.efforts}}
-`,
-  env: `# Takeover template (env-style client config) — docs: docs/client-takeover.md
-description: my env agent via model-proxy
-file: ~/.myagent/.env
-format: env
-client: myagent-env
-protocol: openai
-base_url: bare
-env:
-  set:
-    MYAGENT_BASE_URL: "{{base_url}}"
-    MYAGENT_API_KEY: "{{token}}"
-`,
-};
-
-// TAKEOVER_PLACEHOLDERS documents the placeholder set for the template
-// editor's help table (single source: internal/takeover/template.go).
-export const TAKEOVER_PLACEHOLDERS = [
-  { name: '{{base_url}}', desc: 'proxy endpoint for this template (base_url: v1 appends /v1)' },
-  { name: '{{proxy_url}}', desc: 'bare proxy URL (no /v1)' },
-  { name: '{{token}}', desc: 'sentinel API key (PROXY_MANAGED)' },
-  { name: '{{provider_id}}', desc: 'provider id (provider_id:, default model-proxy)' },
-  { name: '{{display_name}}', desc: 'display name (display_name:, default model-proxy)' },
-  { name: '{{mcp.name}}', desc: 'per MCP entry: gateway server/route name (mcp: block)' },
-  { name: '{{mcp.url}}', desc: 'per MCP entry: the gateway URL /mcp/<name> under this proxy (mcp: block)' },
-  { name: '{{model.id}}', desc: 'per model: exposed name (models: toml loop)' },
-  { name: '{{model.context}}', desc: 'per model: context window from models.dev (models: loop)' },
-  { name: '{{model.output}}', desc: 'per model: max output tokens (models: loop)' },
-  { name: '{{model.capabilities}}', desc: 'per model: kimi capabilities array from models.dev (kimi shape)' },
-  { name: '{{model.efforts}}', desc: 'per model: kimi support_efforts/default_effort lines, empty without an effort dial (kimi shape)' },
-];
-
-// takeoverVariantLabel names a protocol variant the way users think about
-// it, uniformly across every multi-protocol agent: the auto-selected one is
-// "Auto (<protocol>)" so the pick is self-explanatory, the others describe
-// what picking them means (ALL exposed models ride that one protocol), and
-// split is "Split by Protocol".
-export function takeoverVariantLabel(c) {
-  if (!c) return '';
-  const p = takeoverProtocolLabel(c.protocol);
-  if (c.auto_selected) return p ? `Auto (${p})` : 'Auto';
-  switch (c.protocol) {
-    case 'anthropic': return 'All Anthropic';
-    case 'openai': return 'All Chat Completion';
-    case 'responses': return 'All Responses';
-    default: return c.name || '';
-  }
+// takeoverBuildRequest builds the POST /api/takeover{,/preview} payload from
+// the confirmation dialog's scope and subset selections. Returns null when
+// nothing is enabled or when model takeover has all model chips unchecked.
+export function takeoverBuildRequest({ client, scopeModel, scopeMCP, allModels, modelSel, allMcp, mcpSel }) {
+  if (!scopeModel && !scopeMCP) return null;
+  if (scopeModel && modelSel && modelSel.size === 0) return null;
+  const scope = scopeModel && scopeMCP ? '' : (scopeModel ? 'model' : 'mcp');
+  const req = { client, scope };
+  if (scopeModel && modelSel) req.models = (allModels || []).filter((m) => modelSel.has(m));
+  if (scopeMCP && mcpSel) req.mcp = (allMcp || []).filter((m) => mcpSel.has(m));
+  return req;
 }
 
-// takeoverProtocolLabel names a wire protocol the way users think about it —
-// template ids (opencode-openai) never appear in the dialog.
+// takeoverProtocolLabel names a wire protocol the way users think about it.
 export function takeoverProtocolLabel(protocol) {
   switch (protocol) {
     case 'anthropic': return 'Anthropic';
@@ -4920,51 +4256,15 @@ export function takeoverProtocolLabel(protocol) {
   }
 }
 
-// takeoverWriteVariantsLabel renders a preview write's contributing variants
-// as protocol labels resolved through the takeover surface (a "<name> (mcp)"
-// entry is that variant's separate MCP storage file — the suffix is kept).
-// Names missing from the surface (custom user templates) pass through — their
-// author chose them.
-export function takeoverWriteVariantsLabel(templates, clients) {
-  const byName = new Map((clients || []).map((c) => [c.name, c]));
-  const parts = [];
-  for (const t of templates || []) {
-    const mcp = t.endsWith(' (mcp)');
-    const name = mcp ? t.slice(0, -' (mcp)'.length) : t;
-    const c = byName.get(name);
-    const label = (c && takeoverProtocolLabel(c.protocol)) || name;
-    parts.push(mcp ? label + ' (mcp)' : label);
-  }
-  return parts.join(' + ');
-}
-
-// takeoverClientLabel renders one surface entry for users: the family name
-// for the default variant (it IS the agent's name), "family (protocol)" for
-// other variants — raw variant ids (opencode-openai) stay in hover tooltips.
-export function takeoverClientLabel(c) {
-  if (!c) return '';
-  if (!c.family || c.family === c.name) return c.name || '';
-  const p = takeoverProtocolLabel(c.protocol);
-  return p ? `${c.family} (${p})` : c.family;
-}
-
-// takeoverRunSummary flattens a POST /api/takeover result into one status
-// line (applied with optional selection notes, skipped-not-installed). With
-// the takeover surface (clients) given, entries render via
-// takeoverClientLabel — raw template ids mean nothing to users.
-export function takeoverRunSummary(res, clients) {
-  const byName = new Map((clients || []).map((c) => [c.name, c]));
-  const label = (name) => {
-    const c = byName.get(name);
-    return c ? takeoverClientLabel(c) : name;
-  };
+// takeoverRunSummary flattens a POST /api/takeover result into one status line.
+export function takeoverRunSummary(res) {
   const parts = [];
   const applied = (res && res.applied) || [];
   if (applied.length) {
-    parts.push('taken over: ' + applied.map((a) => esc(label(a.name)) + (a.note ? ` <span class="hint">(${esc(a.note)})</span>` : '')).join(', '));
+    parts.push('taken over: ' + applied.map((a) => esc(a.name)).join(', '));
   }
   const skipped = (res && res.skipped) || [];
-  if (skipped.length) parts.push('skipped (config not present): ' + skipped.map((n) => esc(label(n))).join(', '));
+  if (skipped.length) parts.push('skipped (config not present): ' + skipped.map(esc).join(', '));
   if (!parts.length) return 'nothing to do';
   return parts.join(' · ');
 }

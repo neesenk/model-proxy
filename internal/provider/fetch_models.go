@@ -12,20 +12,8 @@ import (
 	"time"
 )
 
-// fetchModelsBearer is a shared helper for providers that expose an OpenAI-style
-// /models endpoint with Bearer auth. Returns the model IDs. Used by aqp,
-// zhipu, deepseek — any provider whose AuthHeaders injects a Bearer token and
-// whose openai_base_url serves /models.
-//
-// ModelInfo / fetchModelInfosBearer below are the display-name-aware
-// projection of the same endpoint.
-func fetchModelsBearer(cfg *Config, auth func(*http.Request) error) ([]string, error) {
-	return fetchModelsBearerContext(context.Background(), cfg, auth)
-}
-
-// fetchModelsBearerContext is the cancellable ids projection behind the
-// FetchModelsContext methods (models_context.go): daemon refreshes must not
-// detach an uncancellable fetch into an unowned goroutine.
+// fetchModelsBearerContext is the shared cancellable /models fetcher for
+// providers exposing an OpenAI-style /models endpoint with Bearer auth.
 func fetchModelsBearerContext(ctx context.Context, cfg *Config, auth func(*http.Request) error) ([]string, error) {
 	infos, err := fetchModelInfosBearerContext(ctx, cfg, auth)
 	if err != nil {

@@ -8,8 +8,7 @@ import "testing"
 // routes / wirecap, see internal/app/modelcaps_test.go).
 
 // TestProtocolHint: codex hints "responses" (it speaks the OpenAI Responses API,
-// and a real converter now exists); no other provider hints. No provider carries
-// a WireProtocolNote today (codex is now convertible, not "unconvertible").
+// and a real converter now exists); no other provider hints.
 func TestProtocolHint(t *testing.T) {
 	if got := ProtocolHint("codex", "gpt-5.6"); got != "responses" {
 		t.Errorf("ProtocolHint(codex) = %q, want %q", got, "responses")
@@ -21,8 +20,5 @@ func TestProtocolHint(t *testing.T) {
 		if got := ProtocolHint(id, "m"); got != "" {
 			t.Errorf("ProtocolHint(%q) = %q, want %q", id, got, "")
 		}
-	}
-	if note := WireProtocolNote("codex"); note != "" {
-		t.Errorf("codex wire note = %q, want \"\" (codex is now convertible to responses)", note)
 	}
 }

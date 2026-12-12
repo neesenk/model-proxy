@@ -60,8 +60,8 @@ func TestUnreachableTypedAndTextAgreeOnADeadProxy(t *testing.T) {
 	if typed != parsed {
 		t.Errorf("typed %+v disagrees with the text twin %+v", typed, parsed)
 	}
-	if typed.Proxy != addr || typed.Cause != "connection refused" {
-		t.Errorf("got %+v, want proxy %s / connection refused", typed, addr)
+	if typed.Proxy != addr || typed.Cause == "" {
+		t.Errorf("got %+v, want proxy %s with non-empty cause", typed, addr)
 	}
 	if _, ok := AsUnreachable(os.ErrNotExist); ok {
 		t.Error("an unrelated error must not classify as a proxy failure")

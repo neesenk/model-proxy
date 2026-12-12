@@ -211,57 +211,75 @@ ${authBlock}`, { mode: 0o600 });
   };
   process.once('exit', killOrphans);
 
-  ctx.startProxy();
-  await ctx.waitProxyReady();
-
-  ctx.browser = await launchBrowser(bin);
-  ctx.cdp = await CDP.connect(ctx.browser.wsUrl);
-  ctx.tab = await ctx.cdp.openTab(`${ctx.baseUrl}/ui/`);
-
-  ctx.ev = (expr) => ctx.cdp.evaluate(ctx.tab, expr);
-  ctx.shot = () => ctx.cdp.screenshot(ctx.tab);
-  ctx.pageErrors = async () => {
-    const inPage = await ctx.ev('window.__errs || []');
-    return [...inPage, ...ctx.cdp.pageErrors];
-  };
-  // Navigation robustness: a tab opened while the proxy is still coming up can
-  // land on chrome-error://chromewebdata/ and Chrome's auto-retry then swaps
-  // the document — clicks dispatched to the doomed document are lost (the
-  // dead-click flake). Wait for the REAL document: expected URL, complete,
-  // app.js booted (boot()'s activateTabSilent marks a panel .active — tab
-  // buttons alone exist in static HTML before the deferred module binds its
-  // handlers). One re-navigation retry covers a first-load error page.
-  const landedOnUi = () => ctx.ev(
-    `location.href.startsWith('${ctx.baseUrl}/ui/') && document.readyState === 'complete'
-      && !!document.querySelector('.tab-panel.active')
-      && document.querySelectorAll('.tabs .tab').length >= 6`);
-  try {
-    await waitFor('real UI document loaded', landedOnUi, 20000);
-  } catch {
-    await ctx.cdp.send('Page.navigate', { url: `${ctx.baseUrl}/ui/` }, ctx.tab);
-    await waitFor('real UI document loaded (after re-navigation)', landedOnUi, 30000);
-  }
-
   ctx.shutdown = async () => {
     process.removeListener('exit', killOrphans);
-    if (ctx.cdp) await ctx.cdp.close();
-    killBrowser(ctx.browser);
+    if (ctx.cdp) {
+      await ctx.cdp.close().catch(() => {});
+      ctx.cdp = null;
+    }
+    if (ctx.browser) {
+      killBrowser(ctx.browser);
+      ctx.browser = null;
+    }
     if (ctx.proxy) {
       // 先注册 exit 监听再发信号（顺序反了会漏事件白等超时）；SIGINT 的
       // 优雅 drain 超时后升级 SIGKILL——宁可硬杀也不留残迹。
       const exited = new Promise((r) => ctx.proxy.once('exit', r));
-      ctx.proxy.kill('SIGINT');
+      try { ctx.proxy.kill('SIGINT'); } catch { /* already gone */ }
       const graceful = await Promise.race([
         exited.then(() => true),
         new Promise((r) => setTimeout(() => r(false), 8000)),
       ]);
       if (!graceful) {
-        ctx.proxy.kill('SIGKILL');
+        try { ctx.proxy.kill('SIGKILL'); } catch { /* already gone */ }
         await Promise.race([exited, new Promise((r) => setTimeout(r, 3000))]);
       }
+      ctx.proxy = null;
     }
-    if (ctx.upstream) await new Promise((r) => ctx.upstream.close(r));
-    if (ctx.sandbox) rmSync(ctx.sandbox, { recursive: true, force: true });
+    if (ctx.upstream) {
+      await new Promise((r) => ctx.upstream.close(r));
+      ctx.upstream = null;
+    }
+    if (ctx.sandbox) {
+      rmSync(ctx.sandbox, { recursive: true, force: true });
+      ctx.sandbox = null;
+    }
   };
+
+  try {
+    ctx.startProxy();
+    await ctx.waitProxyReady();
+
+    ctx.browser = await launchBrowser(bin);
+    ctx.cdp = await CDP.connect(ctx.browser.wsUrl);
+    ctx.tab = await ctx.cdp.openTab(`${ctx.baseUrl}/ui/`);
+
+    ctx.ev = (expr) => ctx.cdp.evaluate(ctx.tab, expr);
+    ctx.shot = () => ctx.cdp.screenshot(ctx.tab);
+    ctx.pageErrors = async () => {
+      const inPage = await ctx.ev('window.__errs || []');
+      return [...inPage, ...ctx.cdp.pageErrors];
+    };
+    // Navigation robustness: a tab opened while the proxy is still coming up can
+    // land on chrome-error://chromewebdata/ and Chrome's auto-retry then swaps
+    // the document — clicks dispatched to the doomed document are lost (the
+    // dead-click flake). Wait for the REAL document: expected URL, complete,
+    // app.js booted (boot()'s activateTabSilent marks a panel .active — tab
+    // buttons alone exist in static HTML before the deferred module binds its
+    // handlers). One re-navigation retry covers a first-load error page.
+    const landedOnUi = () => ctx.ev(
+      `location.href.startsWith('${ctx.baseUrl}/ui/') && document.readyState === 'complete'
+        && !!document.querySelector('.tab-panel.active')
+        && document.querySelectorAll('.tabs .tab').length >= 6`);
+    try {
+      await waitFor('real UI document loaded', landedOnUi, 20000);
+    } catch {
+      await ctx.cdp.send('Page.navigate', { url: `${ctx.baseUrl}/ui/` }, ctx.tab);
+      await waitFor('real UI document loaded (after re-navigation)', landedOnUi, 30000);
+    }
+  } catch (err) {
+    await ctx.shutdown().catch(() => {});
+    throw err;
+  }
   return ctx;
 }

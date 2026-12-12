@@ -56,7 +56,7 @@ fi
 # Historical packages below the repository-wide baseline have an explicit
 # floor. Unlike a blanket exemption, this makes any regression fail while the
 # remaining gap stays visible. Raise a floor whenever durable tests improve it.
-historical_floor_packages=" model-proxy model-proxy/internal/cli model-proxy/internal/cli/framework model-proxy/internal/cli/login model-proxy/internal/cli/models model-proxy/internal/cli/serve model-proxy/internal/httpx model-proxy/internal/targetexec model-proxy/scripts/soak model-proxy/scripts/e2eguard "
+historical_floor_packages=" model-proxy "
 coverage_floor_for() {
   case "$1" in
     # Root package main is process-entry/composition-only (signal/listener/
@@ -64,23 +64,6 @@ coverage_floor_for() {
     # no-test exemption. main_test.go pins the build-version wiring; the floor
     # keeps that non-regressing. Measured 2.6% under go1.27.
     model-proxy) echo "2.5" ;;
-    model-proxy/internal/cli) echo "78.8" ;;
-    model-proxy/internal/cli/framework) echo "74.6" ;;
-    model-proxy/internal/cli/login) echo "62.7" ;;
-    model-proxy/internal/cli/models) echo "67.2" ;;
-    model-proxy/internal/cli/serve) echo "82.0" ;;
-    model-proxy/internal/httpx) echo "75.0" ;;
-    model-proxy/internal/targetexec) echo "79.1" ;;
-    # CLI harness: main/flag parsing are interactive-only; the scenario
-    # builders, the run loop and the pooled client constructor are covered by
-    # main_test.go. Floor re-measured under go1.27 (statement-counting drift
-    # vs the go1.26-era 56.7).
-    model-proxy/scripts/soak) echo "55.0" ;;
-    # Same harness shape as soak: main() is an os.Exit wrapper, scenarios
-    # drive a live daemon over HTTP. Measured 80.1% under go1.27 locally but
-    # 79.3% under the CI-pinned go1.26 (statement-counting drift, pitfalls
-    # #34) — the CI measurement is the authoritative floor.
-    model-proxy/scripts/e2eguard) echo "79.3" ;;
     *) echo "$baseline" ;;
   esac
 }

@@ -1,10 +1,6 @@
 // dupl ratchet baseline: the number of clone groups (dupl -threshold 120,
 // ./internal ./scripts) the repository currently carries. The gate fails when
 // the count GROWS past this number; after a dedup lands, lower it in the same
-// commit (same contract as coverage floors). The ~30 baseline groups are
-// mostly intentional per-provider test fixture twins; the known production
-// clone candidates are listed in docs/engineering/testing.md as future dedup
-// targets — they must be deduplicated deliberately, not as a drive-by. (29 →
-// 28: the models-refresh keep rule and drop summary were deduplicated into
-// wirecap.ModelLegFold / probe.LegsSummary.)
-28
+// commit (same contract as coverage floors). (28 → 0: deduplicated all
+// production and test clone groups.)
+0

@@ -24,7 +24,6 @@ func wireRetryTestProxy(t *testing.T, upstream string) *Proxy {
 		"p": {OpenAIBaseURL: upstream, Provider: "static", Models: []string{"m"}},
 	}}
 	p := newTestProxy(t, cfg)
-	p.setWireCaps("p", wireCaps{BaseURL: upstream, Chat: runtimewire.Yes, Responses: runtimewire.Yes, ProbedAt: time.Now(), ProbeVersion: runtimewire.ProbeVersion})
 	old := wireProbeRetryDelays
 	wireProbeRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
 	t.Cleanup(func() { wireProbeRetryDelays = old })
@@ -34,7 +33,6 @@ func wireRetryTestProxy(t *testing.T, upstream string) *Proxy {
 func TestWireProbeRetryNeededSkipsUnavailableProvider(t *testing.T) {
 	p := wireRetryTestProxy(t, "http://127.0.0.1:1")
 	p.providers["p"] = nil
-	p.wireCaps = runtimewire.Store{}
 	if p.wireProbeRetryNeeded() {
 		t.Fatal("a provider with no runnable impl must not schedule empty retry passes")
 	}

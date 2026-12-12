@@ -11,8 +11,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	configdomain "model-proxy/internal/config"
 )
 
 // affinityScheduleKeys serves one openai-protocol request through the harness
@@ -105,39 +103,6 @@ func TestCrossRouteScheduleReceivesAffinityKey(t *testing.T) {
 	want := []string{"m=pck-x", "m#req=pck-x"}
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("schedule calls = %q, want %q", calls, want)
-	}
-}
-
-// TestLatchStaysOnTrustedSession: the escalation latch is keyed by the
-// TRUSTED session only. A request whose identity lives in the body gets
-// affinity for scheduling but never a latch entry; the same failure with the
-// header does latch.
-func TestLatchStaysOnTrustedSession(t *testing.T) {
-	serve := func(t *testing.T, headers map[string]string) *harness {
-		t.Helper()
-		h := newHarness()
-		up := newFakeUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "down", http.StatusServiceUnavailable)
-		})
-		cfg := &Config{
-			Providers: map[string]Provider{"a": {OpenAIBaseURL: up.srv.URL, Provider: "test-static"}},
-			Routes:    map[string][]RouteTarget{"m": {{Provider: "a", Model: "m"}}},
-			RoutePolicies: map[string]RoutePolicy{"m": {
-				Escalation: &configdomain.EscalationConfig{BadSignals: []string{"upstream_error"}, Consecutive: 1, Target: RouteTarget{Provider: "a", Model: "m"}},
-			}},
-		}
-		h.serve(h.snapshot(cfg), "openai", "/v1/chat/completions", `{"model":"m","prompt_cache_key":"pck-1","messages":[{"role":"user","content":"hi"}]}`, headers)
-		return h
-	}
-
-	bodyOnly := serve(t, nil)
-	if _, ok := bodyOnly.state.LatchValue("pck-1", "m"); ok {
-		t.Fatal("body-derived identity must not key the latch")
-	}
-
-	withHeader := serve(t, map[string]string{"x-claude-code-session-id": "hdr-1"})
-	if latch, ok := withHeader.state.LatchValue("hdr-1", "m"); !ok || latch.Target != "a/m" {
-		t.Fatalf("trusted-header latch = %+v (ok=%v), want the escalation target", latch, ok)
 	}
 }
 

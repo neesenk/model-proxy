@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	configdomain "model-proxy/internal/config"
@@ -14,50 +13,6 @@ import (
 )
 
 // ---- protocol_conversion_integration_test.go ----
-
-// TestForward_AnthropicToOpenAI_NonStream: an Anthropic client hitting a route
-// whose target declares protocol:openai gets its request converted to OpenAI
-// chat/completions, and the OpenAI JSON response converted back to an Anthropic
-// message — end to end.
-func TestForward_AnthropicToOpenAI_NonStream(t *testing.T) {
-	var gotOpenAIReq string
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/chat/completions" {
-			t.Errorf("backend path=%q want /chat/completions", r.URL.Path)
-		}
-		b, _ := io.ReadAll(r.Body)
-		gotOpenAIReq = string(b)
-		w.Header().Set("content-type", "application/json")
-		w.Write([]byte(`{"id":"abc","model":"gpt-x","choices":[{"message":{"role":"assistant","content":"hello world"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":2}}`))
-	}))
-	defer up.Close()
-
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"oai": {OpenAIBaseURL: up.URL, Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"claude-x": {{Provider: "oai", Model: "gpt-x", Protocol: "openai"}}},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["oai"] = &testProv{key: "k"}
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	code, body := post(t, px.URL+"/v1/messages", `{"model":"claude-x","max_tokens":100,"system":"be nice","messages":[{"role":"user","content":"hi"}]}`)
-	if code != http.StatusOK {
-		t.Fatalf("client status = %d, want 200: %s", code, body)
-	}
-
-	// Backend received an OpenAI-format request (system message, /chat/completions).
-	if !strings.Contains(gotOpenAIReq, `"role":"system"`) || !strings.Contains(gotOpenAIReq, `"content":"be nice"`) || !strings.Contains(gotOpenAIReq, `"model":"gpt-x"`) {
-		t.Errorf("backend got non-OpenAI request: %s", gotOpenAIReq)
-	}
-	// Client received an Anthropic-format response.
-	bs := body
-	for _, want := range []string{`"type":"message"`, `"text":"hello world"`, `"stop_reason":"end_turn"`} {
-		if !strings.Contains(bs, want) {
-			t.Errorf("client response missing %q: %s", want, bs)
-		}
-	}
-}
 
 // TestForward_ConvertRequestFail_Closed (regression #9, request side): when a
 // cross-protocol request's conversion fails, the unconverted body must NOT be
@@ -120,145 +75,6 @@ func TestForward_ConvertResponseFail_Closed(t *testing.T) {
 	if strings.Contains(body, "not valid json") {
 		t.Errorf("client received the raw backend body (fail-open): %q", body)
 	}
-}
-
-// TestForward_AnthropicToOpenAI_Stream: streaming conversion — the OpenAI SSE
-// chunks are converted to Anthropic message events the client receives.
-func TestForward_AnthropicToOpenAI_Stream(t *testing.T) {
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("content-type", "text/event-stream")
-		io.WriteString(w, "data: {\"model\":\"gpt-x\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
-		io.WriteString(w, "data: {\"model\":\"gpt-x\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
-		io.WriteString(w, "data: [DONE]\n\n")
-	}))
-	defer up.Close()
-
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"oai": {OpenAIBaseURL: up.URL, Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"claude-x": {{Provider: "oai", Model: "gpt-x", Protocol: "openai"}}},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["oai"] = &testProv{key: "k"}
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/messages", strings.NewReader(`{"model":"claude-x","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"stream":true}`))
-	resp, err := http.DefaultClient.Do(req.WithContext(context.Background()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	s := string(body)
-	for _, want := range []string{"event: message_start", "event: content_block_delta", `"text":"hi"`, "event: message_stop"} {
-		if !strings.Contains(s, want) {
-			t.Errorf("stream missing %q:\n%s", want, s)
-		}
-	}
-	events := parseSSE(s)
-	if got := sseCount(events, "message_stop"); got != 1 {
-		t.Fatalf("message_stop count = %d, want 1: %s", got, s)
-	}
-	assertNoSSEError(t, events)
-}
-
-// TestForward_OpenAIToAnthropic_NonStream: REVERSE direction — an OpenAI client
-// (POST /v1/chat/completions) hitting a route whose target declares
-// protocol:anthropic. The request is converted to Anthropic /v1/messages and the
-// Anthropic response back to an OpenAI chat completion. (Backend only provides
-// Anthropic; client accesses it with the OpenAI protocol.)
-func TestForward_OpenAIToAnthropic_NonStream(t *testing.T) {
-	var gotAnthropicReq string
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/messages" {
-			t.Errorf("backend path=%q want /v1/messages", r.URL.Path)
-		}
-		b, _ := io.ReadAll(r.Body)
-		gotAnthropicReq = string(b)
-		w.Header().Set("content-type", "application/json")
-		w.Write([]byte(`{"id":"msg_xyz","type":"message","role":"assistant","model":"claude","stop_reason":"end_turn","content":[{"type":"text","text":"reply"}],"usage":{"input_tokens":4,"output_tokens":1}}`))
-	}))
-	defer up.Close()
-
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"ant": {AnthropicBaseURL: up.URL, Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"gpt-x": {{Provider: "ant", Model: "claude", Protocol: "anthropic"}}},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["ant"] = &testProv{key: "k"}
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	// OpenAI client → backend converted to Anthropic (system lifted to top-level,
-	// /v1/messages path, max_tokens carried).
-	code, body := post(t, px.URL+"/v1/chat/completions", `{"model":"gpt-x","messages":[{"role":"system","content":"s"},{"role":"user","content":"hi"}],"max_tokens":100}`)
-	if code != http.StatusOK {
-		t.Fatalf("client status = %d, want 200: %s", code, body)
-	}
-
-	if !strings.Contains(gotAnthropicReq, `"text":"s"`) || !strings.Contains(gotAnthropicReq, `"model":"claude"`) || !strings.Contains(gotAnthropicReq, `"max_tokens":100`) {
-		t.Errorf("backend got non-Anthropic request: %s", gotAnthropicReq)
-	}
-	bs := body
-	for _, want := range []string{`"object":"chat.completion"`, `"content":"reply"`, `"finish_reason":"stop"`, `"prompt_tokens":4`, `"total_tokens":5`} {
-		if !strings.Contains(bs, want) {
-			t.Errorf("client response missing %q: %s", want, bs)
-		}
-	}
-}
-
-// TestForward_OpenAIToAnthropic_Stream: REVERSE streaming — Anthropic message
-// events from the backend converted to OpenAI chat.completion.chunk SSE the
-// client receives (incl. the [DONE] terminator).
-func TestForward_OpenAIToAnthropic_Stream(t *testing.T) {
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("content-type", "text/event-stream")
-		io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude\"}}\n\n")
-		io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n")
-		io.WriteString(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n")
-		io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
-	}))
-	defer up.Close()
-
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"ant": {AnthropicBaseURL: up.URL, Provider: testProviderID}},
-		Routes:    map[string][]configdomain.RouteTarget{"gpt-x": {{Provider: "ant", Model: "claude", Protocol: "anthropic"}}},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["ant"] = &testProv{key: "k"}
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-x","messages":[{"role":"user","content":"hi"}],"stream":true}`))
-	resp, err := http.DefaultClient.Do(req.WithContext(context.Background()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	s := string(body)
-	for _, want := range []string{`"object":"chat.completion.chunk"`, `"content":"hi"`, `"finish_reason":"stop"`, "data: [DONE]"} {
-		if !strings.Contains(s, want) {
-			t.Errorf("stream missing %q:\n%s", want, s)
-		}
-	}
-	events := parseSSE(s)
-	if got := sseCount(events, "[DONE]"); got != 1 {
-		t.Fatalf("[DONE] count = %d, want 1: %s", got, s)
-	}
-	assertNoSSEError(t, events)
 }
 
 // TestForward_Convert_LogsClientProtocolBody is the F2 regression: when protocol
@@ -564,36 +380,6 @@ const responsesTextSSE = "event: response.created\n" +
 // (TestWriteUnsupportedConversionError_ProtocolEnvelopes moved to
 // internal/protocol — owner package of the error-envelope writer.)
 
-func TestForward_UnsupportedConversionReturns400WithoutUpstream(t *testing.T) {
-	var calls atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		t.Error("unsupported request reached upstream")
-	}))
-	defer up.Close()
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{"ant": {
-			Provider: testProviderID, AnthropicBaseURL: up.URL, OpenAIBaseURL: up.URL,
-		}},
-		Routes: map[string][]configdomain.RouteTarget{"m": {{
-			Provider: "ant", Model: "claude", Protocol: "anthropic",
-		}}},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["ant"] = &testProv{key: "k"}
-	server := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer server.Close()
-
-	code, body := post(t, server.URL+"/v1/chat/completions", `{"model":"m","n":2,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != http.StatusBadRequest || calls.Load() != 0 {
-		t.Fatalf("status=%d calls=%d body=%s", code, calls.Load(), body)
-	}
-	if !strings.Contains(body, `"code":"unsupported_protocol_conversion"`) ||
-		!strings.Contains(body, "n=2") {
-		t.Fatalf("body=%s", body)
-	}
-}
-
 func TestForward_UnsupportedTargetFallsThroughToCompatibleProtocol(t *testing.T) {
 	var anthropicCalls atomic.Int32
 	anthropic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -633,66 +419,4 @@ func TestForward_UnsupportedTargetFallsThroughToCompatibleProtocol(t *testing.T)
 
 // --- UC1: anthropic request resolved via explicit alias route + forwarded with /v1 kept ---
 
-func TestUC_AnthropicMappingAndPathKept(t *testing.T) {
-	var hitPath string
-	var hitModel string
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hitPath = r.URL.Path
-		b, _ := io.ReadAll(r.Body)
-		var m struct {
-			Model string `json:"model"`
-		}
-		json.Unmarshal(b, &m)
-		hitModel = m.Model
-		w.Write([]byte(`{}`))
-	}))
-	defer up.Close()
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"aqp": {OpenAIBaseURL: up.URL, AnthropicBaseURL: up.URL, Provider: "aqp"},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
-			"claude-opus-4-8": {{Provider: "aqp", Model: "glm-5.2"}},
-		},
-	}
-	p := newProxyWithStatic(t, cfg, map[string]string{"aqp": "k"})
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	postOK(t, px.URL+"/v1/messages", `{"model":"claude-opus-4-8","messages":[]}`)
-
-	if hitModel != "glm-5.2" {
-		t.Errorf("upstream model=%q want glm-5.2 (alias route target model)", hitModel)
-	}
-	if hitPath != "/v1/messages" {
-		t.Errorf("upstream path=%q want /v1/messages (anthropic keeps /v1)", hitPath)
-	}
-}
-
 // --- UC2: openai request strips the client /v1 prefix ---
-
-func TestUC_OpenAIStripsV1Prefix(t *testing.T) {
-	var hitPath string
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hitPath = r.URL.Path
-		w.Write([]byte(`{}`))
-	}))
-	defer up.Close()
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"codex": {OpenAIBaseURL: up.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
-			"gpt-5.5": {{Provider: "codex", Model: "gpt-5.5"}},
-		},
-	}
-	p := newProxyWithStatic(t, cfg, map[string]string{"codex": "k"})
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	postOK(t, px.URL+"/v1/chat/completions", `{"model":"gpt-5.5","messages":[]}`)
-
-	if hitPath != "/chat/completions" {
-		t.Errorf("upstream path=%q want /chat/completions (openai strips /v1)", hitPath)
-	}
-}

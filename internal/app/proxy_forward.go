@@ -10,7 +10,6 @@ import (
 
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/forward"
-	"model-proxy/internal/targetexec"
 )
 
 // forward proxies a request to the upstream selected by the route for the
@@ -36,20 +35,17 @@ func (p *Proxy) forwardServices() forward.Services {
 		Tokens:         p.tokens,
 		Agents:         p.agents,
 		Events:         p.events,
-		SessionScan:    p.sessionScan,
-		Adjudicator:    p.adjudicatorPort(),
 		ResponsesState: p.responsesState,
 		ReqLog:         p.reqLog,
-		NewHealthGate: func(snap forward.Snapshot) targetexec.HealthGate {
-			return proxyHealthGate{proxy: p, snapshot: snap}
+		NewState: func(snap forward.Snapshot, rt forward.Runtime) forward.State {
+			return proxyState{proxy: p, snapshot: snap, scheduling: rt.Scheduling, generation: rt.Generation}
 		},
-		NewEffects: func(generation uint64) targetexec.Effects {
-			return targetExecutionEffects{proxy: p, generation: generation}
+		NewEffects: func(uint64) forward.Effects {
+			return targetExecutionEffects{proxy: p}
 		},
 		Schedule: func(cfg *configdomain.Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []configdomain.RouteTarget, routeKeys map[string]bool, generation uint64) ([]configdomain.RouteTarget, string, string) {
 			return p.schedule(cfg, parentOf, exposed, sessionKey, stickyOff, targets, routeKeys, generation)
 		},
-		ResolverState: p,
 	}
 }
 
@@ -68,16 +64,8 @@ func (s proxyRouteState) FilterDisabledTargets(targets []configdomain.RouteTarge
 	return s.proxy.filterDisabledTargets(targets, parentOf)
 }
 
-func (s proxyRouteState) CooldownState(targets []configdomain.RouteTarget, now time.Time, quotaMaxAge time.Duration) (allDown, allRateLimited bool, earliest time.Time) {
-	return s.proxy.cooldownState(targets, now, quotaMaxAge)
-}
-
-func (s proxyRouteState) HasRecoveredUntried(targets []configdomain.RouteTarget, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) bool {
-	return s.proxy.hasRecoveredUntried(targets, tried, now, quotaMaxAge)
-}
-
-func (s proxyRouteState) SlotWaitTargets(targets []configdomain.RouteTarget, now time.Time, quotaMaxAge time.Duration) []configdomain.RouteTarget {
-	return s.proxy.slotWaitTargets(targets, now, quotaMaxAge)
+func (s proxyRouteState) EvaluateWaitState(targets []configdomain.RouteTarget, tried map[string]bool, now time.Time, quotaMaxAge time.Duration) forward.WaitState {
+	return s.proxy.evaluateWaitState(targets, tried, now, quotaMaxAge)
 }
 
 func (s proxyRouteState) WaitInflightSlot(targets []configdomain.RouteTarget, quotaMaxAge, max time.Duration, ctx context.Context) bool {
@@ -89,18 +77,6 @@ func (s proxyRouteState) QuotaFreshnessMaxAge(cfg *configdomain.Config) time.Dur
 	return s.proxy.quotaFreshnessMaxAge(cfg)
 }
 
-func (s proxyRouteState) LatchValue(sessionKey, route string) (forward.Latch, bool) {
-	return s.proxy.latchValue(sessionKey, route)
-}
-
-func (s proxyRouteState) RecordLatchOutcome(outcome forward.LatchOutcome, generation uint64) bool {
-	return s.proxy.recordLatchOutcome(outcome, generation)
-}
-
 func (s proxyRouteState) RefreshSticky(exposed, sessionKey, provider string, scheduledAt, now time.Time, generation uint64) bool {
 	return s.proxy.refreshSticky(exposed, sessionKey, provider, scheduledAt, now, generation)
-}
-
-func (s proxyRouteState) CheckRepeatTurn(sessionKey, route, turnKey string, now time.Time, window time.Duration, generation uint64) bool {
-	return s.proxy.checkRepeatTurn(sessionKey, route, turnKey, now, window, generation)
 }

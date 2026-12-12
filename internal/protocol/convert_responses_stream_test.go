@@ -426,8 +426,10 @@ func TestResponsesSynthesis_ChatLateToolIdentity(t *testing.T) {
 	}
 	// done carries the full accumulated arguments and pairs with added.
 	assertResponsesItemPairing(t, events)
+	sawDone := 0
 	for _, ev := range events {
 		if ev.event == "response.function_call_arguments.done" {
+			sawDone++
 			m := unmarshalMap(t, []byte(ev.data))
 			if m["arguments"] != `{"a":1}` {
 				t.Errorf("done arguments = %v, want %q", m["arguments"], `{"a":1}`)
@@ -436,6 +438,9 @@ func TestResponsesSynthesis_ChatLateToolIdentity(t *testing.T) {
 				t.Errorf("done item_id = %v, want call_real", m["item_id"])
 			}
 		}
+	}
+	if sawDone == 0 {
+		t.Fatalf("expected response.function_call_arguments.done event, got %v", types)
 	}
 }
 

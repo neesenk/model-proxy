@@ -10,15 +10,15 @@ import (
 	"net/http"
 
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/forward"
 	"model-proxy/internal/observe/logx"
-	"model-proxy/internal/targetexec"
 	"model-proxy/internal/upstreamproxy"
 )
 
 // clientFor resolves the upstream HTTP client for one route target: the
 // provider's proxy_url overrides the top-level proxy, and with neither set
 // the chain falls back to env → system → direct (see internal/upstreamproxy).
-func (p *Proxy) clientFor(cfg *configdomain.Config, parentOf map[string]string, provider string) targetexec.Doer {
+func (p *Proxy) clientFor(cfg *configdomain.Config, parentOf map[string]string, provider string) forward.Doer {
 	return &http.Client{Timeout: 0, Transport: p.transportFor(cfg, parentOf, provider)}
 }
 

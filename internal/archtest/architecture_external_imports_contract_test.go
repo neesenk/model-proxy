@@ -24,9 +24,9 @@ import (
 // up in go.mod review regardless).
 var externalImportAllowlist = map[string]string{
 	"github.com/bytedance/sonic":    "JSON hot path (requestWantsStream/ExtractModel/converter wire parsing)",
-	"github.com/klauspost/compress": "pure-Go zstd archive of cold rotated log files (internal/observe/logfile)",
-	"github.com/mattn/go-isatty":    "CLI color detection (internal/display)",
-	"github.com/zalando/go-keyring": "OS keychain credential storage (internal/credstore)",
+	"github.com/klauspost/compress": "pure-Go zstd archive of cold rotated log files (internal/observe/requestlog)",
+	"github.com/mattn/go-isatty":    "CLI interactive TTY detection (internal/cli)",
+	"github.com/zalando/go-keyring": "OS keychain credential storage (internal/accounts)",
 	"golang.org/x/sys":              "windows registry for keyring + platform syscalls",
 	"gopkg.in/yaml.v3":              "config/takeover YAML parsing and surgical editing",
 	"modernc.org/sqlite":            "pure-Go stats store (CGO_ENABLED=0 cross builds)",

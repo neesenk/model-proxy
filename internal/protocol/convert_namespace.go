@@ -42,6 +42,45 @@ func nsFlattenName(namespace, name string) string {
 	return flat
 }
 
+// parseResponsesToolContext decodes a responses request body once and collects
+// the MCP namespace restore map, the plain function tool name set, and (when
+// wantCustom is true) the custom/freeform tool name set.
+func parseResponsesToolContext(reqBody []byte, wantCustom bool) r2cCtx {
+	var src map[string]any
+	if err := sonic.Unmarshal(reqBody, &src); err != nil {
+		return r2cCtx{}
+	}
+	var ctx r2cCtx
+	for _, e := range nsExpandTools(responsesRequestTools(src)) {
+		name := strOpt(e.tm["name"])
+		if name == "" {
+			continue
+		}
+		switch strOf(e.tm["type"]) {
+		case "function":
+			if e.namespace == "" {
+				if ctx.plain == nil {
+					ctx.plain = map[string]bool{}
+				}
+				ctx.plain[name] = true
+				continue
+			}
+			if ctx.ns == nil {
+				ctx.ns = map[string]nsRestore{}
+			}
+			ctx.ns[nsFlattenName(e.namespace, name)] = nsRestore{Namespace: e.namespace, Name: name}
+		case "custom":
+			if wantCustom {
+				if ctx.custom == nil {
+					ctx.custom = map[string]bool{}
+				}
+				ctx.custom[name] = true
+			}
+		}
+	}
+	return ctx
+}
+
 // responsesNamespaceRestoreMap rebuilds the flat→original mapping from a
 // responses request body (top-level tools + input additional_tools items —
 // codex 0.145 declares tools ONLY in additional_tools). plain collects the
@@ -49,31 +88,8 @@ func nsFlattenName(namespace, name string) string {
 // of those must never be restored to a namespace). Both return nil/empty when
 // no tool carries a namespace — the common case costs nothing.
 func responsesNamespaceRestoreMap(reqBody []byte) (m map[string]nsRestore, plain map[string]bool) {
-	var src map[string]any
-	if err := sonic.Unmarshal(reqBody, &src); err != nil {
-		return nil, nil
-	}
-	for _, e := range nsExpandTools(responsesRequestTools(src)) {
-		if strOf(e.tm["type"]) != "function" {
-			continue
-		}
-		name := strOpt(e.tm["name"])
-		if name == "" {
-			continue
-		}
-		if e.namespace == "" {
-			if plain == nil {
-				plain = map[string]bool{}
-			}
-			plain[name] = true
-			continue
-		}
-		if m == nil {
-			m = map[string]nsRestore{}
-		}
-		m[nsFlattenName(e.namespace, name)] = nsRestore{Namespace: e.namespace, Name: name}
-	}
-	return m, plain
+	ctx := parseResponsesToolContext(reqBody, false)
+	return ctx.ns, ctx.plain
 }
 
 // r2cCtx is the responses→chat conversion context, rebuilt STATELESSLY from
@@ -94,8 +110,7 @@ func r2cCtxFor(clientProto, backendProto string, origBody []byte) r2cCtx {
 	if clientProto != "responses" || (backendProto != "openai" && backendProto != "anthropic") || len(origBody) == 0 {
 		return r2cCtx{}
 	}
-	ns, plain := responsesNamespaceRestoreMap(origBody)
-	return r2cCtx{ns: ns, plain: plain, custom: responsesCustomToolSet(origBody)}
+	return parseResponsesToolContext(origBody, backendProto == "openai")
 }
 
 // nsRestoreName looks up a chat tool name in the restore map; ok=false (and

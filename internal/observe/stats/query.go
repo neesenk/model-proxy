@@ -3,7 +3,6 @@ package stats
 import (
 	"database/sql"
 	"fmt"
-	"maps"
 	"math"
 	"sort"
 	"time"
@@ -15,35 +14,26 @@ func (s *Store) LoadCumulative() (map[Key]Counters, error) {
 	return s.LoadCumulativeRange(0, 0)
 }
 
-// LoadCumulativeRange is LoadCumulative restricted to buckets with
-// from <= minute <= to (either bound <= 0 means unbounded on that side).
-// Buckets are minute-aligned: callers truncate the window start DOWN to the
-// minute boundary so the whole boundary minute counts, and a to inside a
-// minute includes that minute's bucket (bucket start <= to).
-//
-// Repeats of a range are answered from the range memo until the next Store
-// mutation (range_memo.go); the returned map is always the caller's own.
-func (s *Store) LoadCumulativeRange(from, to int64) (map[Key]Counters, error) {
-	key := normalizeRange(from, to)
-	generation := s.mutations.Load()
-	if cached, ok := s.providerRanges.get(key, generation); ok {
-		return maps.Clone(cached), nil
+func normalizeRange(from, to int64) (int64, int64) {
+	if from <= 0 {
+		from = 0
 	}
-	cumulative, err := s.queryCumulativeRange(key)
-	if err != nil {
-		return nil, err
+	if to <= 0 {
+		to = math.MaxInt64
 	}
-	s.providerRanges.put(key, generation, cumulative)
-	return maps.Clone(cumulative), nil
+	return from, to
 }
 
-func (s *Store) queryCumulativeRange(key rangeKey) (map[Key]Counters, error) {
+// LoadCumulativeRange is LoadCumulative restricted to buckets with
+// from <= minute <= to (either bound <= 0 means unbounded on that side).
+func (s *Store) LoadCumulativeRange(from, to int64) (map[Key]Counters, error) {
+	from, to = normalizeRange(from, to)
 	rows, err := s.db.Query(`SELECT provider, model,
 		SUM(requests), SUM(failovers), SUM(rate_limited_429), SUM(failures),
 		SUM(input), SUM(output), SUM(cache_creation), SUM(cache_read), SUM(token_requests),
 		MAX(last_request_at), SUM(latency_ms_sum), SUM(ttft_ms_sum), SUM(first_byte_count), SUM(duration_ms_sum), SUM(gen_ms_sum)
 		FROM minute_buckets WHERE minute >= ? AND minute <= ? GROUP BY provider, model`,
-		key.from, key.to)
+		from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -91,29 +81,14 @@ func (s *Store) LoadCumulativeAgents() (map[AgentKey]AgentCounters, error) {
 }
 
 // LoadCumulativeAgentsRange is LoadCumulativeAgents restricted to buckets with
-// from <= minute <= to (either bound <= 0 unbounded) — the range counterpart
-// used by the token-usage time selector.
-// Memoized exactly like LoadCumulativeRange.
+// from <= minute <= to (either bound <= 0 unbounded).
 func (s *Store) LoadCumulativeAgentsRange(from, to int64) (map[AgentKey]AgentCounters, error) {
-	key := normalizeRange(from, to)
-	generation := s.mutations.Load()
-	if cached, ok := s.agentRanges.get(key, generation); ok {
-		return maps.Clone(cached), nil
-	}
-	cumulative, err := s.queryCumulativeAgentsRange(key)
-	if err != nil {
-		return nil, err
-	}
-	s.agentRanges.put(key, generation, cumulative)
-	return maps.Clone(cumulative), nil
-}
-
-func (s *Store) queryCumulativeAgentsRange(key rangeKey) (map[AgentKey]AgentCounters, error) {
+	from, to = normalizeRange(from, to)
 	rows, err := s.db.Query(`SELECT agent, provider, model,
 		SUM(requests), SUM(input), SUM(output), SUM(cache_creation), SUM(cache_read),
 		SUM(latency_ms_sum), SUM(ttft_ms_sum), SUM(first_byte_count), SUM(duration_ms_sum), SUM(gen_ms_sum), SUM(failures)
 		FROM agent_buckets WHERE minute >= ? AND minute <= ? GROUP BY agent, provider, model`,
-		key.from, key.to)
+		from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -178,8 +153,10 @@ func (s *Store) QueryRange(from, to int64, provider, model string, bucketSecs in
 		FROM minute_buckets WHERE minute >= ? AND minute <= ?`
 	args := []any{bucketSecs, bucketSecs, from, to}
 	if provider != "" {
-		query += ` AND provider = ?`
-		args = append(args, provider)
+		// Same parent-name semantics as QueryAnalytics: a pooled provider's
+		// rows live under virtual "name#<accountID>" keys.
+		query += ` AND (provider = ? OR (instr(provider, '#') > 0 AND substr(provider, 1, instr(provider, '#') - 1) = ?))`
+		args = append(args, provider, provider)
 	}
 	if model != "" {
 		query += ` AND model = ?`
@@ -400,12 +377,14 @@ func (s *Store) queryAnalyticsIn(from, to int64, provider, model, granularity st
 type minuteLabeler struct {
 	granularity string
 	loc         *time.Location
+	initialized bool
 	minute      int64
 	label       string
 }
 
 func (m *minuteLabeler) bucketLabel(minute int64) string {
-	if minute != m.minute {
+	if !m.initialized || minute != m.minute {
+		m.initialized = true
 		m.minute = minute
 		m.label = analyticsBucketLabel(minute, m.granularity, m.loc)
 	}
@@ -538,8 +517,10 @@ func (s *Store) QueryAgentNames(from, to int64, provider, model string) ([]strin
 	query := `SELECT DISTINCT agent FROM agent_buckets WHERE minute >= ? AND minute <= ?`
 	var args []any
 	if provider != "" {
-		query += ` AND provider = ?`
-		args = append(args, provider)
+		// Same parent-name semantics as QueryAnalytics: a pooled provider's
+		// rows live under virtual "name#<accountID>" keys.
+		query += ` AND (provider = ? OR (instr(provider, '#') > 0 AND substr(provider, 1, instr(provider, '#') - 1) = ?))`
+		args = append(args, provider, provider)
 	}
 	if model != "" {
 		query += ` AND model = ?`

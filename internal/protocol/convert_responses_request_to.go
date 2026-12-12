@@ -308,11 +308,7 @@ func anthropicToolChoiceToResponses(tc any) any {
 	return nil
 }
 
-func convertAnthropicRequestToResponses(body []byte) ([]byte, error) {
-	return convertAnthropicRequestToResponsesV(body, true, nil)
-}
-
-// convertAnthropicRequestToResponsesV is convertAnthropicRequestToResponses
+// convertAnthropicRequestToResponsesV converts an Anthropic request to Responses
 // with the target model's vision capability (media reinjection gate).
 func convertAnthropicRequestToResponsesV(body []byte, imageOK bool, d *Diagnostics) ([]byte, error) {
 	var src map[string]any

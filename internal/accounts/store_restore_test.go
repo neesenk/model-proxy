@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,8 +12,6 @@ import (
 	"testing"
 
 	"github.com/zalando/go-keyring"
-
-	"model-proxy/internal/credstore"
 )
 
 // Keychain→file restore tests (config `credentials:` switched back to file
@@ -147,10 +146,10 @@ func TestRestoreFromKeychainVolcengineIncompleteAKSKNeedsRelogin(t *testing.T) {
 	missingAccessID := pool.Accounts[1].ID
 	missingSecretID := pool.Accounts[2].ID
 	seedKeychainPool(t, dir, "vol", "volcengine", pool)
-	if err := credstore.KeychainDelete(keychainKey("vol", missingAccessID, keychainFieldAccessKey)); err != nil {
+	if err := keychainDelete(keychainKey("vol", missingAccessID, keychainFieldAccessKey)); err != nil {
 		t.Fatalf("delete access_key fixture: %v", err)
 	}
-	if err := credstore.KeychainDelete(keychainKey("vol", missingSecretID, keychainFieldSecretKey)); err != nil {
+	if err := keychainDelete(keychainKey("vol", missingSecretID, keychainFieldSecretKey)); err != nil {
 		t.Fatalf("delete secret_key fixture: %v", err)
 	}
 
@@ -385,7 +384,8 @@ func TestKeychainRemovalIgnoresStaleRestoreMarker(t *testing.T) {
 
 	metadataBefore := poolFileBytes(t, keychainStore, "prov")
 	keyring.MockInitWithError(errors.New("secret service down"))
-	if err := keychainStore.RemoveAccount("prov", "zhipu", idB); err == nil || !errors.Is(err, credstore.ErrUnavailable) {
+	t.Cleanup(keyring.MockInit)
+	if err := keychainStore.RemoveAccount("prov", "zhipu", idB); err == nil || !errors.Is(err, errKeychainUnavailable) {
 		t.Fatalf("RemoveAccount failure = %v, want retryable ErrUnavailable", err)
 	}
 	if after := poolFileBytes(t, keychainStore, "prov"); after != metadataBefore {
@@ -399,7 +399,7 @@ func TestKeychainRemovalIgnoresStaleRestoreMarker(t *testing.T) {
 	// Restore the mock backend and its entries, then retry the exact deletion.
 	keyring.MockInit()
 	for _, account := range poolAB.Accounts {
-		if err := credstore.KeychainSet(keychainKey("prov", account.ID, keychainFieldAPIKey), account.APIKey); err != nil {
+		if err := keychainSet(keychainKey("prov", account.ID, keychainFieldAPIKey), account.APIKey); err != nil {
 			t.Fatalf("restore keychain fixture: %v", err)
 		}
 	}
@@ -437,7 +437,8 @@ func TestRemoveAccountAfterFullRestoreKeychainFailureKeepsFileAndMarker(t *testi
 
 	keyring.MockInitWithError(errors.New("secret service down"))
 	t.Cleanup(keyring.MockInit)
-	if err := s.RemoveAccount("prov", "zhipu", id); err == nil || !errors.Is(err, credstore.ErrUnavailable) {
+	t.Cleanup(keyring.MockInit)
+	if err := s.RemoveAccount("prov", "zhipu", id); err == nil || !errors.Is(err, errKeychainUnavailable) {
 		t.Fatalf("RemoveAccount error = %v, want ErrUnavailable", err)
 	}
 	if after := poolFileBytes(t, s, "prov"); after != beforePool {
@@ -527,7 +528,7 @@ func TestRestoreFromKeychainPartialKeepsMetadataAndReports(t *testing.T) {
 	idA, idB := pool.Accounts[0].ID, pool.Accounts[1].ID
 	seedKeychainPool(t, dir, "prov", "zhipu", pool)
 	// One account lost its keychain entry (deleted out of band).
-	if err := credstore.KeychainDelete(keychainKey("prov", idB, keychainFieldAPIKey)); err != nil {
+	if err := keychainDelete(keychainKey("prov", idB, keychainFieldAPIKey)); err != nil {
 		t.Fatalf("delete keychain entry: %v", err)
 	}
 
@@ -600,7 +601,7 @@ func TestPartialRestoreSaveRejectsDroppingOtherReloginMetadata(t *testing.T) {
 	}}
 	seedKeychainPool(t, dir, "prov", "zhipu", pool)
 	for _, id := range []string{idB, idC} {
-		if err := credstore.KeychainDelete(keychainKey("prov", id, keychainFieldAPIKey)); err != nil {
+		if err := keychainDelete(keychainKey("prov", id, keychainFieldAPIKey)); err != nil {
 			t.Fatalf("delete api_key fixture: %v", err)
 		}
 	}
@@ -643,6 +644,7 @@ func TestRestoreFromKeychainNothingRestorable(t *testing.T) {
 	seedKeychainPool(t, dir, "prov", "zhipu", pool)
 	// Backend dies before the file-mode read (entries exist but unreachable).
 	keyring.MockInitWithError(errors.New("secret service down"))
+	t.Cleanup(keyring.MockInit)
 	t.Cleanup(keyring.MockInit)
 
 	s := NewStoreWithBackend(dir, BackendFile)
@@ -712,9 +714,14 @@ func TestRestoreFromKeychainSkipsRewriteWhilePoolLocked(t *testing.T) {
 	holderEntered := make(chan struct{})
 	releaseHolder := make(chan struct{})
 	holderDone := make(chan error, 1)
+	holderExited := make(chan struct{})
 	var once sync.Once
-	t.Cleanup(func() { once.Do(func() { close(releaseHolder) }) })
+	t.Cleanup(func() {
+		once.Do(func() { close(releaseHolder) })
+		<-holderExited
+	})
 	go func() {
+		defer close(holderExited)
 		holderDone <- s.WithLock("prov", func() error {
 			close(holderEntered)
 			<-releaseHolder
@@ -746,5 +753,126 @@ func TestRestoreFromKeychainSkipsRewriteWhilePoolLocked(t *testing.T) {
 	}
 	if content := poolFileBytes(t, s, "prov"); !strings.Contains(content, credA.APIKey) {
 		t.Fatal("uncontended retry did not rewrite the plaintext pool file")
+	}
+}
+
+func TestRestoreFromKeychainHybridOAuthPool(t *testing.T) {
+	keyring.MockInit()
+	t.Cleanup(keyring.MockInit)
+	dir := t.TempDir()
+	smallID := OAuthAccountID("small@x.com")
+	smallBlob := []byte(`{"account_id":"small@x.com","token":"small-secret"}`)
+	bigID := OAuthAccountID("big@x.com")
+	bigBlob := []byte(`{"account_id":"big@x.com","token":"` + strings.Repeat("Z", 128) + `"}`)
+
+	origOps := keychainOps
+	t.Cleanup(func() { keychainOps = origOps })
+	keychainOps = oversizeMockKeychain{base: origOps, limit: 100}
+
+	kc := NewStoreWithBackend(dir, BackendKeychain)
+	pool := Pool{Version: 1, Accounts: []Account{
+		{ID: smallID, Kind: AccountKindOAuth, Label: "small", Email: "small@x.com", OAuth: smallBlob, AddedAt: "2026-08-26"},
+		{ID: bigID, Kind: AccountKindOAuth, Label: "big", Email: "big@x.com", OAuth: bigBlob, AddedAt: "2026-08-26"},
+	}}
+	if err := kc.Save("codex", "codex", pool); err != nil {
+		t.Fatalf("seed hybrid keychain pool: %v", err)
+	}
+	onDisk := poolFileBytes(t, kc, "codex")
+	if strings.Contains(onDisk, "small-secret") {
+		t.Fatal("small oauth blob leaked to disk in keychain mode")
+	}
+	if !strings.Contains(onDisk, strings.Repeat("Z", 128)) {
+		t.Fatal("oversize oauth blob was not kept inline on disk")
+	}
+
+	// Switch to file mode: LoadSnapshot must hydrate smallID from keychain and
+	// preserve bigID's inline blob.
+	fileStore := NewStoreWithBackend(dir, BackendFile)
+	snap, err := fileStore.LoadSnapshot("codex", "codex")
+	if err != nil {
+		t.Fatalf("LoadSnapshot hybrid pool: %v", err)
+	}
+	if len(snap.Pool.Accounts) != 2 || len(snap.ReloginNeeded) != 0 {
+		t.Fatalf("hybrid restore = (%+v, relogin=%+v), want 2 restored accounts", snap.Pool.Accounts, snap.ReloginNeeded)
+	}
+	byID := map[string]Account{}
+	for _, a := range snap.Pool.Accounts {
+		byID[a.ID] = a
+	}
+	if string(byID[smallID].OAuth) != string(smallBlob) {
+		t.Fatalf("smallID blob = %q, want %q", byID[smallID].OAuth, smallBlob)
+	}
+	if !jsonEqual(t, byID[bigID].OAuth, bigBlob) {
+		t.Fatalf("bigID blob = %q, want %q", byID[bigID].OAuth, bigBlob)
+	}
+
+	// Also verify partial restore on a hybrid pool (smallID missing from
+	// keychain -> ReloginNeeded, bigID inline blob still served).
+	dirPartial := t.TempDir()
+	kcPartial := NewStoreWithBackend(dirPartial, BackendKeychain)
+	if err := kcPartial.Save("codex", "codex", pool); err != nil {
+		t.Fatalf("seed partial hybrid pool: %v", err)
+	}
+	if err := keychainDelete(keychainKey("codex", smallID, keychainFieldOAuth)); err != nil {
+		t.Fatal(err)
+	}
+	partialSnap, err := NewStoreWithBackend(dirPartial, BackendFile).LoadSnapshot("codex", "codex")
+	if err != nil {
+		t.Fatalf("partial LoadSnapshot hybrid pool: %v", err)
+	}
+	if len(partialSnap.Pool.Accounts) != 1 || partialSnap.Pool.Accounts[0].ID != bigID ||
+		!jsonEqual(t, partialSnap.Pool.Accounts[0].OAuth, bigBlob) {
+		t.Fatalf("partial hybrid pool = %+v, want only bigID with inline blob", partialSnap.Pool.Accounts)
+	}
+	if len(partialSnap.ReloginNeeded) != 1 || partialSnap.ReloginNeeded[0].ID != smallID {
+		t.Fatalf("partial hybrid ReloginNeeded = %+v, want [%s]", partialSnap.ReloginNeeded, smallID)
+	}
+}
+
+func jsonEqual(t *testing.T, a, b []byte) bool {
+	t.Helper()
+	var ca, cb bytes.Buffer
+	if err := json.Compact(&ca, a); err != nil {
+		t.Fatalf("compact JSON a: %v (%q)", err, a)
+	}
+	if err := json.Compact(&cb, b); err != nil {
+		t.Fatalf("compact JSON b: %v (%q)", err, b)
+	}
+	return bytes.Equal(ca.Bytes(), cb.Bytes())
+}
+
+func TestRemoveAccountHybridOAuthPoolPreservesInlineBlob(t *testing.T) {
+	keyring.MockInit()
+	t.Cleanup(keyring.MockInit)
+	dir := t.TempDir()
+	smallID := OAuthAccountID("small@x.com")
+	smallBlob := []byte(`{"account_id":"small@x.com","token":"small-secret"}`)
+	bigID := OAuthAccountID("big@x.com")
+	bigBlob := []byte(`{"account_id":"big@x.com","token":"` + strings.Repeat("Y", 128) + `"}`)
+
+	origOps := keychainOps
+	t.Cleanup(func() { keychainOps = origOps })
+	keychainOps = oversizeMockKeychain{base: origOps, limit: 100}
+
+	kc := NewStoreWithBackend(dir, BackendKeychain)
+	pool := Pool{Version: 1, Accounts: []Account{
+		{ID: smallID, Kind: AccountKindOAuth, Label: "small", Email: "small@x.com", OAuth: smallBlob, AddedAt: "2026-08-26"},
+		{ID: bigID, Kind: AccountKindOAuth, Label: "big", Email: "big@x.com", OAuth: bigBlob, AddedAt: "2026-08-26"},
+	}}
+	if err := kc.Save("codex", "codex", pool); err != nil {
+		t.Fatalf("seed hybrid keychain pool: %v", err)
+	}
+	if err := kc.RemoveAccount("codex", "codex", smallID); err != nil {
+		t.Fatalf("RemoveAccount(smallID): %v", err)
+	}
+	snap, err := kc.LoadSnapshot("codex", "codex")
+	if err != nil {
+		t.Fatalf("LoadSnapshot after RemoveAccount: %v", err)
+	}
+	if len(snap.Pool.Accounts) != 1 || snap.Pool.Accounts[0].ID != bigID {
+		t.Fatalf("remaining accounts = %+v, want [%s]", snap.Pool.Accounts, bigID)
+	}
+	if !jsonEqual(t, snap.Pool.Accounts[0].OAuth, bigBlob) {
+		t.Fatalf("remaining inline oauth blob = %q, want preserved %q", snap.Pool.Accounts[0].OAuth, bigBlob)
 	}
 }

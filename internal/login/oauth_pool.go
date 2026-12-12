@@ -7,10 +7,8 @@ package login
 import (
 	"encoding/json"
 	"fmt"
-	"time"
 
 	"model-proxy/internal/accounts"
-	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/provider"
 )
 
@@ -50,13 +48,7 @@ func AddOAuthAccount(name, providerID string, seed OAuthAccountSeed) (string, er
 		}
 		pool := snapshot.Pool
 		if snapshot.Source != accounts.SourcePlural {
-			// First pool write: absorb the legacy single-account file so the
-			// historical account keeps serving (and keeps its history).
 			pool = accounts.Pool{Version: 1}
-			if legacy := absorbLegacyOAuthAccount(name, providerID); legacy != nil && legacy.ID != id {
-				pool.Accounts = append(pool.Accounts, *legacy)
-				logx.Infof("[accounts] absorbed the legacy %s oauth store into pool %s as its first account", providerID, name)
-			}
 		}
 		now := nowTS()
 		entry := accounts.Account{
@@ -104,69 +96,6 @@ func LoadPoolSnapshotForMutation(name, providerID string) (accounts.Snapshot, er
 		return snapshot, fmt.Errorf("load pool: %w", err)
 	}
 	return snapshot, nil
-}
-
-// absorbLegacyOAuthAccount reads the legacy single-account OAuth file
-// (<name>_oauth_auth.json) and projects it into a pool account entry. nil when
-// the file is absent/unreadable/shapeless — nothing to absorb. Provider-aware:
-// the id anchor and email come from each provider's own account identity.
-func absorbLegacyOAuthAccount(name, providerID string) *accounts.Account {
-	switch providerID {
-	case "aqp":
-		a, err := provider.LoadAqpAccount(accounts.AuthFilePath(name, "oauth_auth"))
-		if err != nil || a == nil || a.SSOSessionCookie == "" || a.AccountID == "" {
-			return nil
-		}
-		blob, err := json.Marshal(a)
-		if err != nil {
-			return nil
-		}
-		added := a.CreatedAt
-		if added == 0 {
-			added = time.Now().UTC().Unix()
-		}
-		return &accounts.Account{
-			ID:      accounts.OAuthAccountID(a.AccountID),
-			Kind:    accounts.AccountKindOAuth,
-			Label:   firstNonEmpty(a.Email, accounts.OAuthAccountID(a.AccountID)),
-			Email:   a.Email,
-			OAuth:   blob,
-			AddedAt: time.Unix(added, 0).UTC().Format(time.RFC3339),
-		}
-	case "codex":
-		af, err := provider.LoadCodexAuthFile(accounts.AuthFilePath(name, "oauth_auth"))
-		if err != nil || af == nil {
-			return nil
-		}
-		if af.Tokens.AccessToken == "" && af.Tokens.RefreshToken == "" {
-			return nil
-		}
-		blob, err := json.Marshal(af)
-		if err != nil {
-			return nil
-		}
-		upstream := provider.AccountIDFromTokens(af.Tokens.IDToken, af.Tokens.AccountID)
-		if upstream == "" {
-			// No upstream identity discoverable: anchor on the refresh token
-			// hash — stable across access-token rotation (same "hash, never
-			// raw" rule as every other id derivation).
-			upstream = af.Tokens.RefreshToken
-		}
-		if upstream == "" {
-			return nil
-		}
-		id := accounts.OAuthAccountID(upstream)
-		email := provider.EmailFromIDToken(af.Tokens.IDToken)
-		return &accounts.Account{
-			ID:      id,
-			Kind:    accounts.AccountKindOAuth,
-			Label:   firstNonEmpty(email, id),
-			Email:   email,
-			OAuth:   blob,
-			AddedAt: nowTS(),
-		}
-	}
-	return nil
 }
 
 // CodexOAuthSeed projects a completed codex device-flow exchange into an

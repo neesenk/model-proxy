@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -18,9 +19,7 @@ type quotaFake struct {
 func (f *quotaFake) AuthHeaders(*http.Request) error                        { return nil }
 func (f *quotaFake) Refresh() error                                         { return nil }
 func (f *quotaFake) RewriteRequest(string, []byte, string) (string, []byte) { return "", nil }
-func (f *quotaFake) Logout() error                                          { return nil }
-func (f *quotaFake) Usage() error                                           { return nil }
-func (f *quotaFake) FetchModels() ([]string, error)                         { return nil, nil }
+func (f *quotaFake) FetchModels(context.Context) ([]string, error)          { return nil, nil }
 func (f *quotaFake) Quota() (*provider.QuotaSnapshot, error)                { return f.quota() }
 func (f *quotaFake) ProbeRequest(string) provider.ProbeRequest {
 	return provider.ProbeRequest{Method: http.MethodPost, Path: "/chat/completions"}

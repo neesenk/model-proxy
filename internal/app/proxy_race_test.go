@@ -3,6 +3,7 @@ package app
 import (
 	"io"
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/webauth"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -48,6 +49,7 @@ func TestForward_CfgReadNoRaceWithReload(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	seedProvidersFromYAML(t, cfgPath)
 	cfg, err := configdomain.LoadConfig(cfgPath)
 	if err != nil {
 		t.Fatal(err)
@@ -88,9 +90,11 @@ func TestForward_CfgReadNoRaceWithReload(t *testing.T) {
 			}
 		}()
 	}
+	reloadDone := make(chan struct{})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(reloadDone)
 		for i := 0; i < 50; i++ {
 			if err := p.Reload(cfgPath); err != nil {
 				reloadErrs <- err
@@ -98,7 +102,13 @@ func TestForward_CfgReadNoRaceWithReload(t *testing.T) {
 			time.Sleep(2 * time.Millisecond)
 		}
 	}()
-	time.Sleep(200 * time.Millisecond)
+	// Wait until reload completes AND workers have observed both 200 and 502
+	// (bounded by a generous deadline) rather than stopping after a fixed 200ms.
+	<-reloadDone
+	deadline := time.Now().Add(5 * time.Second)
+	for (served.Load() == 0 || failed.Load() == 0) && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
 	close(stop)
 	wg.Wait()
 	close(reloadErrs)
@@ -140,6 +150,7 @@ func TestResetStatsNoRaceWithReload(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	seedProvidersFromYAML(t, cfgPath)
 	cfg, err := configdomain.LoadConfig(cfgPath)
 	if err != nil {
 		t.Fatal(err)
@@ -147,7 +158,7 @@ func TestResetStatsNoRaceWithReload(t *testing.T) {
 	p := newTestProxyAt(t, cfg, filepath.Join(dir, "quota_state.json"))
 
 	var wg sync.WaitGroup
-	reloadErrs := make(chan error, 32)
+	reloadErrs := make(chan error, 40)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
@@ -169,3 +180,113 @@ func TestResetStatsNoRaceWithReload(t *testing.T) {
 		t.Errorf("reload: %v", err)
 	}
 }
+
+// TestHandler_ForwardAuthAndListenSameGeneration verifies that forward-surface
+// API key auth and forwardListen (for GuardForwardBrowserOrigin) are read from
+// the same reload generation under p.mu.RLock. A torn read between Gen A
+// (LAN listen + API keys enabled) and Gen B (loopback listen + API keys nil)
+// would let an unauthenticated browser request with Host=10.0.0.1:8080 pass
+// both API key auth and GuardForwardBrowserOrigin (returning 200 instead of 401/403).
+func TestHandler_ForwardAuthAndListenSameGeneration(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "api_keys.json")
+	if err := os.WriteFile(keyPath, []byte(`{"tokens":["secret-test-key"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keysA := webauth.NewSource(keyPath)
+	cfgA := &configdomain.Config{Listen: "10.0.0.1:8080"}
+	cfgB := &configdomain.Config{Listen: "127.0.0.1:8080"}
+
+	p := newTestProxy(t, cfgA)
+	p.mu.Lock()
+	p.cfg = cfgA
+	p.apiKeys.Store(keysA)
+	p.mu.Unlock()
+
+	const writers = 2
+	const readers = 4
+	const writerIters = 40000
+	stop := make(chan struct{})
+	torn := make(chan int, 1)
+	var wg sync.WaitGroup
+
+	var writerWG sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		writerWG.Add(1)
+		go func(id int) {
+			defer writerWG.Done()
+			for i := 0; i < writerIters; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				p.mu.Lock()
+				if (i+id)%2 == 0 {
+					p.cfg = cfgA
+					p.apiKeys.Store(keysA)
+				} else {
+					p.cfg = cfgB
+					p.apiKeys.Store(nil)
+				}
+				p.mu.Unlock()
+			}
+		}(w)
+	}
+
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			req.Host = "10.0.0.1:8080"
+			req.Header.Set("Origin", "http://10.0.0.1:8080")
+			rw := &statusOnlyResponseWriter{hdr: make(http.Header)}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				rw.code = 0
+				for k := range rw.hdr {
+					delete(rw.hdr, k)
+				}
+				p.Handler(rw, req)
+				if rw.code != http.StatusUnauthorized && rw.code != http.StatusForbidden {
+					select {
+					case torn <- rw.code:
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+
+	writersDone := make(chan struct{})
+	go func() {
+		writerWG.Wait()
+		close(writersDone)
+	}()
+
+	select {
+	case code := <-torn:
+		close(stop)
+		writerWG.Wait()
+		wg.Wait()
+		t.Fatalf("torn reload read observed: Handler returned %d for unauthenticated LAN browser request (expected 401 or 403)", code)
+	case <-writersDone:
+		close(stop)
+		wg.Wait()
+	}
+}
+
+type statusOnlyResponseWriter struct {
+	hdr  http.Header
+	code int
+}
+
+func (w *statusOnlyResponseWriter) Header() http.Header         { return w.hdr }
+func (w *statusOnlyResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *statusOnlyResponseWriter) WriteHeader(code int)        { w.code = code }

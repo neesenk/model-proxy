@@ -2,22 +2,16 @@ package protocol
 
 import (
 	"io"
-
-	"model-proxy/internal/protocol/wire"
 )
 
-// wireProtocol is the closed set of client/upstream wire contracts understood
-// by the proxy. The canonical definition lives in the leaf package
-// internal/protocol/wire (shared with config validation); the alias keeps
-// protocol identity typed so direction strings are not rebuilt independently
-// by request, response, and streaming entrypoints.
-type wireProtocol = wire.Protocol
+// wireProtocol aliases Protocol inside the package.
+type wireProtocol = Protocol
 
 const (
-	protocolAnthropic = wire.Anthropic
-	protocolOpenAI    = wire.OpenAI
-	protocolResponses = wire.Responses
-	protocolDecisions = wire.Decisions
+	protocolAnthropic = Anthropic
+	protocolOpenAI    = OpenAI
+	protocolResponses = Responses
+	protocolDecisions = Decisions
 )
 
 var supportedWireProtocols = [...]wireProtocol{
@@ -28,7 +22,7 @@ var supportedWireProtocols = [...]wireProtocol{
 }
 
 func parseWireProtocol(value string) (wireProtocol, bool) {
-	return wire.Parse(value)
+	return Parse(value)
 }
 
 type conversionPair struct {
@@ -46,14 +40,14 @@ type conversionPair struct {
 // reasoning dialects, and namespace restoration are not safely representable
 // by one lowest-common-denominator message IR.
 type protocolConversion struct {
-	request  func([]byte, convertReqOpts) ([]byte, error)
+	request  func([]byte, RequestOptions) ([]byte, error)
 	response func([]byte, r2cCtx) ([]byte, error)
 	stream   func(io.Reader, string, r2cCtx) io.Reader
 }
 
 var protocolConversions = map[conversionPair]protocolConversion{
 	{client: protocolAnthropic, backend: protocolOpenAI}: {
-		request: func(body []byte, opts convertReqOpts) ([]byte, error) {
+		request: func(body []byte, opts RequestOptions) ([]byte, error) {
 			return convertAnthropicRequestToOpenAIV(body, opts.ImageOK, opts.Diag)
 		},
 		response: func(body []byte, _ r2cCtx) ([]byte, error) {
@@ -64,7 +58,7 @@ var protocolConversions = map[conversionPair]protocolConversion{
 		},
 	},
 	{client: protocolOpenAI, backend: protocolAnthropic}: {
-		request: func(body []byte, o convertReqOpts) ([]byte, error) {
+		request: func(body []byte, o RequestOptions) ([]byte, error) {
 			return convertOpenAIRequestToAnthropic(body, o.Diag)
 		},
 		response: func(body []byte, _ r2cCtx) ([]byte, error) {
@@ -75,7 +69,7 @@ var protocolConversions = map[conversionPair]protocolConversion{
 		},
 	},
 	{client: protocolAnthropic, backend: protocolResponses}: {
-		request: func(body []byte, opts convertReqOpts) ([]byte, error) {
+		request: func(body []byte, opts RequestOptions) ([]byte, error) {
 			return convertAnthropicRequestToResponsesV(body, opts.ImageOK, opts.Diag)
 		},
 		response: func(body []byte, _ r2cCtx) ([]byte, error) {
@@ -86,7 +80,7 @@ var protocolConversions = map[conversionPair]protocolConversion{
 		},
 	},
 	{client: protocolOpenAI, backend: protocolResponses}: {
-		request: func(body []byte, o convertReqOpts) ([]byte, error) {
+		request: func(body []byte, o RequestOptions) ([]byte, error) {
 			return convertOpenAIRequestToResponses(body, o.Diag)
 		},
 		response: func(body []byte, _ r2cCtx) ([]byte, error) {
@@ -97,7 +91,7 @@ var protocolConversions = map[conversionPair]protocolConversion{
 		},
 	},
 	{client: protocolResponses, backend: protocolAnthropic}: {
-		request: func(body []byte, o convertReqOpts) ([]byte, error) {
+		request: func(body []byte, o RequestOptions) ([]byte, error) {
 			return convertResponsesRequestToAnthropic(body, o.Diag)
 		},
 		response: func(body []byte, context r2cCtx) ([]byte, error) {
@@ -108,7 +102,7 @@ var protocolConversions = map[conversionPair]protocolConversion{
 		},
 	},
 	{client: protocolResponses, backend: protocolOpenAI}: {
-		request: func(body []byte, opts convertReqOpts) ([]byte, error) {
+		request: func(body []byte, opts RequestOptions) ([]byte, error) {
 			return convertResponsesRequestToOpenAIFor(body, opts)
 		},
 		response: func(body []byte, context r2cCtx) ([]byte, error) {
@@ -143,7 +137,7 @@ func decisionsConversionRefused(client, backend wireProtocol) protocolConversion
 			"the decisions protocol (System One typed questions) has no chat-protocol conversion")
 	}
 	return protocolConversion{
-		request:  func([]byte, convertReqOpts) ([]byte, error) { return nil, refuse() },
+		request:  func([]byte, RequestOptions) ([]byte, error) { return nil, refuse() },
 		response: func([]byte, r2cCtx) ([]byte, error) { return nil, refuse() },
 		stream:   func(r io.Reader, _ string, _ r2cCtx) io.Reader { return r },
 	}

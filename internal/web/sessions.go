@@ -3,7 +3,6 @@ package web
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"model-proxy/internal/appapi"
 	"sync"
 	"time"
 )
@@ -20,7 +19,7 @@ type sessionStore struct {
 type loginSession struct {
 	mu       sync.RWMutex
 	provider string
-	update   appapi.LoginUpdate
+	update   LoginUpdate
 	created  time.Time
 }
 
@@ -45,7 +44,7 @@ func (store *sessionStore) Create(provider, detail string) string {
 	store.mu.Lock()
 	store.sessions[id] = &loginSession{
 		provider: provider,
-		update:   appapi.LoginUpdate{State: "pending", Detail: detail},
+		update:   LoginUpdate{State: "pending", Detail: detail},
 		created:  time.Now(),
 	}
 	store.mu.Unlock()
@@ -54,7 +53,7 @@ func (store *sessionStore) Create(provider, detail string) string {
 
 // Update replaces the transport state for an existing session. It reports
 // false for unknown or already-collected sessions.
-func (store *sessionStore) Update(id string, update appapi.LoginUpdate) bool {
+func (store *sessionStore) Update(id string, update LoginUpdate) bool {
 	session, ok := store.session(id)
 	if !ok {
 		return false
@@ -66,10 +65,10 @@ func (store *sessionStore) Update(id string, update appapi.LoginUpdate) bool {
 }
 
 // Snapshot returns a detached point-in-time copy of one session update.
-func (store *sessionStore) Snapshot(id string) (appapi.LoginUpdate, bool) {
+func (store *sessionStore) Snapshot(id string) (LoginUpdate, bool) {
 	session, ok := store.session(id)
 	if !ok {
-		return appapi.LoginUpdate{}, false
+		return LoginUpdate{}, false
 	}
 	session.mu.RLock()
 	update := session.update

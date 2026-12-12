@@ -6,8 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	configdomain "model-proxy/internal/config"
+	"unicode/utf8"
 )
 
 // TestAppendRecordLineMatchesJSONMarshal pins the hand-rolled line encoder to
@@ -31,7 +30,6 @@ func TestAppendRecordLineMatchesJSONMarshal(t *testing.T) {
 	for i, s := range tricky {
 		records = append(records, &Record{
 			Ts:              "2026-08-16T10:00:00Z",
-			Shadow:          i%2 == 0,
 			RequestID:       fmt.Sprintf("rid-%d", i),
 			SessionID:       s,
 			Protocol:        "anthropic",
@@ -85,21 +83,6 @@ func TestAppendRecordLineMatchesJSONMarshal(t *testing.T) {
 		Ts: "2026-08-16T10:00:00Z", RequestID: "rid-tool", SessionID: "s", Kind: "mcp",
 		Method: "tools/call", Path: "/mcp/exa", Tool: tricky[2],
 	})
-	// Routing decision rides after diagnostics.
-	records = append(records, &Record{
-		Ts: "2026-08-16T10:00:00Z", RequestID: "rid-routing", SessionID: "s", Status: 200,
-		Routing: &configdomain.RoutingDecision{
-			Source: "selector",
-			Grade:  "flash",
-			Selector: &configdomain.SelectorChoice{
-				Choice:     "g0",
-				Confidence: 0.62,
-				Difficulty: 2,
-				Enforced:   false,
-			},
-			Latch: "grade:pro",
-		},
-	})
 	for i, rec := range records {
 		want, err := json.Marshal(rec)
 		if err != nil {
@@ -111,9 +94,13 @@ func TestAppendRecordLineMatchesJSONMarshal(t *testing.T) {
 		}
 		// encoding/json's byte form for invalid UTF-8 is toolchain-dependent
 		// (Go 1.26 wrote \ufffd escapes; 1.27 writes raw U+FFFD bytes) while
-		// the hand-rolled encoder is fixed. The pin stays byte-exact for every
-		// stable escaping rule; for the toolchain-dependent form it degrades to
-		// a semantic check — both encodings must decode to the same record.
+		// the hand-rolled encoder is fixed. Only allow the semantic fallback
+		// when the record actually contains invalid UTF-8; all valid UTF-8
+		// records must remain byte-exact.
+		if recordIsValidUTF8(rec) {
+			t.Errorf("record %d (valid UTF-8) byte mismatch:\n got %q\nwant %q", i, got, want)
+			continue
+		}
 		var gotRec, wantRec Record
 		if uerr := json.Unmarshal(got, &gotRec); uerr != nil {
 			t.Errorf("record %d: hand-rolled output is not valid JSON: %v\n got %q", i, uerr, got)
@@ -126,6 +113,19 @@ func TestAppendRecordLineMatchesJSONMarshal(t *testing.T) {
 			t.Errorf("record %d:\n got %q\nwant %q", i, got, want)
 		}
 	}
+}
+
+func recordIsValidUTF8(r *Record) bool {
+	for _, s := range []string{
+		r.Ts, r.RequestID, r.SessionID, r.Agent, r.Protocol, r.Kind, r.Method,
+		r.Path, r.Tool, r.CalledModel, r.UpstreamModel, r.Exposed, r.Provider,
+		r.APIKeyID, r.RequestBody, r.ResponseBody, r.ResponseHeaders, r.TurnKey,
+	} {
+		if !utf8.ValidString(s) {
+			return false
+		}
+	}
+	return true
 }
 
 // TestAppendRecordLineReusesBuffer verifies encoding onto a retained buffer

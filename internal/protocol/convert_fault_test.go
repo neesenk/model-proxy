@@ -564,10 +564,17 @@ func TestConvertFault_NoNullStringPollution(t *testing.T) {
 	if strings.Contains(string(outR), `"null"`) {
 		t.Errorf("chat→r response leaked literal null: %s", outR)
 	}
+	respCalls := 0
 	for _, it := range unmarshalMap(t, outR)["output"].([]any) {
-		if m := asMap(it); m["type"] == "function_call" && m["arguments"] != "{}" {
-			t.Errorf("response tool_call arguments = %v, want {}", m["arguments"])
+		if m := asMap(it); m["type"] == "function_call" {
+			respCalls++
+			if m["arguments"] != "{}" {
+				t.Errorf("response tool_call arguments = %v, want {}", m["arguments"])
+			}
 		}
+	}
+	if respCalls == 0 {
+		t.Fatalf("chat→r response missing function_call item: %s", outR)
 	}
 
 	// chat→r stream: tool_call chunk without id → fc_item_ fallback; without

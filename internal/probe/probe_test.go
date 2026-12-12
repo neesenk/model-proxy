@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,9 +20,7 @@ type stubImpl struct{}
 func (stubImpl) AuthHeaders(*http.Request) error                              { return nil }
 func (stubImpl) Refresh() error                                               { return nil }
 func (stubImpl) RewriteRequest(u string, b []byte, _ string) (string, []byte) { return u, b }
-func (stubImpl) Logout() error                                                { return nil }
-func (stubImpl) Usage() error                                                 { return nil }
-func (stubImpl) FetchModels() ([]string, error)                               { return nil, nil }
+func (stubImpl) FetchModels(context.Context) ([]string, error)                { return nil, nil }
 func (stubImpl) Quota() (*provider.QuotaSnapshot, error)                      { return nil, nil }
 func (stubImpl) ProbeRequest(modelID string) provider.ProbeRequest {
 	return provider.ProbeRequest{Method: http.MethodPost, Path: "/chat/completions"}
@@ -79,8 +78,16 @@ func TestCallableErrorReason(t *testing.T) {
 }
 
 func TestCallableTransportError(t *testing.T) {
-	ok, status, reason := Callable(context.Background(), http.DefaultClient,
-		configdomain.Provider{OpenAIBaseURL: "http://127.0.0.1:1"}, stubImpl{}, "m")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	// Direct client (no HTTP_PROXY) dialing a provably closed loopback port.
+	client := &http.Client{Transport: &http.Transport{}}
+	ok, status, reason := Callable(context.Background(), client,
+		configdomain.Provider{OpenAIBaseURL: "http://" + addr}, stubImpl{}, "m")
 	if ok || status != 0 || !strings.HasPrefix(reason, "request: ") {
 		t.Errorf("Callable = %v %d %q", ok, status, reason)
 	}

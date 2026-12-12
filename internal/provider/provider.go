@@ -177,16 +177,15 @@ func (s *QuotaSnapshot) UsageWindow(now time.Time) (time.Time, bool) {
 // stdin) is CLI/IO orchestration owned by main's `login` command (cmdLogin ->
 // run*), which never goes through a provider instance.
 //
-// Conventions for Usage(): the display method MUST print "Provider: <name>"
-// as the FIRST line, so `usage` (no provider arg) produces consistent output
-// across all providers. Other fields (Account, Plan, quota bars, etc.) follow.
+// Conventions for UsagePrinter (optional interface, invoked via PrintUsage):
+// the display method MUST print "Provider: <name>" as the FIRST line, so
+// `usage` (no provider arg) produces consistent output across all providers.
+// Other fields (Account, Plan, quota bars, etc.) follow.
 type Provider interface {
 	AuthHeaders(req *http.Request) error
 	Refresh() error
 	RewriteRequest(targetURL string, body []byte, path string) (string, []byte)
-	Logout() error
-	Usage() error
-	FetchModels() ([]string, error)
+	FetchModels(ctx context.Context) ([]string, error)
 	Quota() (*QuotaSnapshot, error)
 
 	// ProbeRequest returns the minimal request pieces to probe whether `modelID`
@@ -292,12 +291,9 @@ type Config struct {
 	// file-backed behavior.
 	BoundAPIKey string
 
-	// Auth-specific fields (only relevant to certain providers).
-	OAuthAuthFile string // aqp/codex: the <name>_oauth_auth.json legacy store path
 	// OAuthStore binds a per-account OAuth credential seam (pooled aqp/codex
 	// virtuals): token/cookie reads and refresh write-backs go to the account's
-	// OWN pool slot under the pool's cross-process lock. nil = the legacy
-	// single-account file at OAuthAuthFile (FileOAuthStore).
+	// OWN pool slot under the pool's cross-process lock.
 	OAuthStore OAuthBlobStore
 	AqpMintURL string // aqp: the api_key/get_or_generate endpoint
 	// AqpKeyTTL is how long aqp uses a minted key before a refresh is due
@@ -309,15 +305,10 @@ type Config struct {
 	// the credential pool's cred entry in buildOne. Empty = not configured.
 	AccessKey string
 	SecretKey string
-	// VolcengineCredFile is the legacy <name>_apikey.json path, read for AK/SK
-	// when AccessKey/SecretKey are empty (the single-account / pre-pool path).
-	// The file read stays in the provider package (it's pure file I/O).
-	VolcengineCredFile string
 
 	// AqpBaseURL overrides the aqp (compass) backend base URL for the
 	// monthly_usage quota fetch (AqpProvider.Quota/Usage). Empty -> AqpBase
-	// (production). Tests point it at an httptest mock. The aqp account store
-	// path is OAuthAuthFile (read via LoadAqpAccount).
+	// (production). Tests point it at an httptest mock.
 	AqpBaseURL string
 
 	// Models is the config model-id list, used by the usage display's fallback

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -38,27 +39,11 @@ func TestQwenPlan_AuthHeaders_DualWrite(t *testing.T) {
 }
 
 func TestQwenPlan_FetchModels(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/models" {
-			t.Errorf("path = %q, want /models", r.URL.Path)
-		}
-		w.Write([]byte(`{"data":[{"id":"qwen3.7-max"},{"id":"glm-5.2"},{"id":"deepseek-v4-pro"}]}`))
-	}))
-	defer srv.Close()
-	p := newQwenPlanForTest(t, &Config{OpenAIBaseURL: srv.URL})
-	ids, err := p.FetchModels()
-	if err != nil {
-		t.Fatalf("FetchModels: %v", err)
-	}
-	want := []string{"qwen3.7-max", "glm-5.2", "deepseek-v4-pro"}
-	if len(ids) != len(want) {
-		t.Fatalf("FetchModels = %v, want %v", ids, want)
-	}
-	for i := range want {
-		if ids[i] != want[i] {
-			t.Errorf("FetchModels[%d] = %q, want %q", i, ids[i], want[i])
-		}
-	}
+	assertFetchModelsList(t, "",
+		`{"data":[{"id":"qwen3.7-max"},{"id":"glm-5.2"},{"id":"deepseek-v4-pro"}]}`,
+		[]string{"qwen3.7-max", "glm-5.2", "deepseek-v4-pro"},
+		func(url string) Provider { return newQwenPlanForTest(t, &Config{OpenAIBaseURL: url}) },
+	)
 }
 
 func TestQwenPlan_FetchModels_ErrorOnNon200(t *testing.T) {
@@ -68,7 +53,7 @@ func TestQwenPlan_FetchModels_ErrorOnNon200(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := newQwenPlanForTest(t, &Config{OpenAIBaseURL: srv.URL})
-	if _, err := p.FetchModels(); err == nil {
+	if _, err := p.FetchModels(context.Background()); err == nil {
 		t.Error("FetchModels on 401 returned nil error; want error so caller falls back to config models")
 	}
 }
@@ -115,14 +100,6 @@ func TestQwenPlan_RewriteRequest_Passthrough(t *testing.T) {
 	outURL, outBody := p.RewriteRequest(inURL, inBody, "/chat/completions")
 	if outURL != inURL || string(outBody) != string(inBody) {
 		t.Errorf("RewriteRequest altered passthrough: url=%q body=%q", outURL, outBody)
-	}
-}
-
-func TestQwenPlan_Logout_BoundNoOp(t *testing.T) {
-	// Bound base (pool virtual) → DeleteKey is a no-op (never touches the file).
-	p := newQwenPlanForTest(t, nil)
-	if err := p.Logout(); err != nil {
-		t.Errorf("Logout: %v", err)
 	}
 }
 

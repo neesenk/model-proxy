@@ -13,7 +13,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -102,9 +101,7 @@ func r6DeepseekAt(url string) *DeepSeekProvider {
 
 func r6AqpAt(t *testing.T, url string) *AqpProvider {
 	t.Helper()
-	store := filepath.Join(t.TempDir(), "aqp_oauth_auth.json")
-	writeAqpStore(t, store, "proj-1")
-	return &AqpProvider{cfg: &Config{OAuthAuthFile: store, AqpBaseURL: url}}
+	return &AqpProvider{cfg: &Config{OAuthStore: aqpMemStore("proj-1"), AqpBaseURL: url}}
 }
 
 // r6QuotaProvider is the slice of Provider the evidence tests drive.
@@ -355,9 +352,7 @@ func TestR6AqpMonthlyUsage_FetchShapeAndProviderProxy(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			directBefore, proxyBefore := directHits.Load(), proxyHits.Load()
-			store := filepath.Join(t.TempDir(), "aqp_oauth_auth.json")
-			writeAqpStore(t, store, "proj-1")
-			p := &AqpProvider{cfg: &Config{OAuthAuthFile: store, AqpBaseURL: direct.URL, ProxyURL: tc.proxyURL}}
+			p := &AqpProvider{cfg: &Config{OAuthStore: aqpMemStore("proj-1"), AqpBaseURL: direct.URL, ProxyURL: tc.proxyURL}}
 			mu, err := p.fetchMonthlyUsage()
 			if err != nil {
 				t.Fatalf("fetchMonthlyUsage: %v", err)

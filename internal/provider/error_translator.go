@@ -2,6 +2,7 @@ package provider
 
 import (
 	"encoding/json"
+	"model-proxy/internal/upstreamproxy"
 	"net/http"
 	"strings"
 	"time"
@@ -11,7 +12,7 @@ import (
 // forward path's failure policy. The policy — how long a rate-limited account
 // cools down, when a circuit opens and releases, which denials fail over and
 // which never count against the account — is written once, in the common
-// layer (internal/targetexec), and speaks only in the common faults below.
+// layer (internal/provider + internal/forward), and speaks only in the common faults below.
 // HOW a given vendor spells one of those faults is that vendor's knowledge
 // and lives in its implementation: a provider whose upstream answers a common
 // fault in its own wording embeds an ErrorTranslator and maps the answer
@@ -50,14 +51,11 @@ const (
 	// FaultContextOverflow: the request exceeds the model's context; retried
 	// on larger-context targets.
 	FaultContextOverflow
-	// FaultUnsupportedParam: the request names a top-level parameter this
-	// upstream rejects; learned per (provider, model), stripped, retried once.
-	FaultUnsupportedParam
 	// FaultDeveloperRole: the chat dialect rejects the developer role;
-	// learned, renamed to system, retried once.
+	// renamed to system, retried once.
 	FaultDeveloperRole
 	// FaultThinkingAdaptive: the anthropic dialect demands adaptive thinking
-	// over budget-based thinking; learned, rewritten, retried once.
+	// over budget-based thinking; rewritten, retried once.
 	FaultThinkingAdaptive
 	// FaultContentRefusal: the upstream refused the CONTENT. Fails over (a
 	// sibling with a different policy may serve it) but never counts against
@@ -107,9 +105,6 @@ type Translation struct {
 	// ResetAt is the recovery moment the upstream stated for a
 	// FaultRateLimited answer; zero = none stated.
 	ResetAt time.Time
-	// Param is the rejected top-level parameter of a FaultUnsupportedParam
-	// answer.
-	Param string
 	// Denial is the account-scoped class of a FaultAccountDenied answer; an
 	// empty value reads as DenialAuth.
 	Denial DenialKind
@@ -124,6 +119,15 @@ type ErrorTranslator interface {
 	// common fault it means. ok=false says the answer carries none of this
 	// vendor's evidence — the common rules then apply to it unchanged.
 	TranslateError(reply UpstreamReply) (translation Translation, ok bool)
+}
+
+// ModelProbeClassifier is the probe-only classification seam for upstream
+// evidence that must not change forward failure policy. A provider can use it
+// for model-callability facts that are more specific than its ErrorTranslator
+// (for example a gateway saying it has no backend for a model). Other answers
+// fall through to ClassifyFailure.
+type ModelProbeClassifier interface {
+	ClassifyModelProbe(reply UpstreamReply) (translation Translation, ok bool)
 }
 
 // errorEnvelope is the de-facto error body shape shared by the
@@ -203,4 +207,27 @@ func budgetWording(reply UpstreamReply, wordings ...string) (Translation, bool) 
 		}
 	}
 	return Translation{}, false
+}
+
+// ProxyUnreachableText reports whether an error string — the text form,
+// which is all quota snapshots keep — failed because its outbound proxy
+// could not be dialed. Such a failure says nothing about the credential (the
+// request never left the machine), yet its text can contain "auth" in the
+// URL it tried to reach (e.g. an auth subdomain), so credential
+// classifiers must read this BEFORE their keywords: a stopped local proxy
+// otherwise raises the re-login banner for a healthy credential.
+func ProxyUnreachableText(errStr string) bool {
+	_, ok := upstreamproxy.ParseUnreachable(errStr)
+	return ok
+}
+
+// unreachableProxyHint is the one-line fix for a fetch that died dialing the
+// proxy, "" for any other failure. name is the provider the `provider set`
+// command takes.
+func unreachableProxyHint(err error, name string) string {
+	u, ok := upstreamproxy.AsUnreachable(err)
+	if !ok {
+		return ""
+	}
+	return u.Describe() + " — fix: model-proxy provider set " + name + " --proxy-url <URL|off|inherit>"
 }

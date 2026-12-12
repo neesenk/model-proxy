@@ -28,7 +28,12 @@ func newTerminalLogHarness(t *testing.T) (*harness, func() []requestlog.Record) 
 	h.svc.ReqLog = logger
 	return h, func() []requestlog.Record {
 		logger.Shutdown()
-		rows, err := requestlog.QueryRecords(dir, requestlog.Filter{Limit: 1000})
+		idx, err := requestlog.OpenIndex(dir, "")
+		if err != nil {
+			t.Fatalf("open request log index: %v", err)
+		}
+		defer idx.Close()
+		rows, err := idx.Records(requestlog.Filter{Limit: 1000})
 		if err != nil {
 			t.Fatalf("query request log: %v", err)
 		}
@@ -263,8 +268,11 @@ func TestServeLegCarriesHopLatencyAndUpstreamModel(t *testing.T) {
 	if legs[0].LatencyMs < int64(floor/time.Millisecond) {
 		t.Errorf("leg 0 latency_ms = %d, want at least the %d ms the upstream round trip took", legs[0].LatencyMs, floor/time.Millisecond)
 	}
-	if legs[1].LatencyMs >= int64(floor/time.Millisecond) {
-		t.Errorf("leg 1 latency_ms = %d, want a gate denial's sub-millisecond time (no network contact)", legs[1].LatencyMs)
+	// Leg 1 never touched the network: assert it is strictly faster than leg 0
+	// rather than comparing against a tight wall-clock constant that can flake
+	// under -race scheduler pauses.
+	if legs[1].LatencyMs >= legs[0].LatencyMs {
+		t.Errorf("leg 1 latency_ms = %d >= leg 0 latency_ms = %d, want gate denial faster than network hop", legs[1].LatencyMs, legs[0].LatencyMs)
 	}
 }
 

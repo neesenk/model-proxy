@@ -2,6 +2,7 @@ package logx
 
 import (
 	"bytes"
+	"io"
 	"log"
 	"strings"
 	"sync"
@@ -77,6 +78,8 @@ func TestLevelFilterMatrix(t *testing.T) {
 }
 
 func TestSetLevelUnknownFallsBackToInfoAndWarnsOnce(t *testing.T) {
+	prevWarned := unknownWarned.Load()
+	t.Cleanup(func() { unknownWarned.Store(prevWarned) })
 	out := capture(t, func() {
 		unknownWarned.Store(false) // reset the once-gate for this test
 		SetLevel("verbose")
@@ -113,7 +116,12 @@ func TestConcurrentSetLevelAndLog(t *testing.T) {
 	// Race-detector target: writers log while another goroutine flips levels.
 	// No assertion on content — the contract is data-race freedom and no panic.
 	saved := CurrentLevel()
-	t.Cleanup(func() { SetLevel(saved.String()) })
+	savedWriter := log.Writer()
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() {
+		log.SetOutput(savedWriter)
+		SetLevel(saved.String())
+	})
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Add(2)

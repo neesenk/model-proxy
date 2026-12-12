@@ -124,7 +124,7 @@ func TestServeAllTargetsSkippedClosesTheChainInServeLog(t *testing.T) {
 		clock.Advance(max) // the park runs its full course and no slot frees
 		return false, false
 	}
-	h.gate.RecordConcurrencyLimit("up", 1, 1, 1)
+	h.gate.RecordConcurrencyLimit("up", RateLimitDecision{ConcurrencyLimit: 1, ConcurrencyInflight: 1})
 	held, _ := h.gate.TakeInflight("up") // the account's only slot stays taken
 	cfg := &Config{
 		Providers:  map[string]Provider{"up": {OpenAIBaseURL: up.srv.URL, Provider: "test-static"}},

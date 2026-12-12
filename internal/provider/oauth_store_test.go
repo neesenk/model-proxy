@@ -41,6 +41,30 @@ func (m *memOAuthStore) Delete() error {
 	return nil
 }
 
+func aqpMemStore(projectID string) *memOAuthStore {
+	b, _ := json.Marshal(AqpAccountData{
+		Email:            "a@b.com",
+		ProjectID:        projectID,
+		SSOSessionCookie: "SSO_C=fake",
+	})
+	return &memOAuthStore{blob: b}
+}
+
+func aqpCookieStore(cookie string) *memOAuthStore {
+	b, _ := json.Marshal(map[string]string{"sso_session_cookie": cookie})
+	return &memOAuthStore{blob: b}
+}
+
+func codexMemStore(refresh string, exp time.Time) *memOAuthStore {
+	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, exp.Unix())))
+	af := CodexAuthFile{AuthMode: "chatgpt"}
+	af.Tokens.AccessToken = "head." + payload + ".sig"
+	af.Tokens.RefreshToken = refresh
+	af.Tokens.AccountID = "acct-1"
+	b, _ := json.MarshalIndent(af, "", "  ")
+	return &memOAuthStore{blob: b}
+}
+
 // TestCodexOAuth_RefreshWritesBackThroughSeam is the pooled-account refresh
 // regression: a CodexOAuthProvider bound to a blob store rotates its tokens
 // through the SEAM — the fresh access/refresh tokens land in the store's blob
@@ -69,7 +93,7 @@ func TestCodexOAuth_RefreshWritesBackThroughSeam(t *testing.T) {
 	}
 	store := &memOAuthStore{blob: seedBlob}
 
-	p := NewCodexOAuthProviderWithStore("pool-slot (diagnostic name)", store)
+	p := NewCodexOAuthProviderWithStore(store)
 	p.tokenURL = srv.URL
 	if err := p.Refresh(); err != nil {
 		t.Fatalf("refresh: %v", err)
@@ -107,34 +131,12 @@ func TestAqpKeyProvider_MintsThroughSeam(t *testing.T) {
 	defer srv.Close()
 
 	blob := []byte(`{"account_id":"one@x.com","sso_session_cookie":"SSO_C=slot-cookie"}`)
-	key := NewAqpKeyProviderWithStore(srv.URL, "pool-slot", &memOAuthStore{blob: blob})
+	key := NewAqpKeyProviderWithStore(srv.URL, &memOAuthStore{blob: blob})
 	req, _ := http.NewRequest("POST", "http://x", nil)
 	if err := key.Inject(req); err != nil {
 		t.Fatalf("inject: %v", err)
 	}
 	if got := req.Header.Get("Authorization"); got != "Bearer minted" {
 		t.Fatalf("Authorization = %q", got)
-	}
-}
-
-// TestFileOAuthStore_MirrorsRefSemantics: the default file-backed seam keeps
-// the historical credstore behavior — absent file loads as (nil, nil).
-func TestFileOAuthStore_MirrorsRefSemantics(t *testing.T) {
-	s := FileOAuthStore{Path: t.TempDir() + "/absent.json"}
-	blob, err := s.Load()
-	if err != nil || blob != nil {
-		t.Fatalf("absent store = %s, %v; want (nil, nil)", blob, err)
-	}
-	if err := s.Save([]byte(`{}`)); err != nil {
-		t.Fatal(err)
-	}
-	if blob, err := s.Load(); err != nil || string(blob) != `{}` {
-		t.Fatalf("roundtrip = %s, %v", blob, err)
-	}
-	if err := s.Delete(); err != nil {
-		t.Fatal(err)
-	}
-	if blob, err := s.Load(); err != nil || blob != nil {
-		t.Fatalf("deleted store = %s, %v; want (nil, nil)", blob, err)
 	}
 }

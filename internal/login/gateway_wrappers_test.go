@@ -29,12 +29,12 @@ func TestAqpClientWithBaseBootstrapsAndPoolPath(t *testing.T) {
 	}))
 	defer aqp.Close()
 
-	client := NewAqpClient(filepath.Join(home, "google_oauth_auth.json"))
+	client := NewAqpClient()
 	client.Base = aqp.URL
 	if client.Base != aqp.URL {
 		t.Fatalf("Base = %q, want %q", client.Base, aqp.URL)
 	}
-	loginURL, err := client.BootstrapLoginURL()
+	loginURL, err := client.BootstrapLoginURLContext(context.Background())
 	if err != nil {
 		t.Fatalf("bootstrap via base: %v", err)
 	}
@@ -72,9 +72,9 @@ func TestAqpConvenienceWrappersRoundTrip(t *testing.T) {
 	}))
 	defer aqp.Close()
 
-	client := NewAqpClient(filepath.Join(home, "google_oauth_auth.json"))
+	client := NewAqpClient()
 	client.Base = aqp.URL
-	authed, err := client.PollSession(2 * time.Second)
+	authed, err := client.PollSessionContext(context.Background(), 2*time.Second)
 	if err != nil {
 		t.Fatalf("PollSession: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestAqpConvenienceWrappersRoundTrip(t *testing.T) {
 	if again, err := client.CheckSessionAtContext(context.Background(), aqp.URL+AqpAuthInfoPath); err != nil || again.EmployeeEmail != "dev@example.test" {
 		t.Fatalf("CheckSessionAt = (%+v, %v)", again, err)
 	}
-	key, err := client.FetchAPIKey()
+	key, err := client.FetchAPIKeyContext(context.Background())
 	if err != nil {
 		t.Fatalf("FetchAPIKey: %v", err)
 	}

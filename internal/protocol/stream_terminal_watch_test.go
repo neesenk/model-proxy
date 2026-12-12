@@ -183,7 +183,7 @@ func TestTerminalWatcher_OpenAITruncatedSynthesizesErrorChunk(t *testing.T) {
 	}
 	want := `data: {"error":{"code":null,"message":"upstream stream ended without a terminal finish_reason","param":null,"type":"api_error"}}` + "\n\n"
 	if !bytes.HasSuffix(out, []byte(want)) {
-		t.Fatalf("stream does not end with the synthesized error chunk:\ngot  tail: %q\nwant tail: %q", out[len(out)-len(want)-40:], want)
+		t.Fatalf("stream does not end with the synthesized error chunk:\ngot  tail: %q\nwant tail: %q", tailBytes(out, len(want)+40), want)
 	}
 	if bytes.Contains(out, []byte("[DONE]")) {
 		t.Fatal("a fake [DONE] delimiter leaked into the synthesized stream")
@@ -241,7 +241,7 @@ func TestTerminalWatcher_ResponsesTruncatedSynthesizesFailed(t *testing.T) {
 	want := "event: response.failed\n" +
 		`data: {"type":"response.failed","response":{"id":"resp_1","object":"response","status":"failed","error":{"code":"api_error","message":"upstream stream ended before a terminal response event"}}}` + "\n\n"
 	if !bytes.HasSuffix(out, []byte(want)) {
-		t.Fatalf("stream does not end with the synthesized response.failed:\ngot  tail: %q\nwant tail: %q", out[len(out)-len(want)-40:], want)
+		t.Fatalf("stream does not end with the synthesized response.failed:\ngot  tail: %q\nwant tail: %q", tailBytes(out, len(want)+40), want)
 	}
 	if !w.Synthesized() {
 		t.Fatal("Synthesized() = false, want true")
@@ -294,13 +294,16 @@ func TestTerminalWatcher_ReadErrorServesSynthesisBeforeError(t *testing.T) {
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("end error = %v, want the upstream sentinel", err)
 	}
-	if !bytes.HasSuffix(out, []byte("event: error\n")) &&
-		!strings.Contains(string(out), watchAnthropicTruncated) {
+	if !strings.Contains(string(out), watchAnthropicTruncated) {
 		t.Fatalf("synthesized terminal not served before the error:\n%s", out)
 	}
-	if !strings.Contains(string(out), watchAnthropicTruncated) {
-		t.Fatalf("synthesized message missing from the served bytes:\n%s", out)
+}
+
+func tailBytes(b []byte, n int) []byte {
+	if len(b) <= n {
+		return b
 	}
+	return b[len(b)-n:]
 }
 
 // datalessTerminal returns the terminal a TRUNCATED stream gets from the

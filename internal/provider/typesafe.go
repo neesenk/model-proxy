@@ -54,13 +54,7 @@ func (p *TypeSafeProvider) RewriteRequest(targetURL string, body []byte, path st
 	return targetURL, body
 }
 
-func (p *TypeSafeProvider) Logout() error { return p.DeleteKey() }
-
-func (p *TypeSafeProvider) FetchModels() ([]string, error) {
-	return p.FetchModelsContext(context.Background())
-}
-
-func (p *TypeSafeProvider) FetchModelsContext(ctx context.Context) ([]string, error) {
+func (p *TypeSafeProvider) FetchModels(ctx context.Context) ([]string, error) {
 	infos, err := fetchModelInfosBearerURL(ctx, p.decisionsURL("/models"), p.cfg.ProxyURL, p.AuthHeaders)
 	if err != nil {
 		return nil, err

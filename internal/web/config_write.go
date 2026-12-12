@@ -1,0 +1,61 @@
+package web
+
+import (
+	"errors"
+	"fmt"
+	"os"
+
+	configdomain "model-proxy/internal/config"
+)
+
+// saveAndReload serializes every whole-document config replacement against
+// the structured and CLI read-modify-write paths. Without the common lock, a
+// raw /api/config save can race a structured edit and silently overwrite it.
+func (s *AdminService) saveAndReload(data []byte) error {
+	configFile := s.currentConfigFile()
+	return configdomain.WithConfigLock(configFile, func() error {
+		return s.saveAndReloadUnderLock(configFile, data)
+	})
+}
+
+// saveAndReloadUnderLock validates, backs up, atomically writes, then
+// hot-reloads the config; on reload failure the previous file is restored from
+// the backup. The caller must hold configFile's configedit lock. A restore
+// that fails is folded into the returned error: the caller is then the only
+// one who can act on a config file the running generation never loaded.
+func (s *AdminService) saveAndReloadUnderLock(configFile string, data []byte) error {
+	backup, err := configdomain.WriteConfigValidated(configFile, string(data), s.validateYAMLWithStore)
+	if err != nil {
+		return err
+	}
+	if err := s.ports.Reload(configFile); err != nil {
+		var applied *ReloadAppliedWarning
+		if errors.As(err, &applied) {
+			return err
+		}
+		if rollbackErr := restoreConfigBackup(backup, configFile); rollbackErr != nil {
+			return fmt.Errorf("%w (config rollback failed: %w; the config on disk was not restored and differs from the running generation)", err, rollbackErr)
+		}
+		return err
+	}
+	return nil
+}
+
+// restoreConfigBackup puts the pre-write config bytes back over configFile.
+func restoreConfigBackup(backup, configFile string) error {
+	original, err := os.ReadFile(backup)
+	if err != nil {
+		return err
+	}
+	return configdomain.AtomicWrite(configFile, original)
+}
+
+// validateYAMLWithStore validates candidate config bytes against provider.json.
+func (s *AdminService) validateYAMLWithStore(path string, raw []byte) error {
+	providers, err := configdomain.LoadProviderStore(configdomain.ProviderStorePathUnder(s.homeDir()))
+	if err != nil {
+		return err
+	}
+	_, err = configdomain.LoadConfigEffective(path, raw, providers)
+	return err
+}

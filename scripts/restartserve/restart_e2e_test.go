@@ -122,15 +122,18 @@ func sandbox(t *testing.T) (dir string, port int) {
 		t.Fatalf("link binary: %v", err)
 	}
 	cfg := fmt.Sprintf(`listen: 127.0.0.1:%d
-providers:
-  dummy:
-    provider_id: static
-    openai_base_url: http://127.0.0.1:1
-    models: [m1]
 request_log:
   enabled: false
 `, port)
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mpDir := filepath.Join(dir, "home", ".model-proxy")
+	if err := os.MkdirAll(mpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	providersJSON := `{"version":1,"providers":{"dummy":{"provider_id":"static","openai_base_url":"http://127.0.0.1:1","models":["m1"]}}}`
+	if err := os.WriteFile(filepath.Join(mpDir, "provider.json"), []byte(providersJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return dir, port
@@ -196,7 +199,6 @@ func startServe(t *testing.T, dir string, port int) (int, <-chan error) {
 	pid := cmd.Process.Pid
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait(); close(exited) }()
-	waitFor(t, "serve to listen", 15*time.Second, func() bool { return listening(port) })
 	t.Cleanup(func() {
 		_ = cmd.Process.Signal(syscall.SIGINT)
 		select {
@@ -207,6 +209,7 @@ func startServe(t *testing.T, dir string, port int) (int, <-chan error) {
 		}
 		_ = f.Close()
 	})
+	waitFor(t, "serve to listen", 15*time.Second, func() bool { return listening(port) })
 	return pid, exited
 }
 
@@ -275,8 +278,12 @@ func stopDaemonOnCleanup(t *testing.T, dir string, port int) {
 // still-listening process (reparented to init) and accumulates on dev
 // machines. Errors only when even SIGKILL leaves the process alive.
 func stopServeProcess(pid int) error {
+	return stopServeProcessGrace(pid, 15*time.Second)
+}
+
+func stopServeProcessGrace(pid int, grace time.Duration) error {
 	_ = syscall.Kill(pid, syscall.SIGINT)
-	if waitGone(pid, 15*time.Second) {
+	if waitGone(pid, grace) {
 		return nil
 	}
 	_ = syscall.Kill(pid, syscall.SIGKILL)
@@ -407,7 +414,9 @@ func TestColdStartParsesPortFromConfig(t *testing.T) {
 // process that ignores SIGINT (a wedged serve) must still be reaped via the
 // SIGKILL fallback, not left orphaned.
 func TestStopServeProcessEscalatesToSigkill(t *testing.T) {
-	cmd := exec.Command("sh", "-c", "trap '' INT; echo ready; sleep 60")
+	// `exec sleep 60` replaces the shell process so SIGKILL reaps it directly
+	// with no orphaned child process.
+	cmd := exec.Command("sh", "-c", "trap '' INT; echo ready; exec sleep 60")
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatalf("helper stdout pipe: %v", err)
@@ -416,8 +425,15 @@ func TestStopServeProcessEscalatesToSigkill(t *testing.T) {
 		t.Fatalf("start SIGINT-ignoring helper: %v", err)
 	}
 	pid := cmd.Process.Pid
-	go func() { _ = cmd.Wait() }() // reap on exit so kill(2) can report ESRCH
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	reaped := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(reaped)
+	}() // reap on exit so kill(2) can report ESRCH
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-reaped
+	})
 
 	// Synchronize on the trap actually being installed: signaling before the
 	// helper runs `trap '' INT` would kill it with the DEFAULT SIGINT action
@@ -429,15 +445,16 @@ func TestStopServeProcessEscalatesToSigkill(t *testing.T) {
 
 	// The SIGINT grace wait is the escalation price; keep it observable so a
 	// future change that skips SIGKILL (or kills upfront) fails this test.
+	const grace = 200 * time.Millisecond
 	start := time.Now()
-	if err := stopServeProcess(pid); err != nil {
-		t.Fatalf("stopServeProcess: %v", err)
+	if err := stopServeProcessGrace(pid, grace); err != nil {
+		t.Fatalf("stopServeProcessGrace: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed < 15*time.Second {
-		t.Fatalf("stopServeProcess returned after %s — SIGINT killed a SIGINT-ignoring process?", elapsed)
+	if elapsed := time.Since(start); elapsed < grace {
+		t.Fatalf("stopServeProcessGrace returned after %s — SIGINT killed a SIGINT-ignoring process?", elapsed)
 	}
 	if !processGone(pid) {
-		t.Fatal("SIGINT-ignoring process still alive after stopServeProcess")
+		t.Fatal("SIGINT-ignoring process still alive after stopServeProcessGrace")
 	}
 }
 
@@ -489,6 +506,9 @@ func TestRestartStopsDaemonSupervisor(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Register daemon cleanup BEFORE launching so any early fatal still stops it.
+	stopDaemonOnCleanup(t, dir, port)
+
 	cmd := exec.Command(filepath.Join(dir, "model-proxy"), "serve", "daemon")
 	cmd.Dir = dir
 	cmd.Env = envFor(dir)
@@ -509,10 +529,14 @@ func TestRestartStopsDaemonSupervisor(t *testing.T) {
 		t.Fatalf("parse daemon pidfile %q: %v", pidBytes, err)
 	}
 
-	// Safety nets (LIFO: daemon stop first, supervisor SIGKILL as last
-	// resort) so a failed assertion can never orphan the daemon.
-	t.Cleanup(func() { _ = syscall.Kill(supervisorPID, syscall.SIGKILL) })
-	stopDaemonOnCleanup(t, dir, port)
+	// Identity-checked supervisor SIGKILL fallback (runs before stopDaemonOnCleanup
+	// only if still our test binary — avoids killing an unrelated reused PID).
+	binPath := filepath.Join(dir, "model-proxy")
+	t.Cleanup(func() {
+		if isTestBinary(supervisorPID, binary) || isTestBinary(supervisorPID, binPath) {
+			_ = syscall.Kill(supervisorPID, syscall.SIGKILL)
+		}
+	})
 
 	out := runScript(t, dir, "--port", strconv.Itoa(port))
 	if !strings.Contains(out, fmt.Sprintf("restarted on port %d", port)) {

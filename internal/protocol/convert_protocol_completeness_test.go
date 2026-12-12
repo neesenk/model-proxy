@@ -436,7 +436,7 @@ func TestCrossProtocolAnthropicCacheBreakpoints(t *testing.T) {
 		{"role":"assistant","content":"ok"},
 		{"role":"user","content":"last"}
 	],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}`),
-		"openai", "anthropic", convertReqOpts{ImageOK: true})
+		"openai", "anthropic", RequestOptions{ImageOK: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -503,8 +503,8 @@ func TestCrossProtocolExplicitPromptCacheControls(t *testing.T) {
 		t.Fatalf("chat→r cache controls = %s", backRaw)
 	}
 
-	_, err = convertRequestFor(responses, "responses", "anthropic", convertReqOpts{ImageOK: true})
-	unsupported, ok := asUnsupportedConversion(err)
+	_, err = convertRequestFor(responses, "responses", "anthropic", RequestOptions{ImageOK: true})
+	unsupported, ok := AsUnsupported(err)
 	if !ok || unsupported.Feature != "cache_retention" {
 		t.Fatalf("r→a 24h retention error = %#v", err)
 	}

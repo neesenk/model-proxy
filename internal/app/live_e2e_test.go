@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/upstreamproxy"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,14 +108,10 @@ func liveUseRealHome(t *testing.T) {
 	if realHome == "" {
 		t.Skip("live: cannot determine real home directory")
 	}
-	oldHome := os.Getenv("HOME")
-	if oldHome == realHome {
+	if os.Getenv("HOME") == realHome {
 		return
 	}
-	if err := os.Setenv("HOME", realHome); err != nil {
-		t.Fatalf("live: restore HOME: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Setenv("HOME", oldHome) })
+	t.Setenv("HOME", realHome)
 }
 
 // liveConfig is the single entry point for live-test configuration. Once the
@@ -152,6 +149,7 @@ func liveProxy(t *testing.T, cfg *configdomain.Config, routes map[string][]confi
 	}
 	cfg.Routes = routes
 	p := NewProxyWithStatePath(cfg, t.TempDir()+"/state.json")
+	t.Cleanup(func() { upstreamproxy.SetDefaultProxy("") })
 	t.Cleanup(p.Close)
 	for _, name := range needProviders {
 		if p.providers[name] == nil {

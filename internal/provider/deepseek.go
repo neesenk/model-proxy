@@ -1,9 +1,11 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"model-proxy/internal/display"
 	"net/http"
+	"regexp"
 	"strconv"
 	"time"
 )
@@ -44,26 +46,10 @@ func init() {
 // AuthHeaders injects the API key as BOTH Authorization: Bearer (OpenAI endpoint)
 // and x-api-key (Anthropic endpoint), so one provider config serves both protocols.
 // Overrides ApiKeyBase.AuthHeaders (which only sets Bearer + deletes x-api-key).
-func (p *DeepSeekProvider) AuthHeaders(req *http.Request) error {
-	key, err := p.LoadKey()
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("x-api-key", key)
-	return nil
-}
+func (p *DeepSeekProvider) AuthHeaders(req *http.Request) error { return p.dualAuthHeaders(req) }
 
-// RewriteRequest is a no-op: the proxy selects the upstream base URL by protocol
-// (anthropic_base_url for /messages, baseURL/openai_base_url otherwise). DeepSeek
-// customizes only auth (see AuthHeaders).
-func (p *DeepSeekProvider) RewriteRequest(targetURL string, body []byte, path string) (string, []byte) {
-	return targetURL, body
-}
-
-func (p *DeepSeekProvider) Logout() error { return p.DeleteKey() }
-func (p *DeepSeekProvider) FetchModels() ([]string, error) {
-	return fetchModelsBearer(p.cfg, p.AuthHeaders)
+func (p *DeepSeekProvider) FetchModels(ctx context.Context) ([]string, error) {
+	return fetchModelsBearerContext(ctx, p.cfg, p.AuthHeaders)
 }
 
 // Quota GETs /user/balance and parses the per-currency balance windows.
@@ -114,4 +100,32 @@ func ParseDeepseekQuota(body []byte) *QuotaSnapshot {
 		})
 	}
 	return s
+}
+
+// DeepSeekErrorTranslator renders DeepSeek's error dialect into the common faults.
+// DeepSeekProvider embeds it; the forward path reaches it through ErrorTranslator
+// and never names the vendor.
+type DeepSeekErrorTranslator struct{}
+
+// deepseekDeveloperRoleRe reads the body of a chat dialect that predates the OpenAI
+// developer role (the bytes recorded on the wire, commit 3588991b).
+var deepseekDeveloperRoleRe = regexp.MustCompile(`(?i)unknown variant ?["'` + "`" + `]?developer`)
+
+// TranslateError maps one DeepSeek answer to the common fault it means:
+//
+//   - a spent balance: 402 "Insufficient Balance", and the transient 402
+//     余额不足 recorded by decision 66 → a spent quota.
+//   - a chat body carrying the OpenAI developer role is rejected by the serde
+//     deserializer: "Failed to deserialize the JSON body into the target type:
+//     messages[0].role: unknown variant `developer`, expected one of …" → the
+//     developer-role lesson. api.deepseek.com answers it 400 and, on some
+//     surfaces, 422 Unprocessable Entity — the lesson fires on both.
+func (DeepSeekErrorTranslator) TranslateError(reply UpstreamReply) (Translation, bool) {
+	if translation, ok := budgetWording(reply, "insufficient balance", "余额不足"); ok {
+		return translation, true
+	}
+	if !requestShapeStatus(reply.Status) || !deepseekDeveloperRoleRe.Match(reply.Body) {
+		return Translation{}, false
+	}
+	return Translation{Fault: FaultDeveloperRole}, true
 }

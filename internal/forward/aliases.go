@@ -1,15 +1,40 @@
 package forward
 
-import configdomain "model-proxy/internal/config"
+import (
+	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/provider"
+)
 
-// Type aliases keep the moved pipeline code readable; the canonical
-// definitions live in internal/config (same convention as
-// internal/app/config_alias.go).
+// Type aliases keep the pipeline and executor code readable; the canonical
+// definitions live in internal/config and internal/provider.
 type Config = configdomain.Config
-type SelectorConfig = configdomain.SelectorConfig
-type RoutePolicy = configdomain.RoutePolicy
-type RoutingDecision = configdomain.RoutingDecision
 type Scheduling = configdomain.Scheduling
 type Provider = configdomain.Provider
 type RouteTarget = configdomain.RouteTarget
-type GuardConfig = configdomain.GuardConfig
+
+type Fault = provider.Fault
+type Translation = provider.Translation
+type UpstreamReply = provider.UpstreamReply
+type RateLimitDecision = provider.RateLimitDecision
+type RateLimitKind = provider.RateLimitKind
+type CredentialDenialKind = provider.CredentialDenialKind
+
+const (
+	FaultNone             = provider.FaultNone
+	FaultRateLimited      = provider.FaultRateLimited
+	FaultContextOverflow  = provider.FaultContextOverflow
+	FaultModelDenied      = provider.FaultModelDenied
+	FaultAccountDenied    = provider.FaultAccountDenied
+	FaultContentRefusal   = provider.FaultContentRefusal
+	FaultDeveloperRole    = provider.FaultDeveloperRole
+	FaultThinkingAdaptive = provider.FaultThinkingAdaptive
+	FaultGatewayRefused   = provider.FaultGatewayRefused
+
+	RateLimitTransient   = provider.RateLimitTransient
+	RateLimitQuota       = provider.RateLimitQuota
+	RateLimitConcurrency = provider.RateLimitConcurrency
+
+	DenialAuth            = provider.DenialAuth
+	DenialAccountDisabled = provider.DenialAccountDisabled
+	DenialPlanInactive    = provider.DenialPlanInactive
+)

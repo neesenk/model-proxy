@@ -43,7 +43,7 @@ import {
   esc, keyUsageTableHTML, keyCreatedBannerHTML,
   accountProviderKey, quotaUsageFromSec, tokensRangeQuery,
   analyticsGranOptions, analyticsGranularity, analyticsMetricAllowed,
-  requestTableHeadHTML, securityRangeFromSecs, takeoverVariantLabel,
+  requestTableHeadHTML,
   staleDataText, seqGuard,
 } from '../assets/pure.js';
 
@@ -1073,108 +1073,6 @@ test('loadRequests: a superseded list failure paints no error', async () => {
   assert.deepEqual(w.spies.hideRequestsSessionSummary, [[]]);
 });
 
-const SECURITY_STATE = ['securityFilter', 'securityReqSeq', 'securityLimit', 'securityAuditOn', 'securityFeedSkipped',
-  'securityKpiData', 'securityFeedData', 'securityRulesData', 'securityRulesSeq'];
-
-function securityWorld() {
-  const doc = fakeDocument();
-  doc.ids.set('sec-table', element(doc, 'sec-table'));
-  const spawner = guardSpawner();
-  const calls = [];
-  const spies = spyBag(['securityRefreshOk', 'commitSecurityRender']);
-  const refreshFail = [];
-  const app = fragment({
-    state: SECURITY_STATE,
-    fns: ['loadSecurity', 'loadSecurityRules'],
-    deps: {
-      document: doc,
-      ...apiRecorder(calls),
-      esc, securityRangeFromSecs,
-      ...spies.fns,
-      // The real function also decides whether a first-load failure shows an
-      // inline error card; false keeps that branch out of these scenes.
-      securityRefreshFail: (part) => { refreshFail.push([part]); return false; },
-      seqGuard: spawner.seqGuard,
-    },
-    exposes: 'setKind(kind) { securityFilter = { ...securityFilter, kind }; }',
-  });
-  spies.calls.securityRefreshFail = refreshFail;
-  return guardBooked(spawner, declaredGuards(SECURITY_STATE),
-    [(w) => w.app.loadSecurity(), (w) => w.app.loadSecurityRules()], { app, calls, spies: spies.calls });
-}
-
-test('loadSecurity: a superseded audit response lands nowhere', async () => {
-  const w = securityWorld();
-  const stale = w.app.loadSecurity();
-  w.app.setKind('secret'); // the user narrows the feed
-  const latest = w.app.loadSecurity();
-  assert.deepEqual(w.calls.map((c) => c.path), ['/api/security?limit=100', '/api/security?limit=100&kind=secret']);
-  w.calls[1].resolve({ enabled: true, skipped: 2, records: [{ id: 'latest' }], counts: { high: 3 } });
-  await latest;
-  assert.deepEqual(w.app.securityFeedData.records, [{ id: 'latest' }]);
-  assert.deepEqual(w.app.securityKpiData.counts, { high: 3 });
-  assert.equal(w.spies.commitSecurityRender.length, 1);
-  w.calls[0].resolve({ enabled: false, skipped: 99, records: [{ id: 'stale' }], counts: { high: 99 } });
-  await stale;
-  assert.deepEqual(w.app.securityFeedData.records, [{ id: 'latest' }], 'the superseded response must not replace the feed');
-  assert.deepEqual(w.app.securityKpiData.counts, { high: 3 }, '…nor the KPI counts');
-  assert.equal(w.app.securityAuditOn, true, '…nor flip the audit-on flag');
-  assert.equal(w.spies.securityRefreshOk.length, 1);
-  assert.equal(w.spies.commitSecurityRender.length, 1, '…nor commit a render');
-});
-
-test('loadSecurity: a superseded audit failure flags no part', async () => {
-  const w = securityWorld();
-  const stale = w.app.loadSecurity();
-  const latest = w.app.loadSecurity();
-  w.calls[0].reject(new Error('stale boom'));
-  await stale;
-  assert.deepEqual(w.spies.securityRefreshFail, [], 'a superseded failure must not mark the part failed');
-  w.calls[1].reject(new Error('daemon down'));
-  await latest;
-  assert.deepEqual(w.spies.securityRefreshFail, [['security']], 'the latest failure is still reported');
-});
-
-test('loadSecurityRules: a superseded response — success or failure — lands nowhere', async () => {
-  const w = securityWorld();
-  const stale = w.app.loadSecurityRules();
-  const latest = w.app.loadSecurityRules();
-  assert.deepEqual(w.calls.map((c) => c.path), ['/api/security?limit=1000', '/api/security?limit=1000']);
-  w.calls[1].resolve({ records: [{ id: 'latest' }] });
-  await latest;
-  w.calls[0].resolve({ records: [{ id: 'stale' }] });
-  await stale;
-  assert.deepEqual(w.app.securityRulesData.records, [{ id: 'latest' }], 'the superseded response must not replace the leaderboard slice');
-  assert.deepEqual(w.spies.securityRefreshOk, [['rules']]);
-  assert.equal(w.spies.commitSecurityRender.length, 1);
-
-  const failing = securityWorld();
-  const staleFail = failing.app.loadSecurityRules();
-  const latestFail = failing.app.loadSecurityRules();
-  failing.calls[0].reject(new Error('stale boom'));
-  await staleFail;
-  assert.deepEqual(failing.spies.securityRefreshFail, [], 'a superseded failure must not mark the part failed');
-  failing.calls[1].reject(new Error('daemon down'));
-  await latestFail;
-  assert.deepEqual(failing.spies.securityRefreshFail, [['rules']], 'the latest failure is still reported');
-});
-
-test('loadSecurity and loadSecurityRules run side by side — neither retires the other', async () => {
-  // Every Security refresh fires both loaders at once, so their guards must
-  // be independent: a token taken by one is not retired by the other.
-  const w = securityWorld();
-  const audit = w.app.loadSecurity();
-  const rules = w.app.loadSecurityRules();
-  assert.deepEqual(w.calls.map((c) => c.path), ['/api/security?limit=100', '/api/security?limit=1000']);
-  w.calls[1].resolve({ records: [{ id: 'rules' }] });
-  await rules;
-  w.calls[0].resolve({ enabled: true, records: [{ id: 'audit' }] });
-  await audit;
-  assert.deepEqual(w.app.securityRulesData.records, [{ id: 'rules' }], 'the rules slice lands');
-  assert.deepEqual(w.app.securityFeedData.records, [{ id: 'audit' }], 'the audit half lands too');
-  assert.deepEqual(w.spies.commitSecurityRender.length, 2, 'both halves commit');
-});
-
 const MCP_ANALYTICS_PATH = '/api/mcp/analytics?from=1000&to=2000&granularity=hour';
 const MCP_ANALYTICS_STATE = ['mcpAnalyticsData', 'mcpAnalyticsError', 'mcpAnalyticsLoading', 'mcpAnalyticsReqSeq',
   'mcpAllTimeSince'];
@@ -1433,8 +1331,8 @@ function takeoverPreviewWorld() {
       clearTimeout: (id) => { cleared.push(id); },
       ...apiRecorder(calls),
       tkPreviewWriteHTML: (write) => `<p class="code">${esc(write.path)}</p>`,
-      esc, takeoverVariantLabel,
-      client: 'claude', sel: { client: 'claude', mode: 'unified' }, variants: [], multi: false,
+      esc,
+      client: 'claude',
       scopeModel: true, allModels: ['m1'], modelSel: null, scopeMCP: false, hasMCP: false, allMcp: [], mcpSel: null,
       fail: spies.fns.fail,
       window: { innerHeight: 900 },
@@ -1505,7 +1403,7 @@ test('takeover preview: clearing the selection retires the preview in flight (th
 // over the whole of app.js, but it also insists that each seqGuard instance
 // app.js declares belong to one of these worlds: a guard cannot exist here
 // without a test that drives it.
-const WORLDS = [keysWorld, analyticsWorld, accountsWorld, requestsWorld, securityWorld, mcpAnalyticsWorld, takeoverWorld,
+const WORLDS = [keysWorld, analyticsWorld, accountsWorld, requestsWorld, mcpAnalyticsWorld, takeoverWorld,
   yamlLintWorld, takeoverPreviewWorld];
 
 // Sequence counters that stay hand-rolled: id generators and epoch counters
@@ -1519,7 +1417,6 @@ const HANDROLLED_EXEMPT = {
   bodyChunkSeq: 'id generator (chunked-body registry keys) — not a guard',
   liveEventSeq: 'id generator (synthetic keys of standalone event rows) — not a guard',
   tlTipSeq: 'epoch counter of the timeline tooltip: show() bumps it into a new epoch and hide() bumps it WITHOUT starting any request — invalidate-without-restart, an operation seqGuard does not have — and every excerpt fill of one epoch shares that epoch number',
-  tkPreviewSeq: 'the guard of the takeover template-editor preview lives with its modal: the counter is parked on the modal dataset so a reopen can invalidate across functions — moving it onto seqGuard needs a decision on where that instance lives',
 };
 
 // IDENT is an identifier or a property path (`gen`, `state.n`,

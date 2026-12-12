@@ -30,10 +30,10 @@ func TestConversionCapabilities_RejectKnownLosses(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := convertRequestFor([]byte(tc.body), tc.client, tc.target, convertReqOpts{ImageOK: true})
-			unsupported, ok := asUnsupportedConversion(err)
+			_, err := convertRequestFor([]byte(tc.body), tc.client, tc.target, RequestOptions{ImageOK: true})
+			unsupported, ok := AsUnsupported(err)
 			if !ok {
-				t.Fatalf("error = %v, want unsupportedConversionError", err)
+				t.Fatalf("error = %v, want UnsupportedError", err)
 			}
 			if unsupported.Feature != tc.feature || unsupported.ClientProto != tc.client || unsupported.TargetProto != tc.target {
 				t.Fatalf("unsupported = %#v", unsupported)
@@ -45,7 +45,7 @@ func TestConversionCapabilities_RejectKnownLosses(t *testing.T) {
 func TestConversionCapabilities_RejectResponsesCustomToolToAnthropic(t *testing.T) {
 	body := []byte(`{"model":"m","input":"hi","tools":[{"type":"custom","name":"shell"}]}`)
 	err := validateConversionCapabilities(body, "responses", "anthropic")
-	var unsupported *unsupportedConversionError
+	var unsupported *UnsupportedError
 	if !errors.As(err, &unsupported) || unsupported.Feature != "custom_tool" {
 		t.Fatalf("err = %v, want custom_tool unsupported conversion", err)
 	}
@@ -108,7 +108,7 @@ func TestConversionCapabilities_AllowSupportedAndSameProtocol(t *testing.T) {
 		{"openai", "openai", `{"n":4,"logprobs":true,"messages":[]}`},
 	}
 	for _, tc := range tests {
-		if _, err := convertRequestFor([]byte(tc.body), tc.client, tc.target, convertReqOpts{ImageOK: true}); err != nil {
+		if _, err := convertRequestFor([]byte(tc.body), tc.client, tc.target, RequestOptions{ImageOK: true}); err != nil {
 			t.Errorf("%s→%s: %v", tc.client, tc.target, err)
 		}
 	}

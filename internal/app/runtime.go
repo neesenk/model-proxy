@@ -22,7 +22,7 @@ type Runtime struct {
 
 // NewRuntime assembles the runtime: one Proxy, its process-owned services, and
 // the HTTP mux with the Web admin when enabled. configPath/logFile are
-// resolved by the process layer (cli/serve) before assembly so the composition
+// resolved by the process layer (internal/cli) before assembly so the composition
 // root never imports the CLI packages.
 func NewRuntime(cfg *configdomain.Config, configPath, logFile string) *Runtime {
 	proxy := NewProxy(cfg)

@@ -126,7 +126,7 @@ test('UI shell boots against the real backend', async (t) => {
 
 test('every tab renders a non-empty panel', async (t) => {
   if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
-  for (const name of ['requests', 'security', 'analytics', 'config', 'accounts', 'takeover', 'status']) {
+  for (const name of ['requests', 'analytics', 'config', 'accounts', 'takeover', 'status']) {
     await ctx.ev(`document.querySelector('[data-tab="${name}"]').click()`);
     await ctx.waitFor(`#tab-${name} active`, () => ctx.ev(
       `document.getElementById('tab-${name}').classList.contains('active')`));
@@ -328,11 +328,11 @@ test('combobox 菜单滚到底不链动页面，菜单不消失（overscroll con
   await gotoRequestsWithRows();
   await ctx.cdp.setViewport(ctx.tab, 1000, 500);
   try {
-    // Emulation.setDeviceMetricsOverride 的应用是异步的：resize（以及随
-    // 之的 scroll/reflow）事件会在设置后一小段时间才落地，而 resize/
-    // scroll 是 combobox 菜单的合法关闭源——必须等它稳定后再开菜单，
-    // 否则测的是视口切换风暴而不是滚轮链动。
-    await new Promise((r) => setTimeout(r, 600));
+    // Emulation.setDeviceMetricsOverride 的应用是异步的：等视口尺寸真正
+    // 生效并完成两帧布局/resize 后再开菜单，否则测的是视口切换风暴而不是滚轮链动。
+    await ctx.waitFor('viewport resized to 1000x500', () => ctx.ev(
+      `window.innerWidth === 1000 && window.innerHeight === 500`));
+    await ctx.ev(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
     // 打开 Session 菜单（清空输入保证全量列表，focus 展开）。
     const rect = await ctx.ev(`(() => {
       const s = document.getElementById('req-session');
@@ -830,35 +830,6 @@ test('config 页 editor 折叠组开合，表单与 YAML 填充真实配置 (点
   assert.deepEqual(await ctx.pageErrors(), [], 'config 展开不得有 JS 错误');
 });
 
-test('security 页命中行点击展开 analyze，秘密片段掩码 (点击展开族 + guard 链)', async (t) => {
-  if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
-  // 驱动一次带假 AWS key 的请求：guard.secrets 默认 log 档记录审计（不落内容），请求照常转发。
-  const KEY = 'AKIAIOSFODNN7EXAMPLE';
-  const resp = await fetch(`${ctx.baseUrl}/v1/chat/completions`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: `my key is ${KEY}` }] }),
-  });
-  assert.equal(resp.status, 200);
-
-  await ctx.ev(`document.querySelector('[data-tab="security"]').click()`);
-  await ctx.waitFor('security active', () => ctx.ev(
-    `document.getElementById('tab-security').classList.contains('active')`));
-  // feed 出现 aws_access_key_id 命中行（可 analyze 的 .sec-row）。
-  await ctx.waitFor('audit row in feed', () => ctx.ev(
-    `[...document.querySelectorAll('#sec-table tr.sec-row')]
-      .some(tr => tr.innerText.includes('aws_access_key_id'))`));
-  // 点击行 → analyze 展开（explain：定位命中 + 规则身份），秘密片段掩码。
-  await ctx.ev(`[...document.querySelectorAll('#sec-table tr.sec-row')]
-    .find(tr => tr.innerText.includes('aws_access_key_id')).click()`);
-  await ctx.waitFor('explain expanded', () => ctx.ev(
-    `(document.getElementById('sec-table').innerText || '').length > 0
-      && !!document.querySelector('#sec-table .sec-explain, #sec-table [class*="explain" ]')`));
-  const pageText = await ctx.ev(`document.getElementById('tab-security').innerText`);
-  assert.ok(!pageText.includes(KEY), '红线：完整秘密值绝不出现在 UI');
-  assert.ok(pageText.includes('AKIA'), '掩码片段（头4…尾2）应可见');
-  assert.deepEqual(await ctx.pageErrors(), [], 'analyze 展开不得有 JS 错误');
-});
-
 test('status Live 段点击行打开详情弹层并关闭 (弹层族)', async (t) => {
   if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
   // Live 监视已从 Status 迁到 Requests 页（侧栏 Live Requests 导航）。
@@ -1289,75 +1260,6 @@ test('takeover 页：模板表渲染与真实 takeover/restore 闭环 (mutation 
   assert.deepEqual(await ctx.pageErrors(), [], 'takeover flow must not raise JS errors');
 });
 
-test('takeover 模板编辑器：preset 查看/覆盖/校验拒绝/删除恢复 (模态族)', async (t) => {
-  if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
-  await ctx.ev(`document.querySelector('[data-tab="takeover"]').click()`);
-  await ctx.waitFor('takeover table', () => ctx.ev(`!!document.querySelector('[data-tk-edit="claude"]')`));
-
-  // Preset view: read-only textarea with the embedded document.
-  await ctx.ev(`document.querySelector('[data-tk-edit="claude"]').click()`);
-  await ctx.waitFor('template modal open', () => ctx.ev(
-    `document.getElementById('tk-modal').open === true && !!document.getElementById('tk-yaml')`));
-  // Every template opens EDITABLE — including built-in presets (saving
-  // writes the user override; the hint says so).
-  assert.equal(await ctx.ev(`document.getElementById('tk-yaml').hidden`), false);
-  assert.equal(await ctx.ev(`document.getElementById('tk-yaml').readOnly`), false);
-  assert.ok(await ctx.ev(`document.getElementById('tk-yaml').value.includes('ANTHROPIC_BASE_URL')`));
-  // The rendered-config section dry-runs this exact template.
-  await ctx.waitFor('rendered config preview', () => ctx.ev(
-    `(document.getElementById('tk-rendered') || {}).innerHTML.includes('ANTHROPIC_BASE_URL')`));
-
-  // Save As Override → the user template replaces the preset.
-  await ctx.ev(`document.getElementById('tk-save').click()`);
-  await ctx.waitFor('override active server-side', async () => {
-    const r = await fetch(`${ctx.baseUrl}/api/takeover/templates/claude`);
-    return r.ok && (await r.json()).source === 'user';
-  });
-  await ctx.waitFor('table re-rendered with user template', () => ctx.ev(
-    `(() => { const b = document.querySelector('[data-tk-edit="claude"]');
-      return b && b.textContent.trim() === 'Edit'; })()`));
-
-  // Invalid candidate (pi family variant without protocol) is rejected
-  // inline — the backend validates the merged template set fail-closed.
-  await ctx.ev(`document.querySelector('[data-tk-new]').click()`);
-  await ctx.waitFor('new-template modal', () => ctx.ev(
-    `document.getElementById('tk-modal').open === true && !!document.getElementById('tk-name')`));
-  // The Format picker seeds a starter skeleton per format; the placeholder
-  // reference table documents the engine's variable set.
-  assert.equal(await ctx.ev(`document.getElementById('tk-format').value`), 'json');
-  assert.ok(await ctx.ev(`document.getElementById('tk-yaml').value.includes('# Takeover template')`),
-    'starter skeleton prefilled');
-  assert.ok(await ctx.ev(`document.querySelector('#tk-modal details').innerHTML.includes('placeholder')`),
-    'placeholder help rendered');
-  await ctx.ev(`(() => { const f = document.getElementById('tk-format'); f.value = 'toml';
-    f.dispatchEvent(new Event('change')); })()`);
-  assert.ok(await ctx.ev(`document.getElementById('tk-yaml').value.includes('top_keys')`),
-    'toml starter swapped in');
-  await ctx.ev(`(() => { const f = document.getElementById('tk-format'); f.value = 'json';
-    f.dispatchEvent(new Event('change')); })()`);
-  const badYaml = 'file: ~/x.json\nformat: json\nclient: pi\njson:\n  set:\n    env.X: "{{base_url}}"\n';
-  await ctx.ev(`(() => { document.getElementById('tk-name').value = 'pi-broken';
-    document.getElementById('tk-yaml').value = ${JSON.stringify(badYaml)}; })()`);
-  await ctx.ev(`document.getElementById('tk-save').click()`);
-  await ctx.waitFor('validation error inline', () => ctx.ev(
-    `!document.getElementById('tk-msg').hidden && document.getElementById('tk-msg').textContent.includes('protocol')`));
-  await ctx.waitFor('modal still open after rejected save', () => ctx.ev(
-    `document.getElementById('tk-modal').open === true`));
-  await ctx.ev(`document.getElementById('tk-cancel').click()`);
-
-  // Delete the override (confirm modal) → the preset is active again.
-  await ctx.ev(`document.querySelector('[data-tk-edit="claude"]').click()`);
-  await ctx.waitFor('editor reopened', () => ctx.ev(`document.getElementById('tk-modal').open === true`));
-  await ctx.ev(`document.getElementById('tk-delete').click()`);
-  await ctx.waitFor('delete confirm modal', () => ctx.ev(`document.getElementById('confirm-modal').open === true`));
-  await ctx.ev(`document.getElementById('confirm-yes').click()`);
-  await ctx.waitFor('preset restored server-side', async () => {
-    const r = await fetch(`${ctx.baseUrl}/api/takeover/templates/claude`);
-    return r.ok && (await r.json()).source === 'preset';
-  });
-  assert.deepEqual(await ctx.pageErrors(), [], 'template editor flow must not raise JS errors');
-});
-
 test('请求详情 replay 条：常规下拉 + 按模型过滤 + 可读渲染 (mutation 族)', async (t) => {
   if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
   await driveRequest();
@@ -1665,18 +1567,16 @@ test('Models 开关 500 持久化失败:告警且开关保持新态不回退 (sw
   assert.deepEqual(await ctx.pageErrors(), [], 'switch 500 路径不得有 JS 错误');
 });
 
-test('takeover 确认对话框：变体切换驱动预览与执行单位 (表单族)', async (t) => {
+test('takeover 确认对话框：范围与子集切换驱动预览 (表单族)', async (t) => {
   if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
-  // Install a fake pi config so the pi family (multi-variant) is takeoverable.
   const piDir = path.join(ctx.sandbox, 'home', '.pi', 'agent');
   mkdirSync(piDir, { recursive: true });
   writeFileSync(path.join(piDir, 'models.json'), '{}');
   await ctx.ev(`document.querySelector('[data-tab="takeover"]').click()`);
   await ctx.waitFor('takeover table', () => ctx.ev(`!!document.querySelector('.tk-family')`));
-  await ctx.waitFor('pi family offers takeover', () => ctx.ev(
+  await ctx.waitFor('pi row offers takeover', () => ctx.ev(
     `!!document.querySelector('[data-tk-takeover="pi"]')`));
 
-  // One row per family; the config format renders as a small badge.
   const famFormats = () => ctx.ev(`(() => {
     const out = {};
     for (const tr of document.querySelectorAll('#tab-takeover tbody tr')) {
@@ -1691,130 +1591,48 @@ test('takeover 确认对话框：变体切换驱动预览与执行单位 (表单
     return h.opencode === 'json' && h.pi === 'json' && h.codex === 'toml';
   });
 
-  // The pi family Takeover opens the confirm dialog with the auto variant
-  // preselected; its preview shows the openai provider entry.
   await ctx.ev(`document.querySelector('[data-tk-takeover="pi"]').click()`);
-  await ctx.waitFor('dialog open with auto variant chip pressed', () => ctx.ev(
+  await ctx.waitFor('dialog open with preview rendered', () => ctx.ev(
     `document.getElementById('tk-run-modal').open === true`
-    + ` && !!document.querySelector('[data-tkr-variant-chip="pi-openai"][aria-pressed="true"]')`));
-  await ctx.waitFor('preview shows the openai provider entry', () => ctx.ev(
-    `document.getElementById('tkr-writes').innerHTML.includes('pi-openai')`));
+    + ` && document.getElementById('tkr-writes').innerHTML.includes('anthropic-messages')`));
 
-  // Picking another variant re-resolves the preview server-side (exact
-  // template pin) and moves the preview to that variant's provider entry.
-  await ctx.ev(`document.querySelector('[data-tkr-variant-chip="pi-responses"]').click()`);
-  await ctx.waitFor('preview switched to the responses variant', () => ctx.ev(
-    `document.getElementById('tkr-writes').innerHTML.includes('pi-responses')`));
-
-  // Scope checkboxes: unchecking mcp narrows the preview to the model part
-  // (families without an MCP block render no mcp checkbox — skip then).
   const hasMcpChip = await ctx.ev(`document.querySelector('[data-tkr-scope="mcp"]') !== null`);
   if (hasMcpChip) {
     await ctx.ev(`document.querySelector('[data-tkr-scope="mcp"]').click()`);
     await ctx.waitFor('mcp chip off preview', () => ctx.ev(
-      `(() => { const w = document.getElementById('tkr-writes');
-        return !w.innerHTML.includes('mcpServers'); })()`));
+      `!document.getElementById('tkr-writes').innerHTML.includes('mcpServers')`));
     await ctx.ev(`document.querySelector('[data-tkr-scope="mcp"]').click()`);
     await ctx.waitFor('mcp chip on preview', () => ctx.ev(
       `document.getElementById('tkr-writes').innerHTML.includes('mcpServers')`));
-    // Subset chip: pick only one MCP server; the preview narrows to it.
-    // Per-server chips come from the real /api/takeover mcp surface — the
-    // fixture configures two gateway servers (uiboot.mjs mcp:), so the
-    // narrowing assertion always runs.
     const mcpChipCount = await ctx.ev(`document.querySelectorAll('[data-tkr-mcp]').length`);
     assert.ok(mcpChipCount > 1,
-      `takeover dialog must expose ≥2 MCP subset chips (fixture has 2 servers; got ${mcpChipCount})`);
+      `takeover dialog must expose ≥2 MCP subset chips (got ${mcpChipCount})`);
     await ctx.ev(`(() => { const chips = document.querySelectorAll('[data-tkr-mcp]');
       for (let i = 1; i < chips.length; i++) chips[i].click(); })()`);
     await ctx.waitFor('mcp subset preview narrows', () => ctx.ev(
       `(() => { const w = document.getElementById('tkr-writes');
-        // 模板字面量里 \\d/\\. /\\/ 会被吞成 d/./ /：正则里的反斜杠必须双写，
-        // 否则送进页面的表达式是非法正则（Invalid regular expression flags）。
         const m = w.innerHTML.match(/127\\.0\\.0\\.1:\\d+\\/mcp\\/[a-z0-9-]+/g) || [];
         return m.length > 0 && new Set(m).size === 1; })()`));
   }
 
-  // Model chips toggle too (regression: dataset key mismatch made model
-  // chips no-ops) — deselect one model and the preview loses it.
   const modelChips = await ctx.ev(`document.querySelectorAll('[data-tkr-model]').length`);
-  if (modelChips > 0) {
-    const before = await ctx.ev(`(() => { const w = document.getElementById('tkr-writes');
-      return (w.innerHTML.match(/127[.]0[.]0[.]1:\\d+\\/v1\\/chat\\/completions|glm-5/g) || []).length; })()`);
-    await ctx.ev(`document.querySelector('[data-tkr-model]').click()`);
-    await new Promise(r => setTimeout(r, 600));
-    const after = await ctx.ev(`(() => { const w = document.getElementById('tkr-writes');
-      return (w.innerHTML.match(/127[.]0[.]0[.]1:\\d+\\/v1\\/chat\\/completions|glm-5/g) || []).length; })()`);
-    // toggling a model off must CHANGE the rendered preview (the sandbox
-    // route table has few models, so any change proves the chip works)
-    assert.notEqual(after, before, 'model chip toggle must change the preview');
-    // Restore the model: the split step below partitions the SELECTED
-    // models — leaving m1 deselected drops every variant and nothing
-    // partitions.
-    await ctx.ev(`document.querySelector('[data-tkr-model]').click()`);
-  }
+  assert.ok(modelChips > 0, 'takeover preview must expose at least one [data-tkr-model] chip');
+  const countPreviewMatches = () => ctx.ev(`(() => { const w = document.getElementById('tkr-writes');
+    return (w.innerHTML.match(/glm-5/g) || []).length; })()`);
+  const before = await countPreviewMatches();
+  await ctx.ev(`document.querySelector('[data-tkr-model]').click()`);
+  await ctx.waitFor('model chip toggle changes preview', async () => (await countPreviewMatches()) !== before);
+  await ctx.ev(`document.querySelector('[data-tkr-model]').click()`);
+  await ctx.waitFor('model chip restore returns preview count', async () => (await countPreviewMatches()) === before);
 
-  // The split option previews the partition: m1 is openai-native, so split
-  // assigns it to pi-openai alone — variants with no models are dropped
-  // (no empty provider entries), exactly like the run would. Write count =
-  // models.json + the family's MCP block when its scope is on.
-  await ctx.ev(`document.querySelector('[data-tkr-variant-chip="split"]').click()`);
-  await ctx.waitFor('split preview shows the partition', () => ctx.ev(
-    `(() => { const w = document.getElementById('tkr-writes');
-      return w.innerHTML.includes('pi-openai') && !w.innerHTML.includes('pi-responses')
-        && w.querySelectorAll('.tk-write').length === ${hasMcpChip ? 2 : 1}; })()`));
-
-  // Cancel — nothing was written.
   await ctx.ev(`document.getElementById('tkr-no').click()`);
   assert.equal(await ctx.ev(`document.getElementById('tk-run-modal').open`), false);
 
-  // Variant rows are gone entirely — one row per family, no stray templates.
-  const familyRows = await ctx.ev(`[...document.querySelectorAll('#tab-takeover tbody tr')]
-    .map((tr) => tr.querySelector('.tk-fam-name')?.textContent || '(missing family)')`);
-  assert.deepEqual(familyRows, [
-    'claude', 'codex', 'gemini-cli', 'hermes', 'kimi',
-    'opencode', 'pi', 'stepcode', 'workbuddy', 'zcode',
-  ], 'exactly one row per built-in family, with no variant or duplicate rows');
+  const clientRows = await ctx.ev(`[...document.querySelectorAll('#tab-takeover tbody tr')]
+    .map((tr) => tr.querySelector('.tk-fam-name')?.textContent || '(missing)')`);
+  assert.deepEqual(clientRows, ['claude', 'codex', 'kimi', 'opencode', 'pi'],
+    'exactly 5 built-in client rows');
   assert.deepEqual(await ctx.pageErrors(), [], 'dialog flow must not raise JS errors');
-});
-
-// template editor draft preview: editing the YAML textarea re-renders the
-// UNSAVED draft (debounced auto + manual Refresh), while the saved template
-// stays untouched on disk until Save.
-test('takeover 模板编辑器：草稿实时预览（未保存编辑即时渲染）', async (t) => {
-  if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
-  await ctx.ev(`document.querySelector('[data-tab="takeover"]').click()`);
-  await ctx.waitFor('takeover table', () => ctx.ev(`!!document.querySelector('.tk-family')`));
-  await ctx.ev(`document.querySelector('[data-tk-edit="claude"]').click()`);
-  await ctx.waitFor('editor open with rendered preview', () => ctx.ev(
-    `document.getElementById('tk-modal').open === true`
-    + ` && !!document.getElementById('tk-rendered')`));
-  await ctx.waitFor('initial preview renders the saved template', () => ctx.ev(
-    `(document.getElementById('tk-rendered').textContent || '').includes('ANTHROPIC_BASE_URL')`));
-  // Refresh (manual draft trigger) exists.
-  assert.equal(await ctx.ev(`!!document.getElementById('tk-refresh-draft')`), true,
-    'draft Refresh button present');
-  // Edit the YAML (input event): the debounced draft preview must carry the
-  // unsaved marker — rendered through template_body, not the disk template.
-  const NL = 'String.fromCharCode(10)';
-  await ctx.ev(
-    `"use strict"; (() => { const ta = document.getElementById("tk-yaml");` +
-    ` const lines = ta.value.split(${NL}).map(l =>` +
-    ` l.trim().startsWith("env.ANTHROPIC_BASE_URL:") ? l + ${NL} + "    env.E2E_DRAFT_MARKER: live" : l);` +
-    ` ta.value = lines.join(${NL}); ta.dispatchEvent(new Event("input")); })()`);
-  await ctx.waitFor('draft preview carries the unsaved marker', () => ctx.ev(
-    `(document.getElementById('tk-rendered').textContent || '').includes('E2E_DRAFT_MARKER')`),
-    6000);
-  // The disk template is untouched (the draft never saves): reopening the
-  // editor shows the saved doc without the marker.
-  await ctx.ev(`document.getElementById('tk-cancel').click()`);
-  await ctx.ev(`document.querySelector('[data-tk-edit="claude"]').click()`);
-  await ctx.waitFor('reopened editor renders the SAVED template', () => ctx.ev(
-    `(document.getElementById('tk-rendered').textContent || '').includes('ANTHROPIC_BASE_URL')`));
-  assert.equal(await ctx.ev(
-    `(document.getElementById('tk-rendered').textContent || '').includes('E2E_DRAFT_MARKER')`),
-    false, 'draft edits must not persist without Save');
-  await ctx.ev(`document.getElementById('tk-cancel').click()`);
-  assert.deepEqual(await ctx.pageErrors(), [], 'editor draft flow must not raise JS errors');
 });
 
 // admin-auth modal: dismissing it with Esc must resolve the boot promise —
@@ -2422,7 +2240,7 @@ test('MCP Live 会话下拉不受跨流在途 /api/sessions 迟到响应污染 (
 //（canonical 重写/hashchange 回写）才允许 replace（mirrorHash）。本测试
 // 钉住三个此前漏掉的写入点：MCP 子标签、Security 过滤器、Accounts
 // provider 选择。
-test('MCP 子标签 / Security 过滤 / Accounts provider 选择进浏览器历史，Back 逐级回退 (导航族)', async (t) => {
+test('MCP 子标签 / Accounts provider 选择进浏览器历史，Back 逐级回退 (导航族)', async (t) => {
   if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
   // Feed /api/mcp a minimal, deterministic server+route surface (the serve's
   // real mcp: config differs from what this navigation test wants to pin —
@@ -2461,26 +2279,6 @@ test('MCP 子标签 / Security 过滤 / Accounts provider 选择进浏览器历�
     const v = document.getElementById('mcp-servers-view');
     return !!v && !v.hidden;
   })()`), 10000);
-  // --- Security filter: kind select pushes; Back resets the filter ---
-  await ctx.ev(`document.querySelector('[data-tab="security"]').click()`);
-  await ctx.waitFor('security tab active', () => ctx.ev(
-    `document.getElementById('tab-security').classList.contains('active')`));
-  await ctx.waitFor('sec-kind mounted', () => ctx.ev(
-    `!!document.getElementById('sec-kind') && document.getElementById('sec-kind').value === ''`), 8000);
-  await ctx.ev(`(() => {
-    const s = document.getElementById('sec-kind');
-    s.value = 'secret';
-    s.dispatchEvent(new Event('change'));
-  })()`);
-  await ctx.waitFor('kind filter hash pushed', () => ctx.ev(
-    `location.hash === '#security?kind=secret'`), 8000);
-  await ctx.ev(`history.back()`);
-  // Chrome's same-document form restore can roll the select back to the
-  // pushed snapshot (no JS events); the guard re-asserts the reset filter.
-  await ctx.waitFor('back returns to unfiltered security', () => ctx.ev(`(() => {
-    if (location.hash !== '#security') return false;
-    return document.getElementById('sec-kind').value === '';
-  })()`), 10000);
   // --- Accounts provider: pick pushes; Back returns to the bare list ---
   await ctx.ev(`document.querySelector('[data-tab="accounts"]').click()`);
   await ctx.waitFor('accounts tab active', () => ctx.ev(
@@ -2516,7 +2314,7 @@ test('MCP 子标签 / Security 过滤 / Accounts provider 选择进浏览器历�
   // intermediate state, so it is correctly absent from history. The next
   // Back steps out of the tab entirely.
   await ctx.waitFor('back steps out of accounts tab', () => ctx.ev(
-    `location.hash === '#security'`), 10000);
+    `location.hash === '#mcp/servers'`), 10000);
   assert.deepEqual(await ctx.pageErrors(), [], '导航契约不得有 JS 错误');
   } finally {
     await ctx.ev(`window.fetch = window.__origFetch; delete window.__origFetch;`);

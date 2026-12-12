@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"io/fs"
 	"net"
 	"net/http"
@@ -10,7 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"model-proxy/internal/appapi"
+	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/observe/requestlog"
+	observestats "model-proxy/internal/observe/stats"
 	"model-proxy/internal/webauth"
 )
 
@@ -20,11 +23,72 @@ const (
 	maxAdminSessionCookieLen = 3800
 )
 
-// Options supplies the application ports and immutable presentation inputs for
+// readAPI and commandAPI are package-private seams satisfied by *AdminService;
+// production always passes Options.Service while handler unit tests can inject
+// lightweight stubs via the unexported reads/commands fields.
+type readAPI interface {
+	Dashboard(time.Time) Dashboard
+	LogFile() string
+	RequestLogDirectory() string
+	RequestLogQueries() RequestLogQueries
+	Accounts() []ProviderAccounts
+	Tokens(from, to int64) ([]TokenUsage, error)
+	Agents(from, to int64) ([]AgentUsage, error)
+	StatsSince() int64
+	MCPStatsSince() int64
+	Stats(StatsQuery) ([]observestats.Bucket, error)
+	AgentStats(AgentStatsQuery) ([]observestats.AgentBucket, error)
+	Analytics(AnalyticsQuery) ([]observestats.AnalyticsBucket, error)
+	AnalyticsAgentNames(AnalyticsQuery) []string
+	Pricing() PricingSnapshot
+	Pins() []Pin
+	ConfigDocument() (ConfigDocument, error)
+	ModelsDocument() ModelsDocument
+	Presets() []configdomain.Preset
+	MCPSurface() MCPSurface
+	MCPAnalytics(MCPAnalyticsQuery) (MCPAnalyticsResult, error)
+	TakeoverSurface() (TakeoverSurface, error)
+	PreviewTakeover(req TakeoverRunRequest, managedOnly bool) (TakeoverPreview, error)
+}
+
+type commandAPI interface {
+	APIKeys() (KeysResult, error)
+	CreateAPIKey(label string) (APIKeyCreated, error)
+	SetAPIKeyLabel(id, label string) error
+	RevokeAPIKey(id string) error
+	APIKeyUsage(id string, from, to time.Time) ([]requestlog.KeyUsageEntry, error)
+	ResetStats() error
+	RefreshQuota(provider string) bool
+	QuotaProviderKnown(provider string) bool
+	ResetHealth(provider string) ([]string, int, error)
+	FreezeHealth(provider string) ([]string, error)
+	SetModelDisabled(provider, model string, disabled bool) error
+	SetPin(route, provider string, ttl time.Duration) (Pin, bool)
+	ClearPin(route string) bool
+	SaveConfig([]byte) error
+	ValidateConfig([]byte) []ValidationIssue
+	EditConfig(EditRequest) error
+	AddAccount(context.Context, string, AccountInput) (MutationResult, error)
+	ProbeAccount(context.Context, string, string) (ProbeResult, error)
+	RemoveAccount(string, string) (MutationResult, error)
+	RenameAccount(string, string, string) (MutationResult, error)
+	BeginLogin(context.Context, string, string) (LoginStart, error)
+	AddProvider(ctx context.Context, request ProviderAddRequest) (ProviderAddResult, error)
+	DeleteProvider(ctx context.Context, name string) (ProviderDeleteResult, error)
+	PreviewProviderModels(ctx context.Context, request ProviderModelsPreviewRequest) ([]string, error)
+	PrepareModelsRefresh(ctx context.Context, provider string, force bool) (ModelsRefreshResult, ModelsRefreshJob, error)
+	ProbeMCP(ctx context.Context, name string) (MCPProbeResult, error)
+	RunTakeover(req TakeoverRunRequest) (TakeoverRunResult, error)
+	RestoreTakeover(client string) (TakeoverRestoreResult, error)
+	Replay(ctx context.Context, id, provider string) (ReplayResult, error)
+	TestRoute(ctx context.Context, model string) (RouteTestResult, error)
+	PullModelsCatalog(ctx context.Context) (ModelsCatalogPull, error)
+}
+
+// Options supplies the admin service and immutable presentation inputs for
 // an admin server. It intentionally contains no composition-root type.
 type Options struct {
-	Reads     appapi.ReadAPI
-	Commands  appapi.CommandAPI
+	Service   *AdminService
 	Version   string
 	Assets    fs.FS
 	AssetRoot string
@@ -47,12 +111,15 @@ type Options struct {
 	// Source) lets reload-swapped config generations and token revocation take
 	// effect without rebuilding the transport.
 	AdminAuth func() *webauth.Source
+
+	reads    readAPI
+	commands commandAPI
 }
 
 // Server serves the admin UI and its JSON API.
 type Server struct {
-	reads         appapi.ReadAPI
-	commands      appapi.CommandAPI
+	reads         readAPI
+	commands      commandAPI
 	events        http.HandlerFunc
 	adminAuth     func() *webauth.Source
 	version       string
@@ -72,8 +139,17 @@ type adminAuthSnapshot struct {
 }
 
 func New(opts Options) (*Server, error) {
-	if err := appapi.RequirePorts(opts.Reads, opts.Commands); err != nil {
-		return nil, err
+	reads, commands := opts.reads, opts.commands
+	if opts.Service != nil {
+		if reads == nil {
+			reads = opts.Service
+		}
+		if commands == nil {
+			commands = opts.Service
+		}
+	}
+	if reads == nil || commands == nil {
+		return nil, errors.New("web AdminService is nil")
 	}
 	assets := opts.Assets
 	if assets == nil {
@@ -83,7 +159,7 @@ func New(opts Options) (*Server, error) {
 	if root == "" {
 		root = "assets"
 	}
-	return &Server{reads: opts.Reads, commands: opts.Commands, events: opts.Events, adminAuth: opts.AdminAuth, version: opts.Version, assets: assets, assetRoot: root, logFile: opts.LogFile, browserListen: opts.BrowserListen, tasks: newTaskOwner(), sessions: newSessionStore()}, nil
+	return &Server{reads: reads, commands: commands, events: opts.Events, adminAuth: opts.AdminAuth, version: opts.Version, assets: assets, assetRoot: root, logFile: opts.LogFile, browserListen: opts.BrowserListen, tasks: newTaskOwner(), sessions: newSessionStore()}, nil
 }
 
 func (s *Server) Register(mux *http.ServeMux) {
@@ -341,12 +417,6 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleTakeoverPreview(w, r)
 	case p == "/api/takeover/restore" && r.Method == http.MethodPost:
 		s.handleTakeoverRestore(w, r)
-	case strings.HasPrefix(p, "/api/takeover/templates/") && r.Method == http.MethodGet:
-		s.handleTakeoverTemplateGet(w, r)
-	case strings.HasPrefix(p, "/api/takeover/templates/") && r.Method == http.MethodPut:
-		s.handleTakeoverTemplatePut(w, r)
-	case strings.HasPrefix(p, "/api/takeover/templates/") && r.Method == http.MethodDelete:
-		s.handleTakeoverTemplateDelete(w, r)
 	case p == "/api/keys" && r.Method == http.MethodGet:
 		s.handleAPIKeys(w, r)
 	case p == "/api/keys" && r.Method == http.MethodPost:
@@ -359,20 +429,6 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleAPIKeyRevoke(w, strings.TrimPrefix(p, "/api/keys/"))
 	case p == "/api/sessions" && r.Method == http.MethodGet:
 		s.handleSessions(w, r)
-	case p == "/api/security" && r.Method == http.MethodGet:
-		s.handleSecurity(w, r)
-	case p == "/api/security/explain" && r.Method == http.MethodGet:
-		s.handleSecurityExplain(w, r)
-	case p == "/api/security/blocks" && r.Method == http.MethodGet:
-		s.handleSecurityBlocks(w, r)
-	case p == "/api/security/allowed" && r.Method == http.MethodGet:
-		s.handleSecurityAllowed(w, r)
-	case strings.HasPrefix(p, "/api/security/allowed/") && r.Method == http.MethodDelete:
-		s.handleSecurityDisallow(w, r)
-	case p == "/api/security/adjudications" && r.Method == http.MethodGet:
-		s.handleSecurityAdjudications(w, r)
-	case strings.HasPrefix(p, "/api/security/blocks/") && r.Method == http.MethodDelete:
-		s.handleSecurityUnblock(w, r)
 	case strings.HasPrefix(p, "/api/requests/") && r.Method == http.MethodGet:
 		s.handleRequestDetail(w, r)
 	case p == "/api/config" && r.Method == http.MethodGet:
@@ -423,8 +479,6 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleProviderDelete(w, r)
 	case p == "/api/presets" && r.Method == http.MethodGet:
 		s.handlePresetsList(w, r)
-	case strings.HasPrefix(p, "/api/presets/") && r.Method == http.MethodPost:
-		s.handlePresetAdd(w, r)
 	case strings.HasPrefix(p, "/api/login/") && r.Method == http.MethodPost:
 		s.handleLoginStart(w, r)
 	case strings.HasPrefix(p, "/api/login/") && r.Method == http.MethodGet:

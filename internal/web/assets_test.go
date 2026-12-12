@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -472,10 +473,8 @@ func TestWebAssetsRequestsSessionContract(t *testing.T) {
 		"export function requestTableHeadHTML(",
 		"export function sessionHealthSummary(",
 		"export function chatTurnsSliceHTML(",
-		// Detail meta strip + guard trail card: the labeled-group and
-		// verdict-led rendering (behavioral coverage in jstests).
+		// Detail meta strip: labeled-group rendering (behavioral coverage in jstests).
 		"export function requestMetaHTML(",
-		"export function guardMarksDetailHTML(",
 		"export const CHAT_RECENT = 4;",
 	} {
 		if !strings.Contains(pure, want) {
@@ -521,14 +520,12 @@ func TestWebAssetsRequestsSessionContract(t *testing.T) {
 		"const rawBodyRegistry = new Map();",
 		"renders on first expand",
 		"dropRawBodies(tbl);",
-		// Detail structure: labeled meta strip leads each record, the guard
-		// trail card rides the first record via opts.guard (server-joined
-		// annotations — the frontend never re-derives them). The meta strip
+		// Detail structure: labeled meta strip leads each record. The meta strip
 		// folds pooled provider keys via providerLabel (account display
 		// convention; docs/frontend.md 账号身份显示与改名).
-		"${requestMetaHTML(r, rel, { providerLabel: displayProvider })}${guardCard}",
-		"detailRecordsHTML(cached, { ...relOpts, guard: requestsGuardCache.get(id) })",
-		"detailRecordsHTML(recs, { ...requestRelTimeOpts(id), guard })",
+		"${requestMetaHTML(r, rel, { providerLabel: displayProvider })}",
+		"detailRecordsHTML(cached, relOpts)",
+		"detailRecordsHTML(recs, requestRelTimeOpts(id))",
 		// The chat history expands to a FLAT chunked transcript (parse once,
 		// 25-turn slices appended by the shared scroll loader) — measured
 		// 35KB/340 nodes for the first chunk of an 862-turn session.
@@ -621,10 +618,6 @@ func TestWebAssetsRequestsSessionContract(t *testing.T) {
 		// descendants and a never-scrolling card kills the pin entirely.
 		`<div class="card card-open"><div class="card-body">`,
 		`<div id="live-table"><span class="msg hint">connecting…</span></div>`,
-		// Zoom drag must not capture the pointer on pointerdown: capture
-		// retargets the release + derived click to the SVG root and kills
-		// every plain bar click. Capture belongs to the drag branch only.
-		"do NOT capture here",
 		"svg.setPointerCapture(start.id)",
 		"function syncSessThOffset(",
 		"syncSessThOffset(host);",
@@ -637,6 +630,17 @@ func TestWebAssetsRequestsSessionContract(t *testing.T) {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js missing shared session-view marker %q", want)
 		}
+	}
+	// Zoom drag must not capture the pointer on pointerdown: capture
+	// retargets the release + derived click to the SVG root and kills
+	// every plain bar click. Capture belongs to the drag (pointermove) branch only.
+	downIdx := strings.Index(js, "svg.addEventListener('pointerdown'")
+	moveIdx := strings.Index(js, "svg.addEventListener('pointermove'")
+	if downIdx < 0 || moveIdx <= downIdx {
+		t.Fatalf("app.js missing svg pointerdown/pointermove zoom handlers (down=%d move=%d)", downIdx, moveIdx)
+	}
+	if strings.Contains(js[downIdx:moveIdx], "setPointerCapture") {
+		t.Errorf("app.js pointerdown handler must not call setPointerCapture; capture belongs in pointermove once drag starts")
 	}
 }
 
@@ -837,7 +841,7 @@ func TestWebAssetsMCPTabContract(t *testing.T) {
 	for _, want := range []string{
 		`mcp: document.getElementById('tab-mcp'),`, // panels map entry
 		`if (name === 'mcp') renderMCPTab();`,      // both activate call sites
-		`tab === 'mcp' || tab === 'security'`,      // parseHash whitelist
+		`tab === 'mcp' || tab === 'takeover'`,      // parseHash whitelist
 		`} else if (bootTab === 'mcp') {`,          // boot chain branch
 		`async function renderMCPTab()`,            // renderer exists
 		`apiGet('/api/mcp')`,                       // read surface
@@ -865,7 +869,6 @@ func TestWebAssetsTakeoverTabContract(t *testing.T) {
 	for _, want := range []string{
 		`data-tab="takeover"`,
 		`id="tab-takeover"`,
-		`id="tk-modal"`,
 		`id="tk-run-modal"`,
 	} {
 		if !strings.Contains(indexHTML, want) {
@@ -879,12 +882,10 @@ func TestWebAssetsTakeoverTabContract(t *testing.T) {
 		`} else if (bootTab === 'takeover') {`,                                         // boot chain branch
 		`async function renderTakeoverTab()`,                                           // renderer exists
 		`apiGet('/api/takeover')`,                                                      // read surface
-		`apiPost('/api/takeover', req)`,                                                // run surface (confirm dialog, req = {client, mode, scope, subsets})
+		`apiPost('/api/takeover', req)`,                                                // run surface (confirm dialog, req = {client, scope, subsets})
 		`apiPost('/api/takeover/preview', Object.assign({ managed_only: true }, req))`, // dry-run preview (same req)
-		`apiPost('/api/takeover/preview', body || { client: name, mode: 'unified', managed_only: true });`, // editor preview (disk template, or template_body draft)
-		`apiPost('/api/takeover/restore', { client })`,                                                     // restore surface
-		`/api/takeover/templates/`,                                                                         // template editor surface
-		`retainTab(panel, '.tk-host', loadTakeover)`,                                                       // re-entry guard marker
+		`apiPost('/api/takeover/restore', { client })`,                                 // restore surface
+		`retainTab(panel, '.tk-host', loadTakeover)`,                                   // re-entry guard marker
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js missing %q", want)
@@ -907,8 +908,6 @@ func TestWebAssetsDiagnosticsActionsContract(t *testing.T) {
 		`apiPost('/api/models/catalog/refresh')`,
 		`data-test-route`,
 		`data-replay-id`,
-		// Historical Shadow records remain visible but are never replayable.
-		`if (id.startsWith('shadow-')) return '';`,
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js missing %q", want)
@@ -922,5 +921,23 @@ func TestWebAssetsDiagnosticsActionsContract(t *testing.T) {
 		if strings.Contains(js, unwanted) || strings.Contains(indexHTML, unwanted) {
 			t.Errorf("web assets retain removed feature marker %q", unwanted)
 		}
+	}
+}
+
+// The browser e2e suites each start their own browser and serve stack, and
+// node runs test files concurrently by default — which is why the documented
+// on-demand gate passes --test-concurrency=1 (docs/engineering/testing.md
+// 「UI 浏览器 e2e」). The Go driver must serialize them the same way whenever
+// MP_UI_E2E turns them on, and stay plainly concurrent otherwise.
+func TestJSTestArgsSerializeBrowserE2E(t *testing.T) {
+	t.Parallel()
+
+	files := []string{"jstests/a.test.mjs", "jstests/uie2e.test.mjs"}
+	if got := jsTestArgs(files, false); !reflect.DeepEqual(got, []string{"--test", files[0], files[1]}) {
+		t.Fatalf("args without browser e2e = %v", got)
+	}
+	want := []string{"--test", "--test-concurrency=1", files[0], files[1]}
+	if got := jsTestArgs(files, true); !reflect.DeepEqual(got, want) {
+		t.Fatalf("args with browser e2e = %v, want %v", got, want)
 	}
 }

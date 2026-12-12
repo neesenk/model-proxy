@@ -1,9 +1,6 @@
 package provider
 
 import (
-	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -55,53 +52,6 @@ func TestEstimateExhaustionEta(t *testing.T) {
 		if got := EstimateExhaustionEta(tc.prev, tc.cur, tc.maxGap); !got.IsZero() {
 			t.Errorf("%s: eta = %v, want zero (no prediction)", tc.name, got)
 		}
-	}
-}
-
-func TestDecorateExhaustionEta(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	stateDir := filepath.Join(home, ".model-proxy")
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	asOf := time.Now().Add(-10 * time.Minute).UTC()
-	body := fmt.Sprintf(`{"providers":{"zhipu":{"billing":1,"remaining_pct":0.9,"as_of":%q,"windows":[`+
-		`{"Label":"Weekly tokens","Kind":"tokens","Used":100,"Total":1000,"RemainingPct":0.9,"Ultimate":true}`+
-		`]}}}`, asOf.Format(time.RFC3339Nano))
-	if err := os.WriteFile(filepath.Join(stateDir, "quota_state.json"), []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// Live-fetched CLI snapshot: no AsOf (parsers don't set it), used 300.
-	// rate = 200/600s → remaining 700 → eta ≈ now + 35m.
-	s := &QuotaSnapshot{Billing: BillingPlan, Windows: []QuotaWindow{etaWindow(300, 1000)}}
-	DecorateExhaustionEta("zhipu", s)
-	if s.ExhaustionEta.IsZero() {
-		t.Fatal("DecorateExhaustionEta: no prediction from a valid persisted baseline")
-	}
-	if d := time.Until(s.ExhaustionEta); d < 34*time.Minute || d > 36*time.Minute {
-		t.Errorf("eta in %v, want ~35m", d)
-	}
-
-	// Unknown provider / missing file / error snapshot → no prediction, no error.
-	noBase := &QuotaSnapshot{Billing: BillingPlan, Windows: []QuotaWindow{etaWindow(300, 1000)}}
-	DecorateExhaustionEta("deepseek", noBase)
-	if !noBase.ExhaustionEta.IsZero() {
-		t.Errorf("unknown provider: eta = %v, want zero", noBase.ExhaustionEta)
-	}
-	errSnap := &QuotaSnapshot{Err: "not logged in"}
-	DecorateExhaustionEta("zhipu", errSnap)
-	if !errSnap.ExhaustionEta.IsZero() {
-		t.Errorf("error snapshot: eta = %v, want zero", errSnap.ExhaustionEta)
-	}
-
-	// Stale persisted baseline (as_of 1h ago > 15m gap) → no prediction.
-	stale := &QuotaSnapshot{Billing: BillingPlan, Windows: []QuotaWindow{etaWindow(300, 1000)}}
-	stale.AsOf = time.Now()
-	old := EstimateExhaustionEta(&QuotaSnapshot{AsOf: time.Now().Add(-time.Hour), Windows: stale.Windows}, stale, DefaultEtaMaxGap)
-	if !old.IsZero() {
-		t.Errorf("stale baseline: eta = %v, want zero", old)
 	}
 }
 

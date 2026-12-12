@@ -2,12 +2,9 @@ package providerbuild
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"model-proxy/internal/accounts"
-	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/provider"
 )
 
@@ -62,41 +59,6 @@ func TestBuildProviders_UnrollsOAuthPool(t *testing.T) {
 	}
 	if vids := built.PoolIndex["aqp"]; len(vids) != 2 || built.ParentOf[vidA] != "aqp" || built.ParentOf[vidB] != "aqp" {
 		t.Fatalf("poolIndex/parentOf wrong: %v / %v", built.PoolIndex, built.ParentOf)
-	}
-	if accts := built.PoolAccounts["aqp"]; len(accts) != 2 {
-		t.Fatalf("poolAccounts = %+v, want 2 entries", accts)
-	}
-	// Guard secrets: one SSO cookie per account, labeled by virtual id.
-	cookies := map[string]string{}
-	for _, sec := range built.OAuthSecrets {
-		cookies[sec.Label] = sec.Value
-	}
-	if cookies["oauth:"+vidA] != "SSO_C=one" || cookies["oauth:"+vidB] != "SSO_C=two" {
-		t.Fatalf("oauth secrets = %v", cookies)
-	}
-}
-
-// TestBuildProviders_OAuthLegacyFileStaysBareName: without a pool, the legacy
-// single-account <name>_oauth_auth.json keeps serving under the bare name (the
-// historical pre-pool behavior — the migration to a pool happens lazily on the
-// first login).
-func TestBuildProviders_OAuthLegacyFileStaysBareName(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	credDir := filepath.Join(home, ".model-proxy")
-	os.MkdirAll(credDir, 0o700)
-	os.WriteFile(filepath.Join(credDir, "codex_oauth_auth.json"),
-		[]byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"at","refresh_token":"rt"}}`), 0o600)
-
-	built := BuildProviders(poolConfig("codex"), poolStore(t), testBuildOpts())
-	if built.Providers["codex"] == nil {
-		t.Fatal("legacy codex file must keep the bare-name instance")
-	}
-	if len(built.PoolIndex) != 0 {
-		t.Fatalf("no pool file → no pool index, got %v", built.PoolIndex)
-	}
-	if len(built.OAuthSecrets) == 0 {
-		t.Fatal("legacy oauth secrets must still join the guard set")
 	}
 }
 
@@ -173,73 +135,5 @@ func TestPoolOAuthStore_SaveReplacesOnlyOwnAccount(t *testing.T) {
 	}
 	if blob, err := slotA.Load(); err != nil || blob != nil {
 		t.Fatalf("removed account must read as absent, got %s, %v", blob, err)
-	}
-}
-
-// TestCollectOAuthSecrets_PoolEnumeratesPerAccount: the guard refresh loop's
-// collector reads POOLED OAuth credentials per account (labeled by virtual
-// id) and falls back to the legacy file only for pool-less providers.
-func TestCollectOAuthSecrets_PoolEnumeratesPerAccount(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	store := poolStore(t)
-	// Pooled codex: two accounts, codex-shaped blobs (three tokens each).
-	writeCodexOAuthBlob := func(accountID, access string) accounts.Account {
-		blob, err := json.Marshal(map[string]any{
-			"auth_mode": "chatgpt",
-			"tokens": map[string]string{
-				"access_token": access, "refresh_token": "rt-" + accountID, "id_token": "id-" + accountID,
-				"account_id": accountID,
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return accounts.Account{
-			ID: accounts.OAuthAccountID(accountID), Kind: accounts.AccountKindOAuth,
-			Label: accountID, OAuth: blob, AddedAt: "2026-07-15T00:00:00Z",
-		}
-	}
-	pool := accounts.Pool{Version: 1, Accounts: []accounts.Account{
-		writeCodexOAuthBlob("acct-1", "at-1"),
-		writeCodexOAuthBlob("acct-2", "at-2"),
-	}}
-	if err := store.Save("codex", "codex", pool); err != nil {
-		t.Fatal(err)
-	}
-	// Pool-less aqp: legacy single-account file.
-	credDir := accounts.HomeDir() + "/.model-proxy"
-	os.MkdirAll(credDir, 0o700)
-	os.WriteFile(credDir+"/aqp_oauth_auth.json",
-		[]byte(`{"account_id":"legacy@x.com","sso_session_cookie":"SSO_C=legacy"}`), 0o600)
-
-	cfg := poolConfig("codex", "aqp")
-	cfg.Providers["codex"] = configdomain.Provider{OpenAIBaseURL: "http://x", Provider: "codex"}
-	// codex emits THREE tokens per account under one label — collect sets.
-	got := map[string]map[string]bool{}
-	for _, sec := range CollectOAuthSecrets(cfg, testBuildOpts()) {
-		if got[sec.Label] == nil {
-			got[sec.Label] = map[string]bool{}
-		}
-		got[sec.Label][sec.Value] = true
-	}
-	vid1 := "codex#" + accounts.OAuthAccountID("acct-1")
-	vid2 := "codex#" + accounts.OAuthAccountID("acct-2")
-	for label, want := range map[string][]string{
-		"oauth:" + vid1: {"at-1", "rt-acct-1", "id-acct-1"},
-		"oauth:" + vid2: {"at-2", "rt-acct-2", "id-acct-2"},
-		"oauth:aqp":     {"SSO_C=legacy"},
-	} {
-		set := got[label]
-		if set == nil || len(set) != len(want) {
-			t.Fatalf("secret[%s] = %v, want %v", label, set, want)
-		}
-		for _, v := range want {
-			if !set[v] {
-				t.Errorf("secret[%s] missing %q (has %v)", label, v, set)
-			}
-		}
-	}
-	if len(got) != 3 {
-		t.Fatalf("labels = %v, want exactly the three per-account/oauth labels", got)
 	}
 }

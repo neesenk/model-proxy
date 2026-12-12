@@ -1,9 +1,6 @@
 package runtime
 
-import (
-	"sort"
-	"time"
-)
+import "time"
 
 // RestoreSticky merges a detached persisted sticky snapshot into the current
 // generation. Restore is a boot-time operation and therefore is not generation
@@ -56,17 +53,6 @@ func (m *Manager) RestoreHealth(health map[string]PersistedHealth, now time.Time
 				}
 			}
 		}
-		for model, params := range persisted.ParamBlock {
-			key := ModelKey{Provider: name, Model: model}
-			blocked := m.paramBlock[key]
-			if blocked == nil {
-				blocked = make(map[string]bool)
-				m.paramBlock[key] = blocked
-			}
-			for _, param := range params {
-				blocked[param] = true
-			}
-		}
 	}
 }
 
@@ -93,14 +79,11 @@ func (m *Manager) SnapshotForPersist(routeKeys map[string]bool, now time.Time) P
 
 func (m *Manager) snapshotHealthLocked(now time.Time) map[string]PersistedHealth {
 	out := make(map[string]PersistedHealth)
-	names := make(map[string]bool, len(m.health)+len(m.modelLocks)+len(m.paramBlock))
+	names := make(map[string]bool, len(m.health)+len(m.modelLocks))
 	for name := range m.health {
 		names[name] = true
 	}
 	for key := range m.modelLocks {
-		names[key.Provider] = true
-	}
-	for key := range m.paramBlock {
 		names[key.Provider] = true
 	}
 
@@ -115,7 +98,7 @@ func (m *Manager) snapshotHealthLocked(now time.Time) map[string]PersistedHealth
 			}
 		}
 		if persisted.RateLimitedUntil.IsZero() && persisted.CircuitOpenUntil.IsZero() && !persisted.Frozen {
-			if !hasModelState(name, m.modelLocks, m.paramBlock) {
+			if !hasModelLocks(name, m.modelLocks) {
 				continue
 			}
 		}
@@ -130,37 +113,15 @@ func (m *Manager) snapshotHealthLocked(now time.Time) map[string]PersistedHealth
 		persisted.ModelLocks[key.Model] = entry.lockedUntil
 		out[key.Provider] = persisted
 	}
-	for key, values := range m.paramBlock {
-		if len(values) == 0 {
-			continue
-		}
-		persisted := out[key.Provider]
-		if persisted.ParamBlock == nil {
-			persisted.ParamBlock = make(map[string][]string)
-		}
-		params := make([]string, 0, len(values))
-		for param := range values {
-			params = append(params, param)
-		}
-		sort.Strings(params)
-		persisted.ParamBlock[key.Model] = params
-		out[key.Provider] = persisted
-	}
 	return out
 }
 
-func hasModelState(
+func hasModelLocks(
 	providerName string,
 	locks map[ModelKey]*modelLock,
-	params map[ModelKey]map[string]bool,
 ) bool {
 	for key := range locks {
 		if key.Provider == providerName {
-			return true
-		}
-	}
-	for key, values := range params {
-		if key.Provider == providerName && len(values) > 0 {
 			return true
 		}
 	}

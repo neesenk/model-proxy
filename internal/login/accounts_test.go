@@ -154,6 +154,7 @@ func TestAddVolcengineAccountCore(t *testing.T) {
 
 func TestRemoveApikeyAccountCleansRestoredKeychainEntry(t *testing.T) {
 	keyring.MockInit()
+	t.Cleanup(keyring.MockInit)
 	dir := t.TempDir()
 	cred := accounts.Credentials{APIKey: "sk-restored-remove-core"}
 	id := accounts.AccountID("zhipu", cred)
@@ -481,7 +482,7 @@ func TestAddApikeyAccount_UsageRejectionFallsBackToModels(t *testing.T) {
 			OpenAIBaseURL: models.URL,
 		}
 		cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"zhipu": prov}}
-		return AddApikeyAccount(cfg, "zhipu", prov, accountCred{APIKey: "k1"}, "", true)
+		return AddApikeyAccount(cfg, "zhipu", prov, accounts.Credentials{APIKey: "k1"}, "", true)
 	}
 
 	// usage rejects (200 envelope 401) but /models accepts → key accepted.
@@ -527,7 +528,7 @@ func TestAddApikeyAccount_AuthlessModelsNoFallback(t *testing.T) {
 	}
 	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"openrouter": prov}}
 
-	_, err := AddApikeyAccount(cfg, "openrouter", prov, accountCred{APIKey: "garbage"}, "", true)
+	_, err := AddApikeyAccount(cfg, "openrouter", prov, accounts.Credentials{APIKey: "garbage"}, "", true)
 	if err == nil || !strings.Contains(err.Error(), "validation failed") {
 		t.Fatalf("usage-reject + authless models: want validation failure, got %v", err)
 	}

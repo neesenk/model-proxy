@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"model-proxy/internal/accounts"
+	configdomain "model-proxy/internal/config"
 )
 
 func TestGrabStdout(t *testing.T) {
@@ -68,7 +70,43 @@ func TestWriteJSON(t *testing.T) {
 }
 
 func TestMinimalConfigParses(t *testing.T) {
+	cfg, err := configdomain.LoadConfigFromBytes("minimal.yaml", []byte(MinimalConfig))
+	if err != nil {
+		t.Fatalf("MinimalConfig failed to parse: %v", err)
+	}
+	if got := cfg.Providers["aqp"].Provider; got != "aqp" {
+		t.Errorf("MinimalConfig aqp provider_id = %q, want %q", got, "aqp")
+	}
 	if !strings.Contains(MinimalConfig, "provider_id: aqp") {
 		t.Error("MinimalConfig should describe the aqp fixture provider")
+	}
+}
+
+func TestSeedProviderStoreFromConfig(t *testing.T) {
+	home := t.TempDir()
+	// Missing file or provider-less YAML is a no-op.
+	SeedProviderStoreFromConfig(t, home, filepath.Join(home, "absent.yaml"))
+	emptyCfg := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(emptyCfg, []byte("listen: 127.0.0.1:0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	SeedProviderStoreFromConfig(t, home, emptyCfg)
+	if _, err := os.Stat(configdomain.ProviderStorePathUnder(home)); !os.IsNotExist(err) {
+		t.Fatalf("empty config should not create store, stat err = %v", err)
+	}
+
+	// Valid YAML seeds provider.json; a second call leaves an existing store intact.
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(MinimalConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	SeedProviderStoreFromConfig(t, home, cfgPath)
+	store, err := configdomain.LoadProviderStore(configdomain.ProviderStorePathUnder(home))
+	if err != nil || store["aqp"].Provider != "aqp" {
+		t.Fatalf("seeded store = (%+v, %v)", store, err)
+	}
+	SeedProviderStoreFromConfig(t, home, emptyCfg)
+	if after, err := configdomain.LoadProviderStore(configdomain.ProviderStorePathUnder(home)); err != nil || after["aqp"].Provider != "aqp" {
+		t.Fatalf("existing store must not be overwritten: (%+v, %v)", after, err)
 	}
 }

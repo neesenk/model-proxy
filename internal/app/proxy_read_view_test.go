@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"model-proxy/internal/admin"
 	"model-proxy/internal/provider"
 	"model-proxy/internal/providerbuild"
 	runtimestate "model-proxy/internal/runtime"
 	runtimewire "model-proxy/internal/runtime/wirecap"
+	"model-proxy/internal/web"
 )
 
 func TestAdminServiceReturnsDetachedSnapshots(t *testing.T) {
@@ -26,21 +26,18 @@ func TestAdminServiceReturnsDetachedSnapshots(t *testing.T) {
 		},
 	})
 	p.routeWarnings = []string{"warning-one"}
-	p.recordModelFailure("up", "m", configdomain.Scheduling{ModelLockout: "1h"})
+	p.recordModelFailure("up", "m", configdomain.Scheduling{ModelLockout: "1h"}, 0)
 
-	ports := p.adminPorts(func() string { return "" }, nil, nil, nil)
-	service := admin.New(ports)
+	ports := p.adminPorts(func() string { return "" }, nil, nil)
+	service := web.NewAdminService(ports)
 	dashboard := service.Dashboard(time.Now())
-	providers := ports.ProviderConfigs()
 	dashboard.Warnings[0] = "changed"
-	providers["up"] = configdomain.Provider{Provider: "changed"}
 
 	p.mu.RLock()
 	warning := p.routeWarnings[0]
-	providerID := p.cfg.Providers["up"].Provider
 	p.mu.RUnlock()
-	if warning != "warning-one" || providerID != testProviderID {
-		t.Fatalf("admin service leaked mutable runtime references: warning=%q provider=%q", warning, providerID)
+	if warning != "warning-one" {
+		t.Fatalf("admin service leaked mutable runtime references: warning=%q", warning)
 	}
 	if dashboard.Listen != "127.0.0.1:1234" ||
 		len(dashboard.ModelLocks["up"]) != 1 {
@@ -112,7 +109,7 @@ func TestAdminDashboardScheduleUsesCapturedRuntimeSnapshot(t *testing.T) {
 		t.Fatalf("captured schedule mixed live state: %+v", got)
 	}
 
-	service := admin.New(p.adminPorts(func() string { return "" }, nil, nil, nil))
+	service := web.NewAdminService(p.adminPorts(func() string { return "" }, nil, nil))
 	fresh := decode(service.Dashboard(now).Schedule)
 	if got := fresh.Models["m"]; got.First != "b" || got.Pin != "b" {
 		t.Fatalf("fresh schedule did not observe current state: %+v", got)
@@ -204,34 +201,34 @@ func TestAdminModelCapsPortProjectsDetachedSnapshot(t *testing.T) {
 	})
 
 	// Empty store → empty, non-nil map (JSON {"providers":{}} downstream).
-	ports := p.adminPorts(func() string { return "" }, nil, nil, nil)
+	ports := p.adminPorts(func() string { return "" }, nil, nil)
 	if snapshot := ports.ModelCapsSnapshot(); snapshot == nil || len(snapshot) != 0 {
 		t.Fatalf("empty store snapshot = %+v", snapshot)
 	}
 
 	p.modelCaps.Put("up", "0123456789abcdef", "m1",
-		runtimewire.ModelProtocols{Chat: triYes, Anthropic: triNo, Responses: triUnknown}, probed)
+		runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.Unknown}, probed)
 
 	snapshot := ports.ModelCapsSnapshot()
 	caps, ok := snapshot["up"]
 	if !ok || caps.Fingerprint != "0123456789abcdef" || !caps.ProbedAt.Equal(probed) {
 		t.Fatalf("snapshot[up] = %+v", caps)
 	}
-	if mp := caps.Models["m1"]; mp.Chat != triYes || mp.Anthropic != triNo || mp.Responses != triUnknown {
+	if mp := caps.Models["m1"]; mp.Chat != runtimewire.Yes || mp.Anthropic != runtimewire.No || mp.Responses != runtimewire.Unknown {
 		t.Errorf("snapshot matrix = %+v, want yes/no/unknown", mp)
 	}
 
 	// The projection must be detached: mutating it cannot touch the store.
-	caps.Models["m1"] = runtimewire.ModelProtocols{Chat: triNo, Anthropic: triNo, Responses: triNo}
+	caps.Models["m1"] = runtimewire.ModelProtocols{Chat: runtimewire.No, Anthropic: runtimewire.No, Responses: runtimewire.No}
 	snapshot["up"] = caps
 	delete(snapshot, "up")
 	mp, ok := p.modelCaps.Get("up", "m1")
-	if !ok || mp.Chat != triYes || mp.Anthropic != triNo {
+	if !ok || mp.Chat != runtimewire.Yes || mp.Anthropic != runtimewire.No {
 		t.Fatalf("port snapshot aliased the store: %+v ok=%v", mp, ok)
 	}
 
 	// The admin read method maps the same port to verdict strings.
-	document := admin.New(ports).ModelsDocument()
+	document := web.NewAdminService(ports).ModelsDocument()
 	if got := document.Providers["up"].Models["m1"]; got.Chat != "yes" || got.Anthropic != "no" || got.Responses != "unknown" {
 		t.Errorf("ModelsDocument = %+v, want yes/no/unknown strings", got)
 	}
@@ -246,17 +243,17 @@ func TestAdminModelCapsReplacePortStampsCurrentFingerprint(t *testing.T) {
 		},
 	})
 	p.modelCaps.Put("up", "stale", "old-m",
-		runtimewire.ModelProtocols{Chat: triYes, Anthropic: triNo, Responses: triNo}, time.Now())
+		runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.No}, time.Now())
 
-	ports := p.adminPorts(func() string { return "" }, nil, nil, nil)
+	ports := p.adminPorts(func() string { return "" }, nil, nil)
 	ports.ModelCapsReplace("up", ports.ModelRefreshRuntime("up").Fingerprint, map[string]runtimewire.ModelProtocols{
-		"m1": {Chat: triYes, Anthropic: triNo, Responses: triYes},
+		"m1": {Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.Yes},
 	})
 
 	if _, ok := p.modelCaps.Get("up", "old-m"); ok {
 		t.Error("replaced entry kept a model absent from the fresh matrix")
 	}
-	if mp, ok := p.modelCaps.Get("up", "m1"); !ok || mp.Responses != triYes {
+	if mp, ok := p.modelCaps.Get("up", "m1"); !ok || mp.Responses != runtimewire.Yes {
 		t.Errorf("replaced matrix m1 = %+v ok=%v", mp, ok)
 	}
 	wantFP := providerbuild.ProtocolConfigFingerprint(p.cfg.Providers["up"])
@@ -264,7 +261,7 @@ func TestAdminModelCapsReplacePortStampsCurrentFingerprint(t *testing.T) {
 		t.Errorf("fingerprint = %q, want the current generation's %q", fp, wantFP)
 	}
 	// Unknown providers are dropped, not created.
-	ports.ModelCapsReplace("ghost", "unused", map[string]runtimewire.ModelProtocols{"m": {Chat: triYes}})
+	ports.ModelCapsReplace("ghost", "unused", map[string]runtimewire.ModelProtocols{"m": {Chat: runtimewire.Yes}})
 	if _, ok := p.modelCaps.Get("ghost", "m"); ok {
 		t.Error("ModelCapsReplace created an entry for an unconfigured provider")
 	}
@@ -285,7 +282,7 @@ func TestAdminProviderImplPortResolvesPoolFallback(t *testing.T) {
 	p.providers["pooled#a1"] = virtual
 	p.poolIndex["pooled"] = []string{"pooled#a1"}
 
-	ports := p.adminPorts(func() string { return "" }, nil, nil, nil)
+	ports := p.adminPorts(func() string { return "" }, nil, nil)
 	if got := ports.ModelRefreshRuntime("solo").Provider; got != direct {
 		t.Errorf("ProviderImpl(solo) = %v, want the direct impl", got)
 	}
@@ -315,16 +312,16 @@ func TestAdminModelRefreshRejectsPreReloadFingerprint(t *testing.T) {
 		return cfg
 	}
 	p := newTestProxy(t, write(up.URL+"/old"))
-	ports := p.adminPorts(func() string { return file }, nil, nil, nil)
+	ports := p.adminPorts(func() string { return file }, nil, nil)
 	captured := ports.ModelRefreshRuntime("up")
 	write(up.URL + "/new")
-	if err := p.Reload(file); err != nil {
+	if err := reloadWithFixtures(t, p, file); err != nil {
 		t.Fatal(err)
 	}
 	if captured.Config.Providers["up"].OpenAIBaseURL != up.URL+"/old" {
 		t.Fatal("captured config mutated on reload")
 	}
-	matrix := map[string]runtimewire.ModelProtocols{"m": {Chat: triYes, Responses: triNo}}
+	matrix := map[string]runtimewire.ModelProtocols{"m": {Chat: runtimewire.Yes, Responses: runtimewire.No}}
 	if ports.ModelCapsReplace("up", captured.Fingerprint, matrix) {
 		t.Fatal("accepted old endpoint verdicts")
 	}

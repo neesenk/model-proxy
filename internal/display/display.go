@@ -13,7 +13,7 @@ import (
 
 // display.go holds the stdout color + format helpers shared by the CLI and the
 // provider usage-display methods (Usage()), plus the stderr log-stream color
-// helpers (LogColor/StatusColor) shared by CLI runtime logs.
+// helpers (logColor/StatusColor) shared by CLI runtime logs.
 
 const (
 	ansiReset   = "\033[0m"
@@ -132,14 +132,14 @@ func FormatCredits(s string) string {
 	f := 0.0
 	// Unparseable input formats as 0, same as before the check existed.
 	_, _ = fmt.Sscanf(s, "%f", &f)
-	return FormatWithCommas(int(f))
+	return formatWithCommas(int(f))
 }
 
-// FormatWithCommas adds thousands separators to an integer.
-func FormatWithCommas(n int) string {
+// formatWithCommas adds thousands separators to an integer.
+func formatWithCommas(n int) string {
 	s := fmt.Sprintf("%d", n)
 	if n < 0 {
-		return "-" + FormatWithCommas(-n)
+		return "-" + formatWithCommas(-n)
 	}
 	for i := len(s) - 3; i > 0; i -= 3 {
 		s = s[:i] + "," + s[i:]
@@ -169,8 +169,12 @@ func FormatDuration(secs int) string {
 // FormatResetAt formats a reset time (epoch ms) for display: if it falls on
 // today's date, only HH:MM; otherwise MM-DD HH:MM.
 func FormatResetAt(resetMs int64) string {
-	t := time.UnixMilli(resetMs).Local()
-	if t.Format("20060102") == time.Now().Format("20060102") {
+	return formatResetAt(resetMs, time.Now())
+}
+
+func formatResetAt(resetMs int64, now time.Time) string {
+	t := time.UnixMilli(resetMs).In(now.Location())
+	if t.Format("20060102") == now.Format("20060102") {
 		return t.Format("15:04")
 	}
 	return t.Format("01-02 15:04")
@@ -216,24 +220,10 @@ func Truncate(s string, n int) string {
 var LogColorEnabled = DecideLogColor(os.Stderr)
 
 // DecideLogColor applies NO_COLOR / CLICOLOR_FORCE / terminal detection.
-func DecideLogColor(f *os.File) bool {
-	if os.Getenv("NO_COLOR") != "" {
-		return false
-	}
-	if os.Getenv("CLICOLOR_FORCE") != "" && os.Getenv("CLICOLOR_FORCE") != "0" {
-		return true
-	}
-	return IsTerminalLog(f)
-}
+func DecideLogColor(f *os.File) bool { return decideColor(f) }
 
-// IsTerminalLog approximates whether the fd is a terminal (char device).
-func IsTerminalLog(f *os.File) bool {
-	fi, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return fi.Mode()&os.ModeCharDevice != 0
-}
+// isTerminalLog approximates whether the fd is a terminal (char device).
+func isTerminalLog(f *os.File) bool { return isTerminal(f) }
 
 const (
 	LogAnsiReset  = "\033[0m"
@@ -243,8 +233,8 @@ const (
 	LogAnsiGray   = "\033[90m"
 )
 
-// LogColor wraps s in code when the log color switch is on.
-func LogColor(code, s string) string {
+// logColor wraps s in code when the log color switch is on.
+func logColor(code, s string) string {
 	if !LogColorEnabled {
 		return s
 	}
@@ -265,5 +255,5 @@ func StatusColor(status int, s string) string {
 	default:
 		code = LogAnsiGray
 	}
-	return LogColor(code, s)
+	return logColor(code, s)
 }

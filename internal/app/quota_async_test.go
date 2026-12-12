@@ -275,7 +275,7 @@ func firstProvider(p *Proxy, model string) string {
 	for k := range p.cfg.Routes {
 		routeKeys[k] = true
 	}
-	ordered, _, _ := p.schedule(p.cfg, p.parentOf, model, "", false, p.cfg.Routes[model], routeKeys)
+	ordered, _, _ := p.schedule(p.cfg, p.parentOf, model, "", false, p.cfg.Routes[model], routeKeys, 0)
 	if len(ordered) == 0 {
 		return ""
 	}
@@ -321,45 +321,11 @@ func TestScheduleAdapter_AppliesPeakMultiplier(t *testing.T) {
 	} {
 		at := now.Add(tc.offset)
 		t.Run(at.Format("15:04:05"), func(t *testing.T) {
-			order, _, source := p.decideOrder(p.cfg, p.parentOf, "m", "", p.cfg.Routes["m"], at, true, false, map[string]bool{"m": true})
+			order, _, source := p.decideOrder(p.cfg, p.parentOf, "m", "", p.cfg.Routes["m"], at, true, false, map[string]bool{"m": true}, 0)
 			if len(order) != 2 || order[0].Provider != tc.want || source != runtimestate.ScheduleSourceQuota {
 				t.Fatalf("order=%v source=%q, want %s first by quota", order, source, tc.want)
 			}
 		})
-	}
-}
-
-// TestScheduleAdapter_AppliesQualityWeights verifies the root adapter projects
-// Scheduling quality weights into the runtime decision: with the default
-// weights a below-circuit-threshold failure burst sinks the provider; with the
-// error weight explicitly disabled the same failures leave the order intact.
-func TestScheduleAdapter_AppliesQualityWeights(t *testing.T) {
-	build := func(disableWeight bool) *Proxy {
-		p := newQuotaProxy(t,
-			map[string]configdomain.Provider{"flaky": {}, "steady": {}},
-			map[string][]configdomain.RouteTarget{"m": {{Provider: "flaky"}, {Provider: "steady"}}})
-		if disableWeight {
-			zero := 0
-			p.cfg.Scheduling.QualityErrorWeight = &zero
-		}
-		now := time.Now()
-		quota := &provider.QuotaSnapshot{Billing: provider.BillingPlan, RemainingPct: 0.5, AsOf: now}
-		p.quota.SetSnapshot("flaky", quota)
-		p.quota.SetSnapshot("steady", quota)
-		// Two failures: below the circuit threshold (3), so the provider stays
-		// available — only the quality penalty can reorder.
-		p.runtimeState.RecordFailure("flaky", 3, time.Minute, 0, 0)
-		p.runtimeState.RecordFailure("flaky", 3, time.Minute, 0, 0)
-		return p
-	}
-
-	// Two fresh proxies: schedule() commits sticky to the first winner, which
-	// would otherwise carry into the second phase.
-	if got := firstProvider(build(false), "m"); got != "steady" {
-		t.Errorf("default weights: first=%q, want steady (flaky penalized)", got)
-	}
-	if got := firstProvider(build(true), "m"); got != "flaky" {
-		t.Errorf("disabled weight: first=%q, want flaky (config order kept)", got)
 	}
 }
 
@@ -405,6 +371,7 @@ func TestScheduleAdapter_ConfigBillingLabelDoesNotReachScheduler(t *testing.T) {
 		false,
 		false,
 		map[string]bool{"m": true},
+		0,
 	)
 	if len(ordered) != 2 {
 		t.Fatalf("ordered=%+v, want two targets", ordered)
@@ -431,7 +398,7 @@ func TestScheduleAdapter_DerivesQuotaMaxAgeFromPollInterval(t *testing.T) {
 
 	p.cfg.Scheduling.QuotaPollInterval = "2m" // max age = 3 × 2m = 6m
 	fresh, _, _ := p.decideOrder(
-		p.cfg, p.parentOf, "m", "", targets, now, false, false, map[string]bool{"m": true},
+		p.cfg, p.parentOf, "m", "", targets, now, false, false, map[string]bool{"m": true}, 0,
 	)
 	if len(fresh) != 2 || fresh[0].Provider != "candidate" {
 		t.Fatalf("6m max age order=%+v, want fresh plan candidate first", fresh)
@@ -439,7 +406,7 @@ func TestScheduleAdapter_DerivesQuotaMaxAgeFromPollInterval(t *testing.T) {
 
 	p.cfg.Scheduling.QuotaPollInterval = "1m" // max age = 3m; snapshot is stale
 	stale, _, _ := p.decideOrder(
-		p.cfg, p.parentOf, "m", "", targets, now, false, false, map[string]bool{"m": true},
+		p.cfg, p.parentOf, "m", "", targets, now, false, false, map[string]bool{"m": true}, 0,
 	)
 	if len(stale) != 2 || stale[0].Provider != "unknown" {
 		t.Fatalf("3m max age order=%+v, want stable unknown-first order", stale)

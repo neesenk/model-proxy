@@ -89,13 +89,13 @@ func TestIsTerminal_NonTTYAndStatError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if isTerminal(f) || IsTerminalLog(f) {
+	if isTerminal(f) || isTerminalLog(f) {
 		t.Error("regular file must not be detected as a terminal")
 	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if isTerminal(f) || IsTerminalLog(f) {
+	if isTerminal(f) || isTerminalLog(f) {
 		t.Error("stat error (closed file) must report not-a-terminal")
 	}
 }

@@ -76,7 +76,10 @@ func TestParseZhipuQuota(t *testing.T) {
 			w5h = &s.Windows[i]
 		}
 	}
-	if w5h == nil || len(w5h.Details) != 2 {
+	if w5h == nil {
+		t.Fatalf("missing 5h tokens window in %+v", s.Windows)
+	}
+	if len(w5h.Details) != 2 {
 		t.Errorf("5h window details: %+v", w5h)
 	}
 	// P0-2: assert Ultimate/Short markers - getting these wrong silently

@@ -6,12 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	configdomain "model-proxy/internal/config"
-	observeevents "model-proxy/internal/observe/events"
+	"model-proxy/internal/forward"
+	observeevents "model-proxy/internal/observe/counters"
+	"model-proxy/internal/observe/requestlog"
 	"model-proxy/internal/protocol"
-	"model-proxy/internal/targetexec"
 )
 
 // TestCaptureResponseProgressWhenSubscribed verifies that CaptureResponse wraps
@@ -19,7 +19,7 @@ import (
 // reading the body emits progress events for the right request id.
 func TestCaptureResponseProgressWhenSubscribed(t *testing.T) {
 	p := &Proxy{processServices: processServices{events: observeevents.NewHub()}}
-	effects := targetExecutionEffects{proxy: p, generation: 1}
+	effects := targetExecutionEffects{proxy: p}
 
 	ch, _, cancel := p.events.Subscribe()
 	defer cancel()
@@ -40,8 +40,9 @@ func TestCaptureResponseProgressWhenSubscribed(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
+	// Progress events are published synchronously during Read/Close, so they
+	// are already buffered on ch — drain without an unconditional wall-clock wait.
 	var progress []observeevents.Event
-	collectDone := time.After(50 * time.Millisecond)
 loop:
 	for {
 		select {
@@ -49,7 +50,7 @@ loop:
 			if e.Type == "progress" {
 				progress = append(progress, e)
 			}
-		case <-collectDone:
+		default:
 			break loop
 		}
 	}
@@ -71,7 +72,7 @@ loop:
 // returns the original body unchanged when no one is subscribed to the events hub.
 func TestCaptureResponseProgressNoSubscriberFastPath(t *testing.T) {
 	p := &Proxy{processServices: processServices{events: observeevents.NewHub()}}
-	effects := targetExecutionEffects{proxy: p, generation: 1}
+	effects := targetExecutionEffects{proxy: p}
 
 	src := io.NopCloser(bytes.NewReader([]byte("hello")))
 	wrapped := effects.CaptureResponse(src, sampleAttempt("req-no-sub"))
@@ -80,15 +81,15 @@ func TestCaptureResponseProgressNoSubscriberFastPath(t *testing.T) {
 	}
 }
 
-func sampleAttempt(requestID string) targetexec.AttemptDTO {
-	return targetexec.AttemptDTO{
+func sampleAttempt(requestID string) forward.AttemptDTO {
+	return forward.AttemptDTO{
 		Target:   configdomain.RouteTarget{Provider: "teststatic", Model: "test-model"},
 		Protocol: protocol.OpenAI,
 		Request:  httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 		Response: &http.Response{StatusCode: 200, Header: make(http.Header)},
-		Scope: targetexec.Scope{
+		Scope: forward.Scope{
 			Agent: "curl",
-			Log: targetexec.LogContext{
+			Log: requestlog.LogCtx{
 				RequestID: requestID,
 				Exposed:   "test-model",
 			},

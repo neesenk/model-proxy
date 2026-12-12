@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"model-proxy/internal/display"
@@ -103,6 +104,58 @@ func usageGetForDisplay(url, proxyURL, loginName string, auth func(*http.Request
 		return nil, false
 	}
 	return body, true
+}
+
+// derivedUsageURL resolves cfg.UsageURL when explicitly set, or derives the
+// quota endpoint by appending suffix to cfg.OpenAIBaseURL.
+func derivedUsageURL(cfg *Config, suffix string) string {
+	if cfg.UsageURL != "" {
+		return cfg.UsageURL
+	}
+	if cfg.OpenAIBaseURL == "" {
+		return ""
+	}
+	return strings.TrimRight(cfg.OpenAIBaseURL, "/") + suffix
+}
+
+// fetchJSONQuota fetches a JSON usage/quota endpoint with Accept: application/json
+// plus any provider headers, maps 404/401/403 status hints, and parses the body.
+func fetchJSONQuota(
+	url, proxyURL string,
+	auth func(*http.Request) error,
+	extraHeaders map[string]string,
+	notFoundHint, formatErr string,
+	parse func([]byte, string) (*QuotaSnapshot, error),
+) (*QuotaSnapshot, error) {
+	if url == "" {
+		return &QuotaSnapshot{Billing: BillingUnknown, Err: "openai_base_url not set"}, nil
+	}
+	headers := map[string]string{"Accept": "application/json"}
+	for k, v := range extraHeaders {
+		headers[k] = v
+	}
+	body, fail, ok := usageGet(url, proxyURL, auth, headers, func(code int) string {
+		switch code {
+		case 404:
+			if notFoundHint != "" {
+				return notFoundHint
+			}
+		case 401, 403:
+			return fmt.Sprintf("HTTP %d — check API key", code)
+		}
+		return fmt.Sprintf("HTTP %d", code)
+	})
+	if !ok {
+		return fail, nil
+	}
+	s, err := parse(body, "")
+	if err != nil {
+		return quotaFormatSnapshot(formatErr+": "+err.Error(), body), nil
+	}
+	if s == nil {
+		return quotaFormatSnapshot(formatErr, body), nil
+	}
+	return s, nil
 }
 
 // bigmodelQuota fetches and parses the BigModel quota envelope. Follows the
