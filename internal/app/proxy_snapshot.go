@@ -5,7 +5,6 @@ import (
 	"model-proxy/internal/accounts"
 	"model-proxy/internal/observe/logx"
 	runtimestate "model-proxy/internal/runtime"
-	"os"
 	"time"
 
 	"model-proxy/internal/catalog"
@@ -62,7 +61,7 @@ func pricingRefreshOptions(cfg *configdomain.Config) catalog.RefreshOptions {
 		Endpoint:  cfg.Pricing.ResolvedSourceURL(),
 		Fetch:     catalog.FetchHTTP,
 		TTL:       cfg.Pricing.TTLDuration(),
-		Warnings:  os.Stderr,
+		Warnings:  logx.WarnWriter(),
 	}
 }
 
@@ -261,10 +260,13 @@ func (p *Proxy) startCatalog() {
 }
 
 // catalogOptions is the models.dev source as the config domain defines it:
-// endpoint, cache location, TTL, fetcher and warning policy. Every load the
-// proxy starts runs on a copy of it.
+// endpoint, cache location, TTL, fetcher and warning policy, with warnings
+// routed through logx so daemon logs stay timestamped and level-filtered.
+// Every load the proxy starts runs on a copy of it.
 func catalogOptions() catalog.RefreshOptions {
-	return configdomain.ModelsCatalogRefreshOptions(accounts.HomeDir())
+	options := configdomain.ModelsCatalogRefreshOptions(accounts.HomeDir())
+	options.Warnings = logx.WarnWriter()
+	return options
 }
 
 // loadCatalog runs one load through p.catalogLoader (production:

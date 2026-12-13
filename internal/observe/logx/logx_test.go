@@ -145,3 +145,19 @@ func TestConcurrentSetLevelAndLog(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestWarnWriterRoutesLinesThroughWarnf(t *testing.T) {
+	out := capture(t, func() {
+		SetLevel("warn")
+		w := WarnWriter()
+		n, err := io.WriteString(w, "line-one\r\n\nline-two\n")
+		if err != nil || n != len("line-one\r\n\nline-two\n") {
+			t.Fatalf("WriteString = (%d, %v)", n, err)
+		}
+		SetLevel("error")
+		_, _ = io.WriteString(w, "suppressed-at-error\n")
+	})
+	if out != "line-one\nline-two\n" {
+		t.Errorf("WarnWriter output = %q, want %q", out, "line-one\nline-two\n")
+	}
+}

@@ -1,12 +1,16 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +18,7 @@ import (
 
 	"model-proxy/internal/catalog"
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/testsyn"
 	"model-proxy/internal/upstreamproxy"
 )
@@ -447,4 +452,102 @@ func TestFailedCatalogRefreshDoesNotDowngradeNewerMemory(t *testing.T) {
 	if _, ok := p.catalogSnapshot().Lookup("fresh-model"); !ok {
 		t.Fatalf("a failed refresh replaced the newer in-memory catalog with the stale disk cache: %+v", p.catalogSnapshot())
 	}
+}
+
+// TestDaemonCatalogAndPricingWarningsRouteThroughLogx reproduces the 2026-12-13
+// serve.log defect where failed background models.dev (and pricing) refreshes
+// wrote raw untimestamped "model-proxy: models.dev unreachable: ..." lines
+// straight to os.Stderr, bypassing logx timestamps, level filtering, and the
+// foreground log file mirror.
+func TestDaemonCatalogAndPricingWarningsRouteThroughLogx(t *testing.T) {
+	tsPrefix := regexp.MustCompile(`(?m)^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{6} `)
+
+	captureLog := func(t *testing.T, level string) *bytes.Buffer {
+		t.Helper()
+		savedLevel := logx.CurrentLevel()
+		savedWriter := log.Writer()
+		savedFlags := log.Flags()
+		var buf bytes.Buffer
+		log.SetOutput(&buf)
+		log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+		logx.SetLevel(level)
+		t.Cleanup(func() {
+			log.SetOutput(savedWriter)
+			log.SetFlags(savedFlags)
+			logx.SetLevel(savedLevel.String())
+		})
+		return &buf
+	}
+
+	t.Run("models.dev fallback warning reaches logx with timestamp and respects error level", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		writeApplicationCatalogFetchedAt(t, home, time.Now().Add(-72*time.Hour), "stale-model", 1024)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(srv.Close)
+		t.Setenv("MP_MODELSDEV_URL", srv.URL)
+
+		p := newTestProxy(t, proxyTestConfig(""))
+		p.catalogLoader = catalog.EnsureFresh
+
+		buf := captureLog(t, "warn")
+		p.refreshCatalogAsync()
+		testsyn.WaitUntil(t, "models.dev failed refresh to settle", func() bool { return !catalogRefreshingNow(p) })
+		out := buf.String()
+		if !strings.Contains(out, "models.dev returned HTTP 503") || !strings.Contains(out, "using catalog cached") {
+			t.Fatalf("models.dev fallback warning did not route through logx; captured log = %q", out)
+		}
+		if !tsPrefix.MatchString(out) {
+			t.Fatalf("models.dev fallback warning missing log timestamp: %q", out)
+		}
+
+		// At error level, warn-level fallback messages must be suppressed.
+		buf.Reset()
+		logx.SetLevel("error")
+		backoffOver(p)
+		p.refreshCatalogAsync()
+		testsyn.WaitUntil(t, "error-level models.dev refresh to settle", func() bool { return !catalogRefreshingNow(p) })
+		if got := buf.String(); strings.Contains(got, "models.dev") {
+			t.Fatalf("error level must suppress models.dev fallback warning, got %q", got)
+		}
+	})
+
+	t.Run("pricing fallback warning reaches logx with timestamp and respects error level", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		cachePath := catalog.PricingCachePath(home)
+		if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stalePricing := `{"fetched_at":"` + time.Now().Add(-72*time.Hour).UTC().Format(time.RFC3339Nano) + `","by_model":{"m":{"prompt":0.001,"completion":0.002}}}`
+		if err := os.WriteFile(cachePath, []byte(stalePricing), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+		srv.Close() // guaranteed connection refused -> unreachable warning
+
+		cfg := proxyTestConfig("")
+		cfg.Pricing = configdomain.PricingConfig{SourceURL: srv.URL}
+		p := newTestProxy(t, cfg)
+		p.pricingLoader = catalog.EnsureFreshPricing
+
+		buf := captureLog(t, "warn")
+		p.refreshPricing(pricingRefreshOptions(cfg))
+		out := buf.String()
+		if !strings.Contains(out, "pricing source unreachable") || !strings.Contains(out, "using catalog cached") {
+			t.Fatalf("pricing fallback warning did not route through logx; captured log = %q", out)
+		}
+		if !tsPrefix.MatchString(out) {
+			t.Fatalf("pricing fallback warning missing log timestamp: %q", out)
+		}
+
+		buf.Reset()
+		logx.SetLevel("error")
+		p.refreshPricing(pricingRefreshOptions(cfg))
+		if got := buf.String(); strings.Contains(got, "pricing source unreachable") {
+			t.Fatalf("error level must suppress pricing fallback warning, got %q", got)
+		}
+	})
 }

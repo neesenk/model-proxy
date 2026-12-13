@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"model-proxy/internal/catalog"
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/probe"
 	"model-proxy/internal/provider"
 	"model-proxy/internal/routing"
@@ -197,8 +199,10 @@ func resolveProbeImplFromSnapshot(providers map[string]provider.Provider, name s
 // daemon twin of `model-proxy models pull`. The refreshed cache is consumed
 // by the next reload/takeover; the runtime is not reloaded here.
 func (s *AdminService) PullModelsCatalog(_ context.Context) (ModelsCatalogPull, error) {
-	homeDir := s.homeDir()
-	cat, err := configdomain.LoadModelsCatalog(homeDir, true)
+	options := configdomain.ModelsCatalogRefreshOptions(s.homeDir())
+	options.Force = true
+	options.Warnings = logx.WarnWriter()
+	cat, err := catalog.EnsureFresh(options)
 	if err != nil {
 		return ModelsCatalogPull{}, err
 	}

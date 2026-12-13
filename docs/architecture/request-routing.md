@@ -70,10 +70,10 @@ reload、循环的每一轮 `refreshCatalogIfDue`——都经 `refreshCatalogAsy
 
 serve.log（`log_level: info`）：后台刷新换到更新的目录时落 `[models] catalog refreshed in <耗时>`，前面有
 连续失败时为 `… (after N failed attempt(s))`；失败沿用 catalog 包那一行
-`model-proxy: models.dev unreachable: <错误> [<各阶段耗时>]; using catalog cached <时长> ago`（直接写
-stderr、没有时间戳），每次失败一行。锁定测试：`internal/app/catalog_refresh_test.go`（失败后等退避再重试、
+`model-proxy: models.dev unreachable: <错误> [<各阶段耗时>]; using catalog cached <时长> ago`，
+守护进程路径（`catalogOptions`、`pricingRefreshOptions`、Web `PullModelsCatalog`）经 `logx.WarnWriter()` 统一走 `logx.Warnf` 落盘（带微秒时间戳、受 `log_level` 门禁、前台 serve 同步进 `log_file`；CLI 离线命令仍直接写 stderr），每次失败一行。锁定测试：`internal/app/catalog_refresh_test.go`（失败后等退避再重试、
 到 TTL 自动换新、单飞、持续失败每个退避一次、无缓存时后台接手、守护进程拉取上限与分阶段耗时的接线、
-失败刷新不降级较新内存目录）、`internal/catalog/fetch_progress_test.go`（调用方给的上限、各阶段耗时）。
+失败刷新不降级较新内存目录、models.dev/pricing 告警走 logx）、`internal/web/diag_test.go`（`PullModelsCatalog` 告警走 logx）、`internal/catalog/fetch_progress_test.go`（调用方给的上限、各阶段耗时）。
 
 缓存写入必须使用目标目录内的唯一临时文件再 rename，多个进程不得共享固定
 `.tmp`。HTTP 200 的 payload 必须先成功解析才能替换旧 cache；malformed payload、

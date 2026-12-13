@@ -8,7 +8,9 @@
 package logx
 
 import (
+	"io"
 	"log"
+	"strings"
 	"sync/atomic"
 )
 
@@ -102,4 +104,24 @@ func Errorf(format string, args ...any) {
 	if CurrentLevel() <= Error {
 		log.Printf(format, args...)
 	}
+}
+
+// WarnWriter returns an io.Writer that routes each non-empty written line
+// through Warnf. Daemon callers handing a warning sink to lower-level packages
+// (models.dev / pricing refresh) use it so warnings carry the logger's
+// timestamp, serialization lock, output mirror, and log_level filter instead
+// of writing raw lines straight to os.Stderr.
+func WarnWriter() io.Writer { return warnWriter{} }
+
+type warnWriter struct{}
+
+func (warnWriter) Write(p []byte) (int, error) {
+	for _, line := range strings.Split(string(p), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		Warnf("%s", line)
+	}
+	return len(p), nil
 }

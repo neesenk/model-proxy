@@ -1,19 +1,23 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/observe/requestlog"
 	"model-proxy/internal/provider"
 )
@@ -370,5 +374,50 @@ func TestPullModelsCatalog(t *testing.T) {
 	// The cache file landed under the injected home — never the real HOME.
 	if _, err := os.Stat(filepath.Join(home, ".model-proxy", "models_cache.json")); err != nil {
 		t.Errorf("catalog cache not written under fake home: %v", err)
+	}
+}
+
+// TestPullModelsCatalogWarningsRouteThroughLogx verifies the daemon Web API
+// pull path routes stale-cache fallback warnings through logx (timestamped and
+// level-filtered) rather than writing raw lines to os.Stderr.
+func TestPullModelsCatalogWarningsRouteThroughLogx(t *testing.T) {
+	home := t.TempDir()
+	cachePath := configdomain.ModelsCatalogPath(home)
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale := `{"fetched_at":"` + time.Now().Add(-72*time.Hour).UTC().Format(time.RFC3339Nano) + `","etag":"","by_name":{"m":{"ctx":4096,"out":1024}}}`
+	if err := os.WriteFile(cachePath, []byte(stale), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	md := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer md.Close()
+	t.Setenv("MP_MODELSDEV_URL", md.URL)
+
+	savedLevel := logx.CurrentLevel()
+	savedWriter := log.Writer()
+	savedFlags := log.Flags()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	logx.SetLevel("warn")
+	t.Cleanup(func() {
+		log.SetOutput(savedWriter)
+		log.SetFlags(savedFlags)
+		logx.SetLevel(savedLevel.String())
+	})
+
+	service := NewAdminService(Ports{HomeDir: func() string { return home }})
+	if _, err := service.PullModelsCatalog(context.Background()); err != nil {
+		t.Fatalf("PullModelsCatalog: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "models.dev returned HTTP 503") || !strings.Contains(out, "using catalog cached") {
+		t.Fatalf("PullModelsCatalog fallback warning bypassed logx; captured = %q", out)
+	}
+	if !regexp.MustCompile(`(?m)^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{6} `).MatchString(out) {
+		t.Fatalf("PullModelsCatalog fallback warning missing timestamp: %q", out)
 	}
 }
