@@ -117,6 +117,17 @@ func cmdAddWithInteractive(args []string, stdin io.Reader, stdout, stderr io.Wri
 		}
 	}
 
+	// Validate --api-key-env BEFORE persisting into provider.json so an empty
+	// env var never leaves a half-configured preset entry behind.
+	keyIn := ""
+	if apiKeyEnv != "" {
+		keyIn = os.Getenv(apiKeyEnv)
+		if keyIn == "" {
+			fmt.Fprintf(stderr, "✗ environment variable %s is empty\n", apiKeyEnv)
+			return 1
+		}
+	}
+
 	// 3. The gate passed — NOW persist the merged entry into the provider
 	// store (idempotent no-op when the entry already existed).
 	written, werr := configdomain.MergePresetBlock(cfgPath, storePath, presetName)
@@ -129,14 +140,6 @@ func cmdAddWithInteractive(args []string, stdin io.Reader, stdout, stderr io.Wri
 	}
 
 	// 4. Login (key from env for scripts; prompt/stdin flow interactively).
-	keyIn := ""
-	if apiKeyEnv != "" {
-		keyIn = os.Getenv(apiKeyEnv)
-		if keyIn == "" {
-			fmt.Fprintf(stderr, "✗ environment variable %s is empty\n", apiKeyEnv)
-			return 1
-		}
-	}
 	if err := RunProviderLogin(merged, presetName, keyIn, label, replace); err != nil {
 		fmt.Fprintf(stderr, "✗ login failed: %v\n", err)
 		return 1

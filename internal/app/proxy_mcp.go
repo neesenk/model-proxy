@@ -275,20 +275,13 @@ func (p *Proxy) serveMCP(w http.ResponseWriter, r *http.Request) {
 	var picks []string
 	account := ""
 	if srv.MCPAuthMode() == "provider" {
-		var raw int
-		picks, raw = p.mcpSchedulableAccounts(snap, srv)
-		if raw == 0 {
-			http.Error(w, fmt.Sprintf("mcp %q: %s", name, mcpNoAccountErr(srv)), http.StatusServiceUnavailable)
-			return
-		}
-		if len(picks) == 0 {
-			http.Error(w, fmt.Sprintf("mcp %q: %s", name, mcpNoSchedulableErr(srv)), http.StatusServiceUnavailable)
-			return
-		}
 		if hasSess {
 			account = sess.Account
 			// Both 410s are protocol-layer terminals: recorded like every
 			// other one (status 410, the session's account as provider).
+			// Check existing sessions BEFORE mcpSchedulableAccounts so a
+			// single-account / all-frozen pool still answers 410 + deletes the
+			// session, and transient cooldowns never break an existing binding.
 			if !mcpAccountLive(snap, account) {
 				// The account vanished from a later generation: fail closed so
 				// the client re-initializes instead of drifting to a credential
@@ -310,6 +303,16 @@ func (p *Proxy) serveMCP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
+			var raw int
+			picks, raw = p.mcpSchedulableAccounts(snap, srv)
+			if raw == 0 {
+				http.Error(w, fmt.Sprintf("mcp %q: %s", name, mcpNoAccountErr(srv)), http.StatusServiceUnavailable)
+				return
+			}
+			if len(picks) == 0 {
+				http.Error(w, fmt.Sprintf("mcp %q: %s", name, mcpNoSchedulableErr(srv)), http.StatusServiceUnavailable)
+				return
+			}
 			account = picks[int(p.mcpRR.Add(1))%len(picks)]
 		}
 	}

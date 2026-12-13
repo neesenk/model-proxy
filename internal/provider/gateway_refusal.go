@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"errors"
 	"net/http"
 	"regexp"
 	"strings"
@@ -56,4 +57,37 @@ func GatewayRefusalText(text string) bool {
 		}
 	}
 	return gatewayBanner.MatchString(text)
+}
+
+// GatewayRefusalError wraps an auth-layer HTTP status error whose discarded
+// response body/headers matched GatewayRefused. It carries no raw response
+// bytes (so credentials or edge bodies never reach logs) while letting callers
+// recognize the edge/WAF refusal via IsGatewayRefusal.
+type GatewayRefusalError struct {
+	Err error
+}
+
+func (e GatewayRefusalError) Error() string {
+	if e.Err == nil {
+		return "gateway refused"
+	}
+	return e.Err.Error()
+}
+
+func (e GatewayRefusalError) Unwrap() error { return e.Err }
+
+func (GatewayRefusalError) GatewayRefusal() bool { return true }
+
+// IsGatewayRefusal reports whether err represents an edge/WAF gateway refusal,
+// checking structured GatewayRefusalError first (body-free) and falling back to
+// GatewayRefusalText for legacy error strings.
+func IsGatewayRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	var marker interface{ GatewayRefusal() bool }
+	if errors.As(err, &marker) && marker.GatewayRefusal() {
+		return true
+	}
+	return GatewayRefusalText(err.Error())
 }

@@ -177,20 +177,24 @@ func cmdTestStdio(cfg *configdomain.Config, name string, srv configdomain.MCPSer
 	lat := func() time.Duration { return time.Since(start).Round(time.Millisecond) }
 	initResp, err := conn.Call(probeCtx, []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"model-proxy-probe","version":"1.0"}}}`))
 	if err != nil {
+		conn.Close()
 		stdioProbeFail(name, "initialize", err, lat())
 	}
 	proto, serverName, serverVer, err := mcpkg.ParseInitializeResult(initResp)
 	if err != nil || proto == "" {
+		conn.Close()
 		fmt.Fprintf(os.Stderr, "%s %s — initialize: no protocolVersion in response (%s)\n", display.Red("✗"), name, lat())
 		os.Exit(1)
 	}
 	_, _ = conn.Call(probeCtx, []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)) // best-effort notification
 	listResp, err := conn.Call(probeCtx, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`))
 	if err != nil {
+		conn.Close()
 		stdioProbeFail(name, "tools/list", err, lat())
 	}
 	tools, err := mcpkg.ParseToolsListResult(listResp)
 	if err != nil {
+		conn.Close()
 		fmt.Fprintf(os.Stderr, "%s %s — tools/list: %v (%s)\n", display.Red("✗"), name, err, lat())
 		os.Exit(1)
 	}

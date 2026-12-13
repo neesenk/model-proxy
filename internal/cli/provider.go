@@ -190,6 +190,19 @@ func runAddWithInteractive(args, pos []string, stdin io.Reader, stdout, stderr i
 		}
 	}
 
+	// Validate --api-key-env BEFORE writing provider.json so an empty env var
+	// never leaves a half-configured provider entry behind.
+	skipLogin := HasFlagValue(args, "--no-login")
+	apiKeyEnv := FlagStringValue(args, "--api-key-env")
+	keyIn := ""
+	if !skipLogin && apiKeyEnv != "" {
+		keyIn = os.Getenv(apiKeyEnv)
+		if keyIn == "" {
+			_, _ = fmt.Fprintf(stderr, "✗ environment variable %s is empty\n", apiKeyEnv)
+			return 1
+		}
+	}
+
 	if err := configdomain.MutateProviders(cfgPath, configdomain.ProviderStorePath(), func(providers map[string]configdomain.Provider) error {
 		if _, exists := providers[name]; exists {
 			return fmt.Errorf("provider %q already exists — edit it with `provider set` or remove it first", name)
@@ -205,20 +218,9 @@ func runAddWithInteractive(args, pos []string, stdin io.Reader, stdout, stderr i
 	// Credential step: --api-key-env for scripts, interactive prompt on a TTY,
 	// skip with a hint otherwise (OAuth-style flows are not part of custom
 	// static endpoints — the pool holds plain API keys).
-	skipLogin := HasFlagValue(args, "--no-login")
-	apiKeyEnv := FlagStringValue(args, "--api-key-env")
-	keyIn := ""
-	if !skipLogin {
-		if apiKeyEnv != "" {
-			keyIn = os.Getenv(apiKeyEnv)
-			if keyIn == "" {
-				_, _ = fmt.Fprintf(stderr, "✗ environment variable %s is empty\n", apiKeyEnv)
-				return 1
-			}
-		} else if !isInteractive(stdin) {
-			_, _ = fmt.Fprintf(stdout, "! no credential added — run `model-proxy login %s` (or --api-key-env) to add one\n", name)
-			skipLogin = true
-		}
+	if !skipLogin && apiKeyEnv == "" && !isInteractive(stdin) {
+		_, _ = fmt.Fprintf(stdout, "! no credential added — run `model-proxy login %s` (or --api-key-env) to add one\n", name)
+		skipLogin = true
 	}
 	if !skipLogin {
 		cfg, err := configdomain.LoadEffectiveConfig(cfgPath)

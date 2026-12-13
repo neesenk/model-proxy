@@ -123,6 +123,16 @@ func (s *Store) LoadCumulativeAgentsRange(from, to int64) (map[AgentKey]AgentCou
 	return cumulative, rows.Err()
 }
 
+// appendProviderFilter matches both direct providers and pooled virtual keys
+// ("parent#<accountID>").
+func appendProviderFilter(query string, args []any, provider string) (string, []any) {
+	if provider == "" {
+		return query, args
+	}
+	query += ` AND (provider = ? OR (instr(provider, '#') > 0 AND substr(provider, 1, instr(provider, '#') - 1) = ?))`
+	return query, append(args, provider, provider)
+}
+
 // QueryRange returns provider/model rows in the inclusive [from, to] range.
 // bucketSecs <= 60 returns raw minute rows. Wider buckets aggregate counter
 // sums, retain MAX(last_request_at), and floor Minute to the bucket boundary.
@@ -133,10 +143,7 @@ func (s *Store) QueryRange(from, to int64, provider, model string, bucketSecs in
 			latency_ms_sum, ttft_ms_sum, first_byte_count, duration_ms_sum
 			FROM minute_buckets WHERE minute >= ? AND minute <= ?`
 		args := []any{from, to}
-		if provider != "" {
-			query += ` AND provider = ?`
-			args = append(args, provider)
-		}
+		query, args = appendProviderFilter(query, args, provider)
 		if model != "" {
 			query += ` AND model = ?`
 			args = append(args, model)
@@ -152,12 +159,7 @@ func (s *Store) QueryRange(from, to int64, provider, model string, bucketSecs in
 		MAX(last_request_at), SUM(latency_ms_sum), SUM(ttft_ms_sum), SUM(first_byte_count), SUM(duration_ms_sum)
 		FROM minute_buckets WHERE minute >= ? AND minute <= ?`
 	args := []any{bucketSecs, bucketSecs, from, to}
-	if provider != "" {
-		// Same parent-name semantics as QueryAnalytics: a pooled provider's
-		// rows live under virtual "name#<accountID>" keys.
-		query += ` AND (provider = ? OR (instr(provider, '#') > 0 AND substr(provider, 1, instr(provider, '#') - 1) = ?))`
-		args = append(args, provider, provider)
-	}
+	query, args = appendProviderFilter(query, args, provider)
 	if model != "" {
 		query += ` AND model = ?`
 		args = append(args, model)
@@ -585,10 +587,7 @@ func (s *Store) QueryAgents(from, to int64, agent, provider, model string, bucke
 		query += " AND agent = ?"
 		args = append(args, agent)
 	}
-	if provider != "" {
-		query += " AND provider = ?"
-		args = append(args, provider)
-	}
+	query, args = appendProviderFilter(query, args, provider)
 	if model != "" {
 		query += " AND model = ?"
 		args = append(args, model)

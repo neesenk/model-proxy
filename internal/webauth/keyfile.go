@@ -62,16 +62,30 @@ const (
 	createdMarker = "# @created "
 )
 
-// ReadKeyEntries parses one key file into labeled entries. A missing file is
-// an empty list (same fail-closed convention as the gate); metadata comment
-// lines attach to the next token line, everything else is ignored verbatim.
+// ReadKeyEntries parses one key file into labeled entries. A missing or
+// unreadable file returns nil (fail-closed convention for the auth gate).
 func ReadKeyEntries(path string) []KeyEntry {
-	if strings.TrimSpace(path) == "" {
+	entries, err := ReadKeyEntriesStrict(path)
+	if err != nil {
 		return nil
+	}
+	return entries
+}
+
+// ReadKeyEntriesStrict parses one key file into labeled entries, distinguishing
+// a missing file (returns nil, nil) from a real I/O error (returns error) so
+// mutating callers never overwrite an existing key file with a single entry
+// after a transient read failure.
+func ReadKeyEntriesStrict(path string) ([]KeyEntry, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	var out []KeyEntry
 	var pendingLabel, pendingCreated string
@@ -92,7 +106,7 @@ func ReadKeyEntries(path string) []KeyEntry {
 			pendingLabel, pendingCreated = "", ""
 		}
 	}
-	return out
+	return out, nil
 }
 
 // WriteKeyEntries atomically rewrites the key file (0600, same dir) in the
@@ -115,14 +129,38 @@ func WriteKeyEntries(path string, entries []KeyEntry) error {
 		}
 		fmt.Fprintf(&b, "%s\n", e.Token)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.WriteString(b.String()); err != nil {
+		tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // sanitizeKeyLabel makes one metadata field safe for the line-oriented file:

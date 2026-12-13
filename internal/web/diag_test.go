@@ -258,9 +258,6 @@ func TestTestRoute(t *testing.T) {
 		ProbeRuntime: func() (*configdomain.Config, map[string]provider.Provider) {
 			return cfg, map[string]provider.Provider{}
 		},
-		// No impls built (not logged in) — the per-target failure is data,
-		// never an abort.
-		RouteProbeImpl: func(name string) provider.Provider { return nil },
 	})
 	result, err := service.TestRoute(context.Background(), "m1")
 	if err != nil {
@@ -324,13 +321,7 @@ func TestTestRouteProbesLiveTargets(t *testing.T) {
 	service := NewAdminService(Ports{
 		Config: func() *configdomain.Config { return cfg },
 		ProbeRuntime: func() (*configdomain.Config, map[string]provider.Provider) {
-			return cfg, map[string]provider.Provider{}
-		},
-		RouteProbeImpl: func(name string) provider.Provider {
-			if name == "live" {
-				return &refreshFakeProv{}
-			}
-			return nil
+			return cfg, map[string]provider.Provider{"live": &refreshFakeProv{}}
 		},
 	})
 	result, err := service.TestRoute(context.Background(), "m-live")

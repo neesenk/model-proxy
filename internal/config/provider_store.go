@@ -86,6 +86,9 @@ func LoadEffectiveConfig(configPath string) (*Config, error) {
 }
 
 // LoadEffectiveConfigFrom loads config.yaml with its providers read from storePath.
+// If config.yaml also declares inline providers: entries, they are merged over
+// the store set (YAML overrides store on name collision) so standalone
+// --config files carrying providers: are never silently discarded.
 func LoadEffectiveConfigFrom(configPath, storePath string) (*Config, error) {
 	providers, err := LoadProviderStore(storePath)
 	if err != nil {
@@ -94,6 +97,20 @@ func LoadEffectiveConfigFrom(configPath, storePath string) (*Config, error) {
 	data, rerr := os.ReadFile(configPath)
 	if rerr != nil {
 		return nil, fmt.Errorf("read config %s: %w", configPath, rerr)
+	}
+	parsed, perr := parseConfigBytes(data)
+	if perr != nil {
+		return nil, perr
+	}
+	if len(parsed.Providers) > 0 {
+		merged := make(map[string]Provider, len(providers)+len(parsed.Providers))
+		for k, v := range providers {
+			merged[k] = v
+		}
+		for k, v := range parsed.Providers {
+			merged[k] = v
+		}
+		providers = merged
 	}
 	return LoadConfigEffective(configPath, data, providers)
 }

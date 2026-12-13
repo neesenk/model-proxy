@@ -80,7 +80,12 @@ func (s *AdminService) CreateAPIKey(label string) (APIKeyCreated, error) {
 	if err != nil {
 		return APIKeyCreated{}, err
 	}
-	entries := webauth.ReadKeyEntries(path)
+	s.keyFileMu.Lock()
+	defer s.keyFileMu.Unlock()
+	entries, err := webauth.ReadKeyEntriesStrict(path)
+	if err != nil {
+		return APIKeyCreated{}, err
+	}
 	entries = append(entries, webauth.KeyEntry{Token: token, Label: label, Created: webauth.Now().Format(time.RFC3339)})
 	if err := webauth.WriteKeyEntries(path, entries); err != nil {
 		return APIKeyCreated{}, err
@@ -111,7 +116,12 @@ func (s *AdminService) SetAPIKeyLabel(id, label string) error {
 	if err := validateKeyLabel(label); err != nil {
 		return err
 	}
-	entries := webauth.ReadKeyEntries(path)
+	s.keyFileMu.Lock()
+	defer s.keyFileMu.Unlock()
+	entries, err := webauth.ReadKeyEntriesStrict(path)
+	if err != nil {
+		return err
+	}
 	found := false
 	for i := range entries {
 		if webauth.KeyID(entries[i].Token) == id {
@@ -132,7 +142,12 @@ func (s *AdminService) RevokeAPIKey(id string) error {
 	if path == "" {
 		return NewHTTPError(http.StatusConflict, "web.auth.api_keys_file is not configured")
 	}
-	entries := webauth.ReadKeyEntries(path)
+	s.keyFileMu.Lock()
+	defer s.keyFileMu.Unlock()
+	entries, err := webauth.ReadKeyEntriesStrict(path)
+	if err != nil {
+		return err
+	}
 	kept := make([]webauth.KeyEntry, 0, len(entries))
 	removed := false
 	for _, e := range entries {

@@ -171,6 +171,9 @@ func (m *Manager) NoteConcurrencyLimit(provider string, limit, inflight int, gen
 	if !m.generationMatchesLocked(generation) {
 		return 0, false
 	}
+	if h := m.health[provider]; h != nil {
+		h.halfOpenInFlight = false
+	}
 	state := m.concurrency[provider]
 	if state == nil {
 		state = &concurrencyState{}
@@ -283,11 +286,14 @@ func (m *Manager) SlotWaitTargets(targets []Target, now time.Time, quotaMaxAge t
 }
 
 // schedulableLocked reports whether nothing but a full slot-set keeps the
-// target out of scheduling: not frozen, cooling or circuit-open, and its
-// quota not exhausted.
+// target out of scheduling: not frozen, cooling, circuit-open or model-locked,
+// and its quota not exhausted.
 func (m *Manager) schedulableLocked(target Target, now time.Time, quotaMaxAge time.Duration) bool {
 	state := m.health[target.Provider]
 	if state != nil && !state.available(now) {
+		return false
+	}
+	if m.modelLockedLocked(target.Provider, target.Model, now) {
 		return false
 	}
 	return QuotaExhaustedUntil(m.quotas[target.Provider], now, quotaMaxAge).IsZero()

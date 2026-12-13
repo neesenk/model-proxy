@@ -5174,7 +5174,11 @@ function healthPill(h) {
 function accountRemainingPill(snap) {
   const label = accountRemainingLabel(snap);
   if (label === 'No data') return `<span class="pill muted">No data</span>`;
-  if (snap && snap.Err) return `<span class="pill err">${esc(label)}</span>`;
+  if (snap && (snap.Err || snap.SyncErr || snap.denial)) {
+    const raw = snap.Err || snap.SyncErr || (snap.denial && snap.denial.message) || '';
+    const titleAttr = raw ? ` title="${esc(raw)}"` : '';
+    return `<span class="pill err"${titleAttr}>${esc(label)}</span>`;
+  }
   // The as-of rides the title: the scheduler skips the account only while the
   // verdict is fresh, so a dated verdict never reads as an undated fact.
   if (label === 'Calls denied') {
@@ -5482,6 +5486,17 @@ function renderModelsCard(target, providers) {
       refreshRes = { html, busy: false, timer: null };
       modelsRefreshResults.set(p.name, refreshRes);
       armModelsRefreshDismiss(p.name);
+    } else if (!serverRefresh && refreshRes && refreshRes.busy && !refreshRes.pendingPost) {
+      // Server no longer tracks an in-flight refresh (e.g. daemon restarted):
+      // clear busy so the button and auto-refresh recover instead of deadlocking.
+      if (refreshRes.timer) clearTimeout(refreshRes.timer);
+      refreshRes = {
+        html: '<div class="models-refresh-line err">models refresh interrupted (daemon restarted)</div>',
+        busy: false,
+        timer: null,
+      };
+      modelsRefreshResults.set(p.name, refreshRes);
+      armModelsRefreshDismiss(p.name);
     }
     const refreshBtn = `<span class="models-refresh-wrap">` +
       `<button class="btn small model-caps-refresh" data-models-refresh="${esc(p.name)}" title="Fetch the upstream list now and probe changed models in the background. Shift+click re-probes every known model."${refreshRes && refreshRes.busy ? ' disabled' : ''}>${refreshRes && refreshRes.busy ? 'refreshing…' : 'Refresh'}</button>` +
@@ -5613,10 +5628,12 @@ function paintModelsRefreshPop(provider) {
   const entry = modelsRefreshResults.get(provider);
   if (!entry) {
     pop.hidden = true;
+    pop.removeAttribute('data-refresh-progress');
     pop.innerHTML = '';
     return;
   }
   pop.innerHTML = entry.html;
+  pop.toggleAttribute('data-refresh-progress', !!entry.busy);
   pop.hidden = false;
 }
 
@@ -5669,6 +5686,7 @@ async function refreshProviderModels(btn, force = false) {
   modelsRefreshResults.set(provider, {
     html: '<div class="models-refresh-line"><span class="spinner"></span>refreshing models…</div>',
     busy: true,
+    pendingPost: true,
     timer: null,
   });
   btn.disabled = true;
@@ -6174,7 +6192,7 @@ function renderTokensCard(target, usage) {
   if (!usage || usage.length === 0) {
     const empty = statusTokensEffectiveRange().preset === 'all'
       ? 'No observed usage yet. Counts accrue as the proxy streams SSE responses.'
-      : `No usage in the selected range (${statusTokensRangeLabel()}).`;
+      : `No usage in the selected range (${esc(statusTokensRangeLabel())}).`;
     const html = buildCard('Token usage', '0',
       `<div class="empty-state">${empty}</div>`);
     target.insertAdjacentHTML('beforeend', html);
@@ -6394,7 +6412,7 @@ function renderAgentsCard(target, agents) {
   if (!agents || !agents.length) {
     const hint = statusTokensEffectiveRange().preset === 'all'
       ? 'No agent activity yet. Agents are detected from the client User-Agent (claude-cli, codex, opencode, pi); unrecognized clients are labeled by their User-Agent.'
-      : `No agent activity in the selected range (${statusTokensRangeLabel()}).`;
+      : `No agent activity in the selected range (${esc(statusTokensRangeLabel())}).`;
     target.insertAdjacentHTML('beforeend', buildCard('Agents', tokensRangeMeta(),
       `<div class="msg hint">${hint}</div>`));
     return;
@@ -8324,6 +8342,10 @@ function renderAccountUsage(p, snap) {
       const label = k === 'session-expired' ? 'Session expired' : 'Not logged in';
       const verb = k === 'session-expired' ? 'Re-login' : 'Sign in';
       return `<div class="acct-empty acct-err">${label} - <button type="button" class="link-btn" data-relogin>${verb}</button></div>`;
+    }
+    if (k === 'proxy') {
+      const hint = proxyFailureHint(snap.Err, (p && p.proxy_url) || '');
+      return `<div class="acct-empty acct-err" title="${esc(snap.Err)}">Proxy unreachable — ${esc(hint)}</div>`;
     }
     return `<div class="acct-empty acct-err">${esc(snap.Err)}</div>`;
   }

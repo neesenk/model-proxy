@@ -183,6 +183,9 @@ func (m *Manager) TakeHalfOpenSlot(name string, generation uint64) bool {
 	if state == nil {
 		return true
 	}
+	if state.frozen {
+		return false
+	}
 	if now.Before(state.rateLimitedUntil) {
 		return false
 	}
@@ -365,7 +368,12 @@ func (m *Manager) EvaluateWaitState(targets []Target, tried map[string]bool, now
 	}
 	var out WaitState
 	anyFree := false
+	eligible := 0
 	for _, target := range targets {
+		if m.modelLockedLocked(target.Provider, target.Model, now) {
+			continue
+		}
+		eligible++
 		if m.slotFreeLocked(target, now, quotaMaxAge) {
 			anyFree = true
 			if !tried[target.Provider] {
@@ -375,12 +383,15 @@ func (m *Manager) EvaluateWaitState(targets []Target, tried map[string]bool, now
 			out.Waitable = append(out.Waitable, target)
 		}
 	}
-	if anyFree {
+	if anyFree || eligible == 0 {
 		return out
 	}
 
 	out.AllDown, out.AllRateLimited = true, true
 	for _, target := range targets {
+		if m.modelLockedLocked(target.Provider, target.Model, now) {
+			continue
+		}
 		state := m.health[target.Provider]
 		var rateLimitUntil time.Time
 		if state != nil && now.Before(state.rateLimitedUntil) {
@@ -393,6 +404,9 @@ func (m *Manager) EvaluateWaitState(targets []Target, tried map[string]bool, now
 		circuitOpen := state != nil && !state.circuitOpenUntil.IsZero() && now.Before(state.circuitOpenUntil)
 		var until time.Time
 		switch {
+		case state != nil && state.frozen:
+			out.AllRateLimited = false
+			until = now
 		case rateLimited && circuitOpen:
 			out.AllRateLimited = false
 			until = rateLimitUntil

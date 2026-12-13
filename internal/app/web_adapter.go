@@ -195,7 +195,6 @@ func (p *Proxy) adminPorts(
 		ClearPin:                       p.clearPin,
 		Reload:                         p.webReload,
 		ProbeRuntime:                   p.probeRuntime,
-		RouteProbeImpl:                 p.routeProbeImpl,
 		ProbeMCP:                       p.probeMCP,
 		ModelRefreshRuntime:            p.modelRefreshRuntime,
 		ModelCapsReplace:               p.replaceModelCapsMatrix,
@@ -273,12 +272,6 @@ func (p *Proxy) webReload(configFile string) error {
 func (p *Proxy) probeRuntime() (*configdomain.Config, map[string]provider.Provider) {
 	runtime := p.SnapshotRuntime()
 	return runtime.Cfg, runtime.Providers
-}
-
-func (p *Proxy) routeProbeImpl(name string) provider.Provider {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return implOrFirstPooled(p.providers, p.poolIndex, name)
 }
 
 func (p *Proxy) mcpSurface() webtransport.MCPSurface {

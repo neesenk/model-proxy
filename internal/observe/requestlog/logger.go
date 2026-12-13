@@ -224,9 +224,11 @@ func (l *Logger) Run() {
 		logx.Warnf("[request_log] mkdir %s: %v - logging disabled", l.opts.Directory, err)
 		return
 	}
+	indexSyncNeeded := false
 	if l.opts.Index != nil {
 		if err := l.opts.Index.Sync(); err != nil {
 			logx.Warnf("[request_log] startup index sync failed: %v", err)
+			indexSyncNeeded = true
 		}
 	}
 	writer := newWriter(l.opts.Directory, l.opts.FilePrefix, l.opts.MaxFileSize, func(name string) {
@@ -249,7 +251,6 @@ func (l *Logger) Run() {
 	l.sweepAndGuard(l.nowFn(), writer.Path())
 
 	batch := make([]indexEntry, 0, writeBatchMax)
-	indexSyncNeeded := false
 	flushBatch := func() {
 		if l.opts.Index == nil {
 			batch = batch[:0]

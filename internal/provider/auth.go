@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"model-proxy/internal/display"
 	"net/http"
 	"net/url"
 	"os"
@@ -114,10 +113,12 @@ type AqpKeyProvider struct {
 	projectID string
 	mintedAt  time.Time
 
-	// mintDone is non-nil while a mint is in flight and is closed when that
-	// mint finishes: everyone who needs a key meanwhile waits on it, so one
-	// mint serves them all and no lock is held across the network.
-	mintDone chan struct{}
+	// mintFlight is non-nil while a mint is in flight and its done channel is
+	// closed when that mint finishes: everyone who needs a key meanwhile waits
+	// on it, so one mint serves them all and no lock is held across the network.
+	// Carrying err on the flight lets RefreshKeyIfDue waiters observe whether
+	// THIS flight failed instead of reading a stale cached key as success.
+	mintFlight *aqpMintFlight
 
 	// Negative cache for failed mints (refreshFailureTTL): while now is before
 	// mintFailedUntil, mintFailedRecentlyLocked returns lastMintErr without
@@ -211,22 +212,24 @@ func (p *AqpKeyProvider) RefreshKeyIfDue(ctx context.Context) (bool, error) {
 		p.mu.Unlock()
 		return false, err
 	}
-	done, owner := p.startMintLocked()
+	flight, owner := p.startMintLocked()
 	p.mu.Unlock()
 	if !owner {
 		if p.onWaitMint != nil {
 			p.onWaitMint()
 		}
 		select {
-		case <-done:
+		case <-flight.done:
 		case <-ctx.Done():
 			return false, ctx.Err()
 		}
-		key, err := p.mintedKey()
-		return key != "", err
+		if flight.err != nil {
+			return false, flight.err
+		}
+		return true, nil
 	}
 	key, projectID, err := p.mint(ctx)
-	p.finishMint(done, key, projectID, err)
+	p.finishMint(flight, key, projectID, err)
 	return err == nil, err
 }
 
@@ -245,14 +248,14 @@ func (p *AqpKeyProvider) waitKey(wait time.Duration) (string, error) {
 		p.mu.Unlock()
 		return "", err
 	}
-	done, owner := p.startMintLocked()
+	flight, owner := p.startMintLocked()
 	p.mu.Unlock()
 
 	if owner {
 		ctx, cancel := context.WithTimeout(context.Background(), wait)
 		defer cancel()
 		key, projectID, err := p.mint(ctx)
-		p.finishMint(done, key, projectID, err)
+		p.finishMint(flight, key, projectID, err)
 		if err != nil {
 			return "", err
 		}
@@ -262,7 +265,7 @@ func (p *AqpKeyProvider) waitKey(wait time.Duration) (string, error) {
 		p.onWaitMint()
 	}
 	select {
-	case <-done:
+	case <-flight.done:
 	case <-time.After(wait):
 		return "", ErrAqpKeyMintInProgress
 	}
@@ -278,24 +281,30 @@ func (p *AqpKeyProvider) mintFailedRecentlyLocked() error {
 	return nil
 }
 
-// startMintLocked hands back the mint in flight, starting one when there is
-// none: owner is true for the caller that has to run the mint and hand its
-// outcome to finishMint, which closes done (caller holds p.mu).
-func (p *AqpKeyProvider) startMintLocked() (done chan struct{}, owner bool) {
-	if p.mintDone != nil {
-		return p.mintDone, false
-	}
-	ch := make(chan struct{})
-	p.mintDone = ch
-	return ch, true
+type aqpMintFlight struct {
+	done chan struct{}
+	err  error
 }
 
-// finishMint records the outcome of the mint that ran as the owner of done,
+// startMintLocked hands back the mint in flight, starting one when there is
+// none: owner is true for the caller that has to run the mint and hand its
+// outcome to finishMint, which closes flight.done (caller holds p.mu).
+func (p *AqpKeyProvider) startMintLocked() (flight *aqpMintFlight, owner bool) {
+	if p.mintFlight != nil {
+		return p.mintFlight, false
+	}
+	f := &aqpMintFlight{done: make(chan struct{})}
+	p.mintFlight = f
+	return f, true
+}
+
+// finishMint records the outcome of the mint that ran as the owner of flight,
 // ends the flight, and releases everyone waiting on it. Only that owner
-// calls it, so p.mintDone is still done here.
-func (p *AqpKeyProvider) finishMint(done chan struct{}, key, projectID string, err error) {
+// calls it, so p.mintFlight is still flight here.
+func (p *AqpKeyProvider) finishMint(flight *aqpMintFlight, key, projectID string, err error) {
 	p.mu.Lock()
-	p.mintDone = nil
+	p.mintFlight = nil
+	flight.err = err
 	if err != nil {
 		p.lastMintErr, p.mintFailedUntil = err, p.nowTime().Add(refreshFailureTTL)
 	} else {
@@ -303,7 +312,7 @@ func (p *AqpKeyProvider) finishMint(done chan struct{}, key, projectID string, e
 		p.lastMintErr, p.mintFailedUntil = nil, time.Time{}
 	}
 	p.mu.Unlock()
-	close(done)
+	close(flight.done)
 }
 
 // mintedKey is what a waiter finds once the mint it waited for is over.
@@ -340,12 +349,17 @@ func (p *AqpKeyProvider) mint(ctx context.Context) (string, string, error) {
 		return "", "", fmt.Errorf("mint aqp key: %w", err)
 	}
 	defer resp.Body.Close()
-	rb, _ := io.ReadAll(resp.Body)
+	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != 200 {
 		// The auth response body may echo a credential. Keep the observed
-		// status extractable for the failover leg, but never put the body in
-		// an error that can reach serve.log (internal/provider/AGENTS.md).
-		return "", "", fmt.Errorf("mint aqp key: %w", HTTPStatusError{resp.StatusCode})
+		// status (and structured gateway-refusal classification) extractable
+		// for the failover leg, but never put raw body bytes in an error that
+		// can reach serve.log (internal/provider/AGENTS.md).
+		statusErr := error(HTTPStatusError{resp.StatusCode})
+		if GatewayRefused(resp.Header, rb) {
+			statusErr = GatewayRefusalError{Err: statusErr}
+		}
+		return "", "", fmt.Errorf("mint aqp key: %w", statusErr)
 	}
 	var parsed struct {
 		Retcode int `json:"retcode"`
@@ -612,9 +626,15 @@ func (p *CodexOAuthProvider) refreshLocked(af *CodexAuthFile) error {
 		return fmt.Errorf("codex oauth refresh: %w", err)
 	}
 	defer resp.Body.Close()
-	rb, _ := io.ReadAll(resp.Body)
+	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("codex oauth refresh: %w: %s", HTTPStatusError{resp.StatusCode}, display.Truncate(string(rb), 200))
+		// Never embed raw auth response bodies in errors that reach serve.log
+		// or request logs (AGENTS.md redline 3 / internal/provider/AGENTS.md).
+		statusErr := error(HTTPStatusError{resp.StatusCode})
+		if GatewayRefused(resp.Header, rb) {
+			statusErr = GatewayRefusalError{Err: statusErr}
+		}
+		return fmt.Errorf("codex oauth refresh: %w", statusErr)
 	}
 	var tok struct {
 		AccessToken  string `json:"access_token"`

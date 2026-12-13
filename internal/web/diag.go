@@ -12,7 +12,9 @@ import (
 
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/probe"
+	"model-proxy/internal/provider"
 	"model-proxy/internal/routing"
+	"model-proxy/internal/upstreamproxy"
 	"model-proxy/internal/webauth"
 )
 
@@ -52,6 +54,12 @@ func (s *AdminService) Replay(ctx context.Context, id, providerName string) (Rep
 			"no request log record for id "+id)
 	}
 	rec := records[0]
+	for _, r := range records {
+		if !r.AttemptOnly {
+			rec = r
+			break
+		}
+	}
 	// The guards below mirror the CLI's DoReplay one-to-one.
 	if !strings.HasPrefix(rec.Path, "/v1/") {
 		return ReplayResult{}, NewHTTPError(http.StatusBadRequest,
@@ -119,14 +127,15 @@ func (s *AdminService) Replay(ctx context.Context, id, providerName string) (Rep
 
 // TestRoute probes every route target of one exposed model once, in
 // scheduling (priority) order — the daemon twin of `model-proxy test
-// <model>`. The provider implementation resolves parent-or-first-pooled-
-// virtual (the forward path's credential binding) via the RouteProbeImpl
-// port. Per-target failures are data (ok:false + reason), never aborts.
+// <model>`. Config and provider implementations are captured once from
+// ProbeRuntime (single RuntimeSnapshot per request), and each target uses
+// upstreamproxy.ProviderTransport(provCfg.ProxyURL). Per-target failures are
+// data (ok:false + reason), never aborts.
 func (s *AdminService) TestRoute(ctx context.Context, model string) (RouteTestResult, error) {
 	if model == "" {
 		return RouteTestResult{}, NewHTTPError(http.StatusBadRequest, "model is required")
 	}
-	cfg, _ := s.ports.ProbeRuntime()
+	cfg, providers := s.ports.ProbeRuntime()
 	if cfg == nil {
 		return RouteTestResult{}, NewHTTPError(http.StatusServiceUnavailable, "no config generation")
 	}
@@ -139,7 +148,7 @@ func (s *AdminService) TestRoute(ctx context.Context, model string) (RouteTestRe
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Priority < sorted[j].Priority })
 
 	result := RouteTestResult{Model: model, Results: []RouteTestTarget{}}
-	client := &http.Client{Timeout: cfg.Scheduling.Timeout()}
+	timeout := cfg.Scheduling.Timeout()
 	for _, target := range sorted {
 		entry := RouteTestTarget{Provider: target.Provider, Model: target.Model}
 		provCfg, ok := cfg.Providers[target.Provider]
@@ -148,12 +157,13 @@ func (s *AdminService) TestRoute(ctx context.Context, model string) (RouteTestRe
 			result.Results = append(result.Results, entry)
 			continue
 		}
-		impl := s.ports.RouteProbeImpl(target.Provider)
+		impl := resolveProbeImplFromSnapshot(providers, target.Provider)
 		if impl == nil {
 			entry.Reason = "provider not available (not logged in?)"
 			result.Results = append(result.Results, entry)
 			continue
 		}
+		client := &http.Client{Timeout: timeout, Transport: upstreamproxy.ProviderTransport(provCfg.ProxyURL)}
 		r := probe.Exchange(ctx, client, provCfg, impl, target.Model)
 		entry.OK = r.OK
 		entry.HTTPStatus = r.Status
@@ -162,6 +172,25 @@ func (s *AdminService) TestRoute(ctx context.Context, model string) (RouteTestRe
 		result.Results = append(result.Results, entry)
 	}
 	return result, nil
+}
+
+// resolveProbeImplFromSnapshot resolves either a direct provider or the first
+// pooled virtual ("name#<accountID>") from one captured snapshot map.
+func resolveProbeImplFromSnapshot(providers map[string]provider.Provider, name string) provider.Provider {
+	if impl := providers[name]; impl != nil {
+		return impl
+	}
+	prefix := name + "#"
+	var bestKey string
+	for k, impl := range providers {
+		if impl != nil && strings.HasPrefix(k, prefix) && (bestKey == "" || k < bestKey) {
+			bestKey = k
+		}
+	}
+	if bestKey != "" {
+		return providers[bestKey]
+	}
+	return nil
 }
 
 // PullModelsCatalog force-refreshes the models.dev metadata cache — the

@@ -139,7 +139,6 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 	// before scheduling, because it decides how the route is narrowed (no
 	// request-aware reroute away from the pinned backend — the same
 	// exclusivity a force-provider override has).
-	force := p.state.PinForces(exposed, targets, parentOf)
 	forcedProvider := ForcedProviderFromRequest(r)
 	if forcedProvider == "" {
 		forcedProvider = prefixForced
@@ -165,6 +164,10 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 		}
 		targets = narrowed
 	}
+	// Evaluate operator pin AFTER forcedProvider narrowing: a one-shot
+	// force-provider override selects a specific backend without inheriting
+	// another target's pin bypass of circuit/concurrency/model-lock gates.
+	force := forcedProvider == "" && p.state.PinForces(exposed, targets, parentOf)
 
 	// Snapshot the models.dev catalog for request-aware routing (#8/#9 unified):
 	// a target must support the request's capability (image) and fit its context
@@ -276,9 +279,16 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 		// back to the original targets when effective is empty (e.g. schedule
 		// dropped every target while cooling, then they all recovered — claim 2).
 		checkTargets := res.effectiveTargets
-		if len(checkTargets) == 0 {
+		switch {
+		case len(checkTargets) == 0 && len(res.schedulerDropped) > 0:
+			// afterSlotWait stripped already-tried targets from ordered; keep
+			// evaluating the request-fitting scheduler-dropped siblings rather
+			// than falling back to unfiltered raw targets (which may carry
+			// request-unfit siblings).
+			checkTargets = res.schedulerDropped
+		case len(checkTargets) == 0:
 			checkTargets = targets
-		} else {
+		case len(res.schedulerDropped) > 0:
 			// Plus the eligible siblings the scheduler left out: each was
 			// unavailable when the pass was scheduled, which is exactly the
 			// state re-read here — a pass that ran for minutes must not end on
@@ -1003,15 +1013,20 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 		// leg row carries when the hop is not committed.
 		hopStarted := time.Now()
 		result := p.targetExecutor(attempt.Runtime(), runtime, t.Provider).Execute(attempt)
-		res.tried[t.Provider] = true
 		switch result.Outcome {
 		case OutcomeFailedHard:
+			res.tried[t.Provider] = true
 			res.sawHard = true
 		case OutcomeRateLimited:
+			res.tried[t.Provider] = true
 			res.sawCooldown = true
 		case OutcomeSkipped:
-			// Pre-dispatch gate denial (model lock / open circuit): routing
-			// telemetry, not a provider verdict — no terminal flags.
+			// Pre-dispatch gate denial (model lock / open circuit / saturated):
+			// nothing reached the upstream, so leave res.tried unset; if a slot
+			// frees before EvaluateWaitState, the request may retry instead of
+			// returning a zero-attempt 502.
+		default:
+			res.tried[t.Provider] = true
 		}
 		// Both dead-context exits of this loop share one shape — flag, closing
 		// line, break — pinned by archtest TestServeOnceClosesEveryAbandonedChain.

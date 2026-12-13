@@ -181,18 +181,30 @@ func (s *AdminService) editProvider(name string, data map[string]any) error {
 			entry.Priority = priority
 		}
 		if models, present := data["models"]; present {
-			entry.Models = stringSlice(models)
+			parsed, ok := stringSlice(models)
+			if !ok {
+				return NewHTTPError(http.StatusBadRequest, "models must be a list of strings")
+			}
+			entry.Models = parsed
 		}
 		// alias: full-map replace (upstream real model id → exposed name); an
 		// empty map clears the override. Keys must be in the models list and
 		// exposed names must stay unique per provider — enforced fail-closed by
 		// ValidateProviders inside configdomain.SaveProviderStore.
 		if alias, present := data["alias"]; present {
-			entry.Alias = stringMap(alias)
+			parsed, ok := stringMap(alias)
+			if !ok {
+				return NewHTTPError(http.StatusBadRequest, "alias must be an object of string values")
+			}
+			entry.Alias = parsed
 		}
 		// catalog_alias: full-map replace; an empty map clears the override.
 		if catalogAlias, present := data["catalog_alias"]; present {
-			entry.CatalogAlias = stringMap(catalogAlias)
+			parsed, ok := stringMap(catalogAlias)
+			if !ok {
+				return NewHTTPError(http.StatusBadRequest, "catalog_alias must be an object of string values")
+			}
+			entry.CatalogAlias = parsed
 		}
 		providers[name] = entry
 		return nil
@@ -233,38 +245,48 @@ func applyProviderScalar(entry *configdomain.Provider, key, value string) {
 	}
 }
 
-// stringSlice coerces a JSON-decoded list ([]any of strings) to []string;
-// nil for anything absent or not a list (validation rejects surprises).
-func stringSlice(value any) []string {
+// stringSlice coerces a JSON-decoded list ([]any of strings) or nil to []string.
+// ok is false for non-list types or lists containing non-string elements.
+func stringSlice(value any) ([]string, bool) {
+	if value == nil {
+		return nil, true
+	}
 	list, ok := value.([]any)
 	if !ok {
-		return nil
+		return nil, false
 	}
 	out := make([]string, 0, len(list))
 	for _, item := range list {
 		s, ok := item.(string)
 		if !ok {
-			return nil
+			return nil, false
 		}
 		out = append(out, s)
 	}
-	return out
+	return out, true
 }
 
-// stringMap coerces a JSON-decoded object to map[string]string; an empty or
-// non-map value clears the override (nil).
-func stringMap(value any) map[string]string {
+// stringMap coerces a JSON-decoded object of strings or nil to map[string]string.
+// An explicit null or empty object clears the override (nil, true); any other
+// non-map type or non-string value reports ok=false.
+func stringMap(value any) (map[string]string, bool) {
+	if value == nil {
+		return nil, true
+	}
 	object, ok := value.(map[string]any)
-	if !ok || len(object) == 0 {
-		return nil
+	if !ok {
+		return nil, false
+	}
+	if len(object) == 0 {
+		return nil, true
 	}
 	out := make(map[string]string, len(object))
 	for k, v := range object {
 		s, ok := v.(string)
 		if !ok {
-			return nil
+			return nil, false
 		}
 		out[k] = s
 	}
-	return out
+	return out, true
 }

@@ -287,8 +287,11 @@ func (p *Proxy) serveMCPStdio(w http.ResponseWriter, r *http.Request, name strin
 				http.StatusGatewayTimeout, "mcp session expired during stdio initialize", nil)
 			return
 		}
-		// Initialized notification: required by stateful servers.
-		_, _ = conn.Call(r.Context(), mcpNotifInitBody) // best-effort notification
+		// Initialized notification: required by stateful servers. Always bound
+		// by srv.MCPTimeoutDuration so a stalled child cannot hang stdin.Write.
+		notifCtx, notifCancel := context.WithTimeout(r.Context(), srv.MCPTimeoutDuration())
+		_, _ = conn.Call(notifCtx, mcpNotifInitBody) // best-effort notification
+		notifCancel()
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Mcp-Session-Id", sid)
 		w.WriteHeader(http.StatusOK)

@@ -44,8 +44,12 @@ func CmdConfig(args []string, cfg *configdomain.Config) {
 		}
 		if _, err := os.Stat(configdomain.ProviderStorePath()); os.IsNotExist(err) {
 			if tpl, terr := configdomain.LoadConfigFromBytes("config.yaml", []byte(configdomain.DefaultConfigYAML)); terr == nil && len(tpl.Providers) > 0 {
-				_ = os.MkdirAll(accounts.HomeDir()+"/.model-proxy", 0o700)
-				_ = configdomain.SaveProviderStore(configdomain.ProviderStorePath(), tpl.Providers)
+				if err := os.MkdirAll(accounts.HomeDir()+"/.model-proxy", 0o700); err != nil {
+					log.Fatal(err)
+				}
+				if err := configdomain.SaveProviderStore(configdomain.ProviderStorePath(), tpl.Providers); err != nil {
+					log.Fatal(err)
+				}
 			}
 		}
 		fmt.Println("wrote config.yaml")

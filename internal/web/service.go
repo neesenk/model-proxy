@@ -7,6 +7,7 @@ package web
 import (
 	"context"
 	"net/http"
+	"sync"
 	"time"
 
 	"model-proxy/internal/accounts"
@@ -128,14 +129,9 @@ type Ports struct {
 	// any other error means the runtime kept the old generation.
 	Reload func(configFile string) error
 	// ProbeRuntime captures config and provider implementations from exactly
-	// one runtime snapshot, so an account probe can never pair one config
-	// generation with another generation's impl.
+	// one runtime snapshot, so account and route probes can never pair one
+	// config generation with another generation's impl.
 	ProbeRuntime func() (cfg *configdomain.Config, providers map[string]provider.Provider)
-	// RouteProbeImpl resolves one provider's probe implementation the way the
-	// forward path binds credentials: the parent impl, or the first pooled
-	// virtual account's impl when pooled (nil when unavailable). Used by the
-	// route-target probe (TestRoute, the `test <model>` daemon twin).
-	RouteProbeImpl func(name string) provider.Provider
 	// ProbeMCP runs the MCP handshake against one mcp: server through its
 	// configured credentials (implemented by the composition root, which owns
 	// the credential injection and stdio spawning; internal/admin must not
@@ -235,6 +231,7 @@ func (e *ReloadAppliedWarning) Unwrap() error { return e.Err }
 type AdminService struct {
 	ports         Ports
 	modelsCatalog *catalog.DiskCache
+	keyFileMu     sync.Mutex
 }
 
 // NewAdminService builds the admin service around the given composition-root ports.

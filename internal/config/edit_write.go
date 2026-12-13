@@ -59,7 +59,11 @@ func AtomicWriteMode(path string, data []byte, mode os.FileMode) error {
 		_ = os.Remove(temporary)
 		return err
 	}
-	return os.Rename(temporary, path)
+	if err := os.Rename(temporary, path); err != nil {
+		_ = os.Remove(temporary)
+		return err
+	}
+	return nil
 }
 
 // BackupPath derives the timestamped backup path for a config file. Backups

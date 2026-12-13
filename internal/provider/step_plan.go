@@ -114,14 +114,14 @@ func (StepPlanErrorTranslator) TranslateError(reply UpstreamReply) (Translation,
 		return Translation{}, false
 	}
 	message := strings.ToLower(envelope.Error.Message)
-	if envelope.Error.Type == "insufficient_credit" || envelope.Error.Type == "quota_exceeded" ||
-		envelope.Error.Code == "quota_exceeded" || strings.Contains(message, "no left credit") {
+	if budgetDeniedStatus(reply.Status) && (envelope.Error.Type == "insufficient_credit" || envelope.Error.Type == "quota_exceeded" ||
+		envelope.Error.Code == "quota_exceeded" || strings.Contains(message, "no left credit")) {
 		return Translation{Fault: FaultRateLimited, Limit: LimitQuota}, true
 	}
 	if strings.Contains(message, "no active step plan subscription") {
 		return Translation{Fault: FaultAccountDenied, Denial: DenialPlanInactive}, true
 	}
-	if strings.Contains(message, "concurrency reached") {
+	if (reply.Status == http.StatusTooManyRequests || budgetDeniedStatus(reply.Status)) && strings.Contains(message, "concurrency reached") {
 		translation := Translation{Fault: FaultRateLimited, Limit: LimitConcurrency}
 		if limit := stepPlanConcurrencyLimitRe.FindSubmatch([]byte(message)); limit != nil {
 			translation.ConcurrencyLimit, _ = strconv.Atoi(string(limit[1]))

@@ -228,7 +228,7 @@ func TestSessionTable_RouteOpsConcurrent(t *testing.T) {
 	wg.Wait()
 	close(stop)
 	// The session survived and its state is coherent.
-	if !tbl.RouteSessionValid(sid) {
+	if !tbl.RouteSessionValid(sid, "r") {
 		t.Fatal("route session lost")
 	}
 	if tools, ok := tbl.RouteToolsGet(sid); !ok || len(tools) != 1 {

@@ -245,14 +245,14 @@ func (t *SessionTable) routeSessionLockedE(id string) (s Session, evicted []Sess
 	return s, nil, true
 }
 
-// RouteSessionValid reports whether id is a live route session (also
-// refreshing its LRU position/LastSeen like Get).
-func (t *SessionTable) RouteSessionValid(id string) bool {
+// RouteSessionValid reports whether id is a live route session belonging to
+// route (also refreshing its LRU position/LastSeen like Get).
+func (t *SessionTable) RouteSessionValid(id, route string) bool {
 	t.mu.Lock()
-	_, evicted, ok := t.routeSessionLockedE(id)
+	s, evicted, ok := t.routeSessionLockedE(id)
 	t.mu.Unlock()
 	t.fireEvicted(evicted)
-	return ok
+	return ok && s.Server == route
 }
 
 // RouteSubGet returns a copy of one backend sub-session.
@@ -405,8 +405,13 @@ func (t *SessionTable) RouteToolsLoad(ctx context.Context, id string, aggregate 
 			}
 			// Another caller is aggregating. When it completes, decide again:
 			// a cached result is served; an aborted one left nothing there and
-			// this caller aggregates for itself.
-			<-done
+			// this caller aggregates for itself. Respect ctx cancellation so a
+			// disconnected waiter does not hang behind a slow leader.
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 			continue
 		}
 		// Release the slot even if aggregate panics, or every later caller

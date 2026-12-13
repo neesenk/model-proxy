@@ -102,7 +102,7 @@ func (p *Proxy) serveMCPRoute(w http.ResponseWriter, r *http.Request, name strin
 		p.mcpRouteWriteJSON(w, ex, "", http.StatusBadRequest, respBody)
 		return
 	}
-	if !p.mcpSessions.RouteSessionValid(localSID) {
+	if !p.mcpSessions.RouteSessionValid(localSID, name) {
 		respBody := mcpkg.BuildErrorResponse(frame.ID, -32600, "mcp route: unknown or expired session — re-initialize")
 		p.mcpRouteWriteJSON(w, ex, "", http.StatusNotFound, respBody)
 		return
@@ -203,6 +203,12 @@ func (p *Proxy) mcpRouteToolsList(w http.ResponseWriter, r *http.Request, name s
 		}
 		return tools, complete, nil
 	})
+	if p.mcpCallerGone(w, r, name, frame, r.Method, err, mcpWaitedOnUpstream) {
+		return
+	}
+	if r.Context().Err() != nil && p.mcpCallerGone(w, r, name, frame, r.Method, r.Context().Err(), mcpWaitedOnUpstream) {
+		return
+	}
 	if err != nil {
 		// The aggregation was aborted by a stale binding, which its fetch
 		// already cleared. Answering those tools as missing would hide that a
@@ -502,7 +508,9 @@ func (p *Proxy) mcpRouteEnsureSub(snap RuntimeSnapshot, srv configdomain.MCPServ
 			conn.Close()
 			return mcpkg.SubSession{}, fmt.Errorf("stdio initialize: %w", err)
 		}
-		_, _ = conn.Call(inbound.Context(), mcpNotifInitBody) // best-effort notification
+		notifCtx, notifCancel := context.WithTimeout(inbound.Context(), srv.MCPTimeoutDuration())
+		_, _ = conn.Call(notifCtx, mcpNotifInitBody) // best-effort notification
+		notifCancel()
 		if err := p.mcpStdio.put(key, server, conn); err != nil {
 			conn.Close()
 			return mcpkg.SubSession{}, err
@@ -613,7 +621,9 @@ func (p *Proxy) mcpRouteFanOut(snap RuntimeSnapshot, sid string, body []byte, in
 		}
 		if sub.Protocol == "stdio" {
 			if conn, ok := p.mcpStdio.get(mcpRouteStdioKey(sid, sub.Server)); ok {
-				_, _ = conn.Call(inbound.Context(), body) // fire-and-forget
+				notifCtx, notifCancel := context.WithTimeout(inbound.Context(), srv.MCPTimeoutDuration())
+				_, _ = conn.Call(notifCtx, body) // fire-and-forget
+				notifCancel()
 			}
 			continue
 		}

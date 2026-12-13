@@ -391,7 +391,7 @@ application → serveAssembly → applicationRuntime → Proxy
 - `takeover → catalog, config, routing, observe/logx, providerbuild, runtime/wirecap, webauth`；
 - `web → accounts, catalog, config, login,
   observe/counters, observe/logx, observe/requestlog, observe/stats, probe,
-  provider, routing, runtime, runtime/wirecap, takeover, upstreamproxy, webauth`（Web HTTP/UI transport 与 admin 应用服务；不得回依赖 app/cli；upstreamproxy 只用 `Redact`）。
+  provider, routing, runtime, runtime/wirecap, takeover, upstreamproxy, webauth`（Web HTTP/UI transport 与 admin 应用服务；不得回依赖 app/cli；upstreamproxy 用于 `Redact` 与探测 `ProviderTransport`）。
 
 `internal/display` 拥有终端 stdout/stderr 着色状态与文本格式化工具（`C`/`Green` 等
 颜色 helper、`ProgressBar`、`Money`、`Format*`、`Pad`、`Or`、`Truncate`、

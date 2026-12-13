@@ -45,7 +45,11 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // BackupScoped copies file verbatim into bakDir/<name>.bak with metadata in
@@ -396,12 +400,18 @@ func RunTakeoverReportOpts(cfg *configdomain.Config, which, bakDir string, facts
 	batch := which == "" || which == "all"
 	for _, c := range clients {
 		logx.Infof("takeover %s: %s (backup -> %s/)", c.Name, c.File, bakDir)
+		// Check target file existence first (preserving batch-skip semantics),
+		// then pre-render all managed outputs BEFORE creating any backup or
+		// -mcp.created marker so a parse/render failure leaves zero stray state.
 		if opts.Scope != ScopeMCP || c.MCPFile == "" {
-			if err := BackupScoped(c.File, bakDir, c.Name, opts.Scope); err != nil {
-				if batch && errors.Is(err, ErrNoFile) {
-					logx.Infof("  ~ %s skipped (config not present: %s)", c.Name, c.File)
-					report.Skipped = append(report.Skipped, c.Name)
-					continue
+			if _, err := os.Stat(c.File); err != nil {
+				if os.IsNotExist(err) {
+					if batch {
+						logx.Infof("  ~ %s skipped (config not present: %s)", c.Name, c.File)
+						report.Skipped = append(report.Skipped, c.Name)
+						continue
+					}
+					return report, fmt.Errorf("%s backup: %w", c.Name, ErrNoFile)
 				}
 				return report, fmt.Errorf("%s backup: %w", c.Name, err)
 			}
@@ -422,6 +432,15 @@ func RunTakeoverReportOpts(cfg *configdomain.Config, which, bakDir string, facts
 				} else {
 					return report, fmt.Errorf("%s config file %s: %w", c.Name, c.File, err)
 				}
+			}
+		}
+		plan, err := c.planRewriteOpts(cfg, facts.Meta, facts.Routes, opts)
+		if err != nil {
+			return report, fmt.Errorf("%s rewrite: %w", c.Name, err)
+		}
+		if opts.Scope != ScopeMCP || c.MCPFile == "" {
+			if err := BackupScoped(c.File, bakDir, c.Name, opts.Scope); err != nil {
+				return report, fmt.Errorf("%s backup: %w", c.Name, err)
 			}
 		}
 		if c.MCPFile != "" && opts.Scope != ScopeModel {
@@ -448,7 +467,7 @@ func RunTakeoverReportOpts(cfg *configdomain.Config, which, bakDir string, facts
 				}
 			}
 		}
-		if err := c.RewriteOpts(cfg, facts.Meta, facts.Routes, opts); err != nil {
+		if err := plan.apply(); err != nil {
 			return report, fmt.Errorf("%s rewrite: %w", c.Name, err)
 		}
 		logx.Infof("  ✓ %s done", c.Name)
@@ -523,6 +542,29 @@ func RunRestoreReport(which, bakDir string) (RestoreReport, error) {
 				continue
 			}
 			return report, fmt.Errorf("%s restore: %w", c.Name, ErrNoFile)
+		}
+		// Pre-verify ALL backup files before modifying any target or deleting
+		// any backup marker so a corrupted MCP backup never leaves main restored
+		// with its backup deleted (half-restored state).
+		if hasMain {
+			mainBak := filepath.Join(bakDir, c.Name+".bak")
+			data, rerr := os.ReadFile(mainBak)
+			if rerr != nil {
+				return report, fmt.Errorf("%s restore: %w", c.Name, rerr)
+			}
+			if err := verifyBackupIntegrity(mainBak, data); err != nil {
+				return report, fmt.Errorf("%s restore: %w", c.Name, err)
+			}
+		}
+		if c.MCPFile != "" && hasMCPBak {
+			mcpBak := filepath.Join(bakDir, c.Name+"-mcp.bak")
+			data, rerr := os.ReadFile(mcpBak)
+			if rerr != nil {
+				return report, fmt.Errorf("%s mcp restore: %w", c.Name, rerr)
+			}
+			if err := verifyBackupIntegrity(mcpBak, data); err != nil {
+				return report, fmt.Errorf("%s mcp restore: %w", c.Name, err)
+			}
 		}
 		if hasMain {
 			if err := Restore(c.File, bakDir, c.Name); err != nil {

@@ -256,7 +256,7 @@ func (executor Executor) Execute(attempt Attempt) Result {
 			// counted towards the circuit, never towards the credential.
 			// Anything else at the auth layer keeps its meaning (an expired
 			// session is the operator's to fix).
-			if authErrHTTPStatus(err) == http.StatusForbidden && provider.GatewayRefusalText(err.Error()) {
+			if authErrHTTPStatus(err) == http.StatusForbidden && provider.IsGatewayRefusal(err) {
 				logx.Warnf("[proto=%s provider=%s] gateway refused at the auth layer: %v", plan.ClientProtocol(), target.Provider, err)
 				executor.noteGatewayRefusal(target)
 			} else {
@@ -528,7 +528,8 @@ func (executor Executor) Execute(attempt Attempt) Result {
 				}
 			}
 		}
-		if response.StatusCode < 300 && response.Header.Get("Content-Length") == "0" {
+		zeroLength2xx := response.StatusCode < 300 && response.Header.Get("Content-Length") == "0"
+		if zeroLength2xx {
 			if executor.State != nil {
 				executor.State.RecordModelFailure(target)
 			}
@@ -539,7 +540,7 @@ func (executor Executor) Execute(attempt Attempt) Result {
 				return Result{Outcome: OutcomeFailedHard, AttemptStatus: response.StatusCode, AttemptBody: []byte("upstream 2xx carried a zero-length body")}
 			}
 		}
-		if response.StatusCode < 300 {
+		if response.StatusCode < 300 && !zeroLength2xx {
 			// A 2xx is the upstream admitting the request under the load it
 			// saw: for the concurrency cap this release counts as a success.
 			outcome = InflightSucceeded
@@ -1261,6 +1262,10 @@ func fakeAPIReplyBody(status int, peek []byte) []byte {
 // unchanged cap is the steady state under load and stays quiet.
 func (executor Executor) noteRateLimit(plan Plan, target configdomain.RouteTarget, status int, decision RateLimitDecision) {
 	if decision.Kind == RateLimitConcurrency {
+		// Release any half-open probe slot before returning: concurrency 429
+		// updates the concurrency cap instead of calling RecordRateLimit, so
+		// leaving halfOpenInFlight set would deadlock the account permanently.
+		executor.release(target.Provider)
 		cap, changed := executor.State.RecordConcurrencyLimit(target.Provider, decision)
 		if !changed {
 			return

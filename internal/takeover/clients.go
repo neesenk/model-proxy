@@ -168,49 +168,93 @@ func (c *Client) Rewrite(cfg *configdomain.Config, meta map[string]map[string]ca
 	return c.RewriteOpts(cfg, meta, routes, TakeoverOptions{})
 }
 
-// RewriteOpts renders and atomically writes c's managed config files.
-func (c *Client) RewriteOpts(cfg *configdomain.Config, meta map[string]map[string]catalog.Model, routes map[string][]configdomain.RouteTarget, opts TakeoverOptions) error {
+type plannedClientWrite struct {
+	mainPath   string
+	mainBytes  []byte
+	writeMain  bool
+	sidePath   string
+	sideBytes  []byte
+	writeSide  bool
+	mcpPath    string
+	mcpBytes   []byte
+	writeMCP   bool
+	clientName string
+}
+
+func (p *plannedClientWrite) apply() error {
+	if p.writeMain {
+		if err := writeAtomicEnsuringDir(p.mainPath, p.mainBytes); err != nil {
+			return err
+		}
+		if p.writeSide {
+			if err := writeAtomicEnsuringDir(p.sidePath, p.sideBytes); err != nil {
+				return fmt.Errorf("%s model catalog: %w", p.clientName, err)
+			}
+		}
+	}
+	if p.writeMCP {
+		if err := writeAtomicEnsuringDir(p.mcpPath, p.mcpBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// planRewriteOpts reads existing files and runs every pure render pass without
+// writing anything to disk, so callers can fail closed before creating backups
+// or -mcp.created markers.
+func (c *Client) planRewriteOpts(cfg *configdomain.Config, meta map[string]map[string]catalog.Model, routes map[string][]configdomain.RouteTarget, opts TakeoverOptions) (*plannedClientWrite, error) {
 	opts, err := opts.validated()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ctx := buildRenderContext(cfg, meta, routes, opts)
+	plan := &plannedClientWrite{clientName: c.Name}
 	if opts.Scope != ScopeMCP || c.MCPFile == "" {
 		existing, err := readOptionalFile(c.File)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rendered, err := c.renderMain(existing, ctx, opts.Scope)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if err := writeAtomicEnsuringDir(c.File, rendered); err != nil {
-			return err
-		}
+		plan.mainPath = c.File
+		plan.mainBytes = rendered
+		plan.writeMain = true
 		if c.CatalogFile != "" && c.renderSide != nil && opts.Scope != ScopeMCP && len(ctx.models) > 0 {
 			sideBytes, err := c.renderSide(ctx)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			if err := writeAtomicEnsuringDir(c.CatalogFile, sideBytes); err != nil {
-				return fmt.Errorf("%s model catalog: %w", c.Name, err)
-			}
+			plan.sidePath = c.CatalogFile
+			plan.sideBytes = sideBytes
+			plan.writeSide = true
 		}
 	}
 	if c.MCPFile != "" && c.renderMCP != nil && opts.Scope != ScopeModel {
 		existing, err := readOptionalFile(c.MCPFile)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rendered, err := c.renderMCP(existing, ctx)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if err := writeAtomicEnsuringDir(c.MCPFile, rendered); err != nil {
-			return err
-		}
+		plan.mcpPath = c.MCPFile
+		plan.mcpBytes = rendered
+		plan.writeMCP = true
 	}
-	return nil
+	return plan, nil
+}
+
+// RewriteOpts renders and atomically writes c's managed config files.
+func (c *Client) RewriteOpts(cfg *configdomain.Config, meta map[string]map[string]catalog.Model, routes map[string][]configdomain.RouteTarget, opts TakeoverOptions) error {
+	plan, err := c.planRewriteOpts(cfg, meta, routes, opts)
+	if err != nil {
+		return err
+	}
+	return plan.apply()
 }
 
 // ---- render context & model/MCP projection ----

@@ -13,6 +13,7 @@ import (
 	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/probe"
 	"model-proxy/internal/routing"
+	"model-proxy/internal/upstreamproxy"
 )
 
 var (
@@ -91,6 +92,9 @@ func (s *AdminService) SetModelDisabled(provider, model string, disabled bool) e
 		return errors.New("no config available")
 	}
 	cfg := s.ports.Config()
+	if cfg == nil {
+		return errors.New("no config available")
+	}
 	if _, ok := cfg.Providers[provider]; !ok {
 		return fmt.Errorf("unknown provider %q", provider)
 	}
@@ -188,7 +192,17 @@ func (s *AdminService) AddAccount(
 	input AccountInput,
 ) (MutationResult, error) {
 	_ = ctx // validation helpers own their request timeouts.
-	providerConfig, ok := s.providerConfig(name)
+	var config *configdomain.Config
+	if s.ports.Config != nil {
+		config = s.ports.Config()
+	}
+	if config == nil {
+		return MutationResult{}, NewHTTPError(
+			http.StatusNotFound,
+			"unknown provider: "+name,
+		)
+	}
+	providerConfig, ok := config.Providers[name]
 	if !ok {
 		return MutationResult{}, NewHTTPError(
 			http.StatusNotFound,
@@ -207,7 +221,6 @@ func (s *AdminService) AddAccount(
 		AccessKey: input.AccessKey,
 		SecretKey: input.SecretKey,
 	}
-	config := s.ports.Config()
 	var (
 		id  string
 		err error
@@ -428,7 +441,7 @@ func (s *AdminService) accountProbe(ctx context.Context, name, id string) (accou
 		}
 	}
 
-	client := &http.Client{Timeout: cfg.Scheduling.Timeout()}
+	client := &http.Client{Timeout: cfg.Scheduling.Timeout(), Transport: upstreamproxy.ProviderTransport(prov.ProxyURL)}
 	start := time.Now()
 	probeOK, status, reason := probe.Callable(ctx, client, prov, impl, model)
 	return accountProbeResult{

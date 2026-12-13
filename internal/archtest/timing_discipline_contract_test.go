@@ -152,7 +152,8 @@ func timePackageNames(f *ast.File) (idents map[string]bool, dotImport bool) {
 // in (granularity of the snapshot).
 func collectTimingRefs(f *ast.File) (sleeps, modtimes []timingRef) {
 	timeIdents, dotImport := timePackageNames(f)
-	inspectNode := func(owner string, root ast.Node) {
+	var inspectNode func(owner string, root ast.Node)
+	inspectNode = func(owner string, root ast.Node) {
 		ast.Inspect(root, func(n ast.Node) bool {
 			if sel, ok := n.(*ast.SelectorExpr); ok {
 				if x, ok := sel.X.(*ast.Ident); ok && timeIdents[x.Name] && sel.Sel.Name == "Sleep" {
@@ -161,10 +162,9 @@ func collectTimingRefs(f *ast.File) (sleeps, modtimes []timingRef) {
 				if sel.Sel.Name == "ModTime" {
 					modtimes = append(modtimes, timingRef{Func: owner})
 				}
-				// Do not revisit sel.Sel as a standalone *ast.Ident under dotImport.
-				ast.Inspect(sel.X, func(inner ast.Node) bool { return true })
 				if dotImport {
 					// Walk sel.X separately and skip sel.Sel so x.Sleep is not double-counted.
+					inspectNode(owner, sel.X)
 					return false
 				}
 				return true

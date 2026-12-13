@@ -147,6 +147,16 @@ func (x *Index) ensureSchema() error {
 		return err
 	}
 	if ver == indexSchemaVersion {
+		// Verify core tables exist so OpenIndexDeferred (syncNow=false) still
+		// triggers openIndex's delete-and-rebuild self-heal if the DB has a
+		// valid user_version header but missing/corrupted schema tables.
+		for _, probe := range []string{`SELECT 1 FROM records LIMIT 0`, `SELECT 1 FROM files LIMIT 0`} {
+			rows, err := x.db.Query(probe)
+			if err != nil {
+				return err
+			}
+			_ = rows.Close()
+		}
 		return nil
 	}
 	if _, err := x.db.Exec(`

@@ -12,6 +12,7 @@ import (
 
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/probe"
+	"model-proxy/internal/provider"
 	"model-proxy/internal/routing"
 	runtimewire "model-proxy/internal/runtime/wirecap"
 )
@@ -68,6 +69,9 @@ func (s *AdminService) PrepareModelsRefresh(ctx context.Context, name string, fo
 
 	runtime := s.ports.ModelRefreshRuntime(name)
 	cfg := runtime.Config
+	if cfg == nil {
+		return ModelsRefreshResult{}, nil, NewHTTPError(http.StatusServiceUnavailable, "no config loaded")
+	}
 	provCfg, ok := cfg.Providers[name]
 	if !ok {
 		return ModelsRefreshResult{}, nil, NewHTTPError(http.StatusNotFound, "unknown provider: "+name)
@@ -235,6 +239,36 @@ func (j *modelsRefreshJob) probeRound(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
+	// Decisions-protocol providers (e.g. typesafe) have no chat/anthropic/
+	// responses legs: probe via probe.CallableWithEvidence instead of the chat
+	// 3-leg matrix (mirroring CLI CheckProviderModels).
+	if hint := provider.ProtocolHint(j.expected.Provider, ""); hint != "" &&
+		hint != "openai" && hint != "anthropic" && hint != "responses" {
+		outcomes := make([]probe.ModelLegs, 0, len(ids))
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			res := probe.CallableWithEvidence(ctx, j.runtime.Client, j.expected, j.runtime.Provider, id)
+			outcomes = append(outcomes, probe.ModelLegs{
+				ID: id,
+				Legs: []probe.LegResult{
+					{Leg: probe.Leg(hint), Probed: true, Status: res.Status, Err: res.Err, Body: res.Body},
+					{Leg: probe.LegChat, Probed: false},
+					{Leg: probe.LegAnthropic, Probed: false},
+					{Leg: probe.LegResponses, Probed: false},
+				},
+			})
+			j.mu.Lock()
+			j.status.Completed++
+			j.mu.Unlock()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		j.applyOutcomes(outcomes)
+		return j.commit(ctx)
+	}
 	outcomes := probe.ProbeModelsWithCallback(ctx, j.runtime.Client, j.expected, j.runtime.Provider, ids, refreshProbeConcurrency, func(probe.ModelLegs) {
 		j.mu.Lock()
 		j.status.Completed++
@@ -255,7 +289,13 @@ func (j *modelsRefreshJob) applyOutcomes(outcomes []probe.ModelLegs) {
 		existingSet[id] = true
 	}
 	for _, outcome := range outcomes {
-		j.folds[outcome.ID] = foldRefreshModel(outcome)
+		next := foldRefreshModel(outcome)
+		if prev, ok := j.folds[outcome.ID]; ok {
+			prev.Merge(next)
+			j.folds[outcome.ID] = prev
+		} else {
+			j.folds[outcome.ID] = next
+		}
 		j.rawLegs[outcome.ID] = outcome.Legs
 	}
 	j.recomputeLocked(existingSet)

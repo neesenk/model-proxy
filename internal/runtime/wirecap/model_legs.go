@@ -72,6 +72,17 @@ func (f *ModelLegFold) Add(leg string, probed bool, status int, err error, body 
 // Matrix is the protocol matrix of the legs added so far.
 func (f *ModelLegFold) Matrix() ModelProtocols { return f.matrix }
 
+// Merge folds a retry round's outcome into f without regressing any previously
+// concluded Yes/No leg back to Unknown(transient). Once a prior round has
+// proved the model callable (anyYes), a subsequent transient failure never
+// revokes that proof.
+func (f *ModelLegFold) Merge(next ModelLegFold) {
+	f.matrix = MergeOnUnknown(f.matrix, next.matrix)
+	f.anyYes = f.anyYes || next.anyYes
+	f.anyProbed = f.anyProbed || next.anyProbed
+	f.probedNo = f.probedNo || next.probedNo
+}
+
 // Callable reports whether at least one leg proved the model callable. Unlike
 // Keep (which also retains configured models through an all-inconclusive
 // sweep), a brand-new model enters config only when Callable is true.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,6 +35,9 @@ const probeBodyCap = 1 << 20 // 1 MiB
 // Authorization on cross-host hops — a followed cross-origin redirect would
 // leak the raw key to the redirect target.
 func CheckNoCrossOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
 	origin := via[len(via)-1].URL
 	if !strings.EqualFold(req.URL.Scheme, origin.Scheme) || !strings.EqualFold(req.URL.Host, origin.Host) {
 		return fmt.Errorf("mcp: refusing cross-origin redirect to %s://%s (injected credentials must not leak)", req.URL.Scheme, req.URL.Host)

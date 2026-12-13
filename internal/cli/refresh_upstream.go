@@ -118,11 +118,10 @@ func persistUpstreamLedger(provName string, provCfg configdomain.Provider, exist
 			record := upstream[id]
 			record.Callable = false
 			record.Dropped = false
-			if matrix, ok := protocols[id]; ok {
-				record.Pending = matrix.ProbePending()
-			} else {
-				record.Pending = true
-			}
+			// Every model partitioned into pending had no positive proof yet
+			// (whether a chat leg was transient Unknown or a decisions probe
+			// was transient Unknown) and must be re-probed on the next refresh.
+			record.Pending = true
 			upstream[id] = record
 		}
 		for _, id := range policyDropped {
