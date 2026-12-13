@@ -85,9 +85,9 @@ func (assembly serveAssembly) runProxy(sa cli.Args) {
 // to runProxy so deferred signal and pid-file cleanup runs before log.Fatal.
 func (serveAssembly) runProxyProcess(sa cli.Args) error {
 	// Soft GC ceiling before anything allocates: operator GOMEMLIMIT wins.
-	if cli.ApplyDefaultMemoryLimit() {
-		logx.Infof("model-proxy: GOMEMLIMIT unset, defaulting to %dMiB soft GC ceiling", cli.DefaultMemoryLimitBytes>>20)
-	}
+	// Logging waits until log_level, foreground log_file mirror, and
+	// microsecond timestamps are configured below.
+	defaultMemLimit := cli.ApplyDefaultMemoryLimit()
 	// Providers resolve exclusively from ~/.model-proxy/provider.json.
 	cfg, err := config.LoadEffectiveConfig(sa.Config)
 	if err != nil {
@@ -96,6 +96,7 @@ func (serveAssembly) runProxyProcess(sa cli.Args) error {
 	// log_level is startup-only (reload does not re-read it): apply it once
 	// here, before any runtime log line is emitted.
 	logx.SetLevel(cfg.LogLevel)
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	pidPath := "" // foreground-only pid file (login/logout SIGHUP); removed on exit
 	// One resolution for every consumer of the run-log path: the foreground
 	// mirror below, its pid file, and the size rotator (which runs in BOTH
@@ -130,7 +131,9 @@ func (serveAssembly) runProxyProcess(sa cli.Args) error {
 		}
 	}
 	defer cli.ReleasePidFileIfOwned(pidPath)
-	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	if defaultMemLimit {
+		logx.Infof("model-proxy: GOMEMLIMIT unset, defaulting to %dMiB soft GC ceiling", cli.DefaultMemoryLimitBytes>>20)
+	}
 	runtime := newApplicationRuntime(cfg, sa)
 
 	// serve.log size rotation (copy+truncate so inherited O_APPEND fds keep
