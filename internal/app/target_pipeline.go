@@ -316,14 +316,17 @@ func (effects targetExecutionEffects) Committed(attempt forward.AttemptDTO) {
 				uint64(attempt.TTFTMilliseconds),
 			)
 		}
-		// Full call wall-clock (send → end of streamed body) — the basis of
-		// the tok/s denominator; recorded for every committed answer.
+		// Full call wall-clock (send → end of streamed body) — recorded for
+		// every committed answer; generation window is recorded only when
+		// output tokens were observed (genMs > 0).
 		effects.proxy.metrics.AddDuration(
 			target.Provider,
 			target.Model,
 			uint64(attempt.TotalMilliseconds),
 		)
-		effects.proxy.metrics.AddGeneration(target.Provider, target.Model, genMs)
+		if genMs > 0 {
+			effects.proxy.metrics.AddGeneration(target.Provider, target.Model, genMs)
+		}
 	}
 	if effects.proxy.agents != nil && success && attempt.Scope.Agent != "" {
 		if firstTokenObserved {
@@ -341,7 +344,9 @@ func (effects targetExecutionEffects) Committed(attempt forward.AttemptDTO) {
 			target.Model,
 			uint64(attempt.TotalMilliseconds),
 		)
-		effects.proxy.agents.AddGeneration(attempt.Scope.Agent, target.Provider, target.Model, genMs)
+		if genMs > 0 {
+			effects.proxy.agents.AddGeneration(attempt.Scope.Agent, target.Provider, target.Model, genMs)
+		}
 	}
 	// The request counts are published last, after every sample of this commit
 	// is written in both sinks. The counters are individually atomic, not

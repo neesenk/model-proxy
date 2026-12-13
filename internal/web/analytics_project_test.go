@@ -124,6 +124,16 @@ func TestFoldTotalsNullsMeanNoData(t *testing.T) {
 	if noRead.CacheHitPct == nil || *noRead.CacheHitPct != 0 {
 		t.Errorf("CacheHitPct = %v, want non-null 0", noRead.CacheHitPct)
 	}
+	// Historical or zero-output bucket carrying legacy gen_ms_sum (2026-12-13:
+	// 119 minute buckets of dead truncated streams with Output=0, GenSum>0):
+	// tok/s must stay null rather than fabricating 0.0 tok/s.
+	zeroOutBucket := observestats.AnalyticsBucket{Provider: "aqp", Model: "m", Bucket: 60, Requests: 11, Output: 0, DurationSum: 4005534, GenSum: 3607653}
+	if pt := newAnalyticsPoint(zeroOutBucket, nil, pricedCatalog, nil); pt.TokSec != nil {
+		t.Errorf("zero-output point TokSec = %v, want nil (never fabricate 0.0 tok/s)", *pt.TokSec)
+	}
+	if tot := foldAnalyticsTotals([]observestats.AnalyticsBucket{zeroOutBucket}, nil, pricedCatalog, nil); tot.TokSec != nil {
+		t.Errorf("zero-output fold TokSec = %v, want nil (never fabricate 0.0 tok/s)", *tot.TokSec)
+	}
 }
 
 func TestGenerationMsReadsPersistedGenSum(t *testing.T) {
@@ -136,6 +146,9 @@ func TestGenerationMsReadsPersistedGenSum(t *testing.T) {
 	mixed := foldAnalyticsTotals([]observestats.AnalyticsBucket{
 		{Requests: 1, DurationSum: 3210, TTFTSum: 3209, GenSum: 3210, Output: 112},
 		{Requests: 1, DurationSum: 4000, TTFTSum: 1000, GenSum: 3000, Output: 5},
+		// Legacy zero-output dead-stream bucket must contribute 0 to genSum so it
+		// does not drag folded tok/s down.
+		{Requests: 11, DurationSum: 4005534, GenSum: 3607653, Output: 0},
 	}, nil, nil, nil)
 	if mixed.TokSec == nil || !almostEqual(*mixed.TokSec, 117.0/6.21) {
 		t.Errorf("mixed fold tok/s = %v, want 117/6.21", mixed.TokSec)

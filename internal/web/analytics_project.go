@@ -83,8 +83,13 @@ type analyticsSeries struct {
 
 // generationMs is the tok/s denominator for one bucket: the summed per-call
 // generation windows (gen_ms_sum, classified at commit time via
-// stats.GenerationWindowMs).
+// stats.GenerationWindowMs). A bucket with zero observed output tokens yields
+// 0 so legacy persisted dead-stream buckets never fabricate 0.0 tok/s or
+// dilute folded tok/s denominators.
 func generationMs(b observestats.AnalyticsBucket) uint64 {
+	if b.Output == 0 {
+		return 0
+	}
 	return b.GenSum
 }
 

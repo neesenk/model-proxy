@@ -34,9 +34,14 @@ func TestGenerationWindowMs(t *testing.T) {
 		// Healthy small-window legs near the real rate ceiling (observed up
 		// to ~950 tok/s) keep their windows.
 		{"fast but plausible stream", 10447, 9686, 12, 745, 761},
-		// Usage never parsed: the call's tokens are uncounted too, so the
-		// observed window stands (cannot inflate any rate).
-		{"unknown output keeps window", 3000, 1000, 10, 0, 2000},
+		// Zero output (truncated/aborted stream, zero-byte 200, or upstream
+		// without usage): tokens are uncounted in the tok/s numerator, so its
+		// wall-clock time must not pollute gen_ms_sum (2026-12-13: 281 dead
+		// 0-output aqp streams added 37,583s to gen_ms_sum and dragged daily
+		// tok/s down 36.8%).
+		{"zero output streamed excluded", 3000, 1000, 10, 0, 0},
+		{"zero output truncated few reads excluded", 252278, 31964, 2, 0, 0},
+		{"zero output missing ttft excluded", 145504, 0, 1, 0, 0},
 		// No call time recorded at all.
 		{"zero duration", 0, 500, 10, 500, 0},
 	}

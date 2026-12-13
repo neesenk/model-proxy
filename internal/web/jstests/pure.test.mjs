@@ -3329,6 +3329,16 @@ test('sessionHealthSummary derives health signals with gap/percentile guards', (
     { ts: 2500, latencyMs: 3, output: 20000, provider: 'bulk' },
   ]);
   assert.equal(withFastBulk.tokPerSec, Math.round((20100 / 1.503) * 10) / 10);
+  // Zero-output rows (mid-stream truncated/aborted SSE with no usage frame)
+  // contribute 0 to the numerator, so their duration must not enter genMs and
+  // crush session tok/s (2026-12-13: a 252s truncated aqp call alongside two
+  // healthy calls cut minute tok/s 6x).
+  const withTruncatedZeroOut = sessionHealthSummary([
+    { ts: 0, latencyMs: 252278, ttftMs: 31964, output: 0 },
+    { ts: 260000, latencyMs: 2000, ttftMs: 1000, output: 100 },
+    { ts: 265000, latencyMs: 3000, ttftMs: 1000, output: 200 },
+  ]);
+  assert.equal(withTruncatedZeroOut.tokPerSec, 100);
 });
 
 test('sessionHealthSummary counts an all-targets-failed terminal row as a failover only from 2 hops', () => {

@@ -41,10 +41,13 @@ const MaxPlausibleTokensPerSecond = 2000
 // back to the full duration. With a streamed shape, an implied rate beyond the
 // plausibility bound means the "window" is a transfer tail that merely landed
 // across several reads (e.g. one flushed body split by TCP) — also full
-// duration. Unknown output (0) keeps the observed window: the call's tokens
-// are uncounted too, so it cannot inflate any rate.
+// duration. Zero output (truncated/aborted stream without usage, zero-byte 200,
+// or unmeasured usage) returns 0: the call adds nothing to the tok/s numerator,
+// so adding its wall-clock time to gen_ms_sum would deflate tok/s across the
+// bucket and fabricate 0.0 tok/s on zero-output buckets (2026-12-13: 281 dead
+// aqp streams added 37,583s and cut reported daily tok/s by 36.8%).
 func GenerationWindowMs(totalMs, ttftMs uint64, bodyReads int, outputTokens uint64) uint64 {
-	if totalMs == 0 {
+	if totalMs == 0 || outputTokens == 0 {
 		return 0
 	}
 	if ttftMs == 0 || ttftMs >= totalMs || bodyReads < MinStreamedBodyReads {

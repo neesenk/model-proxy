@@ -2675,16 +2675,18 @@ export function sessionHealthSummary(rows) {
   const denom = cacheRead + input;
   if (denom > 0) out.cacheHitPct = Math.round((cacheRead / denom) * 100);
   // tok/s over the GENERATION window: per row, call time minus the
-  // pre-first-token wait; output is counted over the same rows. Mirrors
-  // stats.GenerationWindowMs: a row whose TTFT is absent or swallows the call
-  // contributes its full call time, and a window implying an implausible decode
-  // rate (>2000 tok/s — a transfer tail) falls back to full call time.
+  // pre-first-token wait; output is counted over the same rows (rows with
+  // zero observed output — e.g. mid-stream truncated SSE — are skipped so their
+  // wait time never dilutes the denominator). Mirrors stats.GenerationWindowMs:
+  // a row whose TTFT is absent or swallows the call contributes its full call
+  // time, and a window implying an implausible decode rate (>2000 tok/s — a
+  // transfer tail) falls back to full call time.
   let output = 0, genMs = 0;
   for (const r of list) {
-    if (!(Number.isFinite(r.latencyMs) && r.latencyMs > 0)) continue;
+    if (!(Number.isFinite(r.latencyMs) && r.latencyMs > 0) || !(r.output > 0)) continue;
     let win = Number.isFinite(r.ttftMs) && r.ttftMs > 0 && r.ttftMs < r.latencyMs ? r.latencyMs - r.ttftMs : r.latencyMs;
-    if (r.output > 0 && win > 0 && r.output / (win / 1000) > 2000) win = r.latencyMs;
-    output += r.output || 0;
+    if (win > 0 && r.output / (win / 1000) > 2000) win = r.latencyMs;
+    output += r.output;
     genMs += win;
   }
   if (genMs > 0 && output > 0) out.tokPerSec = Math.round((output / (genMs / 1000)) * 10) / 10;

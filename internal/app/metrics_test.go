@@ -162,7 +162,7 @@ func TestForward_RecordsLatency(t *testing.T) {
 			return
 		}
 		w.Header().Set("content-type", "application/json")
-		w.Write([]byte(`{"ok":true}`))
+		w.Write([]byte(`{"ok":true,"usage":{"input_tokens":10,"output_tokens":5}}`))
 	}))
 	defer up.Close()
 
@@ -234,67 +234,105 @@ func TestForward_RecordsLatency(t *testing.T) {
 
 // TestForward_RecordsGenerationWindow pins the commit-time window
 // classification (stats.GenerationWindowMs) through the forward path: a
-// response body delivered in spread-out SSE chunks counts its decode window
-// (duration − TTFT), a body that lands in bulk keeps the full call as the
-// tok/s denominator. The bulk leg is the regression this pins — a near-miss
-// arrival (first byte a few ms before the last) used to leave a millisecond
-// "window" behind and produce six-figure tok/s readings.
+// response body delivered in spread-out SSE chunks with output usage counts
+// its decode window (duration − TTFT), while a truncated/zero-output SSE stream
+// (no usage frame, output=0) contributes 0 to gen_ms_sum so dead streams never
+// deflate tok/s (2026-12-13: 281 dead aqp streams cut daily tok/s by 36.8%).
 func TestForward_RecordsGenerationWindow(t *testing.T) {
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("content-type", "text/event-stream")
-		w.Header().Set("cache-control", "no-cache")
-		flusher := w.(http.Flusher)
-		// First chunk after a wait (the TTFT), then the body spread across
-		// five flushed reads — a genuinely streamed arrival shape (a body
-		// landing in fewer reads is, by definition, a bulk arrival).
-		time.Sleep(40 * time.Millisecond)
-		for _, chunk := range []string{
+	serveChunks := func(chunks []string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("content-type", "text/event-stream")
+			w.Header().Set("cache-control", "no-cache")
+			flusher := w.(http.Flusher)
+			// First chunk after a wait (the TTFT), then the body spread across
+			// flushed reads — a genuinely streamed arrival shape.
+			time.Sleep(40 * time.Millisecond)
+			for _, chunk := range chunks {
+				_, _ = io.WriteString(w, chunk)
+				flusher.Flush()
+				time.Sleep(40 * time.Millisecond)
+			}
+		}))
+	}
+
+	run := func(t *testing.T, chunks []string) (counters.ProviderMetricsSnapshot, counters.AgentCount) {
+		t.Helper()
+		up := serveChunks(chunks)
+		defer up.Close()
+		cfg := &configdomain.Config{
+			Providers: map[string]configdomain.Provider{
+				"z": {OpenAIBaseURL: up.URL, Provider: testProviderID},
+			},
+			Routes: map[string][]configdomain.RouteTarget{
+				"glm": {{Provider: "z", Model: "glm-rt"}},
+			},
+		}
+		p := newTestProxy(t, cfg)
+		p.providers["z"] = &testProv{key: "z-key"}
+		px := httptest.NewServer(http.HandlerFunc(p.Handler))
+		defer px.Close()
+
+		req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/chat/completions",
+			strings.NewReader(`{"model":"glm","stream":true,"messages":[]}`))
+		req.Header.Set("User-Agent", "ssc-analysis/1.0")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+
+		key := counters.PMKey{Provider: "z", Model: "glm-rt"}
+		snap := awaitCommitMetrics(t, p, key)[key]
+		agentSnap := p.agents.Snapshot()[counters.AgentKey{Agent: "ssc-analysis", Provider: "z", Model: "glm-rt"}]
+		return snap, agentSnap
+	}
+
+	t.Run("streamed with output usage records generation window", func(t *testing.T) {
+		snap, agentSnap := run(t, []string{
 			"data: {\"delta\":\"a\"}\n\n",
 			"data: {\"delta\":\"b\"}\n\n",
 			"data: {\"delta\":\"c\"}\n\n",
 			"data: {\"delta\":\"d\"}\n\n",
+			"data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20}}\n\n",
 			"data: [DONE]\n\n",
-		} {
-			io.WriteString(w, chunk)
-			flusher.Flush()
-			time.Sleep(40 * time.Millisecond)
+		})
+		if snap.DurationSum == 0 || snap.TTFTSum == 0 {
+			t.Fatalf("timings missing: %+v", snap)
 		}
-	}))
-	defer up.Close()
+		if snap.GenerationSum >= snap.DurationSum {
+			t.Errorf("streamed gen=%d must be < duration=%d (the TTFT wait is excluded)", snap.GenerationSum, snap.DurationSum)
+		}
+		if want := snap.DurationSum - snap.TTFTSum; snap.GenerationSum != want {
+			t.Errorf("streamed gen=%d want duration−ttft=%d", snap.GenerationSum, want)
+		}
+		if agentSnap.GenerationSum != snap.GenerationSum {
+			t.Errorf("agent gen=%d want metrics gen=%d", agentSnap.GenerationSum, snap.GenerationSum)
+		}
+	})
 
-	cfg := &configdomain.Config{
-		Providers: map[string]configdomain.Provider{
-			"z": {OpenAIBaseURL: up.URL, Provider: testProviderID},
-		},
-		Routes: map[string][]configdomain.RouteTarget{
-			"glm": {{Provider: "z", Model: "glm-rt"}},
-		},
-	}
-	p := newTestProxy(t, cfg)
-	p.providers["z"] = &testProv{key: "z-key"}
-	px := httptest.NewServer(http.HandlerFunc(p.Handler))
-	defer px.Close()
-
-	req, _ := http.NewRequest(http.MethodPost, px.URL+"/v1/chat/completions",
-		strings.NewReader(`{"model":"glm","stream":true,"messages":[]}`))
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-
-	key := counters.PMKey{Provider: "z", Model: "glm-rt"}
-	snap := awaitCommitMetrics(t, p, key)[key]
-	if snap.DurationSum == 0 || snap.TTFTSum == 0 {
-		t.Fatalf("timings missing: %+v", snap)
-	}
-	if snap.GenerationSum >= snap.DurationSum {
-		t.Errorf("streamed gen=%d must be < duration=%d (the TTFT wait is excluded)", snap.GenerationSum, snap.DurationSum)
-	}
-	if want := snap.DurationSum - snap.TTFTSum; snap.GenerationSum != want {
-		t.Errorf("streamed gen=%d want duration−ttft=%d", snap.GenerationSum, want)
-	}
+	t.Run("truncated zero-output stream excludes generation window", func(t *testing.T) {
+		// Upstream ends abruptly without usage or [DONE]; terminal watcher
+		// synthesizes the fail-closed error frame and output stays 0.
+		snap, agentSnap := run(t, []string{
+			"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+			"data: {\"choices\":[{\"delta\":{\"content\":\"-1\"}}]}\n\n",
+			"data: {\"choices\":[{\"delta\":{\"content\":\"-2\"}}]}\n\n",
+			"data: {\"choices\":[{\"delta\":{\"content\":\"-3\"}}]}\n\n",
+		})
+		if snap.Requests != 1 || snap.DurationSum == 0 {
+			t.Fatalf("expected committed 200 with duration, got %+v", snap)
+		}
+		if snap.GenerationSum != 0 {
+			t.Errorf("zero-output truncated stream added %dms to metrics GenerationSum, want 0", snap.GenerationSum)
+		}
+		if agentSnap.Requests != 1 || agentSnap.DurationSum == 0 {
+			t.Fatalf("expected agent commit with duration, got %+v", agentSnap)
+		}
+		if agentSnap.GenerationSum != 0 {
+			t.Errorf("zero-output truncated stream added %dms to agent GenerationSum, want 0", agentSnap.GenerationSum)
+		}
+	})
 }
 
 // ---- tokens_test.go ----
