@@ -312,13 +312,17 @@ func TestEmpty200_ClientCancelNoLock(t *testing.T) {
 	}))
 	cfg := modelLockCfg(primary.URL, fallback.srv.URL)
 	p, px := newModelLockProxy(t, cfg)
+	// Seed a single non-tripping failure (threshold=3) so we can observe
+	// executor.go's RecordSuccess right before commit() — ensuring cancel()
+	// never races ahead of the proxy receiving primary's 200 headers on slow CI.
+	p.runtimeState.RecordFailure("primary", 3, time.Minute, 0, p.SnapshotRuntime().Generation)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, px.URL+"/v1/chat/completions", stringReader(`{"model":"m1","messages":[]}`))
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, px.URL+"/v1/chat/completions", stringReader(`{"model":"m1","messages":[],"stream":true}`))
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
 		if err == nil {
@@ -331,13 +335,27 @@ func TestEmpty200_ClientCancelNoLock(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("upstream never received request")
 	}
+	waitCommit := time.NewTicker(2 * time.Millisecond)
+	commitDeadline := time.Now().Add(3 * time.Second)
+	committedHeaders := false
+	for time.Now().Before(commitDeadline) {
+		if h, ok := p.runtimeState.Dashboard(time.Now()).Providers["primary"]; !ok || h.ConsecutiveFailures == 0 {
+			committedHeaders = true
+			break
+		}
+		<-waitCommit.C
+	}
+	waitCommit.Stop()
+	if !committedHeaders {
+		t.Fatal("proxy never observed primary's 200 headers before cancel")
+	}
 	cancel()
 	<-done
 	// Deterministic hand-off, not a fixed sleep: the zero-byte learning
 	// decision happens in the executor right before Effects.Committed fires the
 	// request's "end" event, so once that event appears the lock decision for
-	// this request is final. The upstream handler returns (EOF) at 500ms, well
-	// after the client's 150ms timeout, which is what forces the cancel path.
+	// this request is final. The upstream handler holds the stream open until
+	// r.Context().Done(), so cancel() forces the client-disconnect path.
 	committed := func() bool {
 		for _, e := range p.events.Snapshot() {
 			if e.Type == "end" && e.Provider == "primary" {
