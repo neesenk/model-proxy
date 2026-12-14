@@ -45,8 +45,10 @@ CQP key 长效，签发响应不带过期字段（缓存与换新见下段）。
 
 - **手里有 key 就直接用，不论多旧**——请求路径从不换新，也从不等换新。
 - **用满 `providers.<name>.aqp_key_ttl` 后由后台换新**（默认 6h；时长字符串，最短 1m——后台每分钟才看一次，更短的值不可能生效；`provider.json` 同名键一样生效）。循环 `Proxy.providerKeyRefreshLoop` 由 Proxy 生命周期接纳（`internal/app/provider_key_refresh.go`）：启动即跑一轮，之后每分钟一轮，每轮对当前一代里实现了 `provider.KeyRefresher` 的 provider 调 `RefreshKeyIfDue`，锁外逐个换新。换新成功才替换；失败则旧 key 继续服务，请求毫无感知。
-- **只有手里完全没有 key 时请求才同步换一次**：进程启动后/reload 换代后还没人换过、或上游 401 判 key 失效后的 `Refresh`。同一账号并发的请求共用这一次换新（single flight），各最多等 5 秒；超时该跳失败并 failover。换新失败负缓存 15 秒（`refreshFailureTTL`），期间请求直接拿到同一个错误。
+- **只有手里完全没有 key 时请求才同步换一次**：进程启动后还没人换过（后台循环启动即跑一轮，通常抢在第一个请求前面）、reload 把账号的 mint 端点改掉了、或上游 401 判 key 失效后的 `Refresh`。同一账号并发的请求共用这一次换新（single flight），各最多等 5 秒；超时该跳失败并 failover。换新失败负缓存 15 秒（`refreshFailureTTL`），期间请求直接拿到同一个错误。
 - **上游 401 → `Refresh` 丢弃 key → 换新 → 重试一次**，这条恢复路径不变：TTL 设长不会把一个已被上游作废的 key 用到底。
+
+**reload 沿用已 mint 的 key**（决策 84，2026-12-15，12-14 日检）：reload 会重建全部 provider（`providerbuild.BuildProviders`），重建出来的 aqp 实例原本两手空空——下一个请求在请求路径上同步换新（同账号其余请求排在后面等它），或者后台循环在下一分钟节拍上重新换新，比 TTL 提前几个小时。现在 `Proxy.adoptMintedKeys` 在换代前把每个重建实例交给它替换掉的旧实例（`provider.KeyAdopter.AdoptKeyFrom`）：运行时键相同、mint 端点相同、旧实例手里有 key、新实例手里还没有（也不在换新）才沿用；沿用的 key 保留原来的 mint 时刻，到它自己的 TTL 才由后台换新。证据：12-14 的 `key refreshed in` 在 10:24:16（启动）之后是 12:24:15——provider.json 12:24:02 保存，13 秒后又换了一次（+120 分钟，其余都是 +361 分钟）；12-11 14:07、12-12 16:01 两次保存配置之后同样。曾否决：reload 后立刻跑一轮换新——仍然提前换新；只调循环——治不了请求路径上的同步换新窗口。
 
 取舍：默认 6h 是试运行值（原先是写死的 50 分钟常量；上游没有文档化的有效期，响应也不带过期字段），`aqp_key_ttl` 就是留给你调的旋钮。曾否决：到期后仍由请求路径换新——换新端点卡住时（TLS 握手超时 10s、客户端超时 30s）同账号的请求都排在 provider 锁后面陪它等完再失败（2026-12-07 19:03、12-08 19:07、12-09 19:08 三个晚上：12-09 有 48 笔请求的 106 个 aqp 跳因换新失败而失败，其中 35 跳等了 5–10 秒；12-08 有 32 跳失败，其中 15 跳等了 15–30 秒）；同步换新不设上界——等的时间就没有尽头，进程关停也要陪等换新超时。
 
@@ -54,7 +56,7 @@ serve.log（`log_level: info`）：换新成功落 `[provider=<name>] key refres
 
 启动时的 wire 探测（`docs/architecture/routing-and-failure.md`）同样经 `AuthHeaders` 取 key，与本循环共用同一次换新、受同一个 5 秒上界约束。
 
-锁定测试：`internal/provider/aqp_key_refresh_test.go`（请求不等换新、后台换新、失败保留旧 key、single flight 与上界、stop 取消）、`internal/app/provider_key_refresh_test.go`（启动即换新、按 TTL 再换、关停取消在途换新、跟随 reload、日志、认证应答 body/message 不落日志）、`internal/config/aqp_key_ttl_test.go`（默认值、校验）、`internal/providerbuild` 的 `TestBuildProvidersPassesTheAqpKeyTTLToTheProvider`（接线与两处默认值相等）。
+锁定测试：`internal/provider/aqp_key_refresh_test.go`（请求不等换新、后台换新、失败保留旧 key、single flight 与上界、stop 取消）、`internal/app/provider_key_refresh_test.go`（启动即换新、按 TTL 再换、关停取消在途换新、跟随 reload、日志、认证应答 body/message 不落日志）、`internal/config/aqp_key_ttl_test.go`（默认值、校验）、`internal/providerbuild` 的 `TestBuildProvidersPassesTheAqpKeyTTLToTheProvider`（接线与两处默认值相等）、`internal/provider/aqp_key_reload_test.go`（同端点沿用并保留年龄；异端点、新实例已有 key、旧实例无 key、异类 provider 都不沿用）、`internal/app/reload_minted_key_test.go`（真实 reload 之后重建的 provider 不再换新）。
 
 **预算耗尽**（2026-12-01 00:03:05 线上实测一例）：`/compass-api/v1/chat/completions` 答 **402** `{"retcode":40200,"message":"Project: <project_id>, no available budget"}`（无 reset hint、无 Retry-After；同账号下一笔即 200——瞬时与持续耗尽同一形态）。`provider.AqpErrorTranslator`（错误翻译协议，见 `docs/architecture/routing-and-failure.md`）把这一形态翻成限频（quota），公共层据此按配额耗尽分类（默认 `quota_cooldown`）+ failover，腿带观测到的 402 与上游错误体；规则见 `docs/architecture/routing-and-failure.md` 的限频冷却清单，取舍见同文「基本路由语义」（决策 66）。
 

@@ -207,7 +207,9 @@ reload swap unit（本段列出的全部字段），`processServices` 是跨 rel
 `Manager.ReplaceGeneration` 原子清空旧 health、sticky、model lock 和
 spread，operator pin 有意跨 reload 保留；quota
 cache 有意跨 reload 存活并剪枝到 live key 集（同步语义见 quotaTracker 节）；并发账本
-同样只剪枝——在途计数是进程事实，上限是关于存活账号的观测。`persist()` 按同一锁顺序捕获
+同样只剪枝——在途计数是进程事实，上限是关于存活账号的观测；aqp 已 mint 的 key 在换代前由
+`Proxy.adoptMintedKeys` 交给重建的同名实例（`provider.KeyAdopter`，mint 端点变了就不沿用，
+决策 84，规则见 `docs/backend-contracts.md`「compass 网关契约（实测）」）。`persist()` 按同一锁顺序捕获
 config fingerprint 和 Manager 的 `generation + quota + health + route-keyed
 sticky` 原子 snapshot，不允许分别读取后拼装。reload 交换完成后同步写入「新
 fingerprint + 已清空的 health/sticky + 剪枝后的 quota cache」——紧随其后的 crash

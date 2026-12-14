@@ -38,6 +38,11 @@ func (p *Proxy) Reload(configPath string) error {
 	// constructor): a `credentials:` change takes effect on this reload.
 	accounts.SetProcessCredentialsMode(cfg.CredentialsMode())
 	built := providerbuild.BuildProviders(cfg, accounts.NewStore(accounts.HomeDir()), providerbuild.BuildOpts())
+	// Hand each rebuilt provider the instance it replaces, outside the lock
+	// (the adoption takes the providers' own locks and does no I/O): a
+	// provider that mints its credential carries its key over the generation
+	// swap instead of coming up keyless (provider.KeyAdopter).
+	p.adoptMintedKeys(built.Providers)
 	// Re-read model_caps.json from disk BEFORE the lock (file I/O must not
 	// happen under p.mu — red line 2). The CLI `models refresh` writes fresh
 	// verdicts to this file directly; reloading from the daemon's own snapshot
@@ -246,4 +251,22 @@ func (p *Proxy) expandTarget(t configdomain.RouteTarget, notReady map[string]boo
 		kept = append(kept, rt)
 	}
 	return kept
+}
+
+// adoptMintedKeys offers every rebuilt provider that mints its credential
+// (provider.KeyAdopter) the provider of the previous generation that it
+// replaces, by key: a reload rebuilds all of them, and without this the
+// rebuilt aqp provider held no key — its first request minted on the request
+// path (the account's other requests queued behind that mint), or the refresh
+// loop re-minted at its next beat, hours before the key's TTL (2026-12-14:
+// refreshed 10:24:16 at boot and again 12:24:15, after a provider.json save).
+// A provider new to the config is offered nothing; whether a key is carried
+// is the provider's own rule.
+func (p *Proxy) adoptMintedKeys(rebuilt map[string]provider.Provider) {
+	previous := p.providerSnapshot()
+	for name, next := range rebuilt {
+		if adopter, ok := next.(provider.KeyAdopter); ok {
+			adopter.AdoptKeyFrom(previous[name])
+		}
+	}
 }

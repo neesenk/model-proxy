@@ -258,6 +258,19 @@ type KeyRefresher interface {
 	KeyTTL() time.Duration
 }
 
+// KeyAdopter is the opt-in interface for providers that mint their credential
+// (KeyRefresher): a reload rebuilds every provider, and the rebuilt instance
+// would hold no key — the next request minted on the request path (every
+// other request of the provider queued behind that mint), or the refresh loop
+// re-minted at its next beat, hours before the key's TTL (2026-12-14: the key
+// was refreshed at boot 10:24:16 and again 12:24:15, thirteen seconds after a
+// provider.json save). AdoptKeyFrom hands the rebuilt provider the one it
+// replaces and reports whether a key was carried over — only when nothing
+// about the mint changed, by the implementer's own rule.
+type KeyAdopter interface {
+	AdoptKeyFrom(prev Provider) bool
+}
+
 // Config is the provider-level config data passed to constructors.
 type Config struct {
 	ProviderID    string

@@ -184,6 +184,28 @@ func (p *AqpKeyProvider) key() (string, error) {
 	return p.waitKey(p.keyMintWait())
 }
 
+// adoptKeyFrom carries the key the previous generation minted over to this
+// provider: a reload rebuilt it, and a rebuilt provider starts without a key.
+// A key belongs to the endpoint that minted it — a different mint URL is a
+// different deployment — and a rebuilt provider that already holds a key, or
+// is minting one, keeps its own. The carried key keeps its age: it is due at
+// its own TTL, not at the reload.
+func (p *AqpKeyProvider) adoptKeyFrom(prev *AqpKeyProvider) bool {
+	prev.mu.Lock()
+	cached, projectID, mintedAt, mintURL := prev.cached, prev.projectID, prev.mintedAt, prev.mintURL
+	prev.mu.Unlock()
+	if cached == "" || mintURL != p.mintURL {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cached != "" || p.mintFlight != nil {
+		return false
+	}
+	p.cached, p.projectID, p.mintedAt = cached, projectID, mintedAt
+	return true
+}
+
 // Refresh forces a new key: the upstream just rejected the cached one, so it
 // is dropped first. The mint is shared and bounded exactly like the request
 // path's; a failure leaves no key, and requests fail with its cached error

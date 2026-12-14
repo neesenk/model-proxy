@@ -80,6 +80,23 @@ func (p *AqpProvider) RefreshKeyIfDue(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
+// AdoptKeyFrom implements KeyAdopter: the account's minted key follows it
+// across a reload when the rebuilt provider mints at the same endpoint (the
+// rule is the key provider's, see adoptKeyFrom). A provider of another kind,
+// or one whose auth is not a minted key, has nothing to carry.
+func (p *AqpProvider) AdoptKeyFrom(prev Provider) bool {
+	old, ok := prev.(*AqpProvider)
+	if !ok {
+		return false
+	}
+	next, nextOK := p.auth.(*AqpKeyProvider)
+	prior, priorOK := old.auth.(*AqpKeyProvider)
+	if !nextOK || !priorOK || next == prior {
+		return false
+	}
+	return next.adoptKeyFrom(prior)
+}
+
 // KeyTTL implements KeyRefresher: the effective TTL of the auth injector's
 // minted key (zero for injectors that mint nothing).
 func (p *AqpProvider) KeyTTL() time.Duration {
