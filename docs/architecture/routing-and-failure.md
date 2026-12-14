@@ -491,7 +491,7 @@ f78f2f4c、215bc282、3588991b），仓内没有哪一家 provider 的线录或�
 | `transient` | 请求速率或短期 token rate | `rate_limit_backoff`，默认 60s |
 | `quota` | 账号余额、套餐或总配额耗尽 | `quota_cooldown`，默认 1h |
 | `daily` | 当日配额耗尽 | 本地时间下一日 00:00 |
-| `concurrency` | 账号的同时在途请求上限已满（step-plan `concurrency reached, current: 11, limit: 10`；另一形态是厂商翻译器给出并发语义但未带数字，或派发时账号上另有在途请求——上限按在途数推断） | 不冷却——空位在一个请求完成时释放，没有时间 horizon |
+| `concurrency` | 账号的同时在途请求上限已满（step-plan `concurrency reached, current: 11, limit: 10`；另一形态是厂商翻译器给出并发语义但未带数字，或派发时账号上另有在途请求——上限按在途数推断） | 不冷却——空位在一个请求完成时释放，没有时间 horizon；例外：落在已声明上限之下的并发拒绝短暂停派（决策 83，见「并发上限（在途门禁）」） |
 
 冷却时间采用顺序：
 
@@ -578,6 +578,32 @@ step-plan 两个账号的 429 率在在途数达到文案上限时从 0–2% 跳
 
 **曾否决**（决策 53）：执行器内原地排队——有空闲兄弟账号时也要先等，等待与换目标的语义缠绕；只把并发型 429 改成短冷却——饱和时探针变多，且不解决派发侧的浪费；并发型 429 同时记时间冷却——与「只采用更晚的 horizon」互相遮蔽，且无必要。
 
+**落在已声明上限之下的并发拒绝**（决策 83，2026-12-15，12-14 日检）：门禁放行的请求（占位时在途数
+低于上限）仍被上游以并发为由拒绝，而 `NoteConcurrencyLimit` 报告上限没变——说明上游数着的请求比
+账本多：账本已经释放的一条请求在上游还在跑（客户端断开、部署强关）。12-14 17:49:50 的形态：aqp
+整批断流后约 30 笔 failover 到两个满载的 step-plan 账号并停驻等空位，客户端随后逐个断开，每次断开
+腾出的空位都让下一个等位者吃到 `concurrency reached, current: 13, limit: 12`。此时：
+
+- 账号**停派**一段有界时间（`NoteConcurrencyRefusal`）：落在账号普通的限频冷却上，所以调度器把它
+  剔出候选、等待层读到的是一个可等的 horizon。时长是 `retry_wait/40`，同一账号连续被拒逐次翻倍，
+  封顶 `retry_wait/5`（默认 10s → 250ms、500ms、1s、2s、2s…）；上游放行一次（结局
+  `InflightSucceeded`）或上限被更正就清零重计。不停派：占位时已到达上限（pin 的越界派发，意料
+  之中）、上限是推断的（那次拒绝按上表把上限降下来）、`retry_wait: "0"`、过期 generation。与决策
+  53 不冲突——53 否决的是「饱和时靠冷却挡探针」，而这里门禁本来就没挡住：不停派的话每个幻影空位
+  都要再耗一次上游往返（12-14 那 600ms 里 14 次，间隔约 70ms）。
+- 这一轮**不计重试轮次**：并发拒绝是容量，不是账号失败，与门禁的 `skipped (concurrency saturated)`
+  同类。腿行与 `failed (status 429); trying next` 照写（证据不能少），但一个「只遇到并发拒绝、没有
+  真实失败」的 pass 把轮次还回去；pin 保留原来的两轮预算。约束它的是等空位的时间预算
+  （`2 × retry_wait`，自并发拒绝打开的第一次等待起算，之后的等待按剩余预算截断），预算用尽才
+  终局，状态按跨轮失败类别（只遇过并发拒绝 → 429 + `Retry-After`）。
+
+回归：`internal/app` 的 `TestForward_ConcurrencyRefusalUnderLearnedCapWaitsForTheUpstream`（客户端
+断开后账本放槽、上游仍计数：请求等到真有空位才被放行）与
+`TestForward_CapacityRefusalsKeepWaitingUntilTheSlotBudget`（幻影不消散：按递增间隔探测，预算用尽
+才 429）；`internal/forward` 的 `TestServeConcurrencyRefusalsSpendNoRetryRound`、
+`TestServeCapacityRefusalsAreBoundedByTheSlotBudget`；`internal/runtime` 的
+`TestNoteConcurrencyRefusalHoldsDispatchUnderStatedCap`。
+
 **全部候选饱和**（决策 53；预算改按时间计是 2026-12-10 的修订，12-09 日检）：`SlotWaitTargets`
 报告出「仅因并发占满而不可用」的目标时，`routing.DecideFailure` 返回带 `WaitForSlot` 的
 `FailureWait`——forward 等空位（`WaitInflightSlot`：任一目标有请求完成即唤醒，其它账号的
@@ -585,7 +611,8 @@ step-plan 两个账号的 429 率在在途数达到文案上限时从 0–2% 跳
 **等空位按时间预算**：一个请求的等空位停驻加起来最多 `2 × retry_wait`，自它第一次停驻起算
 （`Services.Now` 是这段预算的时钟）。此前数的是轮次——被唤醒后没抢到空位也算一轮，抢输两次
 就终局；现在没抢到空位的那一轮不算轮次、不写请求日志行也不打 serve.log 行，醒来后真正派发
-并失败的那一轮才照旧计入 ≤2 轮（与冷却等待共用同一个计数）。预算用尽仍无位则 429 +
+并失败的那一轮才照旧计入 ≤2 轮（与冷却等待共用同一个计数；派发后被上游以并发为由拒绝的那一轮
+也不计，决策 83）。预算用尽仍无位则 429 +
 `Retry-After: 1`（不是 `rate_limit_backoff`：空位在一个请求的生命周期内就会腾出）。
 `retry_wait: "0"` 同样关闭该等待。等待仍是有界的「静默重试」而不是队列：唤醒是广播，
 抢到空位的只有一个请求，其余停驻到预算用尽——并发排队的请求多于空位时，多出来的会在
@@ -609,7 +636,10 @@ step-plan 两个账号的 429 率在在途数达到文案上限时从 0–2% 跳
 
 运行日志（转发执行器路径）：学上限只在值变化时打一行——`429 states a concurrency limit of N — dispatch capped`
 或 `429 with K other request(s) in flight — concurrency cap lowered to K`——上调一行
-`concurrency cap raised to N — full-occupancy successes probe upward`，等待一行
+`concurrency cap raised to N — full-occupancy successes probe upward`；并发拒绝落在已声明的
+上限之下时一行 `429 refused a request under the stated concurrency limit N (K other request(s) in
+flight) — the upstream still counts a request the ledger released; dispatch held <时长>`（每次停派
+一行）；等待一行
 `every target is at its concurrency limit — waiting up to <等待上限> for a slot`
 （全down），或一行 `the tried target(s) failed and every remaining target is at its
 concurrency limit — waiting up to <等待上限> for a slot`（链首已试失败、其余候选饱和）——等待上限
@@ -735,6 +765,7 @@ failover），带证据的 403/400 另按配额、模型拒绝或账号归因（
   时等的是空位而非 horizon（事件驱动，见「并发上限（在途门禁）」）；链首已试失败、其余
   候选仅因并发占满而不可用时同样等空位，不要求全链都不可用；
 - 最多整体重试两次；等空位不按这次数，按时间预算（`2 × retry_wait`，见「并发上限（在途门禁）」）；
+  上游的并发拒绝同样不按这次数——账号按递增间隔短暂停派，请求只受同一时间预算约束（决策 83）；
 - 重试轮共享首轮的 per-request 缓存：请求画像（rawProfile）按「每请求至多计算一次」缓存在 `serveState`；
 - 已恢复但本轮未尝试的目标应零等待重新调度（配额已知不可用——ultimate=0 或显式拒绝——与被 skip 的目标**不算**已恢复）；
 - `x-mp-force-provider` 和已断开的客户端不等待；

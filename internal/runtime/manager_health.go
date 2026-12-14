@@ -87,7 +87,7 @@ func (m *Manager) ResetHealth(name string, parentOf map[string]string) (cleared 
 	capped := false
 	for name, state := range m.concurrency {
 		if match(name) && state.cap > 0 {
-			state.cap, state.stated, state.full = 0, false, 0
+			state.cap, state.stated, state.full, state.refusals = 0, false, 0, 0
 			cleared = append(cleared, name)
 			capped = true
 		}

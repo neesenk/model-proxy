@@ -94,6 +94,7 @@
 78. **daemon 启动先用磁盘上的 models.dev 缓存（不论新旧），超过 TTL 才后台刷新，没有缓存才在监听前同步加载**（2026-12-10，12-09 日检）—— `docs/architecture/request-routing.md`「模块边界」
 79. **aqp（compass）CQP key：手里有 key 就直接用，到期由后台换新；只有没有 key 时请求才同步换一次（共用、最多等 5 秒）；TTL 是配置项 `aqp_key_ttl`，默认 6h**（2026-12-10，12-09 日检）—— `docs/backend-contracts.md`「compass 网关契约（实测）」
 80. **models.dev 目录由后台循环保持新鲜：缺失或过期就刷新，失败按 1 分钟退避重试；守护进程后台拉取的上限是 1 分钟，失败带各阶段耗时**（2026-12-10，12-09 日检）—— `docs/architecture/request-routing.md`「模块边界」
+83. **落在已声明上限之下的并发拒绝是容量不是失败：账号按递增间隔短暂停派，请求不计重试轮次、只受等空位时间预算约束**（2026-12-15，12-14 日检）—— `docs/architecture/routing-and-failure.md`「并发上限（在途门禁）」
 
 ## 专题段落
 

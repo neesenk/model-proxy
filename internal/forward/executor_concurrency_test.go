@@ -27,6 +27,16 @@ type inflightState struct {
 	// notes records every RecordConcurrencyLimit call as {stated limit,
 	// other requests in flight at dispatch}.
 	notes []concurrencyNote
+	// statedCap marks a cap the upstream stated; refusals records every
+	// NoteConcurrencyRefusal as {other requests in flight, retry_wait} and
+	// answers each with the base share of retry_wait.
+	statedCap bool
+	refusals  []refusalNote
+}
+
+type refusalNote struct {
+	inflight  int
+	retryWait time.Duration
 }
 
 type concurrencyNote struct{ limit, inflight int }
@@ -50,12 +60,22 @@ func (*closedCircuitState) TakeHalfOpenSlot(string) bool { return false }
 
 func (s *inflightState) RecordConcurrencyLimit(_ string, decision RateLimitDecision) (int, bool) {
 	s.notes = append(s.notes, concurrencyNote{limit: decision.ConcurrencyLimit, inflight: decision.ConcurrencyInflight})
-	if decision.ConcurrencyLimit > 0 {
-		s.cap = decision.ConcurrencyLimit
-	} else if s.cap == 0 || decision.ConcurrencyInflight < s.cap {
+	changed := true
+	switch {
+	case decision.ConcurrencyLimit > 0:
+		changed = s.cap != decision.ConcurrencyLimit || !s.statedCap
+		s.cap, s.statedCap = decision.ConcurrencyLimit, true
+	case s.statedCap || decision.ConcurrencyInflight < 1:
+		changed = false
+	case s.cap == 0 || decision.ConcurrencyInflight < s.cap:
 		s.cap = decision.ConcurrencyInflight
 	}
-	return s.cap, true
+	return s.cap, changed
+}
+
+func (s *inflightState) NoteConcurrencyRefusal(_ string, inflight int, retryWait time.Duration) time.Duration {
+	s.refusals = append(s.refusals, refusalNote{inflight: inflight, retryWait: retryWait})
+	return retryWait / 40
 }
 
 // hold occupies n slots of the account the way running requests would.
@@ -332,5 +352,41 @@ func TestParseRateLimitConcurrency(t *testing.T) {
 	}
 	if got := decideRateLimit(http.Header{"Retry-After": []string{"7"}}, markerless, now, scheduling, 5); got.Kind != RateLimitTransient || got.Until != now.Add(7*time.Second) {
 		t.Fatalf("markerless 429 with Retry-After = %+v, want the transient horizon from the header", got)
+	}
+}
+
+// TestExecutorConcurrency429UnderStatedCapHoldsTheAccount: a concurrency 429
+// that refused a request the stated cap had room for leaves the cap alone and
+// starts no cooldown — and is reported as what it is, the upstream counting a
+// request the ledger released, so the account is held off dispatch for a share
+// of retry_wait. The leg still carries the 429 and the result names it a
+// concurrency refusal; the hold is named in serve.log. The 2026-12-14 17:49:50
+// burst answered 4 requests 502 because such refusals read as plain 429s.
+func TestExecutorConcurrency429UnderStatedCapHoldsTheAccount(t *testing.T) {
+	logs := r6CaptureLogs(t)
+	state := &inflightState{cap: 2, statedCap: true}
+	state.hold(t, 1) // another request runs on the account; this one takes the slot under the cap
+	doer := &sequenceDoer{responses: []*http.Response{testResponse(http.StatusTooManyRequests, `{"error":{"message":"concurrency reached, current: 3, limit: 2","type":"rate_limited"}}`)}}
+	attempt := streamingGateAttemptSpeaking(t, dialect(provider.StepPlanErrorTranslator{}))
+
+	result := (Executor{Client: doer, State: state}).Execute(attempt)
+	if result.Committed || result.Outcome != OutcomeRateLimited || result.AttemptStatus != http.StatusTooManyRequests || !result.Concurrency {
+		t.Fatalf("result = %+v; want an uncommitted leg carrying the 429, flagged as a concurrency refusal", result)
+	}
+	if len(state.notes) != 1 || state.notes[0] != (concurrencyNote{limit: 2, inflight: 1}) {
+		t.Errorf("concurrency notes = %+v, want the restated limit with one other request in flight", state.notes)
+	}
+	if state.rateLimits != 0 {
+		t.Errorf("time cooldowns recorded = %d; a refusal under the stated cap is not a time-horizon cooldown", state.rateLimits)
+	}
+	want := []refusalNote{{inflight: 1, retryWait: attempt.Runtime().Scheduling.RetryWaitDuration()}}
+	if len(state.refusals) != 1 || state.refusals[0] != want[0] || want[0].retryWait <= 0 {
+		t.Errorf("refusal notes = %+v, want exactly %+v", state.refusals, want)
+	}
+	if !strings.Contains(logs.String(), "dispatch held ") || strings.Contains(logs.String(), "dispatch capped") {
+		t.Errorf("serve.log must name the hold and not a cap change:\n%s", logs.String())
+	}
+	if state.inflight != 1 {
+		t.Errorf("in flight = %d after the leg; want the holder alone", state.inflight)
 	}
 }

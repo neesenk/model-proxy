@@ -74,13 +74,19 @@ type fakeHealthGate struct {
 	concurrencyNotes []gateConcurrencyNote
 	// concurrencyCap / inflight mirror the runtime ledger closely enough to
 	// observe slot discipline: cap 0 = unlimited, inflight the live occupancy,
-	// peakInflight the high-water mark a test can assert on.
+	// peakInflight the high-water mark a test can assert on. statedCap marks a
+	// cap the upstream itself stated — a fact no inference trims, as in the
+	// runtime ledger.
 	concurrencyCap map[string]int
+	statedCap      map[string]bool
 	inflight       map[string]int
 	peakInflight   map[string]int
 	// inflightOutcomes records, per provider, the outcome of every release in
 	// order — what the ledger is told about how each request ended.
 	inflightOutcomes map[string][]InflightOutcome
+	// refusalNotes records every NoteConcurrencyRefusal report as {provider,
+	// other requests in flight, retry_wait}.
+	refusalNotes []gateRefusalNote
 }
 
 type gateConcurrencyNote struct {
@@ -99,6 +105,7 @@ func newFakeHealthGate() *fakeHealthGate {
 		rateLimits:       map[string]time.Time{},
 		modelLockedSet:   map[string]bool{},
 		concurrencyCap:   map[string]int{},
+		statedCap:        map[string]bool{},
 		inflight:         map[string]int{},
 		peakInflight:     map[string]int{},
 		inflightOutcomes: map[string][]InflightOutcome{}}
@@ -184,12 +191,30 @@ func (g *fakeHealthGate) RecordConcurrencyLimit(provider string, decision RateLi
 	cap, changed := g.concurrencyCap[provider], false
 	switch {
 	case limit > 0:
-		changed, cap = cap != limit, limit
+		changed, cap = cap != limit || !g.statedCap[provider], limit
+		g.statedCap[provider] = true
+	case g.statedCap[provider] || inflight < 1:
 	case cap == 0 || inflight < cap:
 		changed, cap = true, inflight
 	}
 	g.concurrencyCap[provider] = cap
 	return cap, changed
+}
+
+// NoteConcurrencyRefusal records the report and holds nothing: the runtime
+// ledger's hold reaches forward as a horizon in the wait layer, which these
+// tests script by hand (fakeRouteState).
+func (g *fakeHealthGate) NoteConcurrencyRefusal(provider string, inflight int, retryWait time.Duration) time.Duration {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.refusalNotes = append(g.refusalNotes, gateRefusalNote{provider: provider, inflight: inflight, retryWait: retryWait})
+	return 0
+}
+
+type gateRefusalNote struct {
+	provider  string
+	inflight  int
+	retryWait time.Duration
 }
 
 var _ State = (*fakeHealthGate)(nil)

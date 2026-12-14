@@ -52,6 +52,9 @@ func (s *realManagerState) RecordRateLimit(name string, decision RateLimitDecisi
 func (s *realManagerState) RecordConcurrencyLimit(name string, decision RateLimitDecision) (int, bool) {
 	return s.m.NoteConcurrencyLimit(name, decision.ConcurrencyLimit, decision.ConcurrencyInflight, s.gen)
 }
+func (s *realManagerState) NoteConcurrencyRefusal(name string, inflight int, retryWait time.Duration) time.Duration {
+	return s.m.NoteConcurrencyRefusal(name, inflight, retryWait, s.gen)
+}
 func (s *realManagerState) NoteWireResponsesMiss(RouteTarget) {}
 func (s *realManagerState) TakeInflight(name string) (InflightSlot, bool) {
 	slot, ok := s.m.TakeInflightSlot(name)

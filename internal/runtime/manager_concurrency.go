@@ -17,6 +17,31 @@ const concurrencyGrowAfter = 20
 // nobody else is using cannot grow it without limit.
 const concurrencyCapMax = 64
 
+// A concurrency refusal holds an account off dispatch for a share of the
+// request's slot-wait bound (retry_wait), so the schedule always fits inside
+// the 2×retry_wait a request may wait for capacity: the first refusal holds
+// retry_wait/concurrencyHoldDivisor, each further one doubles it, and none
+// exceeds retry_wait/concurrencyHoldCeilingDivisor. At the default 10s:
+// 250ms, 500ms, 1s, 2s, 2s…
+const (
+	concurrencyHoldDivisor        = 40
+	concurrencyHoldCeilingDivisor = 5
+)
+
+// concurrencyHold is how long the refusals-th consecutive refusal holds an
+// account (retryWait <= 0 — waits disabled — holds nothing).
+func concurrencyHold(retryWait time.Duration, refusals int) time.Duration {
+	if retryWait <= 0 || refusals < 1 {
+		return 0
+	}
+	ceiling := retryWait / concurrencyHoldCeilingDivisor
+	hold := retryWait / concurrencyHoldDivisor
+	for i := 1; i < refusals && hold < ceiling; i++ {
+		hold *= 2
+	}
+	return min(hold, ceiling)
+}
+
 // InflightSlot identifies one request's occupancy of an account, from the
 // moment TakeInflightSlot hands it out until ReleaseInflightSlot returns it.
 type InflightSlot struct {
@@ -67,6 +92,10 @@ type concurrencyState struct {
 	// admit, or a concurrency 429, resets it; a request with no upstream
 	// verdict (InflightNoVerdict) leaves it alone.
 	full int
+	// refusals counts consecutive upstream concurrency refusals of requests the
+	// stated cap had room for (NoteConcurrencyRefusal): each hold doubles, and
+	// the first admitted request ends the streak.
+	refusals int
 }
 
 // saturatedLocked reports whether every learned slot of the account is taken.
@@ -115,6 +144,7 @@ func (m *Manager) ReleaseInflightSlot(slot InflightSlot, outcome InflightOutcome
 	switch outcome {
 	case InflightSucceeded:
 		raised = state.growLocked(slot.Level)
+		state.refusals = 0 // admitted: the upstream had room after all
 	case InflightFailed:
 		state.full = 0 // the streak counts CONSECUTIVE successes
 	}
@@ -188,7 +218,53 @@ func (m *Manager) NoteConcurrencyLimit(provider string, limit, inflight int, gen
 	case state.cap == 0 || inflight < state.cap:
 		state.cap, state.stated, changed = inflight, false, true
 	}
+	if changed {
+		state.refusals = 0 // the limit moved: what the streak counted is history
+	}
 	return state.cap, changed
+}
+
+// NoteConcurrencyRefusal records a concurrency 429 that refused a request the
+// account's STATED cap had room for — NoteConcurrencyLimit left the cap as it
+// was and inflight (the other requests running at dispatch) was under it — and
+// holds the account off dispatch for concurrencyHold(retryWait, streak). Such
+// a refusal means the upstream counts more than the ledger does: a request
+// the ledger released is still running upstream (2026-12-14 17:49:50: every
+// client that walked away freed a step-plan slot the next parked request was
+// refused on, 14 refusals in 600 ms and 4 terminal 502s). The hold is the
+// account's ordinary rate-limit cooldown, so the scheduler leaves it out and
+// the wait layer sees a horizon to wait for. The streak doubles the hold while
+// refusals continue; the first admitted request ends it
+// (ReleaseInflightSlot). Nothing is held — 0 — for a request dispatched at or
+// over the cap (a pin's overshoot is expected), for an account whose cap is
+// not the upstream's own statement, or from a stale generation.
+func (m *Manager) NoteConcurrencyRefusal(provider string, inflight int, retryWait time.Duration, generation uint64) time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ensureLocked()
+	if !m.generationMatchesLocked(generation) {
+		return 0
+	}
+	state := m.concurrency[provider]
+	if state == nil || !state.stated || inflight >= state.cap {
+		return 0
+	}
+	streak := state.refusals + 1
+	hold := concurrencyHold(retryWait, streak)
+	if hold <= 0 {
+		return 0
+	}
+	state.refusals = streak
+	h := m.health[provider]
+	if h == nil {
+		h = &providerHealth{}
+		m.health[provider] = h
+	}
+	h.halfOpenInFlight = false
+	if until := m.nowTime().Add(hold); until.After(h.rateLimitedUntil) {
+		h.rateLimitedUntil, h.rateLimitKind = until, Transient
+	}
+	return hold
 }
 
 // Concurrency is the read model of one account's concurrency.

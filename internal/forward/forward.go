@@ -250,6 +250,17 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 			// pass; hand that back before the decision reads the round.
 			round--
 		}
+		// An upstream concurrency refusal is capacity too — the account did
+		// not fail, it had no room — so a pass that refused capacity and
+		// failed nothing is no round either (2026-12-14 17:49:50: two such
+		// passes answered 502 beside two accounts serving 200s). Unlike a
+		// lost race it is on record (a leg row, a "failed (status 429)" line),
+		// and a pin keeps its round budget: a pinned request waits out its
+		// two rounds as before. What bounds it is the slot budget alone.
+		capacityWait := !force && !res.slotMissed && res.capacityRefused && !res.failed
+		if capacityWait {
+			round = max(round-1, 0)
+		}
 		// This round is over: the dwell of every binding the scheduler wrote
 		// now counts from the response's end, not its schedule time.
 		p.refreshBindings(execution, &st)
@@ -327,6 +338,10 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 			budgetNow = p.svc.Now()
 		}
 		slotBudgetSpent := !slotWaitDeadline.IsZero() && !budgetNow.Before(slotWaitDeadline)
+		if capacityWait && slotWaitDeadline.IsZero() {
+			// The first wait a capacity refusal opens starts the budget.
+			slotWaitDeadline = budgetNow.Add(maxWaitRounds * retryWait)
+		}
 		decision := routing.DecideFailure(routing.FailureInput{
 			SawHard:            sawHard,
 			SawRateLimit:       sawCool,
@@ -379,8 +394,14 @@ func (p pipeline) forward(runtime Snapshot, proto string, w http.ResponseWriter,
 				continue
 			}
 			logx.Debugf("[proto=%s model=%s] all targets cooling down; retry %d/2 in %s", proto, exposed, round+1, decision.Wait.Round(time.Millisecond))
+			wait := decision.Wait
+			if capacityWait {
+				// The account's hold ends inside the budget, or the request
+				// re-reads a spent budget when this wait ends — never later.
+				wait = min(wait, slotWaitDeadline.Sub(budgetNow))
+			}
 			select {
-			case <-time.After(decision.Wait):
+			case <-time.After(wait):
 				continue
 			case <-r.Context().Done():
 				// Client gave up waiting — close the live event pair (499 =
@@ -746,6 +767,14 @@ type serveResult struct {
 	// the request is where it was before the park. A non-saturation gate skip
 	// writes a row, so it is a real pass and must not be hidden here.
 	slotMissed bool
+	// capacityRefused: the pass wrote at least one concurrency refusal leg — an
+	// upstream 429 that refused a request for CONCURRENCY. That is capacity,
+	// not a failure of the account (see failed).
+	capacityRefused bool
+	// failed: the pass had a real failure — a hard one, or a rate limit that
+	// is not concurrency (a quota, a window, a plan). A pass that refused
+	// capacity and failed nothing spends the request no retry round.
+	failed bool
 	// effectiveTargets is the target set serveOnce actually considered this pass
 	// (after scheduling drops cooling targets, request-aware routing narrows, or a
 	// context-overflow retry replaces it) — NOT necessarily the original route
@@ -1017,9 +1046,15 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 		case OutcomeFailedHard:
 			res.tried[t.Provider] = true
 			res.sawHard = true
+			res.failed = true
 		case OutcomeRateLimited:
 			res.tried[t.Provider] = true
 			res.sawCooldown = true
+			if result.Concurrency {
+				res.capacityRefused = true
+			} else {
+				res.failed = true
+			}
 		case OutcomeSkipped:
 			// Pre-dispatch gate denial (model lock / open circuit / saturated):
 			// nothing reached the upstream, so leave res.tried unset; if a slot
@@ -1027,6 +1062,7 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 			// returning a zero-attempt 502.
 		default:
 			res.tried[t.Provider] = true
+			res.failed = true
 		}
 		// Both dead-context exits of this loop share one shape — flag, closing
 		// line, break — pinned by archtest TestServeOnceClosesEveryAbandonedChain.

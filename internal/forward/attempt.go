@@ -145,4 +145,8 @@ type Result struct {
 	// locked", "circuit open (no half-open probe slot)"). It rides the leg's
 	// serve.log line and request-log evidence body; empty for other outcomes.
 	SkipReason string
+	// Concurrency marks an OutcomeRateLimited leg whose 429 the account
+	// refused for CONCURRENCY: capacity, not a failure of the account — the
+	// pipeline spends no retry round on it (serveResult.capacityRefused).
+	Concurrency bool
 }

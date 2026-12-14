@@ -73,6 +73,14 @@ type State interface {
 	// RecordRateLimit for a RateLimitConcurrency decision: that limit has no
 	// time horizon to cool down for.
 	RecordConcurrencyLimit(provider string, decision RateLimitDecision) (cap int, changed bool)
+	// NoteConcurrencyRefusal reports a concurrency 429 that refused a request
+	// the account's learned cap had room for — RecordConcurrencyLimit left the
+	// cap unchanged and the request was dispatched under it (inflight = the
+	// other requests running then): the upstream counts a request this ledger
+	// released. The account is held off dispatch for a bounded, escalating
+	// share of retryWait; the hold is returned (0 = none). Called exactly
+	// where a RateLimitConcurrency decision left the cap as it was.
+	NoteConcurrencyRefusal(provider string, inflight int, retryWait time.Duration) time.Duration
 }
 
 // InflightSlot identifies one request's occupancy of an account from dispatch
@@ -381,10 +389,10 @@ func (executor Executor) Execute(attempt Attempt) Result {
 			response.Body.Close()
 			decision := provider.DecideRateLimit(translation, UpstreamReply{Status: response.StatusCode, Header: response.Header, Body: peek}, time.Now(), runtime.Scheduling.QuotaCooldownDuration(), runtime.Scheduling.RateBackoff(), slot.Level)
 			if executor.State != nil {
-				executor.noteRateLimit(plan, target, response.StatusCode, decision)
+				executor.noteRateLimit(plan, target, response.StatusCode, decision, runtime.Scheduling.RetryWaitDuration())
 			}
 			executor.rateLimited(target)
-			return Result{Outcome: OutcomeRateLimited, AttemptStatus: response.StatusCode, AttemptBody: peek}
+			return Result{Outcome: OutcomeRateLimited, AttemptStatus: response.StatusCode, AttemptBody: peek, Concurrency: decision.Kind == RateLimitConcurrency}
 		}
 		if response.StatusCode >= 500 {
 			response.Body.Close()
@@ -1259,8 +1267,11 @@ func fakeAPIReplyBody(status int, peek []byte) []byte {
 // noteRateLimit hands a rate-limited response's classification to the state
 // port. A concurrency limit updates the account's cap instead of starting a
 // cooldown, and the move is named in serve.log when it changed something — an
-// unchanged cap is the steady state under load and stays quiet.
-func (executor Executor) noteRateLimit(plan Plan, target configdomain.RouteTarget, status int, decision RateLimitDecision) {
+// unchanged cap is the steady state under load and stays quiet. An unchanged
+// cap after a request dispatched under it is not steady state though: the
+// upstream refused room the ledger thought it had, so the account is held off
+// dispatch for a share of retryWait and the hold is named.
+func (executor Executor) noteRateLimit(plan Plan, target configdomain.RouteTarget, status int, decision RateLimitDecision, retryWait time.Duration) {
 	if decision.Kind == RateLimitConcurrency {
 		// Release any half-open probe slot before returning: concurrency 429
 		// updates the concurrency cap instead of calling RecordRateLimit, so
@@ -1268,6 +1279,10 @@ func (executor Executor) noteRateLimit(plan Plan, target configdomain.RouteTarge
 		executor.release(target.Provider)
 		cap, changed := executor.State.RecordConcurrencyLimit(target.Provider, decision)
 		if !changed {
+			if hold := executor.State.NoteConcurrencyRefusal(target.Provider, decision.ConcurrencyInflight, retryWait); hold > 0 {
+				logx.Infof("[proto=%s provider=%s] %d refused a request under the stated concurrency limit %d (%d other request(s) in flight) — the upstream still counts a request the ledger released; dispatch held %s",
+					plan.ClientProtocol(), target.Provider, status, cap, decision.ConcurrencyInflight, hold)
+			}
 			return
 		}
 		if decision.ConcurrencyLimit > 0 {

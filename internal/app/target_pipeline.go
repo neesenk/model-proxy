@@ -78,6 +78,9 @@ func inflightOutcome(outcome forward.InflightOutcome) runtimestate.InflightOutco
 func (g proxyState) RecordConcurrencyLimit(provider string, decision forward.RateLimitDecision) (int, bool) {
 	return g.proxy.runtimeState.NoteConcurrencyLimit(provider, decision.ConcurrencyLimit, decision.ConcurrencyInflight, g.generation)
 }
+func (g proxyState) NoteConcurrencyRefusal(provider string, inflight int, retryWait time.Duration) time.Duration {
+	return g.proxy.runtimeState.NoteConcurrencyRefusal(provider, inflight, retryWait, g.generation)
+}
 func (g proxyState) RecordCredentialDenied(provider string, kind forward.CredentialDenialKind, evidence []byte) {
 	g.proxy.runtimeState.RecordCredentialDenial(provider, string(kind), string(evidence), g.generation)
 }

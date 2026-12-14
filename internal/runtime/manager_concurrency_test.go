@@ -613,3 +613,75 @@ func TestCooldownStateIgnoresModelLocks(t *testing.T) {
 		t.Fatal("a model lock alone read as all-down; CooldownState must not consult model locks")
 	}
 }
+
+// TestNoteConcurrencyRefusalHoldsDispatchUnderStatedCap: a concurrency 429
+// that refused a request the stated cap had room for means the upstream counts
+// more than the ledger does — a request the ledger already released is still
+// running upstream (2026-12-14 17:49:50: every walk-away freed a slot the
+// next parked request was refused on). The account is held off dispatch for a
+// bounded interval that doubles while the refusals continue — a fraction of
+// retry_wait, so the schedule fits the request's slot budget — and the first
+// admitted request ends the streak. Nothing is held for a request dispatched
+// at or over the cap (a pin's overshoot is expected), for a refusal on an
+// inferred cap (that refusal lowers the cap instead), or from a stale
+// generation; with retry_wait disabled nothing is held either.
+func TestNoteConcurrencyRefusalHoldsDispatchUnderStatedCap(t *testing.T) {
+	m := newTestManager(4)
+	now := time.Unix(1_700_000_000, 0)
+	m.now = func() time.Time { return now }
+	m.NoteConcurrencyLimit("zcode", 2, 5, 4) // the upstream stated its limit
+	targets := []Target{{Provider: "zcode", Model: "m"}}
+	const retryWait = 40 * time.Second
+
+	for i, want := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second} {
+		if hold := m.NoteConcurrencyRefusal("zcode", 1, retryWait, 4); hold != want {
+			t.Fatalf("refusal %d holds %s, want %s", i+1, hold, want)
+		}
+		ws := m.EvaluateWaitState(targets, nil, now, time.Minute)
+		if !ws.AllDown || !ws.AllRateLimited || !ws.Earliest.Equal(now.Add(want)) {
+			t.Fatalf("during hold %d: wait state = %+v, want all down, rate-limit class, recovering in %s", i+1, ws, want)
+		}
+		now = now.Add(want) // the hold passes
+		if ws := m.EvaluateWaitState(targets, nil, now, time.Minute); ws.AllDown {
+			t.Fatalf("after hold %d: wait state = %+v, want the account dispatchable again", i+1, ws)
+		}
+	}
+
+	// An admitted request proves the upstream has room: the streak starts over.
+	slot, ok := m.TakeInflightSlot("zcode")
+	if !ok {
+		t.Fatalf("take under the stated cap refused, want dispatchable")
+	}
+	m.ReleaseInflightSlot(slot, InflightSucceeded)
+	if hold := m.NoteConcurrencyRefusal("zcode", 1, retryWait, 4); hold != time.Second {
+		t.Fatalf("refusal after an admitted request holds %s, want the base %s", hold, time.Second)
+	}
+
+	// A pin's overshoot — dispatched at the cap — is answered as a matter of
+	// course; it says nothing about the ledger.
+	if hold := m.NoteConcurrencyRefusal("zcode", 2, retryWait, 4); hold != 0 {
+		t.Fatalf("refusal of a request dispatched at the cap holds %s, want none", hold)
+	}
+	// A new statement about the limit is new knowledge: the streak starts over.
+	m.NoteConcurrencyLimit("zcode", 3, 1, 4)
+	if hold := m.NoteConcurrencyRefusal("zcode", 2, retryWait, 4); hold != time.Second {
+		t.Fatalf("refusal after the cap moved holds %s, want the base %s", hold, time.Second)
+	}
+	// An inferred cap is not a fact the upstream confirmed: its refusal lowers it.
+	m.NoteConcurrencyLimit("aqp", 0, 3, 4)
+	if hold := m.NoteConcurrencyRefusal("aqp", 1, retryWait, 4); hold != 0 {
+		t.Fatalf("refusal on an inferred cap holds %s, want none", hold)
+	}
+	if cap, _ := m.NoteConcurrencyLimit("aqp", 0, 1, 4); cap != 1 {
+		t.Fatalf("inferred cap after a refusal with one other request in flight = %d, want 1", cap)
+	}
+	if hold := m.NoteConcurrencyRefusal("zcode", 1, retryWait, 3); hold != 0 {
+		t.Fatalf("refusal from a stale generation holds %s, want none", hold)
+	}
+	if hold := m.NoteConcurrencyRefusal("zcode", 1, 0, 4); hold != 0 {
+		t.Fatalf("refusal with retry_wait disabled holds %s, want none", hold)
+	}
+	if got := m.Concurrency("zcode"); got != (ConcurrencyStatus{Cap: 3, Stated: true}) {
+		t.Errorf("concurrency of zcode = %+v, want the stated cap of 3 and no in-flight request", got)
+	}
+}

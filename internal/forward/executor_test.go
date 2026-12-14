@@ -105,6 +105,7 @@ func (s *executorState) RecordConcurrencyLimit(_ string, decision RateLimitDecis
 	s.rateLimitDecision = decision
 	return decision.ConcurrencyLimit, true
 }
+func (*executorState) NoteConcurrencyRefusal(string, int, time.Duration) time.Duration { return 0 }
 
 type executorEffects struct {
 	failovers, failures, rateLimits, logs, commits int
