@@ -127,6 +127,11 @@ func TestForward_ConcurrencyRefusalUnderLearnedCapWaitsForTheUpstream(t *testing
 	if !strings.Contains(logs.text(), "dispatch held") {
 		t.Errorf("serve.log does not name the hold the refusal put on the account:\n%s", logs.text())
 	}
+	// The admitted request's slot goes back when its Execute returns, which
+	// can be after the client has read the whole answer.
+	testsyn.WaitUntil(t, "the ledger to release the admitted request's slot", func() bool {
+		return proxy.runtimeState.Concurrency("a").Inflight == 0
+	})
 	if cap := proxy.runtimeState.Concurrency("a"); cap != (runtimestate.ConcurrencyStatus{Cap: 1, Stated: true}) {
 		t.Errorf("concurrency of a = %+v, want the stated cap of 1 kept and no in-flight request", cap)
 	}
