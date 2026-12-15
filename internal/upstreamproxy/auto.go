@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // defaultProxy holds the config-level global proxy URL ("" = unset, off
@@ -46,6 +47,8 @@ var sharedResolver = NewResolver()
 // take effect immediately without rebuilding anything.
 var autoTransport = func() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.IdleConnTimeout = 30 * time.Second
+	t.TLSHandshakeTimeout = 20 * time.Second
 	t.Proxy = autoProxyFunc
 	return t
 }()
@@ -114,6 +117,8 @@ func ProviderTransport(perProvider string) *http.Transport {
 	}
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxIdleConnsPerHost = 16
+	t.IdleConnTimeout = 30 * time.Second
+	t.TLSHandshakeTimeout = 20 * time.Second
 	switch {
 	case IsOff(setting):
 		t.Proxy = nil

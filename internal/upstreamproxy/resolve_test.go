@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // clearProxyEnv pins every proxy env var to empty so chain tests are
@@ -268,5 +269,17 @@ func TestProviderTransportResolvesPerProviderSetting(t *testing.T) {
 	}
 	if ProviderTransport("http://127.0.0.1:7897") != transport {
 		t.Fatal("identical settings must share one pooled transport")
+	}
+	for name, tr := range map[string]*http.Transport{
+		"auto":   AutoTransport(),
+		"direct": ProviderTransport("off"),
+		"url":    transport,
+	} {
+		if tr.IdleConnTimeout != 30*time.Second {
+			t.Errorf("%s IdleConnTimeout = %v, want 30s", name, tr.IdleConnTimeout)
+		}
+		if tr.TLSHandshakeTimeout != 20*time.Second {
+			t.Errorf("%s TLSHandshakeTimeout = %v, want 20s", name, tr.TLSHandshakeTimeout)
+		}
 	}
 }

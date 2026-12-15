@@ -250,12 +250,7 @@ func NewProxyWithStatePath(cfg *configdomain.Config, qpath string) *Proxy {
 	// (usage/quota/login/pricing). Reload re-publishes it per generation.
 	upstreamproxy.SetDefaultProxy(cfg.Proxy)
 	built := providerbuild.BuildProviders(cfg, accounts.NewStore(accounts.HomeDir()), providerbuild.BuildOpts())
-	// http.DefaultTransport pools at most 2 idle connections per host; concurrent
-	// streams to one upstream would re-dial TLS after the first two close. The
-	// proxy fans out to a handful of upstream hosts, so pool generously instead.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConns = 256
-	transport.MaxIdleConnsPerHost = 100
+	transport := newUpstreamTransport(http.ProxyFromEnvironment)
 	p := &Proxy{
 		generationState: generationState{
 			cfg:       cfg,

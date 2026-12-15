@@ -469,6 +469,38 @@ func TestExecutor403PlainBodyCommits(t *testing.T) {
 	}
 }
 
+func TestExecutor451ContentRefusalFailsOverAndLastCommits(t *testing.T) {
+	body := `{"error":{"message":"The content you provided or machine outputted is blocked.","type":"censorship_blocked"}}`
+
+	// Non-last candidate: fails over cleanly with zero circuit/cooldown/failure accounting.
+	attempt, _ := testAttempt(dialect(provider.StepPlanErrorTranslator{}), `{}`, Policy{LastTarget: false})
+	state := &executorState{}
+	effects := &executorEffects{}
+	res := (Executor{
+		Client: &sequenceDoer{responses: []*http.Response{testResponse(http.StatusUnavailableForLegalReasons, body)}}, State: state, Effects: effects,
+	}).Execute(attempt)
+	if res.Committed || res.Outcome != OutcomeFailedHard || res.AttemptStatus != http.StatusUnavailableForLegalReasons {
+		t.Fatalf("non-last 451 result=%+v, want OutcomeFailedHard 451", res)
+	}
+	if effects.failovers != 1 || state.failures != 0 || state.rateLimits != 0 || effects.failures != 0 || effects.rateLimits != 0 {
+		t.Fatalf("non-last 451 accounting state=%+v effects=%+v, want failover only (zero blame)", state, effects)
+	}
+
+	// Last candidate: commits the raw 451 straight to the client without account blame.
+	lastAttempt, rec := testAttempt(dialect(provider.StepPlanErrorTranslator{}), `{}`, Policy{LastTarget: true})
+	lastState := &executorState{}
+	lastEffects := &executorEffects{}
+	lastRes := (Executor{
+		Client: &sequenceDoer{responses: []*http.Response{testResponse(http.StatusUnavailableForLegalReasons, body)}}, State: lastState, Effects: lastEffects,
+	}).Execute(lastAttempt)
+	if !lastRes.Committed || rec.Code != http.StatusUnavailableForLegalReasons || rec.Body.String() != body {
+		t.Fatalf("last 451 res=%+v code=%d body=%q, want committed raw 451", lastRes, rec.Code, rec.Body.String())
+	}
+	if lastState.failures != 0 || lastState.rateLimits != 0 || lastEffects.failovers != 0 {
+		t.Fatalf("last 451 accounting state=%+v effects=%+v, want zero account blame", lastState, lastEffects)
+	}
+}
+
 func TestExecutor403FailureScope(t *testing.T) {
 	const nginx = "<html>\n<head><title>403 Forbidden</title></head>\n<body>\n<center><h1>403 Forbidden</h1></center>\n<hr><center>nginx</center>\n</body>\n</html>"
 	// 2026-11-23 compass WAF incident: the gateway answered every shopee/aqp

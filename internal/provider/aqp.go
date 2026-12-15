@@ -305,7 +305,12 @@ type AqpErrorTranslator struct{}
 //     model denied. A plan-tier "not supported" is not about the model;
 //   - a model that wants the adaptive thinking spelling rejects budget-based
 //     thinking with 400 ("thinking.type.enabled" is not supported for this
-//     model. Use "thinking.type.adaptive") → the thinking lesson.
+//     model. Use "thinking.type.adaptive") → the thinking lesson;
+//   - a model frequency rate limit answers 429 with Tencent Cloud / compass
+//     code 429005 ("Requests exceed the current model ... rate limit. Please
+//     reduce the request frequency...") without Retry-After (recorded on the
+//     wire 2026-12-15 11:38–11:43) → rate limited (transient, explicit), so
+//     DecideRateLimit cools down instead of inferring a concurrency cap of 1.
 //
 // The evidence is read from the envelope's own message — the flattened
 // retcode form or the nested error object — never as loose text: an error
@@ -322,6 +327,8 @@ func (AqpErrorTranslator) TranslateError(reply UpstreamReply) (Translation, bool
 	switch {
 	case budgetDeniedStatus(reply.Status) && strings.Contains(message, "no available budget"):
 		return Translation{Fault: FaultRateLimited, Limit: LimitQuota}, true
+	case reply.Status == http.StatusTooManyRequests && (strings.Contains(message, "429005") || strings.Contains(message, "reduce the request frequency")):
+		return Translation{Fault: FaultRateLimited, Limit: LimitTransient}, true
 	case modelDeniedStatus(reply.Status) && strings.Contains(message, "model not supported by this endpoint"):
 		return Translation{Fault: FaultModelDenied}, true
 	case reply.Status == http.StatusBadRequest && thinkingAdaptiveWanted(message):

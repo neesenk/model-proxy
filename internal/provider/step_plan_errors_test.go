@@ -1,6 +1,9 @@
 package provider
 
-import "testing"
+import (
+	"net/http"
+	"testing"
+)
 
 // TestStepPlanTranslateError pins Step Plan's error dialect against the
 // bodies recorded on the wire. The translator maps each answer to the common
@@ -76,6 +79,11 @@ func TestStepPlanTranslateError(t *testing.T) {
 			reply: UpstreamReply{Status: 429, Body: []byte(`{"error":{"message":"concurrency reached","type":"rate_limited"}}`)},
 			want:  Translation{Fault: FaultRateLimited, Limit: LimitConcurrency},
 		},
+		{
+			name:  "451 censorship_blocked is content refusal",
+			reply: UpstreamReply{Status: http.StatusUnavailableForLegalReasons, Body: []byte(`{"error":{"message":"The content you provided or machine outputted is blocked.","type":"censorship_blocked"}}`)},
+			want:  Translation{Fault: FaultContentRefusal},
+		},
 	}
 	var translator StepPlanErrorTranslator
 	for _, test := range translated {
@@ -104,6 +112,8 @@ func TestStepPlanTranslateError(t *testing.T) {
 			reply: UpstreamReply{Status: 400, Body: []byte(`{"error":{"message":"invalid user field"},"request":{"note":"quota_exceeded"}}`)},
 		},
 		{"plain rate limit", UpstreamReply{Status: 429, Body: []byte(`{"error":{"message":"rate limited","type":"rate_limited"}}`)}},
+		{"unrelated 451", UpstreamReply{Status: http.StatusUnavailableForLegalReasons, Body: []byte(`{"error":{"message":"unavailable","type":"other"}}`)}},
+		{"censorship_blocked on 400", UpstreamReply{Status: http.StatusBadRequest, Body: []byte(`{"error":{"message":"The content you provided or machine outputted is blocked.","type":"censorship_blocked"}}`)}},
 		{"plan that excludes the model is a statement about the model", UpstreamReply{Status: 400, Body: []byte(`{"error":{"message":"your active step plan subscription does not include model step-5","type":"request_params_invalid"}}`)}},
 		{"the plan sentence outside the envelope's own message", UpstreamReply{Status: 400, Body: []byte(`{"error":{"message":"bad request"},"echo":{"text":"you have no active step plan subscription"}}`)}},
 		{"non-JSON body", UpstreamReply{Status: 402, Body: []byte(`<html>you have no left credit for step plan</html>`)}},

@@ -100,7 +100,10 @@ var stepPlanConcurrencyLimitRe = regexp.MustCompile(`(?i)concurrency reached\b.{
 //     body says nothing about the account — and a plan that merely excludes a
 //     model is a statement about the model.
 //   - "concurrency reached" → rate limited (concurrency), with the stated
-//     limit when the wording carries one.
+//     limit when the wording carries one;
+//   - 451 `type: censorship_blocked` ("The content you provided or machine
+//     outputted is blocked.", recorded on the wire 2026-12-14/15) → content
+//     refusal (fails over to a sibling provider without account blame).
 //
 // The evidence is read on any failed status: what a body means does not
 // depend on the status it arrived on. A quota proof outranks the plan
@@ -127,6 +130,9 @@ func (StepPlanErrorTranslator) TranslateError(reply UpstreamReply) (Translation,
 			translation.ConcurrencyLimit, _ = strconv.Atoi(string(limit[1]))
 		}
 		return translation, true
+	}
+	if reply.Status == http.StatusUnavailableForLegalReasons && (envelope.Error.Type == "censorship_blocked" || strings.Contains(message, "content you provided or machine outputted is blocked")) {
+		return Translation{Fault: FaultContentRefusal}, true
 	}
 	return Translation{}, false
 }

@@ -223,4 +223,20 @@ func TestPooledTransportReuse(t *testing.T) {
 	if direct == first {
 		t.Fatal("different effective proxies must not share a transport")
 	}
+	for name, rt := range map[string]http.RoundTripper{
+		"pooled":  first,
+		"direct":  direct,
+		"default": p.client.Transport,
+	} {
+		tr, ok := rt.(*http.Transport)
+		if !ok {
+			t.Fatalf("%s transport is %T, want *http.Transport", name, rt)
+		}
+		if tr.IdleConnTimeout != upstreamIdleConnTimeout || tr.TLSHandshakeTimeout != upstreamTLSHandshakeTimeout {
+			t.Errorf("%s timeouts = idle:%v tls:%v, want idle:%v tls:%v", name, tr.IdleConnTimeout, tr.TLSHandshakeTimeout, upstreamIdleConnTimeout, upstreamTLSHandshakeTimeout)
+		}
+		if tr.ForceAttemptHTTP2 || tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
+			t.Errorf("%s HTTP/2 not disabled: ForceAttemptHTTP2=%v TLSNextProto=%v", name, tr.ForceAttemptHTTP2, tr.TLSNextProto)
+		}
+	}
 }

@@ -48,6 +48,11 @@ func TestAqpTranslateError(t *testing.T) {
 			reply: UpstreamReply{Status: http.StatusBadRequest, Body: []byte(thinking)},
 			want:  Translation{Fault: FaultThinkingAdaptive},
 		},
+		{
+			name:  "429005 model frequency rate limit is explicit transient (not concurrency)",
+			reply: UpstreamReply{Status: http.StatusTooManyRequests, Body: []byte(`{"message":"{\"error\":{\"type\":\"rate_limit_error\",\"code\":\"429005\",\"message\":\"Requests exceed the current model 4000 rate limit. Please reduce the request frequency or contact Tencent Cloud support to request a higher limit.\"}}"}`)},
+			want:  Translation{Fault: FaultRateLimited, Limit: LimitTransient},
+		},
 	}
 	var translator AqpErrorTranslator
 	for _, test := range translated {
@@ -81,6 +86,8 @@ func TestAqpTranslateError(t *testing.T) {
 		{"the thinking wording on a 500", UpstreamReply{Status: http.StatusInternalServerError, Body: []byte(thinking)}},
 		{"the thinking wording without the adaptive spelling", UpstreamReply{Status: http.StatusBadRequest, Body: []byte(`{"error":"thinking.type.enabled is not supported"}}`)}},
 		{"a model denial on a 5xx", UpstreamReply{Status: http.StatusBadGateway, Body: []byte(model)}},
+		{"429005 wording on a 500", UpstreamReply{Status: http.StatusInternalServerError, Body: []byte(`{"message":"code 429005 reduce the request frequency"}`)}},
+		{"plain 429 without frequency wording", UpstreamReply{Status: http.StatusTooManyRequests, Body: []byte(`{"message":"too many requests"}`)}},
 		{
 			// The evidence is the envelope's own message, never loose text.
 			name:  "an error page carrying the budget words",

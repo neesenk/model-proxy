@@ -7,13 +7,43 @@
 package app
 
 import (
+	"crypto/tls"
 	"net/http"
+	"time"
 
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/forward"
 	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/upstreamproxy"
 )
+
+const (
+	upstreamIdleConnTimeout     = 30 * time.Second
+	upstreamTLSHandshakeTimeout = 20 * time.Second
+)
+
+// newUpstreamTransport builds one forwarding transport tuned for long-lived
+// streaming LLM upstreams:
+//   - generous per-host idle pool (100/256) so concurrent streams reuse warm
+//     TLS connections without re-dialing;
+//   - 30s IdleConnTimeout (below typical 60s upstream LB keepalives) to avoid
+//     reusing half-closed sockets and triggering unexpected-EOF fast-fails;
+//   - 20s TLSHandshakeTimeout to tolerate VPN/TUN jitter without premature 10s
+//     handshakes timing out;
+//   - HTTP/1.1 per-stream isolation (ForceAttemptHTTP2=false, empty
+//     TLSNextProto) so an upstream gateway's periodic HTTP/2 connection reset
+//     or PROTOCOL_ERROR cannot kill 4-15 concurrent in-flight SSE streams at once.
+func newUpstreamTransport(proxyFunc upstreamproxy.ProxyFunc) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 256
+	transport.MaxIdleConnsPerHost = 100
+	transport.IdleConnTimeout = upstreamIdleConnTimeout
+	transport.TLSHandshakeTimeout = upstreamTLSHandshakeTimeout
+	transport.ForceAttemptHTTP2 = false
+	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	transport.Proxy = proxyFunc
+	return transport
+}
 
 // clientFor resolves the upstream HTTP client for one route target: the
 // provider's proxy_url overrides the top-level proxy, and with neither set
@@ -55,10 +85,7 @@ func (p *Proxy) pooledTransport(key string, proxyFunc upstreamproxy.ProxyFunc) *
 	if transport, ok := p.transports[key]; ok {
 		return transport
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConns = 256
-	transport.MaxIdleConnsPerHost = 100
-	transport.Proxy = proxyFunc
+	transport := newUpstreamTransport(proxyFunc)
 	p.transports[key] = transport
 	return transport
 }

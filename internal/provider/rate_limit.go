@@ -117,7 +117,10 @@ func DecideRateLimit(translation Translation, reply UpstreamReply, now time.Time
 	if !translation.ResetAt.IsZero() {
 		return RateLimitDecision{Until: clampResetHint(translation.ResetAt, now), Kind: kind}
 	}
-	if kind == RateLimitTransient && inflight >= 1 && !hasTimeHint(reply.Header, reply.Body, now) {
+	// When a vendor translator explicitly proved a non-concurrency frequency
+	// limit (translation.Limit == LimitTransient), keep timed cooldown instead
+	// of inferring a concurrency cap from peer in-flight requests.
+	if kind == RateLimitTransient && translation.Limit != LimitTransient && inflight >= 1 && !hasTimeHint(reply.Header, reply.Body, now) {
 		return RateLimitDecision{Until: now, Kind: RateLimitConcurrency, ConcurrencyInflight: inflight}
 	}
 	return parseTimedRateLimit(reply.Header, reply.Body, now, quotaCooldown, rateBackoff, kind)

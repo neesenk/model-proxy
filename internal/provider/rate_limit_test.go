@@ -287,3 +287,47 @@ func TestParseRateLimitHeaderClamp(t *testing.T) {
 		t.Errorf("far-future HTTP-date = Δ%v, want +7d", decision.Until.Sub(now))
 	}
 }
+
+func TestDecideRateLimitExplicitTransientSkipsConcurrencyInference(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	const (
+		quotaCooldown = time.Hour
+		rateBackoff   = 60 * time.Second
+	)
+	reply := UpstreamReply{
+		Status: http.StatusTooManyRequests,
+		Body:   []byte(`{"message":"{\"error\":{\"type\":\"rate_limit_error\",\"code\":\"429005\",\"message\":\"Requests exceed the current model 4000 rate limit. Please reduce the request frequency.\"}}"}`),
+	}
+
+	// Explicit LimitTransient from a vendor translator (e.g. aqp 429005) must
+	// keep timed rateBackoff cooldown and NOT be coerced into an inferred
+	// concurrency cap even when peer requests are in flight and no time hint
+	// is present.
+	explicit := DecideRateLimit(
+		Translation{Fault: FaultRateLimited, Limit: LimitTransient},
+		reply, now, quotaCooldown, rateBackoff, 2,
+	)
+	if explicit.Kind != RateLimitTransient {
+		t.Fatalf("explicit LimitTransient kind = %q, want %q", explicit.Kind, RateLimitTransient)
+	}
+	if explicit.ConcurrencyLimit != 0 {
+		t.Fatalf("explicit LimitTransient ConcurrencyLimit = %d, want 0", explicit.ConcurrencyLimit)
+	}
+	if got := explicit.Until.Sub(now); got != rateBackoff {
+		t.Fatalf("explicit LimitTransient horizon = %v, want %v", got, rateBackoff)
+	}
+
+	// Bare 429 (translation.Limit == "") with peers in flight and no time hint
+	// must still infer RateLimitConcurrency.
+	inferred := DecideRateLimit(
+		Translation{Fault: FaultRateLimited},
+		UpstreamReply{Status: http.StatusTooManyRequests, Body: []byte(`{"error":"too many requests"}`)},
+		now, quotaCooldown, rateBackoff, 2,
+	)
+	if inferred.Kind != RateLimitConcurrency {
+		t.Fatalf("bare 429 with inflight=2 kind = %q, want %q", inferred.Kind, RateLimitConcurrency)
+	}
+	if !inferred.Until.Equal(now) || inferred.ConcurrencyInflight != 2 {
+		t.Fatalf("inferred concurrency = %+v, want Until=%v ConcurrencyInflight=2", inferred, now)
+	}
+}

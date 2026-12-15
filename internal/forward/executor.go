@@ -482,6 +482,19 @@ func (executor Executor) Execute(attempt Attempt) Result {
 				}
 				// The last candidate: the raw 403 stays the client's answer (the
 				// ordinary commit below releases the half-open slot).
+			} else if translation.Fault == FaultContentRefusal {
+				// A 4xx content refusal (e.g. 451 censorship_blocked) is
+				// request-attributable, not an account fault: fail over to a
+				// sibling candidate without circuit/cooldown/failure accounting,
+				// and on the last candidate commit the raw 4xx to the client.
+				if !policy.LastTarget {
+					logx.Infof("[proto=%s provider=%s] %d proved a content refusal — failing over without cooldown accounting",
+						plan.ClientProtocol(), target.Provider, response.StatusCode)
+					response.Body.Close()
+					executor.release(target.Provider)
+					executor.failover(target)
+					return Result{Outcome: OutcomeFailedHard, AttemptStatus: response.StatusCode, AttemptBody: peek}
+				}
 			}
 			// Stateless one-shot dialect rewrites (developer role, adaptive
 			// thinking): retried once in place without consuming the 401 slot.

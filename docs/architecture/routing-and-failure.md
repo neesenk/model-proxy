@@ -410,7 +410,9 @@ OpenAI/Anthropic 兼容方言的通用句式（reset hint、unsupported paramete
 | 402 `type` / `code` = `quota_exceeded` | step-plan（`docs/backend-contracts.md` StepFun 的 402 形态） | `StepPlanErrorTranslator` → 限频（quota）；方言内配额佐证优先于下面的订阅陈述 |
 | 400 message `no active step plan subscription` | step-plan（40f923e4） | `StepPlanErrorTranslator` → 账号拒绝（plan-inactive） |
 | 429 `concurrency reached, current: N, limit: M` | step-plan（eda1a836） | `StepPlanErrorTranslator` → 限频（并发，上限 M） |
+| 451 `type: censorship_blocked` / `content you provided or machine outputted is blocked` | step-plan（2026-12-14/15 线上实测，`docs/backend-contracts.md` StepFun） | `StepPlanErrorTranslator` → 内容拒绝（`content_refusal`）；有下一候选时无责 failover，末候选原样 451 |
 | budget 状态（429/402/403）+ message `no available budget`（线录形态：402 `retcode 40200`） | aqp（compass 网关，ddbcd7d9） | `AqpErrorTranslator` → 限频（quota） |
+| 429 + message 含 `429005` / `reduce the request frequency` | aqp（2026-12-15 线上实测，`docs/backend-contracts.md` compass） | `AqpErrorTranslator` → 显式瞬时限频（`transient`）；跳过在途并发推断，直接按 `rate_limit_backoff` 冷却 |
 | 400/403 + message `Model not supported by this endpoint`（线录形态带 `retcode 40403`，翻译器不读 retcode） | aqp（215bc282，shopee 账号实测） | `AqpErrorTranslator` → 模型拒绝 |
 | 400 `thinking.type.enabled` … `Use thinking.type.adaptive` | aqp（3588991b，shopee 账号的 claude 网关） | `AqpErrorTranslator` → 学习课程 `thinking_adaptive` |
 | 402 `error.metadata.limit_source`、`Not enough credits` | openrouter（7669291f） | `OpenRouterErrorTranslator` → 限频（quota） |
@@ -499,6 +501,7 @@ body hint 支持 `retry after N s/m/h/d`、`reset after 2h5m`、`Resets in 164h`
   429 由公共词表读出 kind（daily → quota → transient 默认）。
 - `DecideRateLimit(translation, reply, now, quotaCooldown, rateBackoff, inflight)`：kind 取自 translation，未带时才读
   body；horizon 依次取 translation 声明的 `ResetAt`、body reset hint、`Retry-After`、kind 的调度默认值。
+  仅当限频类型未由厂商翻译器显式标为 `LimitTransient` 且响应无时间提示、派发时账号另有在途请求（`inflight >= 1`）时，才归为推断型 `concurrency`；厂商翻译器已明确归类为频率限速（`LimitTransient`，如 aqp `429005`）的 429 保持时间冷却，不被降成并发上限。
 
 被翻译成 `rate_limited` 的非 429 应答（厂商翻译器，或 402/403 + 公共词表佐证）走同一策略并记
 `RecordRateLimit` + failover——否则路由继续把流量派进已耗尽的账号，把拒绝原样提交给客户端
@@ -727,8 +730,10 @@ provider：照常 failover（换一家策略不同的 provider 可能可服务�
 不进 marker 表）。marker 表另一面的取舍同样有意：个别中文 marker（「安全策略」）不带
 上下文限定，网关/WAF 的 5xx 拦截页命中时也按内容拒绝处理——放弃的是该场景的熔断开路
 保护（每次请求付全链 failover 延迟），换取的是绝不因请求级拒绝 bench 掉健康账号。
-4xx 不在此例：内容无关的普通 4xx 走原样 commit 路径（无冷却无
-failover），带证据的 403/400 另按配额、模型拒绝或账号归因（见上文各节）。
+4xx 一般不在此例：内容无关的普通 4xx 走原样 commit 路径（无冷却无
+failover），带证据的 403/400 另按配额、模型拒绝或账号归因（见上文各节）。例外是厂商翻译器明确翻成
+`content_refusal` 的 4xx（如 step-plan 的 451 `censorship_blocked`）：同样归属于请求内容而非账号——
+有下一候选时无责 failover（不记熔断、不记失败指标、不触发冷却），末候选原样 commit 上游 451 给客户端。
 
 ## 方言改写重试
 
