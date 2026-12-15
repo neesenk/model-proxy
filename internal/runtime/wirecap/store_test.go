@@ -98,7 +98,12 @@ func TestResolveModel(t *testing.T) {
 		wantProtocol     string
 		wantVia          bool
 	}{
-		{"miss stays passthrough", "anthropic", false, ModelProtocols{}, false, "anthropic", false},
+		{"miss with anthropic base stays passthrough", "anthropic", true, ModelProtocols{}, false, "anthropic", false},
+		// Regression: with the provider-level verdict gone, a miss (empty-model
+		// passthrough target, new model) on an openai-only provider passed the
+		// raw anthropic body to {openai_base}/v1/messages, 404'd and locked
+		// the model. No anthropic base means convert to chat.
+		{"miss without anthropic base converts to chat", "anthropic", false, ModelProtocols{}, false, "openai", false},
 		// anthropic client.
 		{"anthropic yes with base", "anthropic", true, mp(Yes, Yes, No), true, "anthropic", false},
 		{"anthropic no with base falls to chat when responses unknown", "anthropic", true, mp(Yes, No, Unknown), true, "openai", false},
@@ -106,7 +111,8 @@ func TestResolveModel(t *testing.T) {
 		{"no anthropic base, responses yes", "anthropic", false, mp(Yes, No, Yes), true, "responses", true},
 		{"no anthropic base, responses no, chat yes", "anthropic", false, mp(Yes, No, No), true, "openai", false},
 		{"all no falls to chat", "anthropic", false, mp(No, No, No), true, "openai", false},
-		{"unknown legs stay passthrough while probing", "anthropic", false, mp(Unknown, Unknown, Unknown), true, "anthropic", false},
+		{"unknown legs stay passthrough while probing (anthropic base)", "anthropic", true, mp(Unknown, Unknown, Unknown), true, "anthropic", false},
+		{"unknown legs without anthropic base convert to chat", "anthropic", false, mp(Unknown, Unknown, Unknown), true, "openai", false},
 		{"anthropic yes but no base must not passthrough", "anthropic", false, mp(Yes, Yes, No), true, "openai", false},
 		// responses client.
 		{"responses client yes", "responses", false, mp(Yes, No, Yes), true, "responses", false},

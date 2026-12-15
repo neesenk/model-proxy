@@ -79,6 +79,13 @@ const (
 	// seconds and a failover, instead of parking every aqp request of the
 	// account for as long as the mint takes (up to its 30s timeout).
 	aqpKeyMintWait = 5 * time.Second
+	// aqpKeyMintTimeout bounds the mint itself, which runs detached from the
+	// request that started it: the waiting request gives up at
+	// aqpKeyMintWait, but the mint keeps going so a slow (5–30s) but healthy
+	// mint endpoint still lands a key for the requests after it. Cutting the
+	// mint at the waiter's bound negative-cached that self-inflicted deadline
+	// and left the account keyless in a loop.
+	aqpKeyMintTimeout = 30 * time.Second
 )
 
 // ErrAqpKeyMintInProgress is what a request gets when it gave up waiting for
@@ -230,9 +237,14 @@ func (p *AqpKeyProvider) RefreshKeyIfDue(ctx context.Context) (bool, error) {
 		p.mu.Unlock()
 		return false, nil
 	}
-	if err := p.mintFailedRecentlyLocked(); err != nil {
-		p.mu.Unlock()
-		return false, err
+	// With NO key the background pass is the account's way back and runs at
+	// most once per beat, so it does not honor the request path's negative
+	// cache; a due-but-present key keeps serving, so there it does.
+	if p.cached != "" {
+		if err := p.mintFailedRecentlyLocked(); err != nil {
+			p.mu.Unlock()
+			return false, err
+		}
 	}
 	flight, owner := p.startMintLocked()
 	p.mu.Unlock()
@@ -257,8 +269,9 @@ func (p *AqpKeyProvider) RefreshKeyIfDue(ctx context.Context) (bool, error) {
 
 // waitKey serves the request path: the cached key at once; with none, the
 // outcome of one shared mint, waited for at most wait. The caller that
-// starts the mint runs it — under no lock — with the same bound on its own
-// context; the others wait on that mint.
+// starts the mint launches it on a detached goroutine bounded by
+// aqpKeyMintTimeout (under no lock), so every caller — including the starter —
+// waits up to wait without cancelling a slow-but-healthy mint.
 func (p *AqpKeyProvider) waitKey(wait time.Duration) (string, error) {
 	p.mu.Lock()
 	if p.cached != "" {
@@ -274,16 +287,16 @@ func (p *AqpKeyProvider) waitKey(wait time.Duration) (string, error) {
 	p.mu.Unlock()
 
 	if owner {
-		ctx, cancel := context.WithTimeout(context.Background(), wait)
-		defer cancel()
-		key, projectID, err := p.mint(ctx)
-		p.finishMint(flight, key, projectID, err)
-		if err != nil {
-			return "", err
-		}
-		return key, nil
-	}
-	if p.onWaitMint != nil {
+		// The mint runs on its own bounded goroutine (aqpKeyMintTimeout, its
+		// only lifetime bound — it holds no lock and finishMint always ends
+		// the flight); this request waits for it like any other waiter.
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), aqpKeyMintTimeout)
+			defer cancel()
+			key, projectID, err := p.mint(ctx)
+			p.finishMint(flight, key, projectID, err)
+		}()
+	} else if p.onWaitMint != nil {
 		p.onWaitMint()
 	}
 	select {

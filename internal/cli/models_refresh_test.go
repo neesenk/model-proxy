@@ -37,11 +37,11 @@ func TestProbeAndWriteModelsProbeErrorKeepsAndWritesCandidates(t *testing.T) {
 			return []string{"old-model", "candidate-b", "candidate-a"}, []string{"policy-drop"}
 		},
 		disabled: func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) { return ids, nil },
-		probe: func(gotCfg *configdomain.Config, provider string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, bool, error) {
+		probe: func(gotCfg *configdomain.Config, provider string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, map[string]bool, bool, error) {
 			if gotCfg != cfg || provider != "aqp" || !reflect.DeepEqual(ids, []string{"old-model", "candidate-b", "candidate-a"}) {
 				t.Fatalf("probe args = (%p, %q, %v)", gotCfg, provider, ids)
 			}
-			return nil, []DropReason{{Model: "must-be-cleared", Status: 401}}, nil, nil, false, probeErr
+			return nil, []DropReason{{Model: "must-be-cleared", Status: 401}}, nil, nil, nil, false, probeErr
 		},
 		display: func(gotCfg *configdomain.Config, provider string, policyDropped []string, dropped []DropReason, protocols map[string]runtimewire.ModelProtocols, upstreamNames map[string]string, perr error, allFailed bool) {
 			displayCalls++
@@ -111,8 +111,8 @@ func TestProbeAndWriteModelsAllProbeFailedRetainsOnlyConfigured(t *testing.T) {
 			return []string{"old-model", "candidate-b", "candidate-a"}, nil
 		},
 		disabled: func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) { return ids, nil },
-		probe: func(_ *configdomain.Config, _ string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, bool, error) {
-			return nil, probeDrops, probeMatrix, nil, true, nil
+		probe: func(_ *configdomain.Config, _ string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, map[string]bool, bool, error) {
+			return nil, probeDrops, probeMatrix, nil, nil, true, nil
 		},
 		display: func(gotCfg *configdomain.Config, provider string, _ []string, dropped []DropReason, protocols map[string]runtimewire.ModelProtocols, _ map[string]string, perr error, allFailed bool) {
 			if perr != nil || !allFailed {
@@ -160,10 +160,10 @@ func TestProbeAndWriteModelsWriteFailureDoesNotReload(t *testing.T) {
 			return []string{"new-model"}, nil
 		},
 		disabled: func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) { return ids, nil },
-		probe: func(_ *configdomain.Config, _ string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, bool, error) {
+		probe: func(_ *configdomain.Config, _ string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, map[string]bool, bool, error) {
 			return []string{"new-model"}, nil, map[string]runtimewire.ModelProtocols{
 				"new-model": {Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.No},
-			}, map[string]bool{"new-model": true}, true, nil
+			}, map[string]bool{"new-model": true}, nil, true, nil
 		},
 		display: func(*configdomain.Config, string, []string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]string, error, bool) {
 		},
@@ -193,13 +193,13 @@ func assertCapsOnlyReload(t *testing.T, probePersisted bool, probeErr error, wan
 	ops := probeAndWriteModelsOps{
 		filter:   func(*configdomain.Config, string, []string) ([]string, []string) { return []string{"same-model"}, nil },
 		disabled: func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) { return ids, nil },
-		probe: func(_ *configdomain.Config, _ string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, bool, error) {
+		probe: func(_ *configdomain.Config, _ string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, map[string]bool, bool, error) {
 			if probeErr != nil {
-				return nil, nil, nil, nil, false, probeErr
+				return nil, nil, nil, nil, nil, false, probeErr
 			}
 			return []string{"same-model"}, nil, map[string]runtimewire.ModelProtocols{
 				"same-model": {Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.No},
-			}, map[string]bool{"same-model": true}, probePersisted, nil
+			}, map[string]bool{"same-model": true}, nil, probePersisted, nil
 		},
 		display: func(*configdomain.Config, string, []string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]string, error, bool) {
 		},
@@ -263,7 +263,7 @@ func TestProbeAndWriteModels_DisabledRideAlongUnprobed(t *testing.T) {
 			}
 			return probeIDs, disabledIDs
 		},
-		probe: func(_ *configdomain.Config, _ string, ids, disabledIDs []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, bool, error) {
+		probe: func(_ *configdomain.Config, _ string, ids, disabledIDs []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, map[string]bool, bool, error) {
 			probeInput = ids
 			// The probe seam still RECEIVES the disabled ids (the production
 			// impl uses them only to carry frozen verdicts through the
@@ -278,7 +278,7 @@ func TestProbeAndWriteModels_DisabledRideAlongUnprobed(t *testing.T) {
 				ids[0]: {Chat: runtimewire.Unknown},
 				ids[1]: {Chat: runtimewire.Unknown},
 			}
-			return nil, drops, matrix, nil, true, nil
+			return nil, drops, matrix, nil, nil, true, nil
 		},
 		display: func(gotCfg *configdomain.Config, _ string, _ []string, dropped []DropReason, _ map[string]runtimewire.ModelProtocols, _ map[string]string, perr error, allFailed bool) {
 			if perr != nil || !allFailed {
@@ -455,11 +455,11 @@ func TestProbeAndWriteModelsNewUnknownStaysOutOfConfig(t *testing.T) {
 	ops := probeAndWriteModelsOps{
 		filter:   func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) { return ids, nil },
 		disabled: func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) { return ids, nil },
-		probe: func(_ *configdomain.Config, _ string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, bool, error) {
+		probe: func(_ *configdomain.Config, _ string, ids, _ []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, map[string]bool, bool, error) {
 			return ids, nil, map[string]runtimewire.ModelProtocols{
 				"old-model": {Chat: runtimewire.Unknown, ChatCause: runtimewire.ModelLegTransient, Anthropic: runtimewire.No, Responses: runtimewire.No},
 				"new-model": {Chat: runtimewire.Unknown, ChatCause: runtimewire.ModelLegTransient, Anthropic: runtimewire.No, Responses: runtimewire.No},
-			}, map[string]bool{"old-model": false, "new-model": false}, true, nil
+			}, map[string]bool{"old-model": false, "new-model": false}, map[string]bool{"old-model": true, "new-model": true}, true, nil
 		},
 		display: func(*configdomain.Config, string, []string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]string, error, bool) {
 		},

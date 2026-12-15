@@ -315,7 +315,7 @@ func TestCheckProviderModels_KeptDroppedOrder(t *testing.T) {
 		},
 	}
 	ids := []string{"keep-a", "drop-b", "resp-only-c", "flaky-d", "keep-e"}
-	kept, dropped, protocols, callable, capsPersisted, err := CheckProviderModels(cfg, "zhipu", ids, nil)
+	kept, dropped, protocols, callable, _, capsPersisted, err := CheckProviderModels(cfg, "zhipu", ids, nil)
 	if err != nil {
 		t.Fatalf("checkProviderModels: %v", err)
 	}
@@ -439,7 +439,7 @@ func TestCheckProviderModels_DecisionsProviderKeepsOnlyCallableModels(t *testing
 			"jev": {Provider: "typesafe", DecisionsBaseURL: srv.URL},
 		},
 	}
-	kept, dropped, protocols, callable, capsPersisted, err := CheckProviderModels(cfg, "jev", []string{"keep-a", "drop-b"}, nil)
+	kept, dropped, protocols, callable, _, capsPersisted, err := CheckProviderModels(cfg, "jev", []string{"keep-a", "drop-b"}, nil)
 	if err != nil {
 		t.Fatalf("CheckProviderModels: %v", err)
 	}
@@ -527,7 +527,7 @@ func TestCheckProviderModels_DecisionsProviderKeepsInconclusiveModels(t *testing
 		},
 	}
 	ids := []string{"keep-200", "drop-404", "hold-500", "hold-401", "hold-429", "hold-net"}
-	kept, dropped, protocols, callable, _, err := CheckProviderModels(cfg, "jev", ids, nil)
+	kept, dropped, protocols, callable, _, _, err := CheckProviderModels(cfg, "jev", ids, nil)
 	if err != nil {
 		t.Fatalf("CheckProviderModels: %v", err)
 	}
@@ -659,7 +659,7 @@ func TestCheckProviderModels_NotLoggedInReturnsError(t *testing.T) {
 			"zhipu": {OpenAIBaseURL: srv.URL, Provider: "zhipu"},
 		},
 	}
-	_, _, _, _, _, err := CheckProviderModels(cfg, "zhipu", []string{"glm-5.2"}, nil)
+	_, _, _, _, _, _, err := CheckProviderModels(cfg, "zhipu", []string{"glm-5.2"}, nil)
 	if err == nil || !strings.Contains(err.Error(), "not logged in") {
 		t.Fatalf("not-logged-in: err=%v, want not-logged-in error", err)
 	}
@@ -1054,7 +1054,7 @@ func TestCheckProviderModels_RateLimitedModelNotDropped(t *testing.T) {
 			"zhipu": {OpenAIBaseURL: srv.URL, Provider: "zhipu"},
 		},
 	}
-	kept, dropped, protocols, _, _, err := CheckProviderModels(cfg, "zhipu", []string{"ok-1", "throttled", "ok-2"}, nil)
+	kept, dropped, protocols, _, _, _, err := CheckProviderModels(cfg, "zhipu", []string{"ok-1", "throttled", "ok-2"}, nil)
 	if err != nil {
 		t.Fatalf("checkProviderModels: %v", err)
 	}
@@ -1177,7 +1177,7 @@ func TestCheckProviderModels_DisabledNotProbed(t *testing.T) {
 	}
 
 	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"zhipu": provCfg}}
-	kept, dropped, protocols, _, _, err := CheckProviderModels(cfg, "zhipu", []string{"live", "off", "dead"}, []string{"off"})
+	kept, dropped, protocols, _, _, _, err := CheckProviderModels(cfg, "zhipu", []string{"live", "off", "dead"}, []string{"off"})
 	if err != nil {
 		t.Fatalf("checkProviderModels: %v", err)
 	}
@@ -1287,7 +1287,7 @@ func TestCheckProviderModels_DoesNotMutateSharedClientTimeout(t *testing.T) {
 	shared := ProviderClient(cfg, &provCfg)
 	origTimeout := shared.Timeout
 
-	if _, _, _, _, _, err := CheckProviderModels(cfg, "zhipu", []string{"glm-5.2"}, nil); err != nil {
+	if _, _, _, _, _, _, err := CheckProviderModels(cfg, "zhipu", []string{"glm-5.2"}, nil); err != nil {
 		t.Fatalf("CheckProviderModels: %v", err)
 	}
 	if shared.Timeout != origTimeout {

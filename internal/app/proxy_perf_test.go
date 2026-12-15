@@ -59,7 +59,10 @@ func newProxyServerP(t testing.TB, upstreamURL, auth string, modelMap map[string
 	cfg := &configdomain.Config{
 		Listen: "127.0.0.1:0",
 		Providers: map[string]configdomain.Provider{
-			"t": {OpenAIBaseURL: upstreamURL, Provider: testProviderID, Models: provModels},
+			// The perf fixtures measure same-protocol anthropic passthrough:
+			// declare the anthropic base (an anthropic client on an
+			// openai-only provider converts to chat — ResolveModel).
+			"t": {OpenAIBaseURL: upstreamURL, AnthropicBaseURL: upstreamURL, Provider: testProviderID, Models: provModels},
 		},
 		Routes: routes,
 	}

@@ -39,7 +39,15 @@ func CmdConfig(args []string, cfg *configdomain.Config) {
 			}
 			return
 		}
-		if err := os.WriteFile("config.yaml", []byte(configdomain.DefaultConfigYAML), 0o644); err != nil {
+		// provider.json is the provider authority: the template's providers:
+		// block seeds the store (when absent) and is NOT written into
+		// config.yaml, where it would merge over — and silently mask — every
+		// later store edit (provider rm/set, models refresh, Web edits).
+		configBytes, _, serr := configdomain.StripProvidersYAML([]byte(configdomain.DefaultConfigYAML))
+		if serr != nil {
+			log.Fatal(serr)
+		}
+		if err := os.WriteFile("config.yaml", configBytes, 0o644); err != nil {
 			log.Fatal(err)
 		}
 		if _, err := os.Stat(configdomain.ProviderStorePath()); os.IsNotExist(err) {
@@ -81,6 +89,9 @@ func CmdConfig(args []string, cfg *configdomain.Config) {
 			s.Threshold(), s.Cooldown(), s.Persist(), s.RateBackoff(), s.Timeout(), s.Dwell())
 		cm := accounts.CredentialMode(cfg.Credentials)
 		fmt.Printf("  credentials: %s (%s)\n", cm.Mode, cm.Source)
+		for _, w := range cfg.IgnoredProviderWarnings() {
+			fmt.Println(display.Yellow("  ⚠ " + w))
+		}
 		// Config-time routing hazards (explicit routes only — implicit routes are
 		// a daemon-side concept; the daemon logs these at boot/reload).
 		for _, w := range routing.ConfigRoutingWarnings(cfg, cfg.Routes) {

@@ -60,9 +60,12 @@ func TestPrintConfigProviders_NoConfig(t *testing.T) {
 // --- cmdConfig init: writes config.yaml in the CWD ---
 
 // Non-TTY regression: piped/redirected stdin (scripts, subprocesses) must keep
-// the original static behavior — the full annotated template, byte-identical,
-// with the exact "wrote config.yaml" stdout line. The subprocess's stdin is
-// /dev/null, which is NOT a terminal (the wizard only triggers on a real tty).
+// the original static behavior — the annotated template with the exact "wrote
+// config.yaml" stdout line. The subprocess's stdin is /dev/null, which is NOT
+// a terminal (the wizard only triggers on a real tty). The template's
+// providers: block seeds provider.json and is NOT written into config.yaml:
+// an inline copy there would merge over, and silently mask, every later store
+// edit (provider rm/set, models refresh, Web edits).
 func TestCLI_ConfigInit(t *testing.T) {
 	dir := t.TempDir()
 	stdout, _, code := clitest.RunCLIInCWD(t, dir, "config", "init")
@@ -76,8 +79,15 @@ func TestCLI_ConfigInit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config init did not write config.yaml: %v", err)
 	}
-	if string(data) != configdomain.DefaultConfigYAML {
-		t.Errorf("non-TTY config init must write the static template verbatim")
+	want, _, err := configdomain.StripProvidersYAML([]byte(configdomain.DefaultConfigYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != string(want) {
+		t.Errorf("non-TTY config init must write the static template minus its providers: block")
+	}
+	if strings.Contains(string(data), "\nproviders:") {
+		t.Errorf("config.yaml still carries a providers: block")
 	}
 }
 
@@ -514,5 +524,41 @@ func TestCLI_TakeoverBatchAndUnknownClient(t *testing.T) {
 	_, stderr, code = clitest.RunCLIWithHome(t, home, "restore", cfgPath, "bogus")
 	if code == 0 || !strings.Contains(stderr, "unknown takeover client") {
 		t.Errorf("unknown restore: code=%d stderr=%s", code, stderr)
+	}
+}
+
+// Regression: the interactive wizard replaced ~/.model-proxy/provider.json with
+// only the freshly selected template providers, wiping every provider the
+// per-HOME store already held (refreshed model lists, custom static
+// providers). It must merge the selection in and keep existing entries.
+func TestConfigInitWizard_MergesIntoExistingStore(t *testing.T) {
+	home := t.TempDir()
+	storePath := configdomain.ProviderStorePathUnder(home)
+	existing := map[string]configdomain.Provider{
+		"my-static": {Provider: "static", OpenAIBaseURL: "https://gw.example.invalid/v1", Models: []string{"m-custom"}},
+		"zhipu":     {Provider: "zhipu", OpenAIBaseURL: "https://open.bigmodel.cn/api/paas/v4", Models: []string{"glm-refreshed"}},
+	}
+	if err := os.MkdirAll(filepath.Dir(storePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := configdomain.SaveProviderStore(storePath, existing); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if _, err := runWizard(t, dir, home, wizardProviderAnswers(t, map[string]bool{"deepseek": true, "zhipu": true})); err != nil {
+		t.Fatalf("wizard: %v", err)
+	}
+	store, err := configdomain.LoadProviderStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store["my-static"]; !ok {
+		t.Errorf("wizard wiped existing provider my-static: %v", store)
+	}
+	if _, ok := store["deepseek"]; !ok {
+		t.Errorf("selected provider deepseek not added: %v", store)
+	}
+	if got := store["zhipu"].Models; len(got) != 1 || got[0] != "glm-refreshed" {
+		t.Errorf("existing zhipu block overwritten by the template: models = %v", got)
 	}
 }

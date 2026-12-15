@@ -536,7 +536,7 @@ stdout：`models.dev catalog refreshed: <N> unique models, etag <ETAG>`。网络
 ### `models refresh <provider> [--force]`（`cmdModels` refresh 分支 + `probeAndWriteModelsWithUpstream`）
 
 写回目标：`~/.model-proxy/provider.json`（provider store，`WriteProviderModels` →
-`providerstore.Mutate`——锁内 RMW + 整体 effective 校验 fail-closed），随后
+`config.MutateProviders`——锁内 RMW + 整体 effective 校验 fail-closed），随后
 `maybeReloadDaemon` 热重载。
 
 候选集：`FetchModels()` 成功 -> `mergeModelIDs(existing, fetched)`；**`FetchModels` 失败（无 `/models` 端点 / 未登录 / 网络错）-> fallback**：stderr 通知 + `mergeStringIDs(existing, routeModelsForProvider(cfg, prov))`。然后统一走 `probeAndWriteModels`。
@@ -598,12 +598,13 @@ config init|print|check
 
 写 `config.yaml` 到 **CWD**。stdout：`wrote config.yaml`。失败 -> stderr + exit 1。
 **CWD 已存在 `config.yaml` 时拒绝覆盖**（保留原文件，stderr + exit 1）——避免一次误操作抹掉现有配置。
+静态模板写入时**剥掉模板的 `providers:` 块**（其余注释与段落逐字保留）：provider 的唯一权威是 `~/.model-proxy/provider.json`——模板 providers 只在该文件不存在时用于播种它。config.yaml 里内联的 `providers:` 会在加载时盖在 store 之上（yaml 优先），留在那里会让之后的 `provider rm/set`、`models refresh`、Web 编辑报告成功却在 reload 时被 yaml 副本覆盖。
 
 **交互式向导**（仅当 stdin 是真实 TTY；管道/重定向/`/dev/null` 保持上面的静态模板行为不变，脚本无感）：依次做四件事——
 
 1. 探测本机已安装的编程客户端（内置 `takeover.Clients()` 声明的 config 路径存在性——含 `claude`/`codex`/`kimi`/`opencode`/`pi`，复用 takeover 包的路径知识），列出探测结果；
 2. 逐个询问启用哪些 provider（清单 = 内置模板 providers ∩ provider 注册表，不硬编码第二份），提示形如 `Enable zhipu (provider=zhipu, 10 models)? [y/N] `（一律默认 N，EOF = N）；
-3. 写出**最小 config.yaml**：只含选中 provider 的块（routes 全部自动推导）；落盘前重新 validate（fail-closed）。一个都没选 -> stderr `no providers selected — config.yaml not written` + exit 1；
+3. 写出**最小 config.yaml**（只含 `listen`；routes 全部自动推导），并把选中 provider 的模板块**合并进** `~/.model-proxy/provider.json`（在配置锁内走 `MutateProviders`，整体 validate，fail-closed——失败时删除刚写的 config.yaml）：store 里**已有**的 provider（刷新过的模型清单、自定义 static provider）一律保留，同名 provider 保留已存的块而不用模板覆盖——store 按 HOME 共享，在另一个目录里跑向导不得清空它。一个都没选 -> stderr `no providers selected — config.yaml not written` + exit 1；
 4. 探测到客户端时询问 `Take over detected client configs now (...)? [y/N] `，确认则当场执行 takeover（幂等备份机制与 `takeover` 命令相同）；最后打印下一步命令：每个选中 provider 的 `model-proxy login <name>`、（未执行 takeover 时）每个探测到客户端的 `model-proxy takeover <client>`、`model-proxy serve`、`model-proxy test <model>`（首个选中 provider 的首个模型，暴露名含 alias）。
 
 模板里的 `scheduling:` 整块默认是注释掉的（每行带 `(default N)`）：所有字段都有代码默认（`internal/config` 的 accessor），不写即用默认，需覆盖时取消注释对应行。`config check` 的 `scheduling:` 摘要行始终打印**生效值**（已覆盖则显覆盖值，未配则显代码默认）。`--config` 与其他命令一致、位置无关（`config --config X check` 与 `config check --config X` 等价）。
@@ -1129,10 +1130,10 @@ provider set <name> [--base-url URL] [--anthropic-url URL] [--usage-url URL]
 
 逻辑（`internal/cli/provider.go`）：custom OpenAI 兼容端点的一等添加面（provider_id 恒 `static`——厂商协议走 `presets add`；与 Web Accounts 页 Add Provider 的 custom 模式同底座）。
 
-- **add**：写 provider.json store（`providerstore.Mutate`：锁内 RMW + 整体 effective 校验 fail-closed）→ 凭据步骤（`--api-key-env VAR` 脚本式 / TTY 交互 prompt（复用 `login` 流程）/ 非 TTY 无凭据时提示后跳过，`--no-login` 显式跳过）→ `MaybeReloadDaemon` 热重载。歧义门与 `presets add` 同款：新模型与既有 provider 重叠且无显式 route 时，非 TTY 需 `--yes`、TTY 询问 y/N。重名报错并指向 `provider set`。`--model` 可重复。
-- **rm**：确认（TTY y/N / 非 TTY 需 `--yes`）后从 store 删除；有 route 仍引用该 provider 时整体校验拒绝（错误原文指出具体 route）。**凭据池保留**（`logout <name>` 才清凭据），退出提示说明。Web Accounts 页的 Delete Provider（`DELETE /api/providers/<name>`）是另一条路径：要求零账号（否则 409），并自动从显式路由剪掉该 provider 的 target（剪空的路由整条删除），见 `docs/web-api.md`。
+- **add**：写 provider.json store（`config.MutateProviders`：锁内 RMW，先吸收 config.yaml 内联 `providers:` 再剥离该段，整体 effective 校验 fail-closed）→ 凭据步骤（`--api-key-env VAR` 脚本式 / TTY 交互 prompt（复用 `login` 流程）/ 非 TTY 无凭据时提示后跳过，`--no-login` 显式跳过）→ `MaybeReloadDaemon` 热重载。歧义门与 `presets add` 同款：新模型与既有 provider 重叠且无显式 route 时，非 TTY 需 `--yes`、TTY 询问 y/N。重名报错并指向 `provider set`。`--model` 可重复。
+- **rm**：确认（TTY y/N / 非 TTY 需 `--yes`）后从 store 删除；`provider_id` 已被本版本移除（如 `mimo`）的 provider 在加载时已被忽略（见 `docs/architecture/overview.md` 配置边界），`rm <name>` 对它直接从 provider.json 清除并 exit 0；有 route 仍引用该 provider 时整体校验拒绝（错误原文指出具体 route）。**凭据池保留**（`logout <name>` 才清凭据），退出提示说明。Web Accounts 页的 Delete Provider（`DELETE /api/providers/<name>`）是另一条路径：要求零账号（否则 409），并自动从显式路由剪掉该 provider 的 target（剪空的路由整条删除），见 `docs/web-api.md`。
 - **set**：只改显式给出的 flag；`--model M ...` 整体替换模型列表（`models refresh` 之外的程序化维护口）。
-- **`--proxy-url <URL|off|inherit>`**（`add`/`set`）：该 provider 出站代理的三态——`URL`（http/https/socks5）经该代理、`off` 显式直连、`inherit`（仅 `set`）清除该键、回到继承全局链（顶层 `proxy` → 环境变量 → 系统代理 → 直连）。`set` 对任意已存在的 provider 生效（含 aqp/codex 这类厂商 provider）；校验与落盘走同一条 `providerstore.Mutate` 管线。`set` 成功后在 `✓ updated provider` 下另打一行结果（URL 去掉 userinfo），形如 `proxy_url = http://127.0.0.1:7897` / `proxy_url = off (direct)` / `proxy_url cleared — follows the global proxy setting`；`add` 落盘后不回显 proxy_url。Web 端的对应入口是 Accounts 页 provider 行的 ⚙ 设置浮层（`docs/frontend.md`）。
+- **`--proxy-url <URL|off|inherit>`**（`add`/`set`）：该 provider 出站代理的三态——`URL`（http/https/socks5）经该代理、`off` 显式直连、`inherit`（仅 `set`）清除该键、回到继承全局链（顶层 `proxy` → 环境变量 → 系统代理 → 直连）。`set` 对任意已存在的 provider 生效（含 aqp/codex 这类厂商 provider）；校验与落盘走同一条 `config.MutateProviders` 管线。`set` 成功后在 `✓ updated provider` 下另打一行结果（URL 去掉 userinfo），形如 `proxy_url = http://127.0.0.1:7897` / `proxy_url = off (direct)` / `proxy_url cleared — follows the global proxy setting`；`add` 落盘后不回显 proxy_url。Web 端的对应入口是 Accounts 页 provider 行的 ⚙ 设置浮层（`docs/frontend.md`）。
 - 全部子命令落盘后 best-effort `serve reload`（daemon 未运行则下次启动生效）。
 
 stdout/stderr 归属：交互提示与结果走 stdout；✗ 错误走 stderr + exit 1。

@@ -111,3 +111,38 @@ func TestModelLegFold(t *testing.T) {
 		t.Fatalf("a non-matrix leg was recorded: %+v", got)
 	}
 }
+
+// Regression: a decisions-protocol probe ("decisions" leg, no matrix column)
+// left the matrix {No,No,No}, so ProbePending was false even for a transient
+// miss and the Web refresh neither retried nor re-probed the model. Pending
+// reads the out-of-matrix leg; a quota/auth unknown stays not-pending.
+func TestModelLegFoldPendingReadsOutOfMatrixLeg(t *testing.T) {
+	var transient ModelLegFold
+	transient.Add("decisions", true, 503, nil, nil)
+	if !transient.Pending() {
+		t.Fatal("decisions 503: Pending = false, want true")
+	}
+	var auth ModelLegFold
+	auth.Add("decisions", true, 401, nil, nil)
+	if auth.Pending() {
+		t.Fatal("decisions 401 (auth): Pending = true, want false")
+	}
+	// A later round that proves the model clears pending; a later transient
+	// miss never revokes an earlier Yes.
+	transient.Merge(func() ModelLegFold { var f ModelLegFold; f.Add("decisions", true, 200, nil, nil); return f }())
+	if transient.Pending() || !transient.Callable() {
+		t.Fatalf("after a 200 round: Pending=%v Callable=%v, want false/true", transient.Pending(), transient.Callable())
+	}
+	transient.Merge(func() ModelLegFold { var f ModelLegFold; f.Add("decisions", true, 503, nil, nil); return f }())
+	if transient.Pending() {
+		t.Fatal("a transient round after a Yes re-opened pending")
+	}
+	// Quota cause on a matrix leg: not pending (the CLI used to force true).
+	var quota ModelLegFold
+	quota.Add("chat", true, 429, nil, nil, modelLegEvidenceFunc(func() (bool, string, bool) { return false, "quota", false }))
+	quota.Add("anthropic", false, 0, nil, nil)
+	quota.Add("responses", false, 0, nil, nil)
+	if quota.Pending() {
+		t.Fatal("chat 429 quota: Pending = true, want false")
+	}
+}

@@ -434,6 +434,9 @@ func RunTakeoverReportOpts(cfg *configdomain.Config, which, bakDir string, facts
 				}
 			}
 		}
+		if err := refuseOverLegacyBackup(c.Name, bakDir); err != nil {
+			return report, err
+		}
 		plan, err := c.planRewriteOpts(cfg, facts.Meta, facts.Routes, opts)
 		if err != nil {
 			return report, fmt.Errorf("%s rewrite: %w", c.Name, err)
@@ -511,11 +514,41 @@ func RunRestore(which, bakDir string) error {
 // RunRestoreReport restores client configs and returns a structured report.
 func RunRestoreReport(which, bakDir string) (RestoreReport, error) {
 	var report RestoreReport
+	batch := which == "" || which == "all"
+	if !batch {
+		// A backup name the previous release wrote (a protocol variant such
+		// as pi-openai, or a removed client such as zcode) stays restorable.
+		if legacy := lookupLegacy(which); len(legacy) > 0 {
+			restored, err := restoreLegacyPresent(legacy, bakDir)
+			report.Restored = append(report.Restored, restored...)
+			if err != nil {
+				return report, err
+			}
+			if len(restored) == 0 {
+				return report, fmt.Errorf("%s restore: %w", which, ErrNoFile)
+			}
+			return report, nil
+		}
+	}
 	clients, err := ListClients(which)
 	if err != nil {
 		return report, err
 	}
-	batch := which == "" || which == "all"
+	if batch {
+		// Removed clients' backups: restore whatever the earlier version
+		// left behind (silently nothing when there is none).
+		var removed []legacyBackup
+		for _, l := range legacyBackups() {
+			if l.Owner == "" {
+				removed = append(removed, l)
+			}
+		}
+		restored, err := restoreLegacyPresent(removed, bakDir)
+		report.Restored = append(report.Restored, restored...)
+		if err != nil {
+			return report, err
+		}
+	}
 	for _, c := range clients {
 		logx.Infof("restore %s: %s (from %s/)", c.Name, c.File, bakDir)
 		mainBak := filepath.Join(bakDir, c.Name+".bak")
@@ -536,6 +569,20 @@ func RunRestoreReport(which, bakDir string) (RestoreReport, error) {
 			}
 		}
 		if !hasMain && !hasMCPBak && !hasMCPCreated {
+			// The previous release named this client's backup after the
+			// protocol variant it applied (pi-openai, opencode-responses).
+			legacy, err := presentLegacyFor(c.Name, bakDir)
+			if err != nil {
+				return report, fmt.Errorf("%s restore: %w", c.Name, err)
+			}
+			if len(legacy) > 0 {
+				restored, err := restoreLegacyPresent(legacy, bakDir)
+				report.Restored = append(report.Restored, restored...)
+				if err != nil {
+					return report, err
+				}
+				continue
+			}
 			if batch {
 				logx.Infof("  ~ %s skipped (no backup in %s/)", c.Name, bakDir)
 				report.Skipped = append(report.Skipped, c.Name)
@@ -566,6 +613,35 @@ func RunRestoreReport(which, bakDir string) (RestoreReport, error) {
 				return report, fmt.Errorf("%s mcp restore: %w", c.Name, err)
 			}
 		}
+		// Also check for legacy protocol-variant backups belonging to this
+		// client (the previous release's `--mode split` wrote pi.bak alongside
+		// pi-openai.bak / pi-responses.bak): pre-verify any part that only
+		// exists under a legacy name, and clean up all sibling legacy markers
+		// once restore succeeds so drift and future takeovers stay clean.
+		siblingLegacy, err := presentLegacyFor(c.Name, bakDir)
+		if err != nil {
+			return report, fmt.Errorf("%s restore: %w", c.Name, err)
+		}
+		var fallbackLegacyParts []legacyPart
+		needMainFallback := !hasMain
+		needMCPFallback := c.MCPFile != "" && !hasMCPBak && !hasMCPCreated
+		if needMainFallback || needMCPFallback {
+			for _, l := range siblingLegacy {
+				parts, verr := l.verifyParts(bakDir)
+				if verr != nil {
+					return report, verr
+				}
+				for _, p := range parts {
+					if p.name == l.Name && needMainFallback {
+						fallbackLegacyParts = append(fallbackLegacyParts, p)
+						needMainFallback = false
+					} else if p.name == l.Name+"-mcp" && needMCPFallback {
+						fallbackLegacyParts = append(fallbackLegacyParts, p)
+						needMCPFallback = false
+					}
+				}
+			}
+		}
 		if hasMain {
 			if err := Restore(c.File, bakDir, c.Name); err != nil {
 				return report, fmt.Errorf("%s restore: %w", c.Name, err)
@@ -584,6 +660,14 @@ func RunRestoreReport(which, bakDir string) (RestoreReport, error) {
 					logx.Warnf("takeover: restore %s: could not remove created marker %s: %v", c.Name, mcpCreated, err)
 				}
 			}
+		}
+		if len(fallbackLegacyParts) > 0 {
+			if err := applyLegacyParts(fallbackLegacyParts, bakDir); err != nil {
+				return report, err
+			}
+		}
+		for _, l := range siblingLegacy {
+			l.removeMarkers(bakDir)
 		}
 		if c.CatalogFile != "" {
 			if err := os.Remove(c.CatalogFile); err != nil && !os.IsNotExist(err) {

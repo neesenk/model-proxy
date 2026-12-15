@@ -221,3 +221,90 @@ func TestAggregateSSEQuietDoesNotWarnOrPoisonConvertDedup(t *testing.T) {
 		t.Errorf("live merged-frames warning was suppressed after AggregateSSEQuiet:\n%s", liveOut)
 	}
 }
+
+// Regression: a content_block_start with no content_block arriving after
+// deltas for the same index stored a nil block, and the delta write-back
+// panicked with "assignment to entry in nil map" (crashing the request-log
+// writer goroutine under aggregate_streams).
+func TestAggregateAnthropicSSENilContentBlockDoesNotPanic(t *testing.T) {
+	raw := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"m\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":null}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	out, err := AggregateSSEQuiet([]byte(raw), "anthropic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msg struct {
+		Content []map[string]any `json:"content"`
+	}
+	if err := json.Unmarshal(out, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Content) != 2 || msg.Content[0]["text"] != "hi" {
+		t.Fatalf("content = %#v", msg.Content)
+	}
+	if _, ok := msg.Content[1]["input"].(map[string]any); !ok {
+		t.Fatalf("block 1 input = %#v", msg.Content[1]["input"])
+	}
+}
+
+// Regression: one field of an unexpected JSON type (arguments sent as an
+// object, a numeric id) made the typed decode fail and the whole chunk —
+// finish_reason, usage, tool_calls — was dropped.
+func TestAggregateChatSSEKeepsChunkWithMistypedField(t *testing.T) {
+	raw := "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"}}]}}]}\n\n" +
+		"data: {\"id\":7,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":{\"x\":1}}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n" +
+		"data: [DONE]\n\n"
+	out, err := AggregateSSEQuiet([]byte(raw), "openai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp struct {
+		Usage   map[string]any `json:"usage"`
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Choices) != 1 || resp.Choices[0].FinishReason != "tool_calls" {
+		t.Fatalf("choices = %#v", resp.Choices)
+	}
+	calls := resp.Choices[0].Message.ToolCalls
+	if len(calls) != 1 || calls[0].ID != "call_1" || calls[0].Function.Name != "f" || calls[0].Function.Arguments != `{"a":1}` {
+		t.Fatalf("tool_calls = %#v", calls)
+	}
+	if resp.Usage["completion_tokens"] != float64(4) {
+		t.Fatalf("usage = %#v", resp.Usage)
+	}
+}
+
+// The anthropic delta fast path: a mistyped sibling field (index as string is
+// tolerated by intOf; signature as number is skipped) keeps the text delta.
+func TestAggregateAnthropicSSEDeltaMistypedFieldKeepsText(t *testing.T) {
+	raw := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\"}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\",\"signature\":5}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	out, err := AggregateSSEQuiet([]byte(raw), "anthropic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"text":"ok"`) {
+		t.Fatalf("aggregated = %s", out)
+	}
+}

@@ -97,6 +97,9 @@ func (serveAssembly) runProxyProcess(sa cli.Args) error {
 	// here, before any runtime log line is emitted.
 	logx.SetLevel(cfg.LogLevel)
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	for _, warning := range cfg.IgnoredProviderWarnings() {
+		logx.Warnf("[config] ⚠ %s", warning)
+	}
 	pidPath := "" // foreground-only pid file (login/logout SIGHUP); removed on exit
 	// One resolution for every consumer of the run-log path: the foreground
 	// mirror below, its pid file, and the size rotator (which runs in BOTH

@@ -263,6 +263,7 @@ func modelAccessDenialWordings(body []byte) bool {
 //	  alternative (chat, then anthropic); unknown beats known-dead; all-no stays chat
 //	chat client + model.chat == no                               → first probed-yes
 //	  alternative (responses, then anthropic), unknown next; all-no stays passthrough
+//	anthropic client + no anthropic base (any verdict state left)  → convert to chat
 //	otherwise (unprobed/unconcluded)                             → passthrough
 func ResolveModel(
 	clientProtocol string,
@@ -319,6 +320,13 @@ func ResolveModel(
 			}
 			return clientProtocol, false
 		}
+	}
+	if clientProtocol == "anthropic" && !hasAnthropicBase {
+		// No anthropic base to pass through to (an empty-model passthrough
+		// target, a new or not-yet-probed model): the raw anthropic body
+		// would be POSTed to {openai_base}/v1/messages, 404, and lock the
+		// model. The provider speaks chat on its openai base — convert.
+		return "openai", false
 	}
 	return clientProtocol, false
 }

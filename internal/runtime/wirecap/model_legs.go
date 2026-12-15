@@ -32,6 +32,14 @@ type ModelLegEvidence interface {
 type ModelLegFold struct {
 	matrix                      ModelProtocols
 	anyYes, probedNo, anyProbed bool
+	// otherProbed/otherVerdict/otherCause record a probed leg that has no
+	// column in the protocol matrix (a decisions-protocol provider's single
+	// System One probe), so Pending can still tell a transient miss from a
+	// quota/auth one.
+	matrixAdded  bool
+	otherProbed  bool
+	otherVerdict Verdict
+	otherCause   ModelLegCause
 }
 
 // Add classifies one probed leg (classifyModelLeg — the same rules as the
@@ -47,6 +55,10 @@ func (f *ModelLegFold) Add(leg string, probed bool, status int, err error, body 
 	}
 	v, cause := classifyModelLeg(probed, status, err, body, supplied)
 	switch leg {
+	case "chat", "anthropic", "responses":
+		f.matrixAdded = true
+	}
+	switch leg {
 	case "chat":
 		f.matrix.Chat = v
 		f.matrix.ChatCause = cause
@@ -56,6 +68,11 @@ func (f *ModelLegFold) Add(leg string, probed bool, status int, err error, body 
 	case "responses":
 		f.matrix.Responses = v
 		f.matrix.ResponsesCause = cause
+	default:
+		if probed {
+			f.otherProbed = true
+			f.otherVerdict, f.otherCause = v, cause
+		}
 	}
 	if v == Yes {
 		f.anyYes = true
@@ -78,9 +95,30 @@ func (f *ModelLegFold) Matrix() ModelProtocols { return f.matrix }
 // revokes that proof.
 func (f *ModelLegFold) Merge(next ModelLegFold) {
 	f.matrix = MergeOnUnknown(f.matrix, next.matrix)
+	f.matrixAdded = f.matrixAdded || next.matrixAdded
+	switch {
+	case !f.otherProbed:
+		f.otherProbed, f.otherVerdict, f.otherCause = next.otherProbed, next.otherVerdict, next.otherCause
+	case next.otherProbed:
+		f.otherVerdict, f.otherCause = mergeModelLeg(f.otherVerdict, next.otherVerdict, f.otherCause, next.otherCause)
+	}
 	f.anyYes = f.anyYes || next.anyYes
 	f.anyProbed = f.anyProbed || next.anyProbed
 	f.probedNo = f.probedNo || next.probedNo
+}
+
+// Pending reports whether the model still awaits a transient re-probe: a
+// matrix leg is ProbePending, or the probed leg outside the matrix (the
+// decisions probe) is unknown for a transient reason. A quota/auth unknown is
+// not pending — it waits for a forced refresh instead of burning probes.
+func (f *ModelLegFold) Pending() bool {
+	// An untouched matrix is all zero-value Unknown with no cause, which
+	// ProbePending reads as a legacy retryable row: only consult it when a
+	// matrix leg was actually added.
+	if f.matrixAdded && f.matrix.ProbePending() {
+		return true
+	}
+	return f.otherProbed && f.otherVerdict == Unknown && (f.otherCause == "" || f.otherCause == ModelLegTransient)
 }
 
 // Callable reports whether at least one leg proved the model callable. Unlike

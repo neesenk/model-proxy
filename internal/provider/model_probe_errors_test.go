@@ -50,3 +50,32 @@ func TestAqpModelProbeTranslationReadsProtocolEntitlement(t *testing.T) {
 		}
 	}
 }
+
+// Regression: the compass forward-path rules (402 budget quota, retcode-40403
+// model denial, thinking.type.adaptive) moved into AqpErrorTranslator, which
+// only aqp embedded, so a static provider pointed at compass lost them on the
+// forward path while its probe path still classified them. ClassifyFailure must
+// read them for a compass-hosted static provider, and only for that one.
+func TestStaticProviderForwardTranslationRequiresCompassHost(t *testing.T) {
+	compass := &StaticProvider{cfg: &Config{OpenAIBaseURL: "https://compass.llm.shopee.io/compass-api/v1"}}
+	other := &StaticProvider{cfg: &Config{OpenAIBaseURL: "https://api.example.com/v1"}}
+	cases := []struct {
+		name  string
+		reply UpstreamReply
+		want  Translation
+	}{
+		{"budget", UpstreamReply{Status: http.StatusPaymentRequired, Body: []byte(`{"retcode":40200,"message":"Project: p1, no available budget"}`)}, Translation{Fault: FaultRateLimited, Limit: LimitQuota}},
+		{"model", UpstreamReply{Status: http.StatusBadRequest, Body: []byte(`{"retcode":40403,"message":"Model not supported by this endpoint"}`)}, Translation{Fault: FaultModelDenied}},
+		{"thinking", UpstreamReply{Status: http.StatusBadRequest, Body: []byte(`{"error":{"message":"\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\""}}`)}, Translation{Fault: FaultThinkingAdaptive}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyFailure(compass, tc.reply); got != tc.want {
+				t.Fatalf("compass static ClassifyFailure = %+v, want %+v", got, tc.want)
+			}
+			if got, ok := other.TranslateError(tc.reply); ok || got.Fault != FaultNone {
+				t.Fatalf("non-compass static provider inherited compass rule: %+v, %v", got, ok)
+			}
+		})
+	}
+}

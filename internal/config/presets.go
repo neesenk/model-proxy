@@ -99,7 +99,11 @@ func MergePresetBlock(cfgPath, storePath, presetName string) (bool, error) {
 
 // PreviewMergePresetBlock is the dry-run form of MergePresetBlock.
 func PreviewMergePresetBlock(cfgPath, storePath, presetName string) (changed bool, merged *Config, err error) {
-	effective, err := LoadProviderStore(storePath)
+	data, rerr := os.ReadFile(cfgPath)
+	if rerr != nil {
+		return false, nil, rerr
+	}
+	effective, err := ResolveProviders(data, storePath)
 	if err != nil {
 		return false, nil, err
 	}
@@ -112,10 +116,6 @@ func PreviewMergePresetBlock(cfgPath, storePath, presetName string) (changed boo
 		proposed = CloneProviders(effective)
 		proposed[presetName] = tpl
 		changed = true
-	}
-	data, rerr := os.ReadFile(cfgPath)
-	if rerr != nil {
-		return false, nil, rerr
 	}
 	cfg, verr := LoadConfigEffective(cfgPath, data, proposed)
 	if verr != nil {

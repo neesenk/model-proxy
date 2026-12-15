@@ -4,11 +4,14 @@ package app
 import (
 	"context"
 	"fmt"
+	"io"
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/observe/counters"
 	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/observe/requestlog"
 	observestats "model-proxy/internal/observe/stats"
 	"model-proxy/internal/protocol"
+	"strings"
 	"time"
 )
 
@@ -25,6 +28,22 @@ func aggregateLoggedStream(enabled bool) func(string, []byte) ([]byte, error) {
 	return func(clientProtocol string, body []byte) ([]byte, error) {
 		return protocol.AggregateSSEQuiet(body, protocol.Protocol(clientProtocol))
 	}
+}
+
+// legacyResponseUsage re-derives token usage from a logged response body (a
+// JSON response or an SSE stream) with the same scanner the live path counts
+// tokens with — for request-log lines written by a release that persisted
+// `usage` only inside response_body, so the rebuilt index does not read them
+// as zero tokens / $0.
+func legacyResponseUsage(body string) (requestlog.RecordUsage, bool) {
+	var got counters.TokenUsage
+	scanner := counters.NewUsageScanner(io.NopCloser(strings.NewReader(body)), counters.TokenKey{}, nil, func(u counters.TokenUsage) { got = u })
+	_, _ = io.Copy(io.Discard, scanner)
+	_ = scanner.Close()
+	if got == (counters.TokenUsage{}) {
+		return requestlog.RecordUsage{}, false
+	}
+	return requestlog.RecordUsage{Input: got.Input, Output: got.Output, CacheRead: got.CacheRead, CacheCreation: got.CacheCreation}, true
 }
 
 // initRequestLog adapts resolved configuration values into the process-owned
@@ -49,6 +68,7 @@ func (p *Proxy) initRequestLog(config configdomain.RequestLogConfig) {
 	if err != nil {
 		logx.Warnf("[request_log] index unavailable: %v", err)
 	} else {
+		indexer.SetLegacyUsage(legacyResponseUsage)
 		p.reqLogIndex = indexer
 	}
 	p.reqLog = requestlog.New(requestlog.Options{

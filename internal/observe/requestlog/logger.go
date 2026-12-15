@@ -1,6 +1,7 @@
 package requestlog
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -56,6 +57,13 @@ type Options struct {
 	AggregateStream func(protocol string, body []byte) ([]byte, error)
 }
 
+// defaultShutdownSyncBudget bounds the index catch-up at Shutdown when the
+// startup Sync had not finished: enough to index a normal run's records, too
+// short to turn a stopped full re-index into a shutdown stall. Sync commits
+// its cursors batch by batch, so a cut-off catch-up is safe and the next
+// start resumes it.
+const defaultShutdownSyncBudget = 2 * time.Second
+
 // Logger owns the non-blocking record queue, single JSONL writer goroutine
 // (with non-renaming size/day rotation), write-through SQLite indexing,
 // retention + disk-space guard sweeps, and cold zstd archiving.
@@ -74,6 +82,13 @@ type Logger struct {
 	freeSpace func(dir string) (free, total int64, err error)
 	archiveFn func(src string) error
 	nowFn     func() time.Time
+	// shutdownSyncBudget bounds the index catch-up Shutdown runs after it
+	// stopped an unfinished startup Sync (0 = defaultShutdownSyncBudget).
+	shutdownSyncBudget time.Duration
+	// deferSweepIndex is true while the async startup Sync is running on its
+	// own goroutine, so periodic sweep/guard skips concurrent Index.DeleteFile
+	// calls (the post-startup catch-up Sync reconciles any deleted files).
+	deferSweepIndex atomic.Bool
 
 	line          []byte
 	maxBodyBytes  int
@@ -224,13 +239,6 @@ func (l *Logger) Run() {
 		logx.Warnf("[request_log] mkdir %s: %v - logging disabled", l.opts.Directory, err)
 		return
 	}
-	indexSyncNeeded := false
-	if l.opts.Index != nil {
-		if err := l.opts.Index.Sync(); err != nil {
-			logx.Warnf("[request_log] startup index sync failed: %v", err)
-			indexSyncNeeded = true
-		}
-	}
 	writer := newWriter(l.opts.Directory, l.opts.FilePrefix, l.opts.MaxFileSize, func(name string) {
 		l.setActiveName(name)
 	})
@@ -240,26 +248,82 @@ func (l *Logger) Run() {
 	}
 	defer writer.Close()
 
+	// Run initial retention sweep and disk guard BEFORE launching startupSync:
+	// expired/over-quota files are deleted up front instead of racing the
+	// background re-index (which could otherwise read an unlinked fd and
+	// resurrect ghost rows in index.db after DeleteFile).
+	l.sweep(l.nowFn(), writer.Path())
+	l.guard(writer.Path())
+	if l.opts.HotRetention <= 0 {
+		l.reapOrphanTmps()
+	}
+
 	archiveStarted := false
 	if l.opts.HotRetention > 0 {
 		archiveStarted = true
 		go l.archiveWorker()
 	}
+	wakeArchive := func() {
+		if l.opts.HotRetention > 0 {
+			select {
+			case l.archiveWake <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	indexSyncNeeded := false
+	// The startup Sync (a full re-index after a schema bump can take minutes
+	// over a large hot window) runs on its own goroutine so this writer keeps
+	// draining `encodes` into the JSONL from the first moment: blocking here
+	// overflowed the queue (dropped records) and held Shutdown hostage. While
+	// it runs, write-through inserts and cold archiving are deferred — a
+	// catch-up Sync from the committed cursors indexes everything written
+	// meanwhile, and archiving wakes once startupSync finishes. It observes
+	// l.done, and Run waits for it before returning (owner/stop/wait).
+	var startupSync chan error
+	if l.opts.Index != nil {
+		startupSync = make(chan error, 1)
+		go func(index *Index) { startupSync <- index.syncStop(l.done) }(l.opts.Index)
+	} else {
+		wakeArchive()
+	}
+	startupSyncing := startupSync != nil
+	l.deferSweepIndex.Store(startupSyncing)
+	finishStartupSync := func(err error) {
+		startupSync = nil
+		if errors.Is(err, errSyncStopped) {
+			// Stopped by Shutdown: keep startupSyncing=true so write-through
+			// inserts stay deferred until drainAndStop runs its bounded
+			// catch-up Sync.
+			return
+		}
+		startupSyncing = false
+		l.deferSweepIndex.Store(false)
+		if err != nil {
+			logx.Warnf("[request_log] startup index sync failed: %v", err)
+		}
+		// Catch up on whatever the writer appended while the startup Sync
+		// ran (its inserts were deferred), or retry a failed one.
+		indexSyncNeeded = true
+		wakeArchive()
+	}
 
 	ticker := time.NewTicker(SweepInterval)
 	defer ticker.Stop()
-	l.sweepAndGuard(l.nowFn(), writer.Path())
 
 	batch := make([]indexEntry, 0, writeBatchMax)
 	flushBatch := func() {
-		if l.opts.Index == nil {
+		if l.opts.Index == nil || startupSyncing {
 			batch = batch[:0]
 			return
 		}
 		if indexSyncNeeded {
 			batch = batch[:0]
-			if err := l.opts.Index.Sync(); err != nil {
-				logx.Warnf("[request_log] index sync recovery failed: %v", err)
+			if err := l.opts.Index.syncStop(l.done); err != nil {
+				if !errors.Is(err, errSyncStopped) {
+					logx.Warnf("[request_log] index sync recovery failed: %v", err)
+				}
 				return
 			}
 			indexSyncNeeded = false
@@ -281,6 +345,10 @@ func (l *Logger) Run() {
 	}
 
 	drainAndStop := func() {
+		if startupSync != nil {
+			// The startup Sync observes l.done: wait for it to end.
+			finishStartupSync(<-startupSync)
+		}
 		for {
 			select {
 			case rec := <-l.encodes:
@@ -292,6 +360,26 @@ func (l *Logger) Run() {
 				if archiveStarted {
 					close(l.archiveStop)
 					<-l.archiveDone
+				}
+				if (startupSyncing || indexSyncNeeded) && l.opts.Index != nil {
+					// Startup Sync was stopped (or failed) or a prior insert
+					// failed: run one bounded catch-up Sync so Shutdown never
+					// stalls on a large unindexed backlog. Committed cursors
+					// stay valid and the next start resumes if budget expires.
+					budget := l.shutdownSyncBudget
+					if budget <= 0 {
+						budget = defaultShutdownSyncBudget
+					}
+					expired := make(chan struct{})
+					timer := time.AfterFunc(budget, func() { close(expired) })
+					if err := l.opts.Index.syncStop(expired); err != nil && !errors.Is(err, errSyncStopped) {
+						logx.Warnf("[request_log] shutdown index sync failed: %v", err)
+					}
+					timer.Stop()
+					startupSyncing = false
+					l.deferSweepIndex.Store(false)
+					indexSyncNeeded = false
+					batch = batch[:0]
 				}
 				flushBatch()
 				l.sweep(l.nowFn(), writer.Path())
@@ -323,11 +411,25 @@ func (l *Logger) Run() {
 			}
 		drained:
 			flushBatch()
+		case err := <-startupSync:
+			finishStartupSync(err)
+			if err == nil {
+				flushBatch()
+			}
 		case <-ticker.C:
 			if indexSyncNeeded {
 				flushBatch()
 			}
-			l.sweepAndGuard(l.nowFn(), writer.Path())
+			if startupSyncing {
+				// Avoid racing the in-flight startupSync with archiveWorker or
+				// concurrent Index.DeleteFile/PruneMissing; sweep/guard still
+				// enforce retention and disk space on disk, and the post-startup
+				// catch-up Sync reconciles any removed files.
+				l.sweep(l.nowFn(), writer.Path())
+				l.guard(writer.Path())
+			} else {
+				l.sweepAndGuard(l.nowFn(), writer.Path())
+			}
 		case <-l.done:
 			drainAndStop()
 			return
@@ -472,7 +574,7 @@ func (l *Logger) sweep(now time.Time, activePath string) {
 			logx.Warnf("[request_log] sweep remove %s: %v", name, err)
 			continue
 		}
-		if plainLog && l.opts.Index != nil {
+		if !l.deferSweepIndex.Load() && plainLog && l.opts.Index != nil {
 			_ = l.opts.Index.DeleteFile(name)
 		}
 	}
@@ -516,7 +618,7 @@ func (l *Logger) guard(activePath string) {
 			logx.Warnf("[request_log] disk guard: remove %s: %v", tgt.Name, err)
 			break
 		}
-		if isLogFile(tgt.Name, l.opts.FilePrefix) && l.opts.Index != nil {
+		if !l.deferSweepIndex.Load() && isLogFile(tgt.Name, l.opts.FilePrefix) && l.opts.Index != nil {
 			_ = l.opts.Index.DeleteFile(tgt.Name)
 		}
 		removed++

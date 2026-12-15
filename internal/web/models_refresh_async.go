@@ -337,7 +337,7 @@ func (j *modelsRefreshJob) recomputeLocked(existingSet map[string]bool) {
 		record := j.upstream[id]
 		record.Callable = fold.Callable()
 		record.Dropped = !fold.Keep()
-		record.Pending = mp.ProbePending()
+		record.Pending = fold.Pending()
 		j.upstream[id] = record
 	}
 	j.healthy = probedKept > 0
@@ -422,7 +422,7 @@ func (j *modelsRefreshJob) retryIDs() []string {
 	defer j.mu.RUnlock()
 	ids := []string{}
 	for _, id := range j.probeIDs {
-		if fold, ok := j.folds[id]; ok && fold.Matrix().ProbePending() {
+		if fold, ok := j.folds[id]; ok && fold.Pending() {
 			ids = append(ids, id)
 		}
 	}

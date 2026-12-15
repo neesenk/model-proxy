@@ -70,6 +70,9 @@ type DropReason struct {
 // inconclusive is kept with false. The refresh's new-model rule and its
 // upstream ledger read the proof from here, never from the matrix: a
 // decisions model has no leg there.
+// `probePending` marks the kept models whose probe still awaits a transient
+// re-probe (wirecap.ModelLegFold.Pending): a quota/auth-only answer is not
+// pending, so a default refresh does not keep re-probing an exhausted account.
 // The freshly-probed matrix is persisted (best-effort) to
 // model_caps.json, replacing this provider's entry; `capsPersisted` reports
 // whether the verdicts actually LANDED on disk (false when there was nothing
@@ -78,14 +81,14 @@ type DropReason struct {
 // not logged in) returns an error - the caller should fall back to keeping
 // all ids rather than silently dropping them (nothing is persisted in that
 // case).
-func CheckProviderModels(cfg *configdomain.Config, provName string, ids, disabledIDs []string) (kept []string, dropped []DropReason, protocols map[string]runtimewire.ModelProtocols, callable map[string]bool, capsPersisted bool, err error) {
+func CheckProviderModels(cfg *configdomain.Config, provName string, ids, disabledIDs []string) (kept []string, dropped []DropReason, protocols map[string]runtimewire.ModelProtocols, callable, probePending map[string]bool, capsPersisted bool, err error) {
 	provCfg, ok := cfg.Providers[provName]
 	if !ok {
-		return nil, nil, nil, nil, false, fmt.Errorf("unknown provider %q", provName)
+		return nil, nil, nil, nil, nil, false, fmt.Errorf("unknown provider %q", provName)
 	}
 	impl, err := ProviderImplFor(cfg, provName)
 	if err != nil {
-		return nil, nil, nil, nil, false, err
+		return nil, nil, nil, nil, nil, false, err
 	}
 	disabled := disabledSet(disabledIDs)
 	probeIDs := make([]string, 0, len(ids))
@@ -119,6 +122,7 @@ func CheckProviderModels(cfg *configdomain.Config, provName string, ids, disable
 	probed := probe.ProbeModels(context.Background(), client, provCfg, impl, probeIDs, probeConcurrency)
 	protocols = make(map[string]runtimewire.ModelProtocols, len(ids))
 	callable = map[string]bool{}
+	probePending = map[string]bool{}
 	probedKept := map[string]bool{}
 	for _, r := range probed {
 		// One owner for the verdict fold and the keep/drop policy
@@ -136,6 +140,9 @@ func CheckProviderModels(cfg *configdomain.Config, provName string, ids, disable
 			probedKept[r.ID] = true
 			protocols[r.ID] = fold.Matrix()
 			callable[r.ID] = fold.Callable()
+			if fold.Pending() {
+				probePending[r.ID] = true
+			}
 		} else {
 			dropped = append(dropped, DropReason{Model: r.ID, Status: legStatus(r.Legs), Reason: probe.LegsSummary(r.Legs)})
 		}
@@ -150,7 +157,7 @@ func CheckProviderModels(cfg *configdomain.Config, provName string, ids, disable
 		}
 	}
 	capsPersisted = persistModelCaps(provName, provCfg, protocols, disabledSet(disabledIDs))
-	return kept, dropped, protocols, callable, capsPersisted, nil
+	return kept, dropped, protocols, callable, probePending, capsPersisted, nil
 }
 
 // checkDecisionsProviderModels is CheckProviderModels for decisions-protocol
@@ -175,10 +182,11 @@ func checkDecisionsProviderModels(
 	impl provider.Provider,
 	client *http.Client,
 	ids, disabledIDs []string,
-) (kept []string, dropped []DropReason, protocols map[string]runtimewire.ModelProtocols, callable map[string]bool, capsPersisted bool, err error) {
+) (kept []string, dropped []DropReason, protocols map[string]runtimewire.ModelProtocols, callable, probePending map[string]bool, capsPersisted bool, err error) {
 	disabled := disabledSet(disabledIDs)
 	protocols = make(map[string]runtimewire.ModelProtocols, len(ids))
 	callable = map[string]bool{}
+	probePending = map[string]bool{}
 	for _, id := range ids {
 		if disabled[id] {
 			continue // kept below, unprobed
@@ -187,7 +195,8 @@ func checkDecisionsProviderModels(
 		// Same verdict fold as the chat matrix, one leg: the classifier owns
 		// which answers are definitive (wirecap.ClassifyModelStatus), so the
 		// decisions path cannot drift into dropping on a transient sweep.
-		verdict := runtimewire.ClassifyModelStatus(true, res.Status, res.Err, res.Body)
+		var fold runtimewire.ModelLegFold
+		verdict := fold.Add("decisions", true, res.Status, res.Err, res.Body)
 		if verdict == runtimewire.No {
 			dropped = append(dropped, DropReason{Model: id, Status: res.Status, Reason: "decisions " + res.Reason})
 			continue
@@ -199,9 +208,12 @@ func checkDecisionsProviderModels(
 		// The fold's Callable, read off the same verdict: only an answer
 		// proves the model; an inconclusive probe keeps it without proving it.
 		callable[id] = verdict == runtimewire.Yes
+		if fold.Pending() {
+			probePending[id] = true
+		}
 	}
 	capsPersisted = persistModelCaps(provName, provCfg, protocols, disabled)
-	return kept, dropped, protocols, callable, capsPersisted, nil
+	return kept, dropped, protocols, callable, probePending, capsPersisted, nil
 }
 
 // disabledSet is the CLI-side twin of the daemon pass's set builder: one

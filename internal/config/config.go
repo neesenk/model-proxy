@@ -32,6 +32,10 @@ type Config struct {
 	LogRotateKeep int                      `yaml:"-"`
 	Providers     map[string]Provider      `yaml:"providers"`
 	Routes        map[string][]RouteTarget `yaml:"-"`
+	// IgnoredProviders names the stored providers (name → provider_id) left
+	// out because their provider_id was removed from this build
+	// (LoadEffectiveConfigFrom; see IgnoredProviderWarnings).
+	IgnoredProviders map[string]string `yaml:"-"`
 	// RouteStrategies holds per-route scheduling strategies declared inline
 	// in the routes: block (the map form `{strategy: <name>, targets: [...]}`),
 	// keyed by exposed route name. Absent entry = RouteStrategyQuota (the

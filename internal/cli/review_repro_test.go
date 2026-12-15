@@ -47,7 +47,7 @@ func TestRepro_DecisionsNewModelTransientFailureSetsPendingFalse(t *testing.T) {
 	}
 
 	// 1. Probe new model "jev-new" via decisions path -> kept with callable=false.
-	kept, dropped, protocols, callable, _, err := checkDecisionsProviderModels(
+	kept, dropped, protocols, callable, probePending, _, err := checkDecisionsProviderModels(
 		"typesafe", provCfg, &reproDecisionsProv{}, srv.Client(), []string{"jev-new"}, nil,
 	)
 	if err != nil {
@@ -65,7 +65,7 @@ func TestRepro_DecisionsNewModelTransientFailureSetsPendingFalse(t *testing.T) {
 
 	// 3. Persist upstream ledger — BUG: reads matrix.ProbePending() == false!
 	persistUpstreamLedger("typesafe", provCfg, []string{"jev-old"}, []string{"jev-old", "jev-new"},
-		protocols, callable, dropped, pending, nil)
+		protocols, callable, probePending, dropped, pending, nil)
 
 	// 4. Reload ledger and run next non-force refresh's filterKnownDroppedProbeIDs.
 	caps, err := runtimewire.LoadModelCapsFile(modelCapsFilePath())
@@ -84,5 +84,47 @@ func TestRepro_DecisionsNewModelTransientFailureSetsPendingFalse(t *testing.T) {
 	if !rec.Pending || !foundNew {
 		t.Fatalf("BUG REPRODUCED: decisions new model 'jev-new' after transient 503 persisted Pending=%v (want true) and next refresh probe list=%v permanently skips it",
 			rec.Pending, toProbe)
+	}
+}
+
+// Regression: d52cd23b set Pending=true for EVERY model partitioned into
+// pending, including ones whose only answers were quota/auth, so each default
+// `models refresh` re-probed them against the exhausted account (CLI.md:
+// those wait for --force). The ledger now stores the probe's own pending
+// verdict.
+func TestPersistUpstreamLedgerQuotaOnlyNewModelIsNotPending(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	provCfg := configdomain.Provider{Provider: "zhipu", OpenAIBaseURL: "https://example.invalid/v1", Models: []string{"glm-old"}}
+	quota := runtimewire.ModelProtocols{
+		Chat: runtimewire.Unknown, ChatCause: runtimewire.ModelLegQuota,
+		Anthropic: runtimewire.No, Responses: runtimewire.No,
+	}
+	transient := runtimewire.ModelProtocols{
+		Chat: runtimewire.Unknown, ChatCause: runtimewire.ModelLegTransient,
+		Anthropic: runtimewire.No, Responses: runtimewire.No,
+	}
+	protocols := map[string]runtimewire.ModelProtocols{"glm-quota": quota, "glm-flaky": transient}
+	callable := map[string]bool{"glm-quota": false, "glm-flaky": false}
+	probePending := map[string]bool{"glm-flaky": true}
+	if !persistUpstreamLedger("zhipu", provCfg, []string{"glm-old"}, []string{"glm-old", "glm-quota", "glm-flaky"},
+		protocols, callable, probePending, nil, []string{"glm-quota", "glm-flaky"}, nil) {
+		t.Fatal("persistUpstreamLedger failed")
+	}
+	caps, err := runtimewire.LoadModelCapsFile(modelCapsFilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := caps["zhipu"].Upstream
+	if upstream["glm-quota"].Pending {
+		t.Errorf("quota-only new model persisted Pending=true")
+	}
+	if !upstream["glm-flaky"].Pending {
+		t.Errorf("transient new model persisted Pending=false")
+	}
+	toProbe := filterKnownDroppedProbeIDs([]string{"glm-old", "glm-quota", "glm-flaky"}, []string{"glm-old"}, upstream, false)
+	for _, id := range toProbe {
+		if id == "glm-quota" {
+			t.Errorf("default refresh re-probes quota-only model: %v", toProbe)
+		}
 	}
 }

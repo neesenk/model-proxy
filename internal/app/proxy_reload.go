@@ -34,6 +34,9 @@ func (p *Proxy) Reload(configPath string) error {
 	if err != nil {
 		return err
 	}
+	for _, warning := range cfg.IgnoredProviderWarnings() {
+		logx.Warnf("[reload] ⚠ %s", warning)
+	}
 	// Re-apply the credentials mode before any pool I/O (same as the
 	// constructor): a `credentials:` change takes effect on this reload.
 	accounts.SetProcessCredentialsMode(cfg.CredentialsMode())

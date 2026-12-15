@@ -727,8 +727,9 @@ func (s *AdminService) ConfigDocument() (ConfigDocument, error) {
 	if err != nil {
 		return ConfigDocument{}, err
 	}
-	// Parse with providers from provider.json (config.yaml carries no providers:).
-	providers, err := configdomain.LoadProviderStore(configdomain.ProviderStorePathUnder(s.homeDir()))
+	// Providers resolve exactly as the running daemon resolves them:
+	// provider.json with any inline providers: merged over it.
+	providers, err := configdomain.ResolveProviders(data, configdomain.ProviderStorePathUnder(s.homeDir()))
 	if err != nil {
 		return ConfigDocument{}, err
 	}

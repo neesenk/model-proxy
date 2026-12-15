@@ -152,11 +152,12 @@ func (s *AdminService) SaveConfig(data []byte) error {
 
 // ValidateConfig lints candidate config bytes via the shared
 // internal/config pipeline without touching disk or runtime state. Providers
-// come exclusively from provider.json. A store that cannot be read falls back
-// to the strict lint (its failure is the more urgent signal).
+// resolve as the daemon resolves them (provider.json with the draft's own
+// providers: merged over it). A store that cannot be read falls back to the
+// strict lint (its failure is the more urgent signal).
 func (s *AdminService) ValidateConfig(data []byte) []ValidationIssue {
 	issues := configdomain.ValidateYAML(data)
-	if providers, err := configdomain.LoadProviderStore(configdomain.ProviderStorePathUnder(s.homeDir())); err == nil {
+	if providers, err := configdomain.ResolveProviders(data, configdomain.ProviderStorePathUnder(s.homeDir())); err == nil {
 		issues = configdomain.ValidateYAMLEffective(data, providers)
 	}
 	out := make([]ValidationIssue, 0, len(issues))

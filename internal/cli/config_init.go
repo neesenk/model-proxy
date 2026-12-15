@@ -102,10 +102,22 @@ func runConfigInitWizard(in io.Reader, out io.Writer) error {
 	if err := os.MkdirAll(HomeDir()+"/.model-proxy", 0o700); err != nil {
 		return err
 	}
-	if err := configdomain.SaveProviderStore(configdomain.ProviderStorePath(), providers); err != nil {
+	if err := os.WriteFile("config.yaml", data, 0o644); err != nil {
 		return err
 	}
-	if err := os.WriteFile("config.yaml", data, 0o644); err != nil {
+	// Merge the selection INTO provider.json under the config lock: the store
+	// is per-HOME and may already hold providers (refreshed model lists,
+	// custom static providers) that a wizard run from another directory must
+	// not wipe. A provider already in the store keeps its stored block.
+	if err := configdomain.MutateProviders("config.yaml", configdomain.ProviderStorePath(), func(existing map[string]configdomain.Provider) error {
+		for name, p := range providers {
+			if _, ok := existing[name]; !ok {
+				existing[name] = p
+			}
+		}
+		return nil
+	}); err != nil {
+		_ = os.Remove("config.yaml")
 		return err
 	}
 	var selNames []string

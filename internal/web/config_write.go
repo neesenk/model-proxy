@@ -50,9 +50,11 @@ func restoreConfigBackup(backup, configFile string) error {
 	return configdomain.AtomicWrite(configFile, original)
 }
 
-// validateYAMLWithStore validates candidate config bytes against provider.json.
+// validateYAMLWithStore validates candidate config bytes against the provider
+// set they would run with: provider.json with the draft's own providers:
+// merged over it (configdomain.ResolveProviders).
 func (s *AdminService) validateYAMLWithStore(path string, raw []byte) error {
-	providers, err := configdomain.LoadProviderStore(configdomain.ProviderStorePathUnder(s.homeDir()))
+	providers, err := configdomain.ResolveProviders(raw, configdomain.ProviderStorePathUnder(s.homeDir()))
 	if err != nil {
 		return err
 	}

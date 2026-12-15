@@ -62,15 +62,33 @@ type notSupportedErr struct{}
 
 func (e *notSupportedErr) Error() string { return "not supported for this provider type" }
 
+// upstreamIsCompass reports whether this static provider's configured
+// upstream IS the compass gateway; only then does it speak compass's error
+// dialect. Other static providers never inherit compass rules.
+func (p *StaticProvider) upstreamIsCompass() bool {
+	if p == nil || p.cfg == nil {
+		return false
+	}
+	base, err := url.Parse(p.cfg.OpenAIBaseURL)
+	return err == nil && strings.EqualFold(base.Hostname(), "compass.llm.shopee.io")
+}
+
+// TranslateError delegates to the compass dialect (thinking.type.adaptive
+// rewrite, retcode-40403 model denial, 402 budget quota) only when the
+// configured upstream is compass, so forwarding and probes read compass
+// answers the same way.
+func (p *StaticProvider) TranslateError(reply UpstreamReply) (Translation, bool) {
+	if !p.upstreamIsCompass() {
+		return Translation{}, false
+	}
+	return (AqpErrorTranslator{}).TranslateError(reply)
+}
+
 // ClassifyModelProbe lets a static OpenAI-compatible provider use the compass
 // probe dialect only when its configured upstream IS compass. Other static
 // providers never inherit the 502003 model-denial rule.
 func (p *StaticProvider) ClassifyModelProbe(reply UpstreamReply) (Translation, bool) {
-	if p == nil || p.cfg == nil {
-		return Translation{}, false
-	}
-	base, err := url.Parse(p.cfg.OpenAIBaseURL)
-	if err != nil || !strings.EqualFold(base.Hostname(), "compass.llm.shopee.io") {
+	if !p.upstreamIsCompass() {
 		return Translation{}, false
 	}
 	return (AqpErrorTranslator{}).ClassifyModelProbe(reply)

@@ -199,13 +199,17 @@ func (s Store) loadSnapshotKeychain(name, providerID string) (Snapshot, error) {
 // An oversize blob (ErrEntryTooLarge, pre-checked before the backend is ever
 // touched) returns inline=true — the documented codex fallback: the blob
 // stays in the 0600 pool file instead of failing the whole pool.
+//
+// This runs on the READ path (LoadSnapshot) for every inline blob on every
+// load, so the stale-entry delete is best-effort: an unreachable keychain
+// (SSH / non-GUI launchd: "user interaction is not allowed") must not disable
+// a pool whose only copy of the blob is the inline one anyway. The locked
+// saveKeychain path keeps the strict stale-entry cleanup.
 func (s Store) migrateOAuthBlob(name, id string, blob []byte) (inline bool, err error) {
 	key := keychainKey(name, id, keychainFieldOAuth)
 	if err := keychainSet(key, string(blob)); err != nil {
 		if errors.Is(err, errKeychainEntryTooLarge) {
-			if delErr := keychainDelete(key); delErr != nil && !errors.Is(delErr, errKeychainNotFound) {
-				return false, fmt.Errorf("keychain delete for pool %s: %w", s.PoolPath(name), delErr)
-			}
+			_ = keychainDelete(key)
 			// Silent fallback, matching the credstore Ref precedent for
 			// oversized codex OAuth archives: the blob stays inline in the
 			// 0600 pool file. accounts keeps no logging dependency by DAG

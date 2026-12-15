@@ -133,7 +133,10 @@ SourcePlural 权威、虚拟键展开、spread/sticky、用量归属），差异
   windows 凭据 blob 2560 字节；codex OAuth 档案典型 2.6-3.6KB，常超限）。写入路径按平台
   预检尺寸、提前返回 `errKeychainEntryTooLarge`（darwin 超限命令会在进程已启动后才被拒、
   搁置子进程），OAuth 池自动回落为 0600 池文件 inline；错误类别与 `errKeychainUnavailable`
-  分开，可用性故障仍按决策 22 fail-closed。锁定测试 `internal/accounts/keychain_backend_test.go`、
+  分开，可用性故障仍按决策 22 fail-closed。**例外**：读路径（`LoadSnapshot`）对 inline blob 的
+  回落每次加载都会走一遍，其中删除旧 keychain 条目是 best-effort——keychain 此刻不可达（SSH /
+  非 GUI launchd）不得让一个 blob 本就只存于池文件的池整体加载失败、被禁用（2026-12 回归）；
+  写路径 `saveKeychain` 仍严格清理旧条目。锁定测试 `internal/accounts/keychain_backend_test.go`、
   `internal/accounts/oauth_pool_keychain_test.go`。
 - **跨模式清理与回迁**（决策 25）：`credentials:` 从 `keychain` 切回 `file` 时由
   `store_restore.go` 按条目回迁（部分条目缺失保留 metadata 并提示重新 login），并落无秘密的

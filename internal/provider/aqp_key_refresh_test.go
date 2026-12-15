@@ -378,20 +378,22 @@ func TestAqpKeyForcedRefreshIsBoundedAndSharesItsMint(t *testing.T) {
 		_, err := injectedKey(p)
 		beside <- err
 	}()
-	// The forced refresh itself gives up at the bound.
-	var forcedErr error
+	// The forced refresh itself gives up at the bound — but only the WAIT
+	// is bounded: the mint keeps running (a slow but healthy mint endpoint
+	// must still land a key), so the give-up is ErrAqpKeyMintInProgress, not
+	// a cached mint failure.
 	select {
-	case forcedErr = <-forced:
+	case err := <-forced:
+		if !errors.Is(err, ErrAqpKeyMintInProgress) {
+			t.Fatalf("forced refresh = %v, want ErrAqpKeyMintInProgress (the mint outlives the wait)", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the forced refresh outlived its bound")
 	}
-	if forcedErr == nil || errors.Is(forcedErr, ErrAqpKeyMintInProgress) {
-		t.Fatalf("forced refresh = %v, want the mint's own failure", forcedErr)
-	}
 	select {
 	case err := <-beside:
-		if !errors.Is(err, ErrAqpKeyMintInProgress) && err != forcedErr {
-			t.Fatalf("request beside the forced refresh = %v, want its own give-up or the mint's failure %v", err, forcedErr)
+		if !errors.Is(err, ErrAqpKeyMintInProgress) {
+			t.Fatalf("request beside the forced refresh = %v, want its own give-up", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the request beside the forced refresh never came back")
@@ -399,13 +401,30 @@ func TestAqpKeyForcedRefreshIsBoundedAndSharesItsMint(t *testing.T) {
 	if rig.mints() != 2 {
 		t.Fatalf("mints = %d, want 2: the first key and the forced refresh's", rig.mints())
 	}
-	// The failed mint is negative-cached: the next request fails with that
-	// same error without a wait or a second mint.
-	if _, err := injectedKey(p); err != forcedErr {
-		t.Fatalf("request after the failed refresh: err = %v, want the cached mint error %v", err, forcedErr)
+	// Regression (the waiter's self-inflicted deadline was negative-cached
+	// and the account stayed keyless): once the slow mint lands, the next
+	// request is served its key with no further mint.
+	rig.releaseMints()
+	deadline := time.After(5 * time.Second)
+	for {
+		key, err := injectedKey(p)
+		if err == nil {
+			if key != "Bearer k2" {
+				t.Fatalf("key after the slow mint landed = %q, want Bearer k2", key)
+			}
+			break
+		}
+		if !errors.Is(err, ErrAqpKeyMintInProgress) {
+			t.Fatalf("request while the slow mint lands = %v", err)
+		}
+		select {
+		case <-deadline:
+			t.Fatal("the detached mint never landed its key")
+		default:
+		}
 	}
 	if rig.mints() != 2 {
-		t.Fatalf("mints = %d, want 2 (the failure is negative-cached)", rig.mints())
+		t.Fatalf("mints = %d, want 2 (no extra mint after the slow one landed)", rig.mints())
 	}
 }
 
@@ -499,5 +518,32 @@ func TestAqpProviderWithAFakeInjectorHasNothingToRefresh(t *testing.T) {
 	}
 	if got := aqp.KeyTTL(); got != 0 {
 		t.Fatalf("TTL through a fake injector = %v, want 0", got)
+	}
+}
+
+// Regression: with NO key, the background pass returned the request path's
+// negative-cached failure instead of minting, so a keyless account (after a
+// reload or a 401) depended on a request winning a mint. The background pass
+// now mints whenever there is no key; requests keep the negative cache.
+func TestAqpKeyBackgroundMintsKeylessAccountInsideNegativeWindow(t *testing.T) {
+	rig, p := newAqpKeyRig(t, "k1")
+	rig.setFail(true)
+	if _, err := injectedKey(p); err == nil {
+		t.Fatal("request against a failing mint got a key")
+	}
+	if rig.mints() != 1 {
+		t.Fatalf("mints = %d, want 1", rig.mints())
+	}
+	// Still inside the window: a request gets the cached failure, no mint…
+	if _, err := injectedKey(p); err == nil || rig.mints() != 1 {
+		t.Fatalf("request inside the window: err=%v mints=%d, want cached failure and no mint", err, rig.mints())
+	}
+	// …but the background pass mints the keyless account at once.
+	rig.setFail(false)
+	if refreshed, err := p.RefreshKeyIfDue(context.Background()); !refreshed || err != nil {
+		t.Fatalf("background pass on a keyless account = %v, %v, want a mint", refreshed, err)
+	}
+	if got := mustInjectKey(t, p); got != "Bearer k1" {
+		t.Fatalf("key after the background mint = %q", got)
 	}
 }

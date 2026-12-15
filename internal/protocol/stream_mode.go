@@ -279,21 +279,25 @@ type chatSSEChunk struct {
 	SystemFingerprint string          `json:"system_fingerprint"`
 	Usage             json.RawMessage `json:"usage"`
 	Error             json.RawMessage `json:"error"`
-	Choices           []struct {
-		FinishReason json.RawMessage `json:"finish_reason"`
-		Delta        struct {
-			Content          string `json:"content"`
-			ReasoningContent string `json:"reasoning_content"`
-			ToolCalls        []struct {
-				Index    int    `json:"index"`
-				ID       string `json:"id"`
-				Function struct {
-					Name      string `json:"name"`
-					Arguments string `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
-		} `json:"delta"`
-	} `json:"choices"`
+	Choices           []chatSSEChoice `json:"choices"`
+}
+
+type chatSSEChoice struct {
+	FinishReason json.RawMessage `json:"finish_reason"`
+	Delta        struct {
+		Content          string            `json:"content"`
+		ReasoningContent string            `json:"reasoning_content"`
+		ToolCalls        []chatSSEToolCall `json:"tool_calls"`
+	} `json:"delta"`
+}
+
+type chatSSEToolCall struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
 }
 
 type chatSSEToolAccum struct {
@@ -320,7 +324,12 @@ func aggregateChatSSE(events []rawWireSSEEvent) ([]byte, error) {
 		}
 		chunk = chatSSEChunk{}
 		if sonic.Unmarshal(event.data, &chunk) != nil {
-			continue
+			// One field of an unexpected JSON type must not discard the whole
+			// chunk (its finish_reason/usage/tool_calls): fall back to a
+			// lenient map decode that skips only the odd field.
+			if !chatChunkLenient(event.data, &chunk) {
+				continue
+			}
 		}
 		if nonNullRaw(chunk.Error) {
 			// Object AND string forms ({"error":"rate limited"}): either way the
@@ -407,6 +416,58 @@ func aggregateChatSSE(events []rawWireSSEEvent) ([]byte, error) {
 	return sonic.Marshal(out)
 }
 
+// chatChunkLenient fills chunk from a map decode of data, keeping every field
+// whose JSON type matches and skipping the rest. false when data is not a
+// JSON object at all.
+func chatChunkLenient(data []byte, chunk *chatSSEChunk) bool {
+	var payload map[string]any
+	if sonic.Unmarshal(data, &payload) != nil || payload == nil {
+		return false
+	}
+	*chunk = chatSSEChunk{}
+	rawOf := func(v any) json.RawMessage {
+		if v == nil {
+			return nil
+		}
+		b, err := sonic.Marshal(v)
+		if err != nil {
+			return nil
+		}
+		return b
+	}
+	chunk.ID = strOpt(payload["id"])
+	chunk.Model = strOpt(payload["model"])
+	chunk.Created = rawOf(payload["created"])
+	chunk.SystemFingerprint = strOpt(payload["system_fingerprint"])
+	chunk.Usage = rawOf(payload["usage"])
+	chunk.Error = rawOf(payload["error"])
+	choices := anySlice(payload["choices"])
+	if len(choices) == 0 {
+		return true
+	}
+	choice := asMap(choices[0])
+	chunk.Choices = make([]chatSSEChoice, 1)
+	c := &chunk.Choices[0]
+	c.FinishReason = rawOf(choice["finish_reason"])
+	delta := asMap(choice["delta"])
+	c.Delta.Content = strOpt(delta["content"])
+	c.Delta.ReasoningContent = strOpt(delta["reasoning_content"])
+	for _, rawCall := range anySlice(delta["tool_calls"]) {
+		call := asMap(rawCall)
+		if call == nil {
+			continue
+		}
+		var tc chatSSEToolCall
+		tc.Index = intOf(call["index"])
+		tc.ID = strOpt(call["id"])
+		fn := asMap(call["function"])
+		tc.Function.Name = strOpt(fn["name"])
+		tc.Function.Arguments = strOpt(fn["arguments"])
+		c.Delta.ToolCalls = append(c.Delta.ToolCalls, tc)
+	}
+	return true
+}
+
 type anthropicDeltaEvent struct {
 	Type  string `json:"type"`
 	Index int    `json:"index"`
@@ -417,6 +478,25 @@ type anthropicDeltaEvent struct {
 		Signature   string `json:"signature"`
 		PartialJSON string `json:"partial_json"`
 	} `json:"delta"`
+}
+
+// anthropicDeltaLenient fills ev from a map decode, skipping fields of an
+// unexpected JSON type instead of dropping the whole delta event.
+func anthropicDeltaLenient(data []byte, ev *anthropicDeltaEvent) bool {
+	var payload map[string]any
+	if sonic.Unmarshal(data, &payload) != nil || payload == nil {
+		return false
+	}
+	*ev = anthropicDeltaEvent{}
+	ev.Type = strOpt(payload["type"])
+	ev.Index = intOf(payload["index"])
+	delta := asMap(payload["delta"])
+	ev.Delta.Type = strOpt(delta["type"])
+	ev.Delta.Text = strOpt(delta["text"])
+	ev.Delta.Thinking = strOpt(delta["thinking"])
+	ev.Delta.Signature = strOpt(delta["signature"])
+	ev.Delta.PartialJSON = strOpt(delta["partial_json"])
+	return true
 }
 
 func aggregateAnthropicSSE(events []rawWireSSEEvent) ([]byte, error) {
@@ -437,20 +517,24 @@ func aggregateAnthropicSSE(events []rawWireSSEEvent) ([]byte, error) {
 		}
 		return b
 	}
+	blockAt := func(idx int) map[string]any {
+		block := blocks[idx]
+		if block == nil {
+			block = map[string]any{}
+			blocks[idx] = block
+		}
+		return block
+	}
 	terminal := false
 	for _, event := range events {
 		// Fast path for the 99% hot event: content_block_delta avoids map[string]any.
 		if event.event == "content_block_delta" || bytes.Contains(event.data, []byte(`"content_block_delta"`)) {
 			var ev anthropicDeltaEvent
-			if sonic.Unmarshal(event.data, &ev) != nil {
+			if sonic.Unmarshal(event.data, &ev) != nil && !anthropicDeltaLenient(event.data, &ev) {
 				continue
 			}
 			if firstNonEmpty(ev.Type, event.event) == "content_block_delta" {
-				block := blocks[ev.Index]
-				if block == nil {
-					block = map[string]any{}
-					blocks[ev.Index] = block
-				}
+				block := blockAt(ev.Index)
 				switch ev.Delta.Type {
 				case "text_delta":
 					block["type"] = "text"
@@ -476,11 +560,17 @@ func aggregateAnthropicSSE(events []rawWireSSEEvent) ([]byte, error) {
 		case "message_start":
 			message = asMap(payload["message"])
 		case "content_block_start":
-			blocks[intOf(payload["index"])] = asMap(payload["content_block"])
+			// A start with a missing/null content_block must still leave a
+			// non-nil block: the delta write-back below assigns into it.
+			block := asMap(payload["content_block"])
+			if block == nil {
+				block = map[string]any{}
+			}
+			blocks[intOf(payload["index"])] = block
 		case "content_block_stop":
 			index := intOf(payload["index"])
 			if b := jsonBufs[index]; b != nil && b.Len() > 0 {
-				blocks[index]["input"] = parseToolArgs(b.String(), nil)
+				blockAt(index)["input"] = parseToolArgs(b.String(), nil)
 			}
 		case "message_delta":
 			if message == nil {
@@ -509,13 +599,13 @@ func aggregateAnthropicSSE(events []rawWireSSEEvent) ([]byte, error) {
 		return nil, fmt.Errorf("anthropic stream ended without message_stop")
 	}
 	for idx, b := range textBufs {
-		blocks[idx]["text"] = b.String()
+		blockAt(idx)["text"] = b.String()
 	}
 	for idx, b := range thinkBufs {
-		blocks[idx]["thinking"] = b.String()
+		blockAt(idx)["thinking"] = b.String()
 	}
 	for idx, b := range sigBufs {
-		blocks[idx]["signature"] = b.String()
+		blockAt(idx)["signature"] = b.String()
 	}
 	indexes := make([]int, 0, len(blocks))
 	for index := range blocks {

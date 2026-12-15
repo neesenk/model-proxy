@@ -486,3 +486,38 @@ func TestOAuthOversizeFallbackDeletesStaleKeychainEntry(t *testing.T) {
 		}
 	})
 }
+
+// unreachableDeleteKeychain fails every Delete like a locked/unreachable
+// login keychain while Set still enforces the oversize ceiling.
+type unreachableDeleteKeychain struct{ oversizeMockKeychain }
+
+func (unreachableDeleteKeychain) Delete(string, string) error { return errKeychainUnavailable }
+
+// Regression: d52cd23b made the load-time oversize fallback delete the stale
+// keychain entry strictly, so an unreachable keychain failed LoadSnapshot and
+// disabled a codex pool whose blob lives inline in the pool file anyway.
+func TestOAuthOversizeInlineLoadSurvivesUnreachableKeychainDelete(t *testing.T) {
+	keyring.MockInit()
+	t.Cleanup(keyring.MockInit)
+	origOps := keychainOps
+	t.Cleanup(func() { keychainOps = origOps })
+	keychainOps = oversizeMockKeychain{base: origOps, limit: 100}
+
+	s := keychainStore(t.TempDir())
+	id := OAuthAccountID("inline@x.com")
+	bigBlob := []byte(`{"token":"` + strings.Repeat("Z", 128) + `"}`)
+	if err := s.Save("codex", "codex", Pool{Version: 1, Accounts: []Account{
+		{ID: id, Kind: AccountKindOAuth, Label: "inline", OAuth: bigBlob, AddedAt: "2026-08-26"},
+	}}); err != nil {
+		t.Fatalf("Save oversize: %v", err)
+	}
+	// The daemon now starts where the keychain is unreachable for Delete.
+	keychainOps = unreachableDeleteKeychain{oversizeMockKeychain{base: origOps, limit: 100}}
+	snapshot, err := s.LoadSnapshot("codex", "codex")
+	if err != nil {
+		t.Fatalf("LoadSnapshot with unreachable keychain delete: %v", err)
+	}
+	if len(snapshot.Pool.Accounts) != 1 || !strings.Contains(string(snapshot.Pool.Accounts[0].OAuth), strings.Repeat("Z", 128)) {
+		t.Fatalf("snapshot = %+v", snapshot.Pool.Accounts)
+	}
+}

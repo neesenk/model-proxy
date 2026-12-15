@@ -58,7 +58,7 @@ scripts/build.sh --strip all       # 全矩阵（linux/darwin/windows），-s -w
 
 ## 配置
 
-`config.yaml`（`model-proxy config init` 生成；TTY 下为交互向导——探测已装客户端、勾选 provider、可选立即 takeover，只写最小配置；管道/脚本下输出完整注释模板）。查找顺序：`--config PATH` > `~/.model-proxy/config.yaml` > `./config.yaml`。路径字段支持 `~/` 展开 和 `env:ENV_VAR` 前缀（从环境变量读值，如 `log_file: env:MP_LOG_FILE`）。
+`config.yaml`（`model-proxy config init` 生成；TTY 下为交互向导——探测已装客户端、勾选 provider、可选立即 takeover，只写最小配置并把选中的 provider 合并进 `~/.model-proxy/provider.json`、不覆盖其中已有的 provider；管道/脚本下输出完整注释模板——模板的 `providers:` 块只用于在 provider.json 不存在时播种它，不写进 config.yaml）。查找顺序：`--config PATH` > `~/.model-proxy/config.yaml` > `./config.yaml`。路径字段支持 `~/` 展开 和 `env:ENV_VAR` 前缀（从环境变量读值，如 `log_file: env:MP_LOG_FILE`）。
 
 ```yaml
 listen: 127.0.0.1:15721    # 默认回环；非回环需配置 web.auth（admin_token_file + api_keys_file），否则 validate 拒绝

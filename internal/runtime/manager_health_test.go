@@ -907,3 +907,22 @@ func TestRestoreHealthGatewayRefusedCircuitReopensOnNextRefusal(t *testing.T) {
 		t.Fatal("the re-opened circuit closed before its cooldown elapsed")
 	}
 }
+
+// Regression: since ac92dac2 forward checks scheduler-dropped siblings too, and
+// a frozen sibling pulled Earliest down to now — a short dated cooldown on the
+// live target (A 429 Retry-After 5s) became an immediate terminal 429 with a
+// full-backoff Retry-After instead of the documented 5s wait-and-retry.
+func TestEvaluateWaitStateFrozenSiblingDoesNotMaskDatedHorizon(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	m := newTestManager(1)
+	m.FreezeHealth("B", nil, []string{"A", "B"})
+	m.RecordRateLimit("A", now.Add(5*time.Second), RateLimitTransient, 1)
+	ws := m.EvaluateWaitState([]Target{{Provider: "A", Model: "m"}, {Provider: "B", Model: "m"}}, map[string]bool{"A": true}, now, 0)
+	if !ws.AllDown || ws.AllRateLimited {
+		t.Fatalf("ws = %+v, want AllDown and not AllRateLimited (frozen sibling)", ws)
+	}
+	if !ws.Earliest.Equal(now.Add(5 * time.Second)) {
+		t.Fatalf("Earliest = %v, want A's horizon %v", ws.Earliest, now.Add(5*time.Second))
+	}
+}

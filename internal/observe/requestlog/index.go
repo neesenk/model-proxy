@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sonic "github.com/bytedance/sonic"
@@ -41,6 +42,24 @@ type Index struct {
 	filePrefix string
 	db         *sql.DB
 	closeOnce  sync.Once
+	// legacyUsage re-derives token usage from a logged response_body for
+	// records written before the writer persisted `usage` on every response
+	// (pre-v2 JSONL). Injected by the composition root (SetLegacyUsage) so
+	// this package keeps no dependency on the usage parser's owner.
+	legacyUsage atomic.Pointer[func(body string) (RecordUsage, bool)]
+	// beforeSyncFile is a package-internal test seam (nil in production):
+	// called before each file's tail is synced, with the Sync's stop channel.
+	beforeSyncFile func(name string, stop <-chan struct{})
+}
+
+// SetLegacyUsage installs the response-body usage parser Sync uses for
+// re-indexed records that carry no `usage` (written by a release that kept
+// usage only in response_body). Call before the first Sync.
+func (x *Index) SetLegacyUsage(fn func(body string) (RecordUsage, bool)) {
+	if x == nil || fn == nil {
+		return
+	}
+	x.legacyUsage.Store(&fn)
 }
 
 type indexEntry struct {
@@ -381,6 +400,29 @@ func (x *Index) PruneMissing() error {
 // files drop their rows, shrunk files re-index from zero, and any unindexed
 // tail bytes are appended in bounded batches.
 func (x *Index) Sync() error {
+	return x.syncStop(nil)
+}
+
+// errSyncStopped reports a Sync abandoned because its stop channel closed;
+// the cursors already committed stay valid and the next Sync resumes there.
+var errSyncStopped = errors.New("request log index sync stopped")
+
+func syncStopped(stop <-chan struct{}) bool {
+	if stop == nil {
+		return false
+	}
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// syncStop is Sync that abandons the reconcile (errSyncStopped) once stop
+// closes, checked between files and between insert batches — so a startup
+// re-index of a large hot window never holds up shutdown.
+func (x *Index) syncStop(stop <-chan struct{}) error {
 	if x == nil {
 		return nil
 	}
@@ -406,6 +448,12 @@ func (x *Index) Sync() error {
 	}
 	sort.Strings(names)
 	for _, name := range names {
+		if x.beforeSyncFile != nil {
+			x.beforeSyncFile(name, stop)
+		}
+		if syncStopped(stop) {
+			return errSyncStopped
+		}
 		size := present[name]
 		cursor := tracked[name]
 		if size < cursor {
@@ -415,7 +463,7 @@ func (x *Index) Sync() error {
 			cursor = 0
 		}
 		if size > cursor {
-			if err := x.syncFileTail(name, cursor); err != nil {
+			if err := x.syncFileTail(name, cursor, stop); err != nil {
 				return err
 			}
 		}
@@ -488,6 +536,28 @@ type indexMetaRecord struct {
 	Usage         *RecordUsage      `json:"usage,omitempty"`
 }
 
+// deriveLegacyUsage decodes only response_body of one usage-less 2xx line and
+// runs the injected parser over it (nil when none is installed or no usage
+// is found). Only pre-upgrade lines pay this decode: the current writer
+// always persists `usage`.
+func (x *Index) deriveLegacyUsage(line []byte) *RecordUsage {
+	fn := x.legacyUsage.Load()
+	if fn == nil {
+		return nil
+	}
+	var body struct {
+		ResponseBody string `json:"response_body"`
+	}
+	if sonic.Unmarshal(line, &body) != nil || body.ResponseBody == "" {
+		return nil
+	}
+	usage, ok := (*fn)(body.ResponseBody)
+	if !ok || usage == (RecordUsage{}) {
+		return nil
+	}
+	return &usage
+}
+
 func (m indexMetaRecord) toRecord() Record {
 	return Record{
 		Ts:            m.Ts,
@@ -517,7 +587,7 @@ func (m indexMetaRecord) toRecord() Record {
 	}
 }
 
-func (x *Index) syncFileTail(name string, cursor int64) error {
+func (x *Index) syncFileTail(name string, cursor int64, stop <-chan struct{}) error {
 	f, err := os.Open(filepath.Join(x.dir, name))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -549,6 +619,9 @@ func (x *Index) syncFileTail(name string, cursor int64) error {
 			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
 				var meta indexMetaRecord
 				if sonic.Unmarshal(trimmed, &meta) == nil {
+					if meta.Usage == nil && meta.Status >= 200 && meta.Status < 300 {
+						meta.Usage = x.deriveLegacyUsage(trimmed)
+					}
 					batch = append(batch, indexEntry{
 						record: meta.toRecord(),
 						file:   name,
@@ -567,6 +640,9 @@ func (x *Index) syncFileTail(name string, cursor int64) error {
 		}
 		if eof {
 			return nil
+		}
+		if syncStopped(stop) {
+			return errSyncStopped
 		}
 	}
 }

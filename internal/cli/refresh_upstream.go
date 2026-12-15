@@ -82,7 +82,7 @@ func loadUpstreamForRefresh(cfg *configdomain.Config, provName string) map[strin
 // best-effort whole-file mtime conflict guard as persistModelCaps. A model's
 // `callable` is the probe's proof (CheckProviderModels) — the evidence the
 // new-model rule acted on — not a reading of the matrix.
-func persistUpstreamLedger(provName string, provCfg configdomain.Provider, existing, fetched []string, protocols map[string]runtimewire.ModelProtocols, callable map[string]bool, dropped []DropReason, pending, policyDropped []string) bool {
+func persistUpstreamLedger(provName string, provCfg configdomain.Provider, existing, fetched []string, protocols map[string]runtimewire.ModelProtocols, callable, probePending map[string]bool, dropped []DropReason, pending, policyDropped []string) bool {
 	path := modelCapsFilePath()
 	fingerprint := providerbuild.ProtocolConfigFingerprint(provCfg)
 	const maxAttempts = 3
@@ -100,11 +100,11 @@ func persistUpstreamLedger(provName string, provCfg configdomain.Provider, exist
 			entry = runtimewire.ProviderModelCaps{Fingerprint: fingerprint, ProbedAt: time.Now(), Models: map[string]runtimewire.ModelProtocols{}}
 		}
 		upstream := runtimewire.MergeUpstreamModels(entry.Upstream, existing, fetched, time.Now())
-		for id, matrix := range protocols {
+		for id := range protocols {
 			record := upstream[id]
 			record.Callable = callable[id]
 			record.Dropped = false
-			record.Pending = matrix.ProbePending()
+			record.Pending = probePending[id]
 			upstream[id] = record
 		}
 		for _, drop := range dropped {
@@ -118,10 +118,13 @@ func persistUpstreamLedger(provName string, provCfg configdomain.Provider, exist
 			record := upstream[id]
 			record.Callable = false
 			record.Dropped = false
-			// Every model partitioned into pending had no positive proof yet
-			// (whether a chat leg was transient Unknown or a decisions probe
-			// was transient Unknown) and must be re-probed on the next refresh.
-			record.Pending = true
+			// A model partitioned into pending has no positive proof yet, but
+			// only a transient miss (a chat leg or the decisions probe unknown
+			// for a transient reason — wirecap.ModelLegFold.Pending) is
+			// re-probed by the next default refresh; a quota/auth-only answer
+			// waits for --force (CLI.md) instead of burning probes on an
+			// exhausted account.
+			record.Pending = probePending[id]
 			upstream[id] = record
 		}
 		for _, id := range policyDropped {

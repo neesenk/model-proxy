@@ -405,8 +405,12 @@ func (m *Manager) EvaluateWaitState(targets []Target, tried map[string]bool, now
 		var until time.Time
 		switch {
 		case state != nil && state.frozen:
+			// An operator freeze has no recovery horizon: it must not pull
+			// Earliest down to now (that turned a sibling's short dated
+			// cooldown wait into an immediate terminal with a full-backoff
+			// Retry-After). It still is not a rate limit.
 			out.AllRateLimited = false
-			until = now
+			continue
 		case rateLimited && circuitOpen:
 			out.AllRateLimited = false
 			until = rateLimitUntil
@@ -428,6 +432,10 @@ func (m *Manager) EvaluateWaitState(targets []Target, tried map[string]bool, now
 		if out.Earliest.IsZero() || until.Before(out.Earliest) {
 			out.Earliest = until
 		}
+	}
+	if out.Earliest.IsZero() {
+		// Every eligible target is frozen: no horizon to wait for.
+		out.Earliest = now
 	}
 	return out
 }
