@@ -9,7 +9,7 @@ import {
   YAML_EDITOR_MIN_HEIGHT, visibleYamlEditorHeight,
   verdictBadge, modelCapMatrix, visibleModelRows, modelsRefreshResultHTML, providerCapsSummary, providerFrozen, providerCapped, providerNames,
   providerBusy, concurrencyUsage, concurrencyNote, providerRowActions, routeDownState,
-  accountProviderKey, splitProviderKey, providerDisplayName,
+  accountProviderKey, splitProviderKey, providerDisplayName, routeTestLineHTML,
   catalogMatchHTML, catalogMatchSummary, catalogMatchEditorHTML, aliasRowHTML, providerModelsEditorHTML,
   sessionTimeline, sessionBarSummary, responseExcerpt, requestExcerpt, chatViewHTML, responseContentType, readableValue, parseChatRequest, chatTurnsSliceHTML, CHAT_RECENT, requestRowHTML, requestTableHeadHTML, linkedProviders, sessionHealthSummary, requestMetaHTML, hopChainTitle, orderDetailRecords, committedRecordOf,
   cumulativeOffsets, virtualWindow, mergeRecordsPages, oldestTsSec,
@@ -4581,3 +4581,26 @@ function settingsModal(v) {
     },
   };
 }
+
+test('routeTestLineHTML renders a probed target with badge, status, reason and latency', () => {
+  const ok = routeTestLineHTML({ provider: 'p#1', model: 'm', ok: true, http_status: 200, latency_ms: 12 }, 'p');
+  assert.match(ok, /<span class="badge ok">✓<\/span>/);
+  assert.match(ok, /title="p#1">p<\/span> \(m\) HTTP 200 /);
+  assert.match(ok, /<span class="hint">12 ms<\/span>/);
+  const failed = routeTestLineHTML({ provider: 'p', model: 'm', ok: false, http_status: 404, reason: 'model <gone>', latency_ms: 3 }, 'p');
+  assert.match(failed, /<span class="badge err">✗<\/span>/);
+  assert.match(failed, /HTTP 404 — model &lt;gone&gt;/);
+  assert.ok(!failed.includes('badge muted'));
+});
+
+test('routeTestLineHTML renders an operator-disabled target as a muted skip row, not a failure', () => {
+  // POST /api/routes/test never probes a disabled target: the row says why
+  // and carries no status or latency, and must not read as a red ✗.
+  const html = routeTestLineHTML({ provider: 'p', model: 'm', ok: false, http_status: 0, reason: 'operator disabled — not probed', latency_ms: 0, skipped: true }, 'p');
+  assert.match(html, /^<div><span class="badge muted">skip<\/span> /);
+  assert.match(html, /\(m\) — operator disabled — not probed<\/div>$/);
+  assert.ok(!html.includes('badge err') && !html.includes('HTTP') && !html.includes('ms'), html);
+  // A skipped row without a reason still explains itself; the reason is escaped.
+  assert.match(routeTestLineHTML({ provider: 'p', model: 'm', skipped: true }, 'p'), /— operator disabled<\/div>$/);
+  assert.match(routeTestLineHTML({ provider: 'p', model: 'm', skipped: true, reason: '<off>' }, 'p'), /— &lt;off&gt;/);
+});

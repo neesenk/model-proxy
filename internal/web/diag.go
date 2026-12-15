@@ -132,7 +132,8 @@ func (s *AdminService) Replay(ctx context.Context, id, providerName string) (Rep
 // <model>`. Config and provider implementations are captured once from
 // ProbeRuntime (single RuntimeSnapshot per request), and each target uses
 // upstreamproxy.ProviderTransport(provCfg.ProxyURL). Per-target failures are
-// data (ok:false + reason), never aborts.
+// data (ok:false + reason), never aborts. A target the operator disabled is
+// out of rotation and is never probed: it comes back as a skipped data row.
 func (s *AdminService) TestRoute(ctx context.Context, model string) (RouteTestResult, error) {
 	if model == "" {
 		return RouteTestResult{}, NewHTTPError(http.StatusBadRequest, "model is required")
@@ -148,11 +149,21 @@ func (s *AdminService) TestRoute(ctx context.Context, model string) (RouteTestRe
 	}
 	sorted := append([]configdomain.RouteTarget(nil), targets...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Priority < sorted[j].Priority })
+	// One projection of the operator override for the whole run: a target
+	// disabled mid-run is still skipped, one re-enabled mid-run waits for the
+	// next test — never a probe decided target by target against fresh reads.
+	disabled := s.disabledModelOverrides()
 
 	result := RouteTestResult{Model: model, Results: []RouteTestTarget{}}
 	timeout := cfg.Scheduling.Timeout()
 	for _, target := range sorted {
 		entry := RouteTestTarget{Provider: target.Provider, Model: target.Model}
+		if targetOperatorDisabled(disabled, target.Provider, target.Model) {
+			entry.Skipped = true
+			entry.Reason = "operator disabled — not probed"
+			result.Results = append(result.Results, entry)
+			continue
+		}
 		provCfg, ok := cfg.Providers[target.Provider]
 		if !ok {
 			entry.Reason = "provider not in config"

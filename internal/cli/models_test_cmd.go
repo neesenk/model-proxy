@@ -6,15 +6,19 @@ import (
 	"model-proxy/internal/display"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/probe"
 	"model-proxy/internal/routing"
+	runtimewire "model-proxy/internal/runtime/wirecap"
 )
 
 // CmdTest implements `model-proxy test <model>`: probe each route target once.
+// A target the operator disabled is out of rotation and is never probed: it
+// prints a skip line and the exit code follows the targets that were probed.
 func CmdTest(args []string) {
 	cfg := LoadCmdConfig(args)
 	model := Positional(args)
@@ -27,8 +31,14 @@ func CmdTest(args []string) {
 		fmt.Fprintf(os.Stderr, "%s no route for model %q; available routes: %s\n", display.Red("✗"), model, cfg.RouteNames())
 		os.Exit(1)
 	}
-	anyOK := false
+	disabled := operatorDisabledOverrides()
+	anyOK, probed := false, 0
 	for _, t := range targets {
+		if routeTargetOperatorDisabled(disabled, t) {
+			fmt.Printf("%s %s → %s (%s) — operator disabled, skipped\n", display.Dim("–"), model, t.Provider, t.Model)
+			continue
+		}
+		probed++
 		ok, status, reason, latency := probeRouteTarget(cfg, t)
 		lat := latency.Round(time.Millisecond)
 		if ok {
@@ -44,9 +54,37 @@ func CmdTest(args []string) {
 			fmt.Printf("%s %s → %s (%s) — %s (%s)\n", display.Red("✗"), model, t.Provider, t.Model, display.Truncate(reason, 120), lat)
 		}
 	}
+	if probed == 0 {
+		fmt.Fprintf(os.Stderr, "%s every target of %q is operator-disabled — nothing to test\n", display.Red("✗"), model)
+		os.Exit(1)
+	}
 	if !anyOK {
 		os.Exit(1)
 	}
+}
+
+// operatorDisabledOverrides is the offline view of the operator override for
+// `test <model>`: disabled_models.json under the command home — the store the
+// daemon seeds its Manager from and `models refresh` reads
+// (SplitDisabledModelIDs). An unreadable file degrades to "none disabled".
+func operatorDisabledOverrides() map[string][]string {
+	entries, err := runtimewire.LoadDisabledModelsFile(runtimewire.DisabledModelsPathForHome(HomeDir()))
+	if err != nil {
+		return nil
+	}
+	return entries
+}
+
+// routeTargetOperatorDisabled mirrors scheduling's TargetDisabled on the
+// detached override: the target's model is listed under the target's own
+// provider key or — for a pool virtual key ("name#id") — under the parent's
+// config-level key.
+func routeTargetOperatorDisabled(entries map[string][]string, t configdomain.RouteTarget) bool {
+	if slices.Contains(entries[t.Provider], t.Model) {
+		return true
+	}
+	parent := poolParent(t.Provider)
+	return parent != t.Provider && slices.Contains(entries[parent], t.Model)
 }
 
 // testTargetsFor resolves the probe target list for an exposed model from the

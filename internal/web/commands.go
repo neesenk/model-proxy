@@ -384,6 +384,31 @@ type accountProbeResult struct {
 	latency    time.Duration
 }
 
+// accountProbeModel picks the model the account test names: the first model
+// the operator has NOT disabled, in RouteModelsForProvider order (the
+// provider's sorted model set) and then the models: list. A disabled model is
+// never routed or exposed, so probing it says nothing about what the account
+// serves, and it spends a real upstream request on a model taken out of
+// rotation. The entries that apply to ONE account are the provider's own key
+// and that account's virtual key ("name#id") — the pair scheduling's
+// TargetDisabled consults; a sibling account's entry does not apply, since
+// this account still routes the model. allDisabled reports that models exist
+// but every one is disabled, for the caller's error message.
+func accountProbeModel(cfg *configdomain.Config, name, id string, prov configdomain.Provider, disabled map[string][]string) (model string, allDisabled bool) {
+	account := name + "#" + id
+	for _, candidate := range append(routing.RouteModelsForProvider(cfg, name), prov.Models...) {
+		if candidate == "" {
+			continue
+		}
+		if targetOperatorDisabled(disabled, account, candidate) {
+			allDisabled = true
+			continue
+		}
+		return candidate, false
+	}
+	return "", allDisabled
+}
+
 // accountProbe runs a one-shot upstream probe using config and implementation
 // references captured by exactly one runtime snapshot. Reload may proceed while
 // credential files are checked or the network request is in flight, but the
@@ -422,16 +447,15 @@ func (s *AdminService) accountProbe(ctx context.Context, name, id string) (accou
 	}
 	key := name + "#" + id
 
-	model := ""
-	if models := routing.RouteModelsForProvider(cfg, name); len(models) > 0 {
-		model = models[0]
-	} else if len(prov.Models) > 0 {
-		model = prov.Models[0]
-	}
+	model, allDisabled := accountProbeModel(cfg, name, id, prov, s.disabledModelOverrides())
 	if model == "" {
+		msg := fmt.Sprintf("%s has no model to probe (no route targets it and its models: list is empty)", name)
+		if allDisabled {
+			msg = fmt.Sprintf("%s has no model to probe (every model is operator-disabled)", name)
+		}
 		return accountProbeResult{}, &accountProbeError{
 			kind: accountProbeMissingModel,
-			msg:  fmt.Sprintf("%s has no model to probe (no route targets it and its models: list is empty)", name),
+			msg:  msg,
 		}
 	}
 	impl := providers[key]

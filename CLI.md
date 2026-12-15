@@ -961,15 +961,15 @@ Takeover
 test <model> [--config PATH]
 ```
 
-逻辑（`internal/cli/models_test_cmd.go` 的 `CmdTest`）：离线解析 `<model>` 的路由目标（生效路由表 = 推导聚合 + 显式 routes 覆盖，按 priority 升序），对**每个**目标由 `probeRouteTarget` 调用 `internal/probe.Exchange` 发一次真实最小上游请求（复用 `models refresh` 的 per-provider base/path/auth 接线）。不查询/不改动运行态。
+逻辑（`internal/cli/models_test_cmd.go` 的 `CmdTest`）：离线解析 `<model>` 的路由目标（生效路由表 = 推导聚合 + 显式 routes 覆盖，按 priority 升序），对**每个**目标由 `probeRouteTarget` 调用 `internal/probe.Exchange` 发一次真实最小上游请求（复用 `models refresh` 的 per-provider base/path/auth 接线）。不查询/不改动运行态。**operator 禁用的目标不探测**：`disabled_models.json` 里该 target 的 provider 键（池化虚拟键则连同其父名）列出该模型时——与调度 `TargetDisabled` 同一对键——只打印 skip 行、不发请求。
 
 ### stdout（每目标一行）
 
-成功：`✓ <MODEL> → <PROVIDER> (<UPSTREAM_MODEL>) — HTTP <CODE> (<LATENCY>)`（绿）。失败：`✗ <MODEL> → <PROVIDER> (<UPSTREAM_MODEL>) — HTTP <CODE>: <REASON> (<LATENCY>)`（红，有上游响应时）或 `✗ … — <REASON> (<LATENCY>)`（无上游响应，如 build/auth/网络错误，不显示伪造的 `HTTP 0`）。
+成功：`✓ <MODEL> → <PROVIDER> (<UPSTREAM_MODEL>) — HTTP <CODE> (<LATENCY>)`（绿）。失败：`✗ <MODEL> → <PROVIDER> (<UPSTREAM_MODEL>) — HTTP <CODE>: <REASON> (<LATENCY>)`（红，有上游响应时）或 `✗ … — <REASON> (<LATENCY>)`（无上游响应，如 build/auth/网络错误，不显示伪造的 `HTTP 0`）。跳过：`– <MODEL> → <PROVIDER> (<UPSTREAM_MODEL>) — operator disabled, skipped`（暗色；禁用目标不探测）。
 
 ### 退出码
 
-0 = 至少一个目标 2xx；1 = 全部失败（或无路由）。无路由时 stderr `✗ no route for model "<MODEL>"; available routes: <ROUTE,…>` + exit 1。
+0 = 至少一个目标 2xx；1 = 全部失败（或无路由）。无路由时 stderr `✗ no route for model "<MODEL>"; available routes: <ROUTE,…>` + exit 1。全部目标都被禁用时没有可测对象：stderr `✗ every target of "<MODEL>" is operator-disabled — nothing to test` + exit 1。
 
 ---
 

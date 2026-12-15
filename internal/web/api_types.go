@@ -745,7 +745,9 @@ type ReplayResult struct {
 	LatencyMs int64  `json:"latency_ms"`
 }
 
-// RouteTestTarget is one probed route target of a `test <model>` run.
+// RouteTestTarget is one route target of a `test <model>` run: a real probe
+// (ok/status/latency), or — when the operator disabled the target — a skipped
+// row: no request was sent, ok is false and reason says why.
 type RouteTestTarget struct {
 	Provider   string `json:"provider"`
 	Model      string `json:"model"`
@@ -753,10 +755,12 @@ type RouteTestTarget struct {
 	HTTPStatus int    `json:"http_status"`
 	Reason     string `json:"reason,omitempty"`
 	LatencyMs  int64  `json:"latency_ms"`
+	Skipped    bool   `json:"skipped,omitempty"`
 }
 
-// RouteTestResult is the POST /api/routes/test response: one real upstream
-// probe per route target of an exposed model, in scheduling (priority) order.
+// RouteTestResult is the POST /api/routes/test response: one row per route
+// target of an exposed model, in scheduling (priority) order — a real upstream
+// probe, or a skipped row for an operator-disabled target.
 type RouteTestResult struct {
 	Model   string            `json:"model"`
 	Results []RouteTestTarget `json:"results"`

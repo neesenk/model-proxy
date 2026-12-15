@@ -537,7 +537,7 @@ playwright 缓存 → 系统安装）加载真实 `/ui/`。
   chat 历史 “N earlier turns” 首次展开才解析渲染）、点击族（Accounts provider 导航）、
   **mutation 族**（Takeover 页真实 takeover/restore 闭环〔沙箱 HOME 里的伪 claude 配置被
   改写并逐字节恢复〕与确认对话框范围/子集预览、Requests 详情
-  replay 条一次性 force-provider 重答、Schedule 卡 route test 逐 target 探测、Models 区
+  replay 条一次性 force-provider 重答、Schedule 卡 route test 逐 target 探测〔含 operator-disabled target 的灰色 skip 行，经 fetch 注入〕、Models 区
   catalog refresh 打进程内 stub 的 models.dev）、渲染族（各 tab 空态）、**并发门禁族**（对
   `/api/status` 打桩注入带上限的 health 条目：饱和目标在 Schedule 卡是 `route-node busy` 且
   `text-decoration: none`、熔断目标仍划删除线；Providers 卡饱和行出 Freeze + Clear cap 而非

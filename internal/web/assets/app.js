@@ -26,7 +26,7 @@ import {
   verdictBadge, modelCapMatrix, visibleModelRows, providerCapsSummary, providerNames,
   providerBusy, concurrencyUsage, concurrencyNote, providerRowActions, routeDownState,
   accountProviderKey, splitProviderKey, providerDisplayName,
-  credentialBannerHTML,
+  credentialBannerHTML, routeTestLineHTML,
   catalogMatchHTML, catalogMatchEditorHTML, parseModelLines, mergeFetchedModels, providerDeleteSummary, mutationWarningMessage, aliasRowHTML, providerModelsEditorHTML,
   providerSettingsEditorHTML, providerSettingsDiff, proxyFailureHint,
   settingsDiff, settingsRestartKeys, configSummaryHTML, TOKEN_RANGES, tokensRangeQuery, tokenRangeLabel,
@@ -6163,12 +6163,7 @@ async function testRouteTargets(card, route, btn) {
   host.innerHTML = routeTestResults.get(route).html;
   try {
     const res = await apiPost('/api/routes/test', { model: route });
-    const lines = (res.results || []).map((t) => {
-      const badge = t.ok ? '<span class="badge ok">✓</span>' : '<span class="badge err">✗</span>';
-      const status = t.http_status ? `HTTP ${t.http_status}` : '';
-      const reason = t.reason ? ` — ${esc(t.reason)}` : '';
-      return `<div>${badge} <span class="mono" title="${esc(t.provider)}">${esc(displayProvider(t.provider))}</span> (${esc(t.model)}) ${status}${reason} <span class="hint">${fmtNum(t.latency_ms)} ms</span></div>`;
-    }).join('');
+    const lines = (res.results || []).map((t) => routeTestLineHTML(t, displayProvider(t.provider))).join('');
     routeTestResults.set(route, { html: lines || '<span class="hint">no targets</span>', busy: false });
   } catch (e) {
     routeTestResults.set(route, { html: `<span class="msg err">${esc((e && e.message) || String(e))}</span>`, busy: false });

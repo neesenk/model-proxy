@@ -1296,6 +1296,42 @@ test('status 页 schedule route test 与 models catalog refresh (mutation 族)',
   await ctx.ev(`document.querySelector('[data-test-route="m1"]').click()`);
   await ctx.waitFor('route test probes ok', () => ctx.ev(
     `(document.querySelector('[data-test-result-for="m1"]') || {}).innerHTML?.includes('HTTP 200')`));
+  // An operator-disabled target is never probed: POST /api/routes/test answers
+  // it as a skipped row (ok:false + skipped:true, no status/latency) and the
+  // card must render a muted skip row, not a red ✗. The row is injected at the
+  // fetch seam — the sandbox route has a single target, and disabling it hides
+  // the route from the card.
+  await ctx.ev(`(() => {
+    window.__origFetch = window.fetch;
+    window.fetch = (url, ...rest) => {
+      if (String(url).endsWith('/api/routes/test')) {
+        return Promise.resolve(new Response(JSON.stringify({ model: 'm1', results: [
+          { provider: 'dummy', model: 'm1', ok: false, http_status: 0, reason: 'operator disabled — not probed', latency_ms: 0, skipped: true },
+        ] }), { headers: { 'content-type': 'application/json' } }));
+      }
+      return window.__origFetch(url, ...rest);
+    };
+  })()`);
+  try {
+    await ctx.ev(`document.querySelector('[data-test-route="m1"]').click()`);
+    await ctx.waitFor('skipped route test row', () => ctx.ev(
+      `!!document.querySelector('[data-test-result-for="m1"] .badge.muted')`));
+    const skippedRow = await ctx.ev(`(() => {
+      const host = document.querySelector('[data-test-result-for="m1"]');
+      return {
+        err: host.querySelectorAll('.badge.err').length,
+        ok: host.querySelectorAll('.badge.ok').length,
+        muted: host.querySelectorAll('.badge.muted').length,
+        text: host.textContent.replace(/\\s+/g, ' ').trim(),
+      };
+    })()`);
+    assert.deepEqual({ err: skippedRow.err, ok: skippedRow.ok, muted: skippedRow.muted }, { err: 0, ok: 0, muted: 1 },
+      `skipped target must render one muted badge and no verdict badge (got ${JSON.stringify(skippedRow)})`);
+    assert.match(skippedRow.text, /^skip .+ \(m1\) — operator disabled — not probed$/, 'skipped row text');
+  } finally {
+    await ctx.ev(`window.fetch = window.__origFetch; delete window.__origFetch;`);
+  }
+  assert.deepEqual(await ctx.pageErrors(), [], 'skipped route test row must not raise JS errors');
 
   await ctx.ev(`document.querySelector('[data-section="models"]').click()`);
   await ctx.waitFor('catalog refresh button', () => ctx.ev(`!!document.querySelector('[data-catalog-refresh]')`));

@@ -422,3 +422,64 @@ func TestModelsRefreshRetryRoundReportsItsOwnProgress(t *testing.T) {
 		t.Fatalf("final = %+v, want both models kept and nothing pending", final)
 	}
 }
+
+// TestModelsRefreshDisabledModelIsNeverProbed locks the operator-disable
+// contract on the daemon refresh: a disabled model draws no probe in a default
+// OR a forced refresh, stays in the model list unconditionally and carries its
+// stored verdict into the replaced matrix (the CLI twin pins the same rule in
+// TestCheckProviderModels_DisabledNotProbed). The 2026-12-14 refresh report
+// mistook the twelve retried models for disabled rows — they were dropped
+// models outside the table; this test is the evidence that disabled rows
+// cannot be probed.
+func TestModelsRefreshDisabledModelIsNeverProbed(t *testing.T) {
+	var offHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), `"model":"off"`) {
+			offHits.Add(1)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	configFile := writeRefreshConfig(t, srv.URL, "live, off")
+	cfg := refreshTestConfig(srv.URL, []string{"live", "off"})
+	h := newRefreshHarness(t, cfg, configFile, &refreshFakeProv{fetched: []string{"live", "off"}})
+	// A pending transient leg on the disabled model: were it probed, the retry
+	// chain would pick it up too.
+	stored := runtimewire.ModelProtocols{
+		Chat: runtimewire.Yes, Anthropic: runtimewire.No,
+		Responses: runtimewire.Unknown, ResponsesCause: runtimewire.ModelLegTransient,
+	}
+	inner := h.service.ports.ModelRefreshRuntime
+	h.service.ports.ModelRefreshRuntime = func(name string) ModelRefreshRuntime {
+		runtime := inner(name)
+		runtime.Disabled = map[string]bool{"off": true}
+		runtime.StoredModelCaps = func(model string) (runtimewire.ModelProtocols, bool) {
+			return stored, model == "off"
+		}
+		return runtime
+	}
+
+	for _, force := range []bool{false, true} {
+		immediate, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", force)
+		if err != nil || job == nil {
+			t.Fatalf("PrepareModelsRefresh(force=%v) = job %v, err %v", force, job, err)
+		}
+		if immediate.Total != 1 {
+			t.Fatalf("force=%v candidates = %d, want 1 (the enabled model only)", force, immediate.Total)
+		}
+		if err := job.Run(context.Background()); err != nil {
+			t.Fatalf("job.Run(force=%v): %v", force, err)
+		}
+		if final := job.Result(); !reflect.DeepEqual(final.Kept, []string{"live", "off"}) {
+			t.Fatalf("force=%v kept = %v, want the disabled model to ride along", force, final.Kept)
+		}
+		matrix, _ := h.replacedMatrix()
+		if got, ok := matrix["off"]; !ok || got != stored {
+			t.Fatalf("force=%v replaced verdict for the disabled model = %+v, %v; want its stored verdict carried as-is %+v", force, got, ok, stored)
+		}
+	}
+	if got := offHits.Load(); got != 0 {
+		t.Fatalf("the disabled model was probed %d time(s); disabled models are never probed", got)
+	}
+}

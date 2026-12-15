@@ -51,7 +51,7 @@ Status 5s（整页重渲染，双门）、Analytics 30s（仅 live 窗口——1
 
 **Schedule 卡 per-route Test**（`testRouteTargets`，`test <model>` 的行内版）：route-head
 的 Test 按钮对 `POST /api/routes/test`，结果逐 target 一行（✓/✗ 徽章 + provider(model) +
-HTTP 状态 + reason + 延迟）渲染在该 route 块内 `.route-test-result`；**原地更新不重建
+HTTP 状态 + reason + 延迟）渲染在该 route 块内 `.route-test-result`；operator 禁用的 target（后端 `skipped:true`，不探测）是灰色 `skip` 徽章 + reason，无状态/延迟（行渲染在 `pure.js routeTestLineHTML`）；**原地更新不重建
 Schedule 卡**（整卡重渲染会打断其他 route 进行中的测试态）。
 
 **并发饱和读作 busy**（Status→Providers 卡与 Schedule 卡）：上游按同时 in-flight 请求数限量

@@ -4737,3 +4737,22 @@ export function mergeFetchedModels(fetched, checkedById, manualText) {
   }
   return out;
 }
+
+// routeTestLineHTML renders one row of a route test (POST /api/routes/test,
+// the web twin of `model-proxy test <model>`): a ✓/✗ badge with status,
+// reason and latency — or, for a target the operator disabled (skipped:true,
+// never probed), a muted skip row carrying the reason and no status or
+// latency: nothing failed, the target is simply out of rotation, so it must
+// not read as a red ✗. providerLabel is the display name of row.provider
+// (the caller resolves it; the raw key stays in the title attribute).
+export function routeTestLineHTML(row, providerLabel) {
+  const t = row || {};
+  const name = `<span class="mono" title="${esc(t.provider)}">${esc(providerLabel)}</span> (${esc(t.model)})`;
+  if (t.skipped) {
+    return `<div><span class="badge muted">skip</span> ${name} — ${esc(t.reason || 'operator disabled')}</div>`;
+  }
+  const badge = t.ok ? '<span class="badge ok">✓</span>' : '<span class="badge err">✗</span>';
+  const status = t.http_status ? `HTTP ${t.http_status}` : '';
+  const reason = t.reason ? ` — ${esc(t.reason)}` : '';
+  return `<div>${badge} ${name} ${status}${reason} <span class="hint">${fmtNum(t.latency_ms)} ms</span></div>`;
+}
