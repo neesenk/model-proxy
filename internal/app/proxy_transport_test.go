@@ -235,8 +235,39 @@ func TestPooledTransportReuse(t *testing.T) {
 		if tr.IdleConnTimeout != upstreamIdleConnTimeout || tr.TLSHandshakeTimeout != upstreamTLSHandshakeTimeout {
 			t.Errorf("%s timeouts = idle:%v tls:%v, want idle:%v tls:%v", name, tr.IdleConnTimeout, tr.TLSHandshakeTimeout, upstreamIdleConnTimeout, upstreamTLSHandshakeTimeout)
 		}
-		if tr.ForceAttemptHTTP2 || tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
-			t.Errorf("%s HTTP/2 not disabled: ForceAttemptHTTP2=%v TLSNextProto=%v", name, tr.ForceAttemptHTTP2, tr.TLSNextProto)
+		if tr.ForceAttemptHTTP2 || tr.Protocols == nil || !tr.Protocols.HTTP1() || tr.Protocols.HTTP2() {
+			t.Errorf("%s HTTP/2 not disabled: ForceAttemptHTTP2=%v Protocols=%v", name, tr.ForceAttemptHTTP2, tr.Protocols)
 		}
+	}
+}
+
+func TestNewUpstreamTransportNegotiatesHTTP1AgainstHTTP2Server(t *testing.T) {
+	var seenProto atomic.Value
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenProto.Store(r.Proto)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	// Exercise the transport against an HTTP/2-capable TLS server: ALPN must
+	// negotiate HTTP/1.1 (never HTTP/2 frames parsed by an HTTP/1.x reader).
+	tr := newUpstreamTransport(nil)
+	tr.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	tr.TLSClientConfig.NextProtos = nil // simulate clean cert trust without overriding ALPN
+
+	resp, err := (&http.Client{Transport: tr}).Get(srv.URL)
+	if err != nil {
+		t.Fatalf("GET over HTTP/1.1 transport against H2 TLS server failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Fatalf("status=%d body=%q, want 200 ok", resp.StatusCode, body)
+	}
+	if got, _ := seenProto.Load().(string); got != "HTTP/1.1" {
+		t.Fatalf("negotiated protocol = %q, want HTTP/1.1", got)
 	}
 }

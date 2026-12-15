@@ -7,7 +7,6 @@
 package app
 
 import (
-	"crypto/tls"
 	"net/http"
 	"time"
 
@@ -30,17 +29,23 @@ const (
 //     reusing half-closed sockets and triggering unexpected-EOF fast-fails;
 //   - 20s TLSHandshakeTimeout to tolerate VPN/TUN jitter without premature 10s
 //     handshakes timing out;
-//   - HTTP/1.1 per-stream isolation (ForceAttemptHTTP2=false, empty
-//     TLSNextProto) so an upstream gateway's periodic HTTP/2 connection reset
-//     or PROTOCOL_ERROR cannot kill 4-15 concurrent in-flight SSE streams at once.
+//   - HTTP/1.1 per-stream isolation (Protocols=HTTP1 only, fresh TLSClientConfig
+//     so any ALPN NextProtos=["h2","http/1.1"] already mutated onto
+//     http.DefaultTransport is not inherited) so an upstream gateway's periodic
+//     HTTP/2 connection reset or PROTOCOL_ERROR cannot kill multiple concurrent
+//     in-flight SSE streams at once.
 func newUpstreamTransport(proxyFunc upstreamproxy.ProxyFunc) *http.Transport {
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 256
 	transport.MaxIdleConnsPerHost = 100
 	transport.IdleConnTimeout = upstreamIdleConnTimeout
 	transport.TLSHandshakeTimeout = upstreamTLSHandshakeTimeout
+	transport.TLSClientConfig = nil
+	transport.TLSNextProto = nil
 	transport.ForceAttemptHTTP2 = false
-	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	transport.Protocols = &protocols
 	transport.Proxy = proxyFunc
 	return transport
 }
