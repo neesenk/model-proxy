@@ -390,3 +390,48 @@ func TestExecutorConcurrency429UnderStatedCapHoldsTheAccount(t *testing.T) {
 		t.Errorf("in flight = %d after the leg; want the holder alone", state.inflight)
 	}
 }
+
+// TestExecutorAqpFrequencyLimitWithCompanyStaysATimeCooldown: 2026-12-15
+// 11:40:52 compass answered 120 s after dispatch with 429 `429005` — a model
+// frequency limit in its own words. One other request was running on the
+// account at dispatch, so the vantage-point rule read the 429 as concurrency
+// and lowered aqp's cap to 1; seventeen minutes of thin traffic were not
+// enough to probe it back up, the load moved to two step-plan accounts, both
+// saturated, and two requests were answered 429 when their slot budget ran
+// out. A 429 that the vendor's translator proves to be a frequency limit
+// keeps the timed cooldown whatever else was in flight: the leg carries the
+// 429, the account gets no cap, and serve.log names no cap change.
+func TestExecutorAqpFrequencyLimitWithCompanyStaysATimeCooldown(t *testing.T) {
+	logs := r6CaptureLogs(t)
+	state := &inflightState{}
+	state.hold(t, 1) // one other request runs on the account, as at 11:38:51
+	body := `{"message":"{\"error\":{\"type\":\"rate_limit_error\",\"code\":\"429005\",\"message\":\"Requests exceed the current model 4000 rate limit. Please reduce the request frequency or contact Tencent Cloud support to request a higher limit.\",\"message_zh\":\"请求超过当前模型的 4000 限流阈值，请降低访问频率或联系腾讯云售后申请更高限额。\",\"source\":\"gateway\",\"request_id\":\"585e0f09-1a2e-4b46-939e-426045276d4b\"}}\n","retcode":42900}`
+	doer := &sequenceDoer{responses: []*http.Response{testResponse(http.StatusTooManyRequests, body)}}
+	attempt := streamingGateAttemptSpeaking(t, dialect(provider.AqpErrorTranslator{}))
+
+	before := time.Now()
+	result := (Executor{Client: doer, State: state}).Execute(attempt)
+	after := time.Now()
+	if result.Committed || result.Outcome != OutcomeRateLimited || result.AttemptStatus != http.StatusTooManyRequests {
+		t.Fatalf("result = %+v; want an uncommitted rate-limited leg carrying the 429", result)
+	}
+	if result.Concurrency {
+		t.Errorf("result = %+v; a frequency limit is not a concurrency refusal", result)
+	}
+	if len(state.notes) != 0 || state.cap != 0 {
+		t.Errorf("concurrency notes = %+v, cap = %d; want no cap learned (the 429 cost the account 17 minutes at cap 1)", state.notes, state.cap)
+	}
+	if state.rateLimits != 1 || state.rateLimitDecision.Kind != RateLimitTransient || state.rateLimitDecision.ConcurrencyInflight != 0 {
+		t.Errorf("cooldowns = %d (%+v); want exactly one transient time horizon and no inferred concurrency", state.rateLimits, state.rateLimitDecision)
+	}
+	backoff := attempt.Runtime().Scheduling.RateBackoff()
+	if until := state.rateLimitDecision.Until; until.Before(before.Add(backoff)) || until.After(after.Add(backoff)) {
+		t.Errorf("cooldown until %v; want rate_limit_backoff (%v) from the 429", until, backoff)
+	}
+	if strings.Contains(logs.String(), "concurrency cap lowered") {
+		t.Errorf("serve.log must not name a cap change:\n%s", logs.String())
+	}
+	if state.inflight != 1 {
+		t.Errorf("in flight = %d after the leg; want the holder alone", state.inflight)
+	}
+}

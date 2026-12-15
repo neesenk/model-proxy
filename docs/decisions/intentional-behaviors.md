@@ -98,6 +98,7 @@
 82. **models refresh：默认刷新复用已配置且有完整可用缓存的模型，只探新模型、缺缓存、有瞬态未结论腿或本次从 `/models` 新下架的模型（`--force` / Shift+点击才全量重探）**（2026-12-14，用户指出上一次探测过的模型结果应缓存而非重复探测）—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 83. **落在已声明上限之下的并发拒绝是容量不是失败：账号按递增间隔短暂停派，请求不计重试轮次、只受等空位时间预算约束**（2026-12-15，12-14 日检）—— `docs/architecture/routing-and-failure.md`「并发上限（在途门禁）」
 84. **reload 沿用 aqp 已 mint 的 key：同名账号、同一 mint 端点就把旧实例手里的 key 交给重建的实例（保留原 mint 时刻），不再在请求路径同步换新或提前重新换新**（2026-12-15，12-14 日检）—— `docs/backend-contracts.md`「compass 网关契约（实测）」
+85. **上游转发连接只用 HTTP/1.1：每条在途流独占一条连接，HTTP/2 连接被重置不再连带掐断同连接上的其它流；空闲 30 秒回收、TLS 握手上限 20 秒**（2026-12-16，12-15 日检）—— `docs/architecture/routing-and-failure.md`「连接类快失败先重派再计数」
 
 ## 专题段落
 

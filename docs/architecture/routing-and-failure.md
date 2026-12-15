@@ -136,6 +136,23 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   `circuit_cooldown` 与半开探针；一次成功清掉两条计数。两条计数互不叠加：5 次拒绝不会让 1 次
   失败变成「差一点开路」。
 - **连接类快失败先重派再计数**（`provider.IsFastFailConnError`，决策 49）：`unexpected EOF`/`EOF`/`ECONNRESET`/`EPIPE`/`ECONNREFUSED`/`EADDRNOTAVAIL` 这类错误先在同一 target 上重派一次（新连接）；判据只看错误种类、不看耗时——等首字节数十秒后连接才被对端关闭同样重派（12-03 全日 169 次，重派前的等待样本 6–65s），那段等待留在本跳的计时里（见「跳的计时起点是首次派发」）。`EADDRNOTAVAIL` 是**本端**杀死已建立连接的形态：macOS 在连接的本地地址离开接口时（默认网卡切换、DHCP 换址、TUN 适配器重建）让它的 read 返回 `can't assign requested address`——12-04 18:08–18:22 的本机网络链事故里 92 条腿属此类，其中 18:18:43/18:20:04 两波落在网络恢复之后、新连接立即可用；它与对端 RST/EOF 同属"外部路径抖动杀死旧连接、新连接能通"，不该按上游硬失败计熔断。重派成功记 success、首跳**不**记失败。对外网络（代理链回收、LB 滚动）一次事件杀 N 条在途连接是常态噪音，重派把它从熔断视野里滤掉；超时不重派（时间预算已烧掉，重试等于翻倍等待），客户端断开照旧 `OutcomeClientGone`。重派不占 401 refresh 的 retry slot。**服务端主动 GOAWAY 同属快失败**：HTTP/2 网关按 stream 预算优雅回收连接（实测 compass 周期性 `LastStreamID≈2000, ErrCode=NO_ERROR`），`http.Client.Do` 层面浮出的 GOAWAY 意味着本 stream id 已过 LastStreamID——服务端从未处理该请求，同 target 重派不是重复请求（net/http 的 goAwayError 未导出，按稳定错误文案识别）。**本端传输强制关闭 HTTP/2 连接同属快失败**：同一连接上另一个流的请求体写失败（死连接上的 `broken pipe`）会让 net/http 关掉整条 ClientConn，其余在途流在收到响应头之前以 `http2: client connection force closed via ClientConn.Close` 失败——它们是同一条死连接的连带，不是各自独立的 provider 失败（12-07 12:35:09：一条 broken pipe 旁的 7 条腿曾被各记一次熔断并各付一跳 failover）；错误值同样未导出，按稳定文案识别。已 commit 的响应 body 中途断流不在此列（commit 后无法重派）。
+- **上游转发连接只用 HTTP/1.1**（`internal/app` 的 `newUpstreamTransport`，决策 85，2026-12-15 日检）：转发管线
+  每个上游 `http.Client` 的 Transport 都由这一个构造器产出（按生效代理身份池化）——`http.Protocols` 只开
+  HTTP/1、`TLSClientConfig` 置空重建、`ForceAttemptHTTP2` 关、`TLSNextProto` 清空，所以 ClientHello 不提供
+  `h2`，每条在途流独占一条 TCP+TLS 连接；连接池每主机 100 条空闲（全局 256）、`IdleConnTimeout` 30 秒、
+  `TLSHandshakeTimeout` 20 秒。动机：HTTP/2 连接被重置时，复用在同一条连接上的流一起死——12-15 aqp 有
+  117 条已提交的流以 `stream error … PROTOCOL_ERROR; received from peer` 被掐断（31 条在首个 data 行
+  之前；另有 1 跳在提交前被重置、照常 failover），最大一秒 13 条（04:43:45、18:19:43），EOF 形态的整批
+  清场同一秒最多 22 条（05:28:49），每条都是一笔客户端可见的失败或半截应答。换成 HTTP/1.1 后
+  （12-16 00:50–07:00 的窗口）PROTOCOL_ERROR 归零、同一秒的断流至多 1 条。取舍：并发
+  流不再复用单条连接，突发开始时多付握手——每主机 100 条的暖连接池接住稳态；30 秒空闲回收低于常见的
+  上游 LB keepalive，避免复用半关闭的连接吃到 `unexpected EOF` 快失败；握手超时放宽到 20 秒以容忍
+  TUN/VPN 抖动（12-15 02:55 有一条 10 秒整的 TLS handshake timeout 腿）。上文 GOAWAY / `ClientConn.Close`
+  两支快失败判据保留不动（判据在 executor，不依赖转发 Transport 的协议）；非转发的出站调用（配额、
+  登录、定价，`internal/upstreamproxy`）照常协商 HTTP/2。在 `http.DefaultTransport` 的克隆上用空
+  `TLSNextProto` 禁用 HTTP/2 是假禁用（`docs/engineering/pitfalls.md` 条目 54）。锁定测试
+  `internal/app/proxy_transport_test.go`（`TestNewUpstreamTransportNegotiatesHTTP1AgainstHTTP2Server`：
+  以 DefaultTransport 已带 h2 ALPN 为前提，对支持 HTTP/2 的 TLS 服务端协商出 HTTP/1.1）。
 - **跳的计时起点是首次派发**（`forward.AttemptDTO.Started`，2026-12-04）：同一 target 内的 in-place retry——连接快失败重派、401 刷新、剥参/缩图/developer-role 改写/thinking 自适应——不另起一跳，调用方等过了每一次尝试。已提交行的 `latency_ms`/`ttft_ms`、serve.log 请求行的耗时与 stats 的 LAT（上游响应头到达）/TTFT/duration 样本都从本跳**首次**派发起算，与失败腿「该跳的墙钟耗时」同一口径（此前 `Started` 在 executor 每次循环重置：12-03 一笔首跳停顿 60s 后 `unexpected EOF`、重派成功的 aqp 请求落档 51s / TTFT 30s，首跳停顿不进任何时延样本；全日 169 次重派）。唯一按**最后**一次派发计的是客户端写入的尾宽限预算（`clientWriteDeadline`：配置的超时减去重试已花的时间）。**取舍**（决策 71）：TTFT 延迟样本看到的是调用方真实等到的首 token 时间，而快失败本身仍不记失败、不进熔断（决策 49 不变）；LAT（上游响应头到达）与 TTFT 同源起算，两条均值在重试请求上仍可比；不回填历史——旧行的 `latency_ms`/`ttft_ms` 与旧桶保持原样。此前失败腿早已按整跳墙钟落档（forward 在 Execute 之前记 `hopStarted`），成功的一跳却不是，同一事件两处口径不同。锁定测试：`internal/forward/executor_hop_clock_test.go`、`internal/app/forward_first_byte_test.go`。
 - **熔断需要 streak 持续**（`circuit_persist`，默认 6s，`"0"` 关闭）：连续失败除了达到 `circuit_threshold`，还必须**跨至少 persist 窗口**才开熔断——"N 连败"从"N 次尝试碰噪音"升级为"N 次新鲜连接确认不可达持续了一段时间"。persist 只延迟**新请求**不再考虑该 provider 的时刻；单个请求的 failover 照旧立即发生，重派后的失败也照常计数。成功重置 streak 起点与计数。动机（决策 49）：IDC 语义的「N 连败即熔断」隐含两个对外网络不成立的假设——连接失败≈独立观察（代理链回收、LB 滚动一次杀 N 条在途连接是常态噪音），一次失败=一次事件（同毫秒的 N 个 EOF 会被读成 N 个独立死亡证据，几连败就秒开熔断、级联把流量打到别的目标）。重派与persist 门槛两层都**不改**单请求 failover 语义。锁定测试 `internal/forward/executor_test.go`（`TestExecutorRedispatchesFastFailConnThen200` 等四条、`TestExecutorRedispatchesHTTP2ForceCloseThen200`）、`internal/runtime/manager_health_test.go`（`TestRecordFailurePersistGate*`，fake clock）。
 - **客户端取消不计熔断**：调用方断开（`exchange.Request.Context()` 取消，
@@ -733,7 +750,11 @@ provider：照常 failover（换一家策略不同的 provider 可能可服务�
 4xx 一般不在此例：内容无关的普通 4xx 走原样 commit 路径（无冷却无
 failover），带证据的 403/400 另按配额、模型拒绝或账号归因（见上文各节）。例外是厂商翻译器明确翻成
 `content_refusal` 的 4xx（如 step-plan 的 451 `censorship_blocked`）：同样归属于请求内容而非账号——
-有下一候选时无责 failover（不记熔断、不记失败指标、不触发冷却），末候选原样 commit 上游 451 给客户端。
+有下一候选时无责 failover（不记熔断、不记失败指标、不触发冷却），末候选原样 commit 上游 451 给客户端
+（12-15 的 04:33:06、17:06:25、19:52:04 三笔都停在抽到它的首选候选上）。锁定测试 `internal/forward` 的
+`TestExecutor451ContentRefusalFailsOverAndLastCommits`、`internal/provider` 的 `TestStepPlanTranslateError`，
+`internal/app` 的 `TestForward_ContentRefusal451FailsOverE2E`（真实链路 + 请求日志腿；换掉厂商翻译器后
+同一字节是普通 4xx）。
 
 ## 方言改写重试
 
@@ -803,7 +824,8 @@ operator 冻结（frozen）的兄弟也在这份集合里，但它**没有恢复
   `internal/runtime` 的 `TestTakeInflightSlotGatesOnLearnedCap`、`TestConcurrencyCapProbesUpAfterFullOccupancySuccesses`、
   `TestReleaseInflightSlotNoVerdictLeavesProbeStreak`、`TestWaitInflightSlotWakesWhenASlotFrees`、
   `TestInflightOutcomeMapsOntoTheLedger`，`internal/forward` 的 `TestExecutorSkipsSaturatedAccountBeforeDispatch`、
-  `TestExecutorConcurrency429TeachesLimitInsteadOfCooldown`，`internal/routing` 的 `TestDecideFailureSaturation`，
+  `TestExecutorConcurrency429TeachesLimitInsteadOfCooldown`、`TestExecutorAqpFrequencyLimitWithCompanyStaysATimeCooldown`
+  （派发时有同伴、但厂商翻译器明证是频率限频的 429 保持时间冷却、不推断上限），`internal/routing` 的 `TestDecideFailureSaturation`，
   `internal/forward` 的 `TestServeAllSaturatedWaitsForASlotThenCommits`，`internal/app` 的
   `TestForward_SaturatedAccountIsSkippedWithoutUpstreamCall`、`TestForward_AllTargetsSaturatedWaitsForASlot`、
   `TestForward_PinDispatchesIntoASaturatedAccount`、`TestForward_PinnedHopFailureWaitsForASlotLikeAnyOtherRequest`（决策 53）；等空位的时间预算——

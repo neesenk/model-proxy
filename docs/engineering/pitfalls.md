@@ -370,6 +370,24 @@
     `ttft_ms` 联接可以还原每个账号每一时刻的在途数，与闸门判满时的数量对不上时，差额就是没有
     已提交行的在途请求（断连后留下的腿不落终态行）。
 
+54. **在 `http.DefaultTransport` 的克隆上用空 `TLSNextProto` 禁用 HTTP/2 是假禁用；只查字段的测试
+    证明不了协商结果**（2026-12-16，12-15 日检后的上线事故）：net/http 第一次配置 HTTP/2 时
+    （进程里第一次 `http.DefaultTransport.Clone()` 就会触发——`internal/upstreamproxy` 的包级
+    Transport 在 init 时克隆它）会把 DefaultTransport **自己的** `TLSClientConfig` 改写成
+    `NextProtos: ["h2","http/1.1"]`，`Clone()` 再把这份配置原样交给副本；拨号时 `addTLS` 直接用副本的
+    `TLSClientConfig` 发 ALPN，不看 `TLSNextProto`。于是「`TLSNextProto = map{}` + `ForceAttemptHTTP2 =
+    false`」的副本仍然提供 `h2`，服务端按 HTTP/2 应答，副本却按 HTTP/1.x 读——
+    `HTTP/1.x transport connection broken: malformed HTTP response "\x00\x00\x12\x04…"`（SETTINGS 帧）。
+    12-16 00:48:35 上线的第一版就这样：aqp 与两个 step-plan 账号各连败三次、熔断开路，2 分钟内 6 笔
+    请求终态 502。**做法**：禁用 HTTP/2 用 `http.Protocols` 显式只开 HTTP/1，并把 `TLSClientConfig`
+    置空重建，不继承 DefaultTransport 的那份（`internal/app` 的 `newUpstreamTransport`，决策 85）。
+    **测试教训**：同一次提交里的回归测试先断言 `len(TLSNextProto) == 0`——字段对了、线上照坏；改写后的
+    行为测试又把副本的 `TLSClientConfig` 整份换成测试 CA 的配置（`NextProtos` 一并清空），恰好抹掉
+    事故的触发条件，对坏版本照样通过。锁定测试必须保住生产前提再量行为：
+    `TestNewUpstreamTransportNegotiatesHTTP1AgainstHTTP2Server` 先确认 DefaultTransport 已带 h2 ALPN、
+    再只注入测试 CA（不动 `NextProtos`），对支持 HTTP/2 的 TLS 服务端断言协商出 HTTP/1.1——它对
+    坏版本以生产报错原文变红。验证回归测试时把修复临时拿掉看它红不红，红的原因要和生产现象对得上。
+
 ## 回归要求
 
 - 每个陷阱应有测试或明确的测试缺口。

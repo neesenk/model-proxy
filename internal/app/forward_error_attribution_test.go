@@ -19,6 +19,43 @@ import (
 	"model-proxy/internal/web"
 )
 
+// vendorRig is one route whose targets answer, in priority order, with given
+// responders; they are named a, b, … by position and are served by the
+// provider speaks builds — a vendor's wording means something only on that
+// vendor. drain flushes the request log so its rows can be queried.
+type vendorRig struct {
+	proxy *Proxy
+	ups   []*fakeUpstream
+	dir   string
+	drain func()
+	send  func() (int, string)
+}
+
+func newVendorRig(t *testing.T, speaks func(string) provider.Provider, responders ...http.HandlerFunc) vendorRig {
+	t.Helper()
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{},
+		Routes:    map[string][]configdomain.RouteTarget{},
+	}
+	ups := make([]*fakeUpstream, 0, len(responders))
+	for i, respond := range responders {
+		name := string(rune('a' + i))
+		ups = append(ups, newFakeUpstream(t, respond))
+		cfg.Providers[name] = configdomain.Provider{OpenAIBaseURL: ups[i].srv.URL, Provider: testProviderID}
+		cfg.Routes["m1"] = append(cfg.Routes["m1"], configdomain.RouteTarget{Provider: name, Model: "m1", Priority: i + 1})
+	}
+	proxy, dir, drain := newReqLogProxy(t, cfg)
+	for i := range responders {
+		name := string(rune('a' + i))
+		proxy.providers[name] = speaks(name)
+	}
+	server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
+	t.Cleanup(server.Close)
+	return vendorRig{proxy: proxy, ups: ups, dir: dir, drain: drain, send: func() (int, string) {
+		return post(t, server.URL+"/v1/chat/completions", `{"model":"m1","messages":[{"role":"user","content":"ping"}]}`)
+	}}
+}
+
 // TestForward_BodyProvenQuotaFailsOverE2E pins the body-proven quota path end
 // to end, through the real handler and request log (contract:
 // docs/architecture/routing-and-failure.md 「错误翻译协议」 and 「普通转发的
@@ -63,48 +100,12 @@ func TestForward_BodyProvenQuotaFailsOverE2E(t *testing.T) {
 		},
 	}
 
-	type rig struct {
-		proxy *Proxy
-		ups   []*fakeUpstream
-		dir   string
-		drain func()
-		send  func() (int, string)
-	}
-	// newRig builds one route whose targets answer, in priority order, with
-	// the given responders; they are named a, b, … by position and served by
-	// the provider speaks builds. drain flushes the request log so its rows
-	// can be queried.
-	newRig := func(t *testing.T, speaks func(string) provider.Provider, responders ...http.HandlerFunc) rig {
-		t.Helper()
-		cfg := &configdomain.Config{
-			Providers: map[string]configdomain.Provider{},
-			Routes:    map[string][]configdomain.RouteTarget{},
-		}
-		ups := make([]*fakeUpstream, 0, len(responders))
-		for i, respond := range responders {
-			name := string(rune('a' + i))
-			ups = append(ups, newFakeUpstream(t, respond))
-			cfg.Providers[name] = configdomain.Provider{OpenAIBaseURL: ups[i].srv.URL, Provider: testProviderID}
-			cfg.Routes["m1"] = append(cfg.Routes["m1"], configdomain.RouteTarget{Provider: name, Model: "m1", Priority: i + 1})
-		}
-		proxy, dir, drain := newReqLogProxy(t, cfg)
-		for i := range responders {
-			name := string(rune('a' + i))
-			proxy.providers[name] = speaks(name)
-		}
-		server := httptest.NewServer(http.HandlerFunc(proxy.Handler))
-		t.Cleanup(server.Close)
-		return rig{proxy: proxy, ups: ups, dir: dir, drain: drain, send: func() (int, string) {
-			return post(t, server.URL+"/v1/chat/completions", `{"model":"m1","messages":[{"role":"user","content":"ping"}]}`)
-		}}
-	}
-
 	// assertLogEvidence checks the request log after drain for two answered
 	// requests: exactly two 200 rows from provider b — the first with a's hop
 	// folded in, the second without any hop (a was cooled by then) — and
 	// exactly one leg record holding that hop's observed 402 and the upstream
 	// error body.
-	assertLogEvidence := func(t *testing.T, r rig, denial string) {
+	assertLogEvidence := func(t *testing.T, r vendorRig, denial string) {
 		t.Helper()
 		idx, err := requestlog.OpenIndex(r.dir, "")
 		if err != nil {
@@ -157,7 +158,7 @@ func TestForward_BodyProvenQuotaFailsOverE2E(t *testing.T) {
 	for _, denial := range denials {
 		t.Run(denial.name, func(t *testing.T) {
 			t.Run("fails over, cools the account, and the next request skips it", func(t *testing.T) {
-				r := newRig(t, denial.speaks, staticResponder(http.StatusPaymentRequired, denial.body), staticResponder(http.StatusOK, fallback))
+				r := newVendorRig(t, denial.speaks, staticResponder(http.StatusPaymentRequired, denial.body), staticResponder(http.StatusOK, fallback))
 				for i := 0; i < 2; i++ {
 					code, body := r.send()
 					if code != http.StatusOK || !strings.Contains(body, "fallback") {
@@ -197,7 +198,7 @@ func TestForward_BodyProvenQuotaFailsOverE2E(t *testing.T) {
 			})
 
 			t.Run("last candidate answers the rate-limit terminal, not the raw 402", func(t *testing.T) {
-				r := newRig(t, denial.speaks, staticResponder(http.StatusPaymentRequired, denial.body))
+				r := newVendorRig(t, denial.speaks, staticResponder(http.StatusPaymentRequired, denial.body))
 				code, body := r.send()
 				if code != http.StatusTooManyRequests || !strings.Contains(body, "rate-limited") {
 					t.Errorf("status = %d body = %q, want the proxy's 429 rate-limit terminal (the denial is not passed through)", code, body)
@@ -212,7 +213,7 @@ func TestForward_BodyProvenQuotaFailsOverE2E(t *testing.T) {
 	// 「错误翻译协议」).
 	t.Run("a vendor's wording is read only on that vendor", func(t *testing.T) {
 		neutral := func(key string) provider.Provider { return &testProv{key: key} }
-		r := newRig(t, neutral, staticResponder(http.StatusPaymentRequired, stepPlanCredit), staticResponder(http.StatusOK, fallback))
+		r := newVendorRig(t, neutral, staticResponder(http.StatusPaymentRequired, stepPlanCredit), staticResponder(http.StatusOK, fallback))
 		code, body := r.send()
 		if code != http.StatusPaymentRequired || body != stepPlanCredit {
 			t.Fatalf("status = %d body = %q, want the raw 402 committed as-is", code, body)
@@ -363,6 +364,124 @@ func TestForward_Upstream403AttributionE2E(t *testing.T) {
 		}
 		if got := accountFailures(r.proxy, "a"); got != 1 {
 			t.Errorf("account failures for a = %d, want 1", got)
+		}
+	})
+}
+
+// TestForward_ContentRefusal451FailsOverE2E pins the 2026-12-15 step-plan
+// censorship refusals end to end (04:33:06, 17:06:25, 19:52:04), through the
+// real handler and request log (contract: docs/architecture/
+// routing-and-failure.md 「模型级失败」, docs/backend-contracts.md StepFun).
+// step-plan answered 451 {"error":{"message":"The content you provided or
+// machine outputted is blocked.","type":"censorship_blocked"}} while the
+// route's other accounts served the same model, and each one went to the
+// client as a terminal 451 — the first candidate that drew it was treated as
+// the request's answer. The refusal is about the request, not the account:
+// with a sibling left the request fails over to it, and the refusing account
+// is neither cooled nor ticked; the last candidate passes the 451 through. The
+// leg keeps the upstream's answer for the operator.
+func TestForward_ContentRefusal451FailsOverE2E(t *testing.T) {
+	const (
+		blocked  = `{"error":{"message":"The content you provided or machine outputted is blocked.","type":"censorship_blocked"}}`
+		fallback = `{"choices":[{"message":{"role":"assistant","content":"fallback"}}]}`
+	)
+	// The refusing account speaks step-plan's dialect; a vendor's wording is
+	// read only there.
+	stepPlan := func(key string) provider.Provider {
+		return dialectProv(key, provider.StepPlanErrorTranslator{})
+	}
+	// assertNotBenched checks that the account carries no cooldown, no open
+	// circuit and no failure streak — a content refusal blamed nobody.
+	assertNotBenched := func(t *testing.T, r vendorRig, provider string) {
+		t.Helper()
+		now := time.Now()
+		if health, ok := r.proxy.runtimeState.Dashboard(now).Providers[provider]; ok &&
+			(health.RateLimitedUntil.After(now) || health.CircuitOpenUntil.After(now) || health.ConsecutiveFailures != 0) {
+			t.Errorf("%s was benched by a content refusal: %+v", provider, health)
+		}
+		if r.proxy.modelLocked(provider, "m1", now) {
+			t.Errorf("model locked on %s: a content refusal must not lock (provider, model)", provider)
+		}
+		if m := r.proxy.metrics.Snapshot()[counters.PMKey{Provider: provider, Model: "m1"}]; m.Failures != 0 {
+			t.Errorf("failure metric for %s = %d, want 0", provider, m.Failures)
+		}
+	}
+
+	t.Run("a sibling serves the request; the refusal is nobody's fault", func(t *testing.T) {
+		r := newVendorRig(t, stepPlan, staticResponder(http.StatusUnavailableForLegalReasons, blocked), staticResponder(http.StatusOK, fallback))
+		code, body := r.send()
+		if code != http.StatusOK || !strings.Contains(body, "fallback") {
+			t.Fatalf("status = %d body = %s, want the sibling target's 200", code, body)
+		}
+		if a, b := r.ups[0].hits(), r.ups[1].hits(); a != 1 || b != 1 {
+			t.Errorf("hits = %d/%d, want 1/1", a, b)
+		}
+		assertNotBenched(t, r, "a")
+		if m := r.proxy.metrics.Snapshot()[counters.PMKey{Provider: "a", Model: "m1"}]; m.Failovers != 1 {
+			t.Errorf("failovers for a = %d, want 1", m.Failovers)
+		}
+
+		// The answered row is completed at response-body Close inside the
+		// post-copy commit path; wait for the commit metric (recorded right
+		// after) so drain flushes it.
+		waitUntil(t, "commit metric for the answered request", func() bool {
+			return r.proxy.metrics.Snapshot()[counters.PMKey{Provider: "b", Model: "m1"}].Requests >= 1
+		})
+		r.drain()
+		idx, err := requestlog.OpenIndex(r.dir, "")
+		if err != nil {
+			t.Fatalf("open index: %v", err)
+		}
+		defer idx.Close()
+		summaries, _, err := idx.SummariesWithFacets(requestlog.Filter{})
+		if err != nil {
+			t.Fatalf("query summaries: %v", err)
+		}
+		if len(summaries) != 1 {
+			t.Fatalf("list rows = %+v, want exactly the answered row (leg folded)", summaries)
+		}
+		row := summaries[0]
+		if row.AttemptOnly || row.Status != http.StatusOK || row.Provider != "b" {
+			t.Errorf("list row = attempt_only:%v status:%d provider:%q, want the sibling's 200", row.AttemptOnly, row.Status, row.Provider)
+		}
+		if len(row.FailedHops) != 1 || row.FailedHops[0].Provider != "a" || row.FailedHops[0].Status != http.StatusUnavailableForLegalReasons || row.FailedHops[0].Attempt != 0 {
+			t.Errorf("failed_hops = %+v, want a's 451 folded in", row.FailedHops)
+		}
+		legs := 0
+		for _, record := range allRecords(t, r.dir) {
+			if !record.AttemptOnly {
+				continue
+			}
+			legs++
+			if record.Provider != "a" || record.Status != http.StatusUnavailableForLegalReasons || record.ResponseBody != blocked {
+				t.Errorf("leg record = provider %q status %d body %q, want a's 451 and the upstream error body", record.Provider, record.Status, record.ResponseBody)
+			}
+		}
+		if legs != 1 {
+			t.Errorf("leg records = %d, want 1", legs)
+		}
+	})
+
+	t.Run("last candidate passes the 451 through, still nobody's fault", func(t *testing.T) {
+		r := newVendorRig(t, stepPlan, staticResponder(http.StatusUnavailableForLegalReasons, blocked))
+		code, body := r.send()
+		if code != http.StatusUnavailableForLegalReasons || body != blocked {
+			t.Errorf("status = %d body = %q, want the upstream 451 passed through as-is", code, body)
+		}
+		assertNotBenched(t, r, "a")
+	})
+
+	// The other half of the contract: off its vendor the very bytes are an
+	// ordinary 4xx — the forward path reads no vendor's wording itself.
+	t.Run("a vendor's wording is read only on that vendor", func(t *testing.T) {
+		neutral := func(key string) provider.Provider { return &testProv{key: key} }
+		r := newVendorRig(t, neutral, staticResponder(http.StatusUnavailableForLegalReasons, blocked), staticResponder(http.StatusOK, fallback))
+		code, body := r.send()
+		if code != http.StatusUnavailableForLegalReasons || body != blocked {
+			t.Fatalf("status = %d body = %q, want the raw 451 committed as-is", code, body)
+		}
+		if a, b := r.ups[0].hits(), r.ups[1].hits(); a != 1 || b != 0 {
+			t.Errorf("hits = %d/%d, want 1/0: an unproven 451 is the client's answer, not a reason to fail over", a, b)
 		}
 	})
 }

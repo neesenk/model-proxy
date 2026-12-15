@@ -1,11 +1,13 @@
 package app
 
 import (
+	"crypto/tls"
 	"io"
 	configdomain "model-proxy/internal/config"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -241,6 +243,18 @@ func TestPooledTransportReuse(t *testing.T) {
 	}
 }
 
+// TestNewUpstreamTransportNegotiatesHTTP1AgainstHTTP2Server pins the 2026-12-16
+// 00:48 deploy. That build emptied TLSNextProto on a clone of
+// http.DefaultTransport and still offered "h2" in ALPN: the stdlib's HTTP/2
+// setup rewrites DefaultTransport's own TLSClientConfig to
+// NextProtos ["h2","http/1.1"] the first time it is cloned (upstreamproxy's
+// package-level transport does so at init), Clone hands that list to the
+// copy, and the dial offers it verbatim. Both vendors then answered in HTTP/2
+// frames to an HTTP/1.x reader — `malformed HTTP response "\x00\x00\x12\x04…"`
+// — three chains burned every account and the circuits they opened refused
+// three more requests. The list the construction decides on is the behavior;
+// a test that overwrites it proves nothing (the first version of this test
+// did, and passed against the broken build).
 func TestNewUpstreamTransportNegotiatesHTTP1AgainstHTTP2Server(t *testing.T) {
 	var seenProto atomic.Value
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -252,15 +266,28 @@ func TestNewUpstreamTransportNegotiatesHTTP1AgainstHTTP2Server(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 
-	// Exercise the transport against an HTTP/2-capable TLS server: ALPN must
-	// negotiate HTTP/1.1 (never HTTP/2 frames parsed by an HTTP/1.x reader).
+	// The production trigger: http.DefaultTransport already carries the h2
+	// ALPN list that a clone of it inherits.
+	defaults := http.DefaultTransport.(*http.Transport)
+	_ = defaults.Clone()
+	if defaults.TLSClientConfig == nil || !slices.Contains(defaults.TLSClientConfig.NextProtos, "h2") {
+		t.Fatalf("precondition lost: http.DefaultTransport TLSClientConfig = %+v, want an h2 ALPN offer for the clone to inherit", defaults.TLSClientConfig)
+	}
+
 	tr := newUpstreamTransport(nil)
-	tr.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	tr.TLSClientConfig.NextProtos = nil // simulate clean cert trust without overriding ALPN
+	// Trust the test server's CA without touching the ALPN list the
+	// construction decided on (no config stays a bare one; an inherited list
+	// keeps its NextProtos).
+	roots := srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{RootCAs: roots}
+	} else {
+		tr.TLSClientConfig.RootCAs = roots
+	}
 
 	resp, err := (&http.Client{Transport: tr}).Get(srv.URL)
 	if err != nil {
-		t.Fatalf("GET over HTTP/1.1 transport against H2 TLS server failed: %v", err)
+		t.Fatalf("GET over the upstream transport against an HTTP/2-capable TLS server failed: %v", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
