@@ -56,7 +56,7 @@ serve.log（`log_level: info`）：换新成功落 `[provider=<name>] key refres
 
 启动时的模型协议探测（`docs/architecture/routing-and-failure.md`）同样经 `AuthHeaders` 取 key，与本循环共用同一次换新、受同一个 5 秒等待上界约束。
 
-锁定测试：`internal/provider/aqp_key_refresh_test.go`（请求不等换新、后台换新、失败保留旧 key、single flight 与上界、stop 取消）、`internal/app/provider_key_refresh_test.go`（启动即换新、按 TTL 再换、关停取消在途换新、跟随 reload、日志、认证应答 body/message 不落日志）、`internal/config/aqp_key_ttl_test.go`（默认值、校验）、`internal/providerbuild` 的 `TestBuildProvidersPassesTheAqpKeyTTLToTheProvider`（接线与两处默认值相等）、`internal/provider/aqp_key_reload_test.go`（同端点沿用并保留年龄；异端点、新实例已有 key、旧实例无 key、异类 provider 都不沿用）、`internal/app/reload_minted_key_test.go`（真实 reload 之后重建的 provider 不再换新）。
+锁定测试：`internal/provider/aqp_key_refresh_test.go`（请求不等换新、后台换新、失败保留旧 key、single flight 与上界、stop 取消；以及同端点沿用并保留年龄、异端点/新实例已有 key/旧实例无 key/异类 provider 都不沿用）、`internal/app/provider_key_refresh_test.go`（启动即换新、按 TTL 再换、关停取消在途换新、跟随 reload、日志、认证应答 body/message 不落日志）、`internal/config/aqp_key_ttl_test.go`（默认值、校验）、`internal/providerbuild` 的 `TestBuildProvidersPassesTheAqpKeyTTLToTheProvider`（接线与两处默认值相等）、`internal/app/reload_test.go`（`TestReload_CarriesTheMintedKeyToTheRebuiltProvider`：真实 reload 之后重建的 provider 不再换新）。
 
 **预算耗尽**（2026-12-01 00:03:05 线上实测一例）：`/compass-api/v1/chat/completions` 答 **402** `{"retcode":40200,"message":"Project: <project_id>, no available budget"}`（无 reset hint、无 Retry-After；同账号下一笔即 200——瞬时与持续耗尽同一形态）。`provider.AqpErrorTranslator`（错误翻译协议，见 `docs/architecture/routing-and-failure.md`）把这一形态翻成限频（quota），公共层据此按配额耗尽分类（默认 `quota_cooldown`）+ failover，腿带观测到的 402 与上游错误体；规则见 `docs/architecture/routing-and-failure.md` 的限频冷却清单，取舍见同文「基本路由语义」（决策 66）。
 

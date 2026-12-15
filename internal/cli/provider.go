@@ -264,17 +264,6 @@ func runRemove(args, pos []string, stdin io.Reader, stdout, stderr io.Writer) in
 		return 1
 	}
 	entry, exists := cfg.Providers[name]
-	if ignoredID, ignored := cfg.IgnoredProviders[name]; !exists && ignored {
-		// A stored provider whose provider_id this build removed: it is
-		// already ignored at load; any provider mutation drops it from
-		// provider.json (MutateProviders' tombstone purge).
-		if err := configdomain.MutateProviders(cfgPath, configdomain.ProviderStorePath(), func(map[string]configdomain.Provider) error { return nil }); err != nil {
-			_, _ = fmt.Fprintf(stderr, "✗ remove provider: %v\n", err)
-			return 1
-		}
-		_, _ = fmt.Fprintf(stdout, "✓ removed provider %s (provider_id=%s is no longer supported)\n", name, ignoredID)
-		return 0
-	}
 	if !exists {
 		_, _ = fmt.Fprintf(stderr, "✗ unknown provider %q; available: %s\n", name, cfg.ProviderNames())
 		return 1

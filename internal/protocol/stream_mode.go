@@ -2,7 +2,6 @@ package protocol
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -60,7 +59,6 @@ var (
 	sseDataPrefix  = []byte("data:")
 	sseEventPrefix = []byte("event:")
 	sseDoneLiteral = []byte("[DONE]")
-	jsonNullBytes  = []byte("null")
 )
 
 func parseRawWireSSEWithWarn(raw []byte, warn bool) ([]rawWireSSEEvent, error) {
@@ -272,43 +270,10 @@ func aggregateResponsesSSE(events []rawWireSSEEvent) ([]byte, error) {
 	return sonic.Marshal(response)
 }
 
-type chatSSEChunk struct {
-	ID                string          `json:"id"`
-	Model             string          `json:"model"`
-	Created           json.RawMessage `json:"created"`
-	SystemFingerprint string          `json:"system_fingerprint"`
-	Usage             json.RawMessage `json:"usage"`
-	Error             json.RawMessage `json:"error"`
-	Choices           []chatSSEChoice `json:"choices"`
-}
-
-type chatSSEChoice struct {
-	FinishReason json.RawMessage `json:"finish_reason"`
-	Delta        struct {
-		Content          string            `json:"content"`
-		ReasoningContent string            `json:"reasoning_content"`
-		ToolCalls        []chatSSEToolCall `json:"tool_calls"`
-	} `json:"delta"`
-}
-
-type chatSSEToolCall struct {
-	Index    int    `json:"index"`
-	ID       string `json:"id"`
-	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-	} `json:"function"`
-}
-
 type chatSSEToolAccum struct {
 	id   string
 	name string
 	args strings.Builder
-}
-
-func nonNullRaw(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) > 0 && !bytes.Equal(trimmed, jsonNullBytes)
 }
 
 func aggregateChatSSE(events []rawWireSSEEvent) ([]byte, error) {
@@ -316,68 +281,69 @@ func aggregateChatSSE(events []rawWireSSEEvent) ([]byte, error) {
 	message := map[string]any{"role": "assistant"}
 	var content, reasoning strings.Builder
 	var tools map[int]*chatSSEToolAccum
-	var finish json.RawMessage
-	var chunk chatSSEChunk
+	var finish any
 	for _, event := range events {
 		if bytes.Equal(event.data, sseDoneLiteral) {
 			continue
 		}
-		chunk = chatSSEChunk{}
-		if sonic.Unmarshal(event.data, &chunk) != nil {
-			// One field of an unexpected JSON type must not discard the whole
-			// chunk (its finish_reason/usage/tool_calls): fall back to a
-			// lenient map decode that skips only the odd field.
-			if !chatChunkLenient(event.data, &chunk) {
-				continue
-			}
+		var payload map[string]any
+		if sonic.Unmarshal(event.data, &payload) != nil || payload == nil {
+			continue
 		}
-		if nonNullRaw(chunk.Error) {
+		if payload["error"] != nil {
 			// Object AND string forms ({"error":"rate limited"}): either way the
 			// stream terminated with an upstream error — never aggregate a
 			// "successful" response around it.
 			return nil, fmt.Errorf("chat stream terminated with an error")
 		}
-		if chunk.ID != "" {
-			out["id"] = chunk.ID
+		if id := strOpt(payload["id"]); id != "" {
+			out["id"] = id
 		}
-		if chunk.Model != "" {
-			out["model"] = chunk.Model
+		if model := strOpt(payload["model"]); model != "" {
+			out["model"] = model
 		}
-		if nonNullRaw(chunk.Created) {
-			out["created"] = chunk.Created
+		if payload["created"] != nil {
+			out["created"] = payload["created"]
 		}
-		if chunk.SystemFingerprint != "" {
-			out["system_fingerprint"] = chunk.SystemFingerprint
+		if fp := strOpt(payload["system_fingerprint"]); fp != "" {
+			out["system_fingerprint"] = fp
 		}
-		if nonNullRaw(chunk.Usage) {
-			out["usage"] = chunk.Usage
+		if payload["usage"] != nil {
+			out["usage"] = payload["usage"]
 		}
-		if len(chunk.Choices) == 0 {
+		choices := anySlice(payload["choices"])
+		if len(choices) == 0 {
 			continue
 		}
-		choice := &chunk.Choices[0]
-		if nonNullRaw(choice.FinishReason) {
-			finish = choice.FinishReason
+		choice := asMap(choices[0])
+		if choice["finish_reason"] != nil {
+			finish = choice["finish_reason"]
 		}
-		content.WriteString(choice.Delta.Content)
-		reasoning.WriteString(choice.Delta.ReasoningContent)
-		for i := range choice.Delta.ToolCalls {
-			tc := &choice.Delta.ToolCalls[i]
+		delta := asMap(choice["delta"])
+		content.WriteString(strOpt(delta["content"]))
+		reasoning.WriteString(strOpt(delta["reasoning_content"]))
+		for _, rawCall := range anySlice(delta["tool_calls"]) {
+			call := asMap(rawCall)
+			if call == nil {
+				continue
+			}
 			if tools == nil {
 				tools = map[int]*chatSSEToolAccum{}
 			}
-			current := tools[tc.Index]
+			idx := intOf(call["index"])
+			current := tools[idx]
 			if current == nil {
 				current = &chatSSEToolAccum{}
-				tools[tc.Index] = current
+				tools[idx] = current
 			}
-			if tc.ID != "" {
-				current.id = tc.ID
+			if id := strOpt(call["id"]); id != "" {
+				current.id = id
 			}
-			if tc.Function.Name != "" {
-				current.name = tc.Function.Name
+			fn := asMap(call["function"])
+			if name := strOpt(fn["name"]); name != "" {
+				current.name = name
 			}
-			current.args.WriteString(tc.Function.Arguments)
+			current.args.WriteString(strOpt(fn["arguments"]))
 		}
 	}
 	if content.Len() > 0 {
@@ -409,94 +375,11 @@ func aggregateChatSSE(events []rawWireSSEEvent) ([]byte, error) {
 		}
 		message["tool_calls"] = calls
 	}
-	if len(finish) == 0 {
+	if finish == nil {
 		return nil, fmt.Errorf("chat stream ended without finish_reason")
 	}
 	out["choices"] = []map[string]any{{"index": 0, "message": message, "finish_reason": finish}}
 	return sonic.Marshal(out)
-}
-
-// chatChunkLenient fills chunk from a map decode of data, keeping every field
-// whose JSON type matches and skipping the rest. false when data is not a
-// JSON object at all.
-func chatChunkLenient(data []byte, chunk *chatSSEChunk) bool {
-	var payload map[string]any
-	if sonic.Unmarshal(data, &payload) != nil || payload == nil {
-		return false
-	}
-	*chunk = chatSSEChunk{}
-	rawOf := func(v any) json.RawMessage {
-		if v == nil {
-			return nil
-		}
-		b, err := sonic.Marshal(v)
-		if err != nil {
-			return nil
-		}
-		return b
-	}
-	chunk.ID = strOpt(payload["id"])
-	chunk.Model = strOpt(payload["model"])
-	chunk.Created = rawOf(payload["created"])
-	chunk.SystemFingerprint = strOpt(payload["system_fingerprint"])
-	chunk.Usage = rawOf(payload["usage"])
-	chunk.Error = rawOf(payload["error"])
-	choices := anySlice(payload["choices"])
-	if len(choices) == 0 {
-		return true
-	}
-	choice := asMap(choices[0])
-	chunk.Choices = make([]chatSSEChoice, 1)
-	c := &chunk.Choices[0]
-	c.FinishReason = rawOf(choice["finish_reason"])
-	delta := asMap(choice["delta"])
-	c.Delta.Content = strOpt(delta["content"])
-	c.Delta.ReasoningContent = strOpt(delta["reasoning_content"])
-	for _, rawCall := range anySlice(delta["tool_calls"]) {
-		call := asMap(rawCall)
-		if call == nil {
-			continue
-		}
-		var tc chatSSEToolCall
-		tc.Index = intOf(call["index"])
-		tc.ID = strOpt(call["id"])
-		fn := asMap(call["function"])
-		tc.Function.Name = strOpt(fn["name"])
-		tc.Function.Arguments = strOpt(fn["arguments"])
-		c.Delta.ToolCalls = append(c.Delta.ToolCalls, tc)
-	}
-	return true
-}
-
-type anthropicDeltaEvent struct {
-	Type  string `json:"type"`
-	Index int    `json:"index"`
-	Delta struct {
-		Type        string `json:"type"`
-		Text        string `json:"text"`
-		Thinking    string `json:"thinking"`
-		Signature   string `json:"signature"`
-		PartialJSON string `json:"partial_json"`
-	} `json:"delta"`
-}
-
-// anthropicDeltaLenient fills ev from a map decode, skipping fields of an
-// unexpected JSON type instead of dropping the whole delta event.
-func anthropicDeltaLenient(data []byte, ev *anthropicDeltaEvent) bool {
-	var payload map[string]any
-	if sonic.Unmarshal(data, &payload) != nil || payload == nil {
-		return false
-	}
-	*ev = anthropicDeltaEvent{}
-	ev.Type = strOpt(payload["type"])
-	ev.Index = intOf(payload["index"])
-	delta := asMap(payload["delta"])
-	ev.Delta.Type = strOpt(delta["type"])
-	ev.Delta.Text = strOpt(delta["text"])
-	ev.Delta.Thinking = strOpt(delta["thinking"])
-	ev.Delta.Signature = strOpt(delta["signature"])
-	ev.Delta.PartialJSON = strOpt(delta["partial_json"])
-	return true
 }
 
 func aggregateAnthropicSSE(events []rawWireSSEEvent) ([]byte, error) {
@@ -527,30 +410,6 @@ func aggregateAnthropicSSE(events []rawWireSSEEvent) ([]byte, error) {
 	}
 	terminal := false
 	for _, event := range events {
-		// Fast path for the 99% hot event: content_block_delta avoids map[string]any.
-		if event.event == "content_block_delta" || bytes.Contains(event.data, []byte(`"content_block_delta"`)) {
-			var ev anthropicDeltaEvent
-			if sonic.Unmarshal(event.data, &ev) != nil && !anthropicDeltaLenient(event.data, &ev) {
-				continue
-			}
-			if firstNonEmpty(ev.Type, event.event) == "content_block_delta" {
-				block := blockAt(ev.Index)
-				switch ev.Delta.Type {
-				case "text_delta":
-					block["type"] = "text"
-					builderFor(textBufs, ev.Index, strOpt(block["text"])).WriteString(ev.Delta.Text)
-				case "thinking_delta":
-					block["type"] = "thinking"
-					builderFor(thinkBufs, ev.Index, strOpt(block["thinking"])).WriteString(ev.Delta.Thinking)
-				case "signature_delta":
-					block["signature"] = strOpt(block["signature"])
-					builderFor(sigBufs, ev.Index, strOpt(block["signature"])).WriteString(ev.Delta.Signature)
-				case "input_json_delta":
-					builderFor(jsonBufs, ev.Index, "").WriteString(ev.Delta.PartialJSON)
-				}
-				continue
-			}
-		}
 		var payload map[string]any
 		if sonic.Unmarshal(event.data, &payload) != nil {
 			continue
@@ -567,6 +426,23 @@ func aggregateAnthropicSSE(events []rawWireSSEEvent) ([]byte, error) {
 				block = map[string]any{}
 			}
 			blocks[intOf(payload["index"])] = block
+		case "content_block_delta":
+			index := intOf(payload["index"])
+			block := blockAt(index)
+			delta := asMap(payload["delta"])
+			switch strOpt(delta["type"]) {
+			case "text_delta":
+				block["type"] = "text"
+				builderFor(textBufs, index, strOpt(block["text"])).WriteString(strOpt(delta["text"]))
+			case "thinking_delta":
+				block["type"] = "thinking"
+				builderFor(thinkBufs, index, strOpt(block["thinking"])).WriteString(strOpt(delta["thinking"]))
+			case "signature_delta":
+				block["signature"] = strOpt(block["signature"])
+				builderFor(sigBufs, index, strOpt(block["signature"])).WriteString(strOpt(delta["signature"]))
+			case "input_json_delta":
+				builderFor(jsonBufs, index, "").WriteString(strOpt(delta["partial_json"]))
+			}
 		case "content_block_stop":
 			index := intOf(payload["index"])
 			if b := jsonBufs[index]; b != nil && b.Len() > 0 {

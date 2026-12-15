@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -10,12 +11,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"model-proxy/internal/accounts"
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/observe/requestlog"
@@ -419,5 +423,219 @@ func TestPullModelsCatalogWarningsRouteThroughLogx(t *testing.T) {
 	}
 	if !regexp.MustCompile(`(?m)^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{6} `).MatchString(out) {
 		t.Fatalf("PullModelsCatalog fallback warning missing timestamp: %q", out)
+	}
+}
+
+// accountProbeUpstream is a probe upstream that records the model each request
+// names and answers 200. probe.Callable is synchronous, so a mutex-guarded
+// slice is the whole ledger.
+func accountProbeUpstream(t *testing.T) (*httptest.Server, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var probed []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		probed = append(probed, req.Model)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), probed...)
+	}
+}
+
+// accountProbeService wires one account ("up#<accountID>") whose operator
+// override projection is overrides (nil = nothing disabled).
+func accountProbeService(t *testing.T, cfg *configdomain.Config, accountID string, overrides map[string][]string) *AdminService {
+	t.Helper()
+	setTestHome(t)
+	if err := accounts.NewStore(accounts.HomeDir()).Save("up", "zhipu", accounts.Pool{Accounts: []accounts.Account{
+		{ID: accountID, APIKey: "k"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	ports := probePorts(cfg, map[string]provider.Provider{"up#" + accountID: fakeProbeImpl{}})
+	ports.DisabledModels = func() map[string][]string { return overrides }
+	return NewAdminService(ports)
+}
+
+// TestProbeAccountSkipsOperatorDisabledModel: the account test names the first
+// model the operator has NOT disabled — a disabled model is never routed or
+// exposed, so probing it says nothing about what the account serves, and it
+// spends a real upstream request on a model taken out of rotation (live
+// 2026-12-14: the model five providers' account test named was disabled).
+// Candidates are the provider's models in RouteModelsForProvider order (its
+// sorted model set), then its models: list.
+func TestProbeAccountSkipsOperatorDisabledModel(t *testing.T) {
+	accountID := accounts.AccountID("zhipu", accounts.Credentials{APIKey: "k"})
+	upstream, probed := accountProbeUpstream(t)
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{
+			"up": {Provider: "zhipu", OpenAIBaseURL: upstream.URL, Models: []string{"a-off", "live"}},
+		},
+	}
+	service := accountProbeService(t, cfg, accountID, map[string][]string{"up": {"a-off"}})
+
+	result, err := service.ProbeAccount(context.Background(), "up", accountID)
+	if err != nil {
+		t.Fatalf("ProbeAccount: %v", err)
+	}
+	if !result.OK || result.Model != "live" {
+		t.Fatalf("probe result = %+v, want the first model that is not disabled (live)", result)
+	}
+	if got := probed(); !reflect.DeepEqual(got, []string{"live"}) {
+		t.Fatalf("upstream probes = %v, want exactly one probe naming live", got)
+	}
+}
+
+// TestProbeAccountEveryModelDisabled: with nothing left to name, the account
+// test answers the existing 400 "no model to probe" class naming the disabled
+// models, instead of falling back to one of them.
+func TestProbeAccountEveryModelDisabled(t *testing.T) {
+	accountID := accounts.AccountID("zhipu", accounts.Credentials{APIKey: "k"})
+	upstream, probed := accountProbeUpstream(t)
+	cfg := &configdomain.Config{
+		Providers: map[string]configdomain.Provider{
+			"up": {Provider: "zhipu", OpenAIBaseURL: upstream.URL, Models: []string{"a-off"}},
+		},
+	}
+	service := accountProbeService(t, cfg, accountID, map[string][]string{"up": {"a-off"}})
+
+	_, err := service.ProbeAccount(context.Background(), "up", accountID)
+	if httpErrorStatus(t, err) != http.StatusBadRequest || !strings.Contains(err.Error(), "operator-disabled") {
+		t.Fatalf("err = %v (status %d), want 400 naming the disabled models", err, httpErrorStatus(t, err))
+	}
+	if got := probed(); len(got) != 0 {
+		t.Fatalf("upstream probes = %v, want none", got)
+	}
+}
+
+// TestProbeAccountDisabledKeyScope pins which disable entries apply to ONE
+// account's test: the provider's own key (it covers every account) and this
+// account's virtual key ("up#<id>") — the pair scheduling's TargetDisabled
+// consults. An entry under a sibling account's virtual key does not apply:
+// this account still routes the model.
+func TestProbeAccountDisabledKeyScope(t *testing.T) {
+	accountID := accounts.AccountID("zhipu", accounts.Credentials{APIKey: "k"})
+	sibling := accounts.AccountID("zhipu", accounts.Credentials{APIKey: "kb"})
+	for _, tc := range []struct {
+		name      string
+		overrides map[string][]string
+		wantModel string
+	}{
+		{"provider key", map[string][]string{"up": {"a-m"}}, "fallback"},
+		{"own virtual key", map[string][]string{"up#" + accountID: {"a-m"}}, "fallback"},
+		{"sibling virtual key", map[string][]string{"up#" + sibling: {"a-m"}}, "a-m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream, probed := accountProbeUpstream(t)
+			cfg := &configdomain.Config{
+				Providers: map[string]configdomain.Provider{
+					"up": {Provider: "zhipu", OpenAIBaseURL: upstream.URL, Models: []string{"a-m", "fallback"}},
+				},
+			}
+			service := accountProbeService(t, cfg, accountID, tc.overrides)
+
+			result, err := service.ProbeAccount(context.Background(), "up", accountID)
+			if err != nil || result.Model != tc.wantModel {
+				t.Fatalf("probe = %+v, err %v; want the first model this account may serve (%s)", result, err, tc.wantModel)
+			}
+			if got := probed(); !reflect.DeepEqual(got, []string{tc.wantModel}) {
+				t.Fatalf("upstream probes = %v, want exactly one probe naming %s", got, tc.wantModel)
+			}
+		})
+	}
+}
+
+// routeTestUpstream is a probe upstream that counts its requests.
+func routeTestUpstream(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+// TestTestRouteSkipsOperatorDisabledTargets: a route target the operator
+// disabled is never probed — it is out of rotation, so the test reports it as
+// a skipped data row (no upstream request) and probes the rest in priority
+// order. A disable keyed by the pool parent covers a virtual-key target, the
+// same pair of keys scheduling consults.
+func TestTestRouteSkipsOperatorDisabledTargets(t *testing.T) {
+	liveUp, liveHits := routeTestUpstream(t)
+	offUp, offHits := routeTestUpstream(t)
+	overrides := map[string][]string{"off": {"m"}}
+	cfg := &configdomain.Config{
+		Listen: "127.0.0.1:1",
+		Providers: map[string]configdomain.Provider{
+			"off":       {Provider: "static", OpenAIBaseURL: offUp.URL, Models: []string{"m"}, Priority: 1},
+			"live":      {Provider: "static", OpenAIBaseURL: liveUp.URL, Models: []string{"m"}, Priority: 2},
+			"pool#less": {Provider: "static", OpenAIBaseURL: offUp.URL, Models: []string{"m"}, Priority: 3},
+		},
+	}
+	service := NewAdminService(Ports{
+		Config: func() *configdomain.Config { return cfg },
+		ProbeRuntime: func() (*configdomain.Config, map[string]provider.Provider) {
+			return cfg, map[string]provider.Provider{"off": &refreshFakeProv{}, "live": &refreshFakeProv{}, "pool#less": &refreshFakeProv{}}
+		},
+		DisabledModels: func() map[string][]string { return overrides },
+	})
+	run := func(route string) RouteTestResult {
+		t.Helper()
+		result, err := service.TestRoute(context.Background(), route)
+		if err != nil {
+			t.Fatalf("TestRoute(%q): %v", route, err)
+		}
+		return result
+	}
+
+	cfg.Routes = map[string][]configdomain.RouteTarget{"m": {
+		{Provider: "off", Model: "m", Priority: 1},
+		{Provider: "live", Model: "m", Priority: 2},
+	}}
+	result := run("m")
+	if len(result.Results) != 2 {
+		t.Fatalf("results = %+v, want one row per target", result.Results)
+	}
+	if skipped := result.Results[0]; skipped.Provider != "off" || !skipped.Skipped || skipped.OK || skipped.HTTPStatus != 0 ||
+		skipped.LatencyMs != 0 || skipped.Reason != "operator disabled — not probed" {
+		t.Fatalf("disabled target row = %+v, want a skipped row with no probe", skipped)
+	}
+	if probed := result.Results[1]; probed.Provider != "live" || probed.Skipped || !probed.OK || probed.HTTPStatus != 200 {
+		t.Fatalf("live target row = %+v, want the real probe", probed)
+	}
+	if got := offHits.Load(); got != 0 {
+		t.Fatalf("the disabled target drew %d upstream request(s); disabled targets are never probed", got)
+	}
+	if got := liveHits.Load(); got != 1 {
+		t.Fatalf("live target requests = %d, want 1", got)
+	}
+
+	// A parent-keyed disable covers the pool virtual target.
+	overrides = map[string][]string{"pool": {"m"}}
+	cfg.Routes = map[string][]configdomain.RouteTarget{"virt": {{Provider: "pool#less", Model: "m", Priority: 1}}}
+	if row := run("virt").Results[0]; row.Provider != "pool#less" || !row.Skipped {
+		t.Fatalf("virtual target under a parent-keyed disable = %+v, want skipped", row)
+	}
+
+	// A disable under a sibling account leaves this account's target alone.
+	overrides = map[string][]string{"pool#other": {"m"}}
+	if row := run("virt").Results[0]; row.Skipped || !row.OK {
+		t.Fatalf("virtual target disabled only for a sibling account = %+v, want probed", row)
+	}
+	if got := offHits.Load(); got != 1 {
+		t.Fatalf("upstream requests via the virtual target = %d, want exactly the sibling-case probe", got)
 	}
 }

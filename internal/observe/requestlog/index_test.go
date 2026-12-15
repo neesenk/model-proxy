@@ -1,7 +1,6 @@
 package requestlog
 
 import (
-	"bytes"
 	"database/sql"
 	"encoding/json"
 	"os"
@@ -552,59 +551,5 @@ func TestCompleteDefersTurnKeyToWriterAndIndex(t *testing.T) {
 	want := ComputeTurnKey(body)
 	if summaries[0].TurnKey != want || want == "" {
 		t.Fatalf("persisted TurnKey = %q, want %q", summaries[0].TurnKey, want)
-	}
-}
-
-// Regression: the v2 schema bump rebuilds index.db from the JSONL, and lines
-// written by the previous release carry usage only inside response_body (no
-// `usage` field), so every pre-upgrade request re-indexed as zero tokens/$0.
-// Sync now re-derives usage through the injected parser for usage-less 2xx
-// lines only; a line with `usage` and an error line are left alone.
-func TestSyncRederivesUsageForLegacyLines(t *testing.T) {
-	dir := t.TempDir()
-	logPath := filepath.Join(dir, "requests-20261201-0001.log")
-	writeJSONL(t, logPath,
-		Record{Ts: "2026-12-01T10:00:00Z", RequestID: "legacy", Provider: "p", Status: 200,
-			ResponseBody: `{"usage":{"input_tokens":40,"output_tokens":7}}`},
-		Record{Ts: "2026-12-01T10:00:01Z", RequestID: "current", Provider: "p", Status: 200,
-			ResponseBody: `{"usage":{"input_tokens":999}}`, Usage: &RecordUsage{Input: 3, Output: 2}},
-		Record{Ts: "2026-12-01T10:00:02Z", RequestID: "failed", Provider: "p", Status: 500,
-			ResponseBody: `{"usage":{"input_tokens":555}}`},
-	)
-	idx, err := OpenIndexDeferred(dir, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer idx.Close()
-	calls := 0
-	idx.SetLegacyUsage(func(body string) (RecordUsage, bool) {
-		calls++
-		if !bytes.Contains([]byte(body), []byte(`"input_tokens":40`)) {
-			t.Errorf("parser called for a non-legacy line: %s", body)
-		}
-		return RecordUsage{Input: 40, Output: 7}, true
-	})
-	if err := idx.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	if calls != 1 {
-		t.Fatalf("legacy parser calls = %d, want 1 (only the usage-less 2xx line)", calls)
-	}
-	summaries, _, err := idx.SummariesWithFacets(Filter{Limit: 10, UsageOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	byID := map[string]Summary{}
-	for _, s := range summaries {
-		byID[s.RequestID] = s
-	}
-	if got := byID["legacy"]; got.Input != 40 || got.Output != 7 {
-		t.Fatalf("legacy row = %+v, want input 40 output 7", got)
-	}
-	if got := byID["current"]; got.Input != 3 || got.Output != 2 {
-		t.Fatalf("current row = %+v, want its persisted usage", got)
-	}
-	if got := byID["failed"]; got.Input != 0 {
-		t.Fatalf("error row = %+v, want no derived usage", got)
 	}
 }

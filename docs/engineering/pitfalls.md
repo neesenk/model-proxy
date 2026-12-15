@@ -34,13 +34,10 @@
     `<config>.lock`（advisory flock，Windows 用 LockFileEx），只阻塞其他写者、从不阻塞读。
 12c. provider 集合只有一条解析规则：`config.ResolveProviders`（provider.json，config.yaml 内联 `providers:` 同名时 yaml 胜出）。
     daemon 加载/reload、CLI 读路径、Web 的 `ConfigDocument`/`ValidateConfig`/raw 保存校验、`presets add` 预览全部经它；
-    写路径 `config.MutateProviders` 在锁内**吸收并剥离**：fn 看到的是解析后的集合，保存到 store 后从 config.yaml
-    删掉 `providers:` 段（文本切除，其余注释逐字保留；失败时返回错误，因为 yaml 副本会在 reload 时盖回）。只读
+    写路径 `config.MutateProviders` 在锁内**吸收并剥离**：fn 看到的是解析后的集合，保存到 store 后经 `yaml.Node` 从 config.yaml
+    删掉 `providers:` 段（其余段落注释保留；失败时返回错误，因为 yaml 副本会在 reload 时盖回）。只读
     store 的写路径会让 `provider rm/set`、`models refresh`、Web 编辑报告成功却被 yaml 副本静默掩盖（2026-12 回归）。
-    `config init` 因此不再把模板的 `providers:` 写进 config.yaml。本版本已移除的 `provider_id`（墓碑表
-    `removedProviderIDs`，当前 `mimo`）在解析时被忽略并给出告警（`Config.IgnoredProviderWarnings`，serve 启动、
-    reload 与 `config check` 打印），而不是让整份配置校验失败——否则升级后 serve、reload 乃至用来修复的 `provider rm` 全部拒绝启动；
-    任意一次 provider mutation 会把该条目从 provider.json 清除。
+    `config init` 因此不再把模板的 `providers:` 写进 config.yaml。安全敏感的 `guard:` 顶层键保留墓碑拒绝加载，避免旧部署误以为 DLP 仍生效。
 13. 新顶层配置字段必须四步同步：`internal/config.Config`（`rawConfig` 通过 `yaml:",inline"` 直接嵌入，无需镜像拷贝；仅当需要特殊解码或默认非零值时再改 `parseConfigBytes`）→ validate → 该包的 YAML 加载测试（yaml.v3 会静默忽略未知键，不能只直接构造 Config）→ 示例与文档（`config.yaml` 模板/README）。根包不承载字段或默认值逻辑（`config_compat.go` 已删除）。
 14. duration 字段必须在加载期经 `internal/config` 的 `durationChecks` 校验（写错单位如 `"3d"` 一律拒绝加载）；只有该表标了 `allowZero` 的字段接受 `"0"`，零值语义写在各字段契约里：`scheduling.circuit_persist: "0"`（关闭 streak 持续门槛）、`scheduling.retry_wait: "0"`（关闭冷却等待重试）、`scheduling.stream_keepalive: "0"`（关闭 SSE 心跳）、`stats.retention: "0"` 与 `request_log.retention: "0"`（永久保留）、`request_log.hot_retention: "0"`（关闭冷层归档）。新增 duration 字段必须进该表并明确 `allowZero`。
 15. `BillingClass` iota 不是调度顺序，必须通过独立 `schedulingTier` 映射 `plan < unknown < payg`。
@@ -138,7 +135,7 @@
     会话选择按该 route 的 sticky 落盘）。现已由 `runtime.StickyKey` 的分隔符 `stickySep` 隔离——
     会话键过 `protocol.HeaderSessionID` 的可打印 ASCII 卫生、route 名是 config 模型名，两者都
     不可能含该字符；改动任一侧的键卫生时要保住这一点。
-31. 条目保留：`budgets:` 月度预算告警及其 watcher 已移除，旧配置在加载时明确报错。
+31. 条目保留：`budgets:` 月度预算告警及其 watcher 已随 96d705c1 移除。
 32. **会话身份双轨**：调度粘滞键（`forward.AffinityKey`：可信头 → body 会话级字段 → 允许列表其他头 →
     `metadata.user_id`，见 `docs/architecture/routing-and-failure.md`「会话键的取法」）之外，观测面（request log / live events / `/api/sessions`）的
     `session_id` 来自 `request_log.session_headers` 允许列表（`requestlog.SessionID`，

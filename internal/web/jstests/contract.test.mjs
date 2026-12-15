@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as pure from '../assets/pure.js';
 
 // Contract (internal/web/assets/AGENTS.md: "前端不得依赖未文档化字段"):
 // every top-level field the frontend reads from the cached /api/config
@@ -199,4 +201,89 @@ test('request-log miss copy keeps up with the documented hot window', () => {
   assert.ok(help, 'the mcp_dir field has no help text');
   assert.ok(help[1].includes('hot_retention'), `mcp_dir help must list hot_retention among the shared policies: ${help[1]}`);
   assert.ok(help[1].includes('mcp-*.log.zst'), `mcp_dir help must name the split stream's archive: ${help[1]}`);
+});
+
+function extractAppFn(src, name) {
+  const re = new RegExp(`(?:async )?function ${name}\\(`);
+  const start = src.search(re);
+  assert.ok(start >= 0, `app.js missing function ${name}`);
+  let i = src.indexOf('{', start);
+  let depth = 0;
+  for (; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') {
+      depth--;
+      if (depth === 0) break;
+    }
+  }
+  return src.slice(start, i + 1);
+}
+
+function evalAppHelpers(names, extras = {}) {
+  const code = names.map((n) => extractAppFn(appJs, n)).join('\n\n');
+  const ctx = vm.createContext({ ...pure, ...extras });
+  vm.runInContext(code, ctx);
+  return ctx;
+}
+
+test('paintModelsRefreshPop sets data-refresh-progress so renderStatusTab errors do not deadlock autoRefreshBlocked', () => {
+  const pop = {
+    hidden: true,
+    innerHTML: '',
+    attrs: new Map([['data-popup', '']]),
+    hasAttribute(k) { return this.attrs.has(k); },
+    setAttribute(k, v) { this.attrs.set(k, v); },
+    removeAttribute(k) { this.attrs.delete(k); },
+    toggleAttribute(k, force) { force ? this.attrs.set(k, '') : this.attrs.delete(k); },
+  };
+  const modelsRefreshResults = new Map([
+    ['aqp', { html: '<div>probing…</div>', busy: true, timer: null }],
+  ]);
+  const ctx = evalAppHelpers(['paintModelsRefreshPop'], {
+    modelsRefreshResults,
+    CSS: { escape: (s) => s },
+    document: { querySelector: () => pop },
+  });
+
+  ctx.paintModelsRefreshPop('aqp');
+  assert.equal(pop.hidden, false);
+  assert.equal(pop.hasAttribute('data-refresh-progress'), true);
+});
+
+test('renderModelsCard clears refreshRes.busy when serverRefresh disappears after daemon restart', () => {
+  const body = extractAppFn(appJs, 'renderModelsCard');
+  const hasMissingServerReset =
+    /!\s*serverRefresh\s*&&\s*refreshRes/.test(body) ||
+    /else\s+if\s*\(\s*refreshRes\s*&&\s*refreshRes\.busy\s*&&\s*!serverRefresh/.test(body);
+  assert.equal(hasMissingServerReset, true);
+});
+
+test('accountRemainingPill renders SyncErr and account denial as pill err', () => {
+  const ctx = evalAppHelpers(['accountRemainingPill']);
+  const html1 = ctx.accountRemainingPill({
+    Err: '',
+    SyncErr: 'session expired (401)',
+    Windows: [{ Name: 'monthly', RemainingPct: 80 }],
+  });
+  assert.match(html1, /class="pill err"/);
+
+  const html2 = ctx.accountRemainingPill({
+    Err: '',
+    denial: { kind: 'plan_inactive', at: '2026-12-12T00:00:00Z' },
+  });
+  assert.match(html2, /class="pill err"/);
+});
+
+test('renderAccountUsage snap.Err includes Proxy unreachable and proxyFailureHint', () => {
+  const ctx = evalAppHelpers(['renderAccountUsage']);
+  const html = ctx.renderAccountUsage(
+    { provider_id: 'step-plan', proxy_url: 'http://127.0.0.1:7890' },
+    { Err: 'Get "https://api.example/usage": proxyconnect tcp: dial tcp 127.0.0.1:7890: connect: connection refused' },
+  );
+  assert.match(html, /Proxy unreachable/);
+});
+
+test('Status Token Usage / Agents empty state escapes statusTokensRangeLabel()', () => {
+  const unescaped = [...appJs.matchAll(/\$\{statusTokensRangeLabel\(\)\}/g)];
+  assert.equal(unescaped.length, 0);
 });

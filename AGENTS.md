@@ -48,6 +48,7 @@ model-proxy 是单进程模块化单体：根 `package main` 只负责进程入�
 - 断言必须覆盖可观察语义：精确检查 status、终态、关键字段、身份和副作用，并优先解析结构化输出。源码/AST 测试只保护无法通过行为观察的 owner/wiring，且必须限定精确符号和调用点。
 - race-clean 只是必要条件。并发和生命周期测试使用 channel、barrier、context、fake clock 或包内窄 seam，不用固定 `Sleep` 证明时序；不得遗留 goroutine、写真实 HOME、访问真实凭据/上游或向真实用户进程发信号。
 - 纯行为测试跟随 owner package；跨模块 wiring 留在 composition/integration 测试。不要在 fixture 中复制生产实现或暴露可变全局测试 hook。coverage baseline/floor、race、跨平台构建和架构 guard 都是门禁，但不能替代语义断言。
+- 回归测试就地归档：修 bug 或审查补测必须追加到对应领域/被测文件同名的既有 `*_test.go` / `*.test.mjs` 并复用既有夹具，禁止新建 `review_repro_test.*`、`repro_*`、`fix_*`、`bugfix_*` 等按事件/单 bug 命名的碎片测试文件（由 `internal/archtest` `TestNoEventNamedTestFiles` 守卫）。
 
 ## 验证
 

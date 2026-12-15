@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -282,5 +283,37 @@ func TestWebPackageHasNoRawGoroutines(t *testing.T) {
 			}
 			return true
 		})
+	}
+}
+
+// TestNoEventNamedTestFiles prevents regression/review test sprawl
+// (docs/engineering/code-slimming.md): regression tests belong in the existing
+// domain *_test.go / *.test.mjs file rather than one-off event/review/repro
+// dump files.
+func TestNoEventNamedTestFiles(t *testing.T) {
+	forbidden := regexp.MustCompile(`(?i)^(review_|repro_|bugfix_|hotfix_|fix_|issue_|pr_|audit_)|(_repro|_bugfix|_hotfix)_(test\.go|test\.mjs)$|review_repro\.test\.mjs$`)
+	root := repoRooted(t, ".")
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "node_modules" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, "_test.go") && !strings.HasSuffix(name, ".test.mjs") {
+			return nil
+		}
+		if forbidden.MatchString(name) {
+			rel, _ := filepath.Rel(root, path)
+			t.Errorf("%s uses an event/review/repro test filename — add regression tests to the owning domain test file instead (see AGENTS.md / docs/engineering/code-slimming.md)", rel)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk repo: %v", err)
 	}
 }

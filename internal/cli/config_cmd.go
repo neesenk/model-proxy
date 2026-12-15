@@ -89,9 +89,6 @@ func CmdConfig(args []string, cfg *configdomain.Config) {
 			s.Threshold(), s.Cooldown(), s.Persist(), s.RateBackoff(), s.Timeout(), s.Dwell())
 		cm := accounts.CredentialMode(cfg.Credentials)
 		fmt.Printf("  credentials: %s (%s)\n", cm.Mode, cm.Source)
-		for _, w := range cfg.IgnoredProviderWarnings() {
-			fmt.Println(display.Yellow("  ⚠ " + w))
-		}
 		// Config-time routing hazards (explicit routes only — implicit routes are
 		// a daemon-side concept; the daemon logs these at boot/reload).
 		for _, w := range routing.ConfigRoutingWarnings(cfg, cfg.Routes) {

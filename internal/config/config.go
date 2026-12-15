@@ -32,10 +32,6 @@ type Config struct {
 	LogRotateKeep int                      `yaml:"-"`
 	Providers     map[string]Provider      `yaml:"providers"`
 	Routes        map[string][]RouteTarget `yaml:"-"`
-	// IgnoredProviders names the stored providers (name → provider_id) left
-	// out because their provider_id was removed from this build
-	// (LoadEffectiveConfigFrom; see IgnoredProviderWarnings).
-	IgnoredProviders map[string]string `yaml:"-"`
 	// RouteStrategies holds per-route scheduling strategies declared inline
 	// in the routes: block (the map form `{strategy: <name>, targets: [...]}`),
 	// keyed by exposed route name. Absent entry = RouteStrategyQuota (the
@@ -912,20 +908,9 @@ func parseConfigBytes(data []byte) (*Config, error) {
 		LogRotateMaxSize *int64                     `yaml:"log_rotate_max_size"`
 		LogRotateKeep    *int                       `yaml:"log_rotate_keep"`
 		Routes           map[string]routeDefinition `yaml:"routes"`
-		// Removed-feature tombstones: fail loudly so legacy deployments (in
-		// particular security-sensitive guard: configs) never degrade silently
-		// into no-ops.
-		Guard               *yaml.Node `yaml:"guard"`
-		RoutePolicy         *yaml.Node `yaml:"route_policy"`
-		ClaudeMapping       *yaml.Node `yaml:"claude_mapping"`
-		Takeover            *yaml.Node `yaml:"takeover"`
-		Cache               *yaml.Node `yaml:"cache"`
-		Fusion              *yaml.Node `yaml:"fusion"`
-		Budgets             *yaml.Node `yaml:"budgets"`
-		Eval                *yaml.Node `yaml:"eval"`
-		Shadow              *yaml.Node `yaml:"shadow"`
-		ShadowSampleRate    *yaml.Node `yaml:"shadow_sample_rate"`
-		ShadowMaxConcurrent *yaml.Node `yaml:"shadow_max_concurrent"`
+		// Security tombstone: fail loudly so legacy deployments relying on
+		// guard: for outbound secret DLP never degrade silently into no-ops.
+		Guard *yaml.Node `yaml:"guard"`
 	}
 	raw := rawConfig{
 		Config: Config{
@@ -943,41 +928,8 @@ func parseConfigBytes(data []byte) (*Config, error) {
 	if err := yaml.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("parse yaml: %w", err)
 	}
-	tombstones := []struct {
-		key  string
-		node *yaml.Node
-		hint string
-	}{
-		{"guard", raw.Guard, "outbound secret guard / adjudicate has been removed; remove the guard: block (do not rely on it for DLP)"},
-		{"route_policy", raw.RoutePolicy, "route_policy has been removed; remove the route_policy: block"},
-		{"claude_mapping", raw.ClaudeMapping, "claude_mapping has been removed; use routes: instead"},
-		{"takeover", raw.Takeover, "takeover: config block has been removed; use `model-proxy takeover`"},
-		{"cache", raw.Cache, "cache: has been removed; remove the cache: block"},
-		{"fusion", raw.Fusion, "fusion: has been removed; remove the fusion: block"},
-		{"budgets", raw.Budgets, "budgets: has been removed; remove the budgets: block"},
-		{"eval", raw.Eval, "eval: has been removed; remove the eval: block"},
-		{"shadow", raw.Shadow, "shadow: has been removed; remove the shadow: block"},
-		{"shadow_sample_rate", raw.ShadowSampleRate, "shadow_sample_rate: has been removed"},
-		{"shadow_max_concurrent", raw.ShadowMaxConcurrent, "shadow_max_concurrent: has been removed"},
-	}
-	for _, ts := range tombstones {
-		if ts.node != nil {
-			return nil, fmt.Errorf("removed config key %q: %s", ts.key, ts.hint)
-		}
-	}
-	var schedTombstones struct {
-		Scheduling struct {
-			QualityErrorWeight *yaml.Node `yaml:"quality_error_weight"`
-			QualityTTFTWeight  *yaml.Node `yaml:"quality_ttft_weight"`
-		} `yaml:"scheduling"`
-	}
-	if err := yaml.Unmarshal(data, &schedTombstones); err == nil {
-		if schedTombstones.Scheduling.QualityErrorWeight != nil {
-			return nil, fmt.Errorf("removed config key %q: quality EWMA weights have been removed", "scheduling.quality_error_weight")
-		}
-		if schedTombstones.Scheduling.QualityTTFTWeight != nil {
-			return nil, fmt.Errorf("removed config key %q: quality EWMA weights have been removed", "scheduling.quality_ttft_weight")
-		}
+	if raw.Guard != nil {
+		return nil, fmt.Errorf("removed config key %q: outbound secret guard / adjudicate has been removed; remove the guard: block (do not rely on it for DLP)", "guard")
 	}
 	cfg := &raw.Config
 	// Rotation keys: absent -> built-in default, explicit 0 max -> rotation
