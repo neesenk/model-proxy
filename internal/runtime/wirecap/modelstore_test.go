@@ -431,3 +431,88 @@ func TestModelViewPinsVerdictsAcrossUpdates(t *testing.T) {
 	check(replaced, yes, true)
 	check(store.View(), ModelProtocols{}, false)
 }
+
+func TestModelProtocolsProvenCallableAndCachedCallable(t *testing.T) {
+	settled := ModelProtocols{Chat: Yes, Anthropic: No, Responses: No}
+	if !settled.ProvenCallable() || !settled.CachedCallable(false, ModelUpstream{}, false) {
+		t.Fatalf("settled chat=yes should be proven and cached-callable: %+v", settled)
+	}
+	authOtherLeg := ModelProtocols{Chat: Yes, Anthropic: Unknown, AnthropicCause: ModelLegAuth, Responses: No}
+	if !authOtherLeg.ProvenCallable() || !authOtherLeg.CachedCallable(false, ModelUpstream{}, false) {
+		t.Fatalf("chat=yes with non-retryable auth unknown leg should be cached-callable: %+v", authOtherLeg)
+	}
+	pendingLeg := ModelProtocols{Chat: Yes, Anthropic: Unknown, AnthropicCause: ModelLegTransient, Responses: No}
+	if !pendingLeg.ProvenCallable() || pendingLeg.CachedCallable(false, ModelUpstream{}, false) {
+		t.Fatalf("transient unknown leg must stay pending (not cached-callable): %+v", pendingLeg)
+	}
+	legacyUnknown := ModelProtocols{Chat: Yes, Anthropic: Unknown, Responses: No}
+	if legacyUnknown.CachedCallable(false, ModelUpstream{}, false) {
+		t.Fatalf("legacy unclassified unknown leg must stay pending (not cached-callable): %+v", legacyUnknown)
+	}
+	authOnly := ModelProtocols{Chat: Unknown, ChatCause: ModelLegAuth, Anthropic: No, Responses: No}
+	if authOnly.ProvenCallable() || authOnly.CachedCallable(false, ModelUpstream{}, false) {
+		t.Fatalf("unproven auth-only matrix must not be cached-callable: %+v", authOnly)
+	}
+	allNo := ModelProtocols{Chat: No, Anthropic: No, Responses: No}
+	// A chat provider whose sole Yes leg was flipped to No (e.g. MarkResponsesUnsupported)
+	// must NOT treat a stale ledger Callable flag as cache proof.
+	if allNo.ProvenCallable() || allNo.CachedCallable(false, ModelUpstream{Callable: true}, true) {
+		t.Fatalf("all-no matrix on chat provider must not be cached-callable")
+	}
+	// A non-matrix provider (decisions) records No on every chat leg by design
+	// and proves callability through the upstream ledger instead.
+	if !allNo.CachedCallable(true, ModelUpstream{Present: true, Callable: true}, true) {
+		t.Fatalf("non-matrix provider with ledger Callable=true should be cached-callable")
+	}
+	for _, bad := range []struct {
+		name string
+		up   ModelUpstream
+		has  bool
+	}{
+		{"missing ledger", ModelUpstream{}, false},
+		{"not callable", ModelUpstream{Present: true}, true},
+		{"dropped", ModelUpstream{Present: true, Callable: true, Dropped: true}, true},
+		{"pending", ModelUpstream{Present: true, Callable: true, Pending: true}, true},
+	} {
+		if allNo.CachedCallable(true, bad.up, bad.has) {
+			t.Errorf("non-matrix %s must not be cached-callable", bad.name)
+		}
+	}
+}
+
+func TestModelStoreProviderStateFingerprint(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	store := &ModelStore{}
+	mp := ModelProtocols{Chat: Yes, Anthropic: No, Responses: No}
+	up := ModelUpstream{FirstSeen: now, LastSeen: now, Present: true, Callable: true}
+	store.Put("p", "fp1", "m", mp, now)
+	store.ReplaceUpstream("p", "fp1", map[string]ModelUpstream{"m": up})
+
+	models, upstream := store.ProviderState("p", "fp1")
+	if got := models["m"]; got != mp {
+		t.Fatalf("models[m] = %+v, want %+v", got, mp)
+	}
+	if got := upstream["m"]; got != up {
+		t.Fatalf("upstream[m] = %+v, want %+v", got, up)
+	}
+	// Returned maps must be detached from store state.
+	models["m"] = ModelProtocols{Chat: No}
+	upstream["m"] = ModelUpstream{Dropped: true}
+	if got, _ := store.Get("p", "m"); got != mp {
+		t.Fatalf("mutating ProviderState models mutated store: %+v", got)
+	}
+	if got := store.Upstream("p")["m"]; got != up {
+		t.Fatalf("mutating ProviderState upstream mutated store: %+v", got)
+	}
+
+	// Stale/empty fingerprint or unknown provider returns nil maps.
+	if m, u := store.ProviderState("p", "fp-other"); m != nil || u != nil {
+		t.Fatalf("mismatched fingerprint = (%v, %v), want (nil, nil)", m, u)
+	}
+	if m, u := store.ProviderState("p", ""); m != nil || u != nil {
+		t.Fatalf("empty fingerprint = (%v, %v), want (nil, nil)", m, u)
+	}
+	if m, u := store.ProviderState("ghost", "fp1"); m != nil || u != nil {
+		t.Fatalf("unknown provider = (%v, %v), want (nil, nil)", m, u)
+	}
+}

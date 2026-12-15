@@ -65,6 +65,7 @@ type refreshHarness struct {
 	mu       sync.Mutex
 	replaced map[string]runtimewire.ModelProtocols
 	replaceN int
+	upstream map[string]runtimewire.ModelUpstream
 }
 
 func newRefreshHarness(t *testing.T, cfg *configdomain.Config, configFile string, impl provider.Provider) *refreshHarness {
@@ -92,8 +93,26 @@ func newRefreshHarness(t *testing.T, cfg *configdomain.Config, configFile string
 			h.replaced = models
 			return true
 		},
+		ModelUpstreamReplace: func(_ string, fingerprint string, upstream map[string]runtimewire.ModelUpstream) bool {
+			if fingerprint != "captured" {
+				t.Errorf("refresh lost captured fingerprint: %q", fingerprint)
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.upstream = upstream
+			return true
+		},
 	})
 	return h
+}
+
+// replacedUpstream returns the upstream ledger the last committed refresh
+// handed to the store (nil before any commit): what the daemon's next refresh
+// would read back.
+func (h *refreshHarness) replacedUpstream() map[string]runtimewire.ModelUpstream {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.upstream
 }
 
 func (h *refreshHarness) replacedMatrix() (map[string]runtimewire.ModelProtocols, int) {
@@ -423,6 +442,273 @@ func TestModelsRefreshRetryRoundReportsItsOwnProgress(t *testing.T) {
 	}
 }
 
+// staleSameAnswers is the compass shape behind the 2026-12-14 refresh report:
+// "stale" draws a definitive 404 on chat and responses plus a 500 on
+// anthropic — a leg that reads transient and never changes.
+func staleSameAnswers(anthropicHits *atomic.Int32) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/messages":
+			anthropicHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/responses":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"model_not_found","message":"The model does not exist"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}
+}
+
+// staleNoNegative drops the 404s: every leg of "stale" answers transient, so
+// a probe holds no negative information about it.
+func staleNoNegative(anthropicHits *atomic.Int32) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/messages" {
+			anthropicHits.Add(1)
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+}
+
+// newRepeatDropHarness wires a two-model provider: "live" is configured and
+// healthy; "stale" is answered by stale (nil = healthy on every leg). Every
+// anthropic probe of "stale" counts one probe round. Refreshes read and write
+// one upstream ledger the way the daemon store does — a commit replaces what
+// the next prepare captures — and the retry delays shrink to the smallest
+// chain.
+func newRepeatDropHarness(t *testing.T, anthropicHits *atomic.Int32, initial map[string]runtimewire.ModelUpstream, stale http.HandlerFunc) *refreshHarness {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if stale == nil || !strings.Contains(string(body), `"model":"stale"`) {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		stale(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	configFile := writeRefreshConfig(t, srv.URL, "live")
+	cfg := refreshTestConfig(srv.URL, []string{"live"})
+	prov := cfg.Providers["zp"]
+	prov.AnthropicBaseURL = srv.URL
+	cfg.Providers["zp"] = prov
+	h := newRefreshHarness(t, cfg, configFile, &refreshFakeProv{fetched: []string{"live", "stale"}})
+	inner := h.service.ports.ModelRefreshRuntime
+	h.service.ports.ModelRefreshRuntime = func(name string) ModelRefreshRuntime {
+		runtime := inner(name)
+		runtime.Upstream = initial
+		if committed := h.replacedUpstream(); committed != nil {
+			runtime.Upstream = committed
+		}
+		return runtime
+	}
+	old := modelsRefreshRetryDelays
+	modelsRefreshRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { modelsRefreshRetryDelays = old })
+	return h
+}
+
+// runRepeatDropRefresh prepares and runs one refresh and reports the immediate
+// result, whether a probe job ran, and the final round counters.
+func runRepeatDropRefresh(t *testing.T, h *refreshHarness, force bool) (ModelsRefreshResult, ModelsRefreshStatus, bool) {
+	t.Helper()
+	immediate, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", force)
+	if err != nil {
+		t.Fatalf("PrepareModelsRefresh(force=%v): %v", force, err)
+	}
+	if job == nil {
+		return immediate, ModelsRefreshStatus{}, false
+	}
+	if err := job.Run(context.Background()); err != nil {
+		t.Fatalf("job.Run(force=%v): %v", force, err)
+	}
+	return immediate, h.service.ModelsDocument().Refreshes["zp"], true
+}
+
+// assertStaleProbed checks one finished refresh that probed "stale": how many
+// rounds it was probed in so far, whether retry rounds followed the first (the
+// counters end on the first round's N/N or on the retry subset's 1/1), its
+// drop reason, and the ledger record the commit left behind.
+func assertStaleProbed(t *testing.T, h *refreshHarness, anthropicHits *atomic.Int32, step string, candidates int, wantHits int32, wantRetryRounds, wantPending bool) {
+	t.Helper()
+	status := h.service.ModelsDocument().Refreshes["zp"]
+	wantTotal, wantCompleted := candidates, candidates
+	if wantRetryRounds {
+		wantTotal, wantCompleted = 1, 1
+	}
+	if status.State != "done" || status.Total != wantTotal || status.Completed != wantCompleted {
+		t.Fatalf("%s: final status = %s %d/%d, want done %d/%d", step, status.State, status.Completed, status.Total, wantCompleted, wantTotal)
+	}
+	if got := anthropicHits.Load(); got != wantHits {
+		t.Fatalf("%s: anthropic probe rounds for stale = %d, want %d", step, got, wantHits)
+	}
+	if status.Result == nil || len(status.Result.ProbeDropped) != 1 || status.Result.ProbeDropped[0].Model != "stale" {
+		t.Fatalf("%s: probe_dropped = %+v, want only stale", step, status.Result)
+	}
+	reason := status.Result.ProbeDropped[0].Reason
+	for _, leg := range []string{"chat HTTP 404", "anthropic HTTP 500", "responses HTTP 404"} {
+		if !strings.Contains(reason, leg) {
+			t.Fatalf("%s: drop reason %q lacks %q", step, reason, leg)
+		}
+	}
+	assertStaleSettled(t, h, anthropicHits, step, wantHits, wantPending)
+}
+
+// assertStaleSettled checks the ledger record for "stale" and that no probe
+// reached it beyond wantHits rounds.
+func assertStaleSettled(t *testing.T, h *refreshHarness, anthropicHits *atomic.Int32, step string, wantHits int32, wantPending bool) {
+	t.Helper()
+	if got := anthropicHits.Load(); got != wantHits {
+		t.Fatalf("%s: anthropic probe rounds for stale = %d, want %d", step, got, wantHits)
+	}
+	if record := h.replacedUpstream()["stale"]; !record.Dropped || record.Pending != wantPending {
+		t.Fatalf("%s: ledger record for stale = %+v, want dropped with pending=%v", step, record, wantPending)
+	}
+}
+
+// TestModelsRefreshRepeatedDropIsFinal ends the retry loop the 2026-12-14
+// shopee refresh showed: twelve models the ledger already recorded as dropped
+// were probed again by every default refresh (their drop had left a transient
+// leg, recorded as pending), were dropped on the same definitive negatives and
+// then re-entered the retry chain for that transient leg — for days. A drop
+// that only repeats the recorded one is final: the model leaves the retry
+// chain, the ledger settles it (pending=false) and later default refreshes
+// skip it; force still revalidates it once.
+func TestModelsRefreshRepeatedDropIsFinal(t *testing.T) {
+	var anthropicHits atomic.Int32
+	h := newRepeatDropHarness(t, &anthropicHits, map[string]runtimewire.ModelUpstream{
+		"live":  {Present: true, Callable: true},
+		"stale": {Present: true, Dropped: true, Pending: true},
+	}, staleSameAnswers(&anthropicHits))
+
+	// The recorded pending flag makes the dropped model a candidate once more.
+	immediate, _, ran := runRepeatDropRefresh(t, h, false)
+	if !ran || immediate.Total != 2 {
+		t.Fatalf("default refresh = ran %v total %d, want a probe job over both models", ran, immediate.Total)
+	}
+	assertStaleProbed(t, h, &anthropicHits, "repeated drop", 2, 1, false, false)
+
+	// Settled: a default refresh revalidates the configured model only.
+	immediate, _, ran = runRepeatDropRefresh(t, h, false)
+	if !ran || immediate.Total != 1 || len(immediate.ProbeDropped) != 0 {
+		t.Fatalf("default refresh after settling = ran %v immediate %+v, want the recorded drop skipped", ran, immediate)
+	}
+	assertStaleSettled(t, h, &anthropicHits, "after settling", 1, false)
+
+	// Force revalidates it once more and leaves it settled.
+	immediate, _, ran = runRepeatDropRefresh(t, h, true)
+	if !ran || immediate.Total != 2 {
+		t.Fatalf("forced refresh = ran %v total %d, want all models probed", ran, immediate.Total)
+	}
+	assertStaleProbed(t, h, &anthropicHits, "forced revalidation", 2, 2, false, false)
+}
+
+// TestModelsRefreshFirstDropKeepsRetryChainAndOneRecheck pins the boundary of
+// the repeated-drop rule: a model dropped for the FIRST time is not yet known
+// to fail deterministically — a blip on a model's only working leg looks the
+// same at that point. Its transient leg keeps the bounded retry chain and the
+// ledger leaves it pending, so the next default refresh rechecks it once. Only
+// when that recheck repeats the drop does it settle.
+func TestModelsRefreshFirstDropKeepsRetryChainAndOneRecheck(t *testing.T) {
+	var anthropicHits atomic.Int32
+	h := newRepeatDropHarness(t, &anthropicHits, map[string]runtimewire.ModelUpstream{
+		"live": {Present: true, Callable: true},
+	}, staleSameAnswers(&anthropicHits))
+	chain := int32(1 + len(modelsRefreshRetryDelays))
+
+	// First sight: probed, dropped, and its transient leg runs the whole chain.
+	immediate, _, ran := runRepeatDropRefresh(t, h, false)
+	if !ran || immediate.Total != 2 {
+		t.Fatalf("first refresh = ran %v total %d, want a probe job over both models", ran, immediate.Total)
+	}
+	assertStaleProbed(t, h, &anthropicHits, "first drop", 2, chain, true, true)
+
+	// The recheck: one probe round, and the repeated drop settles it.
+	immediate, _, ran = runRepeatDropRefresh(t, h, false)
+	if !ran || immediate.Total != 2 {
+		t.Fatalf("recheck refresh = ran %v total %d, want the pending drop probed once more", ran, immediate.Total)
+	}
+	assertStaleProbed(t, h, &anthropicHits, "recheck", 2, chain+1, false, false)
+
+	// Settled from here on: skipped by default, revalidated once by force.
+	immediate, _, ran = runRepeatDropRefresh(t, h, false)
+	if !ran || immediate.Total != 1 || len(immediate.ProbeDropped) != 0 {
+		t.Fatalf("default refresh after settling = ran %v immediate %+v, want the recorded drop skipped", ran, immediate)
+	}
+	assertStaleSettled(t, h, &anthropicHits, "after settling", chain+1, false)
+	immediate, _, ran = runRepeatDropRefresh(t, h, true)
+	if !ran || immediate.Total != 2 {
+		t.Fatalf("forced refresh = ran %v total %d, want all models probed", ran, immediate.Total)
+	}
+	assertStaleProbed(t, h, &anthropicHits, "forced revalidation", 2, chain+2, false, false)
+}
+
+// TestModelsRefreshRecordedDropThatRecoversIsKept keeps the repeated-drop rule
+// from outliving its evidence: a model the ledger recorded as dropped that now
+// answers Yes is kept and added like any other new model — the recorded drop
+// is history, not a verdict.
+func TestModelsRefreshRecordedDropThatRecoversIsKept(t *testing.T) {
+	var anthropicHits atomic.Int32
+	h := newRepeatDropHarness(t, &anthropicHits, map[string]runtimewire.ModelUpstream{
+		"live":  {Present: true, Callable: true},
+		"stale": {Present: true, Dropped: true, Pending: true},
+	}, nil)
+
+	immediate, status, ran := runRepeatDropRefresh(t, h, false)
+	if !ran || immediate.Total != 2 {
+		t.Fatalf("default refresh = ran %v total %d, want a probe job over both models", ran, immediate.Total)
+	}
+	if status.State != "done" || status.Total != 2 || status.Completed != 2 {
+		t.Fatalf("final status = %s %d/%d, want done 2/2", status.State, status.Completed, status.Total)
+	}
+	if status.Result == nil || !reflect.DeepEqual(status.Result.Kept, []string{"live", "stale"}) ||
+		!reflect.DeepEqual(status.Result.Added, []string{"stale"}) || len(status.Result.ProbeDropped) != 0 {
+		t.Fatalf("result = %+v, want stale kept and added", status.Result)
+	}
+	if got := h.configModels(t, "zp"); !reflect.DeepEqual(got, []string{"live", "stale"}) {
+		t.Fatalf("config models = %v, want [live stale]", got)
+	}
+	if record := h.replacedUpstream()["stale"]; !record.Callable || record.Dropped || record.Pending {
+		t.Fatalf("ledger record for stale = %+v, want callable and neither dropped nor pending", record)
+	}
+}
+
+// TestModelsRefreshRecordedDropWithoutNegativeStaysPending: the recorded drop
+// alone is not what settles a model — the repeated drop is. When the 404s are
+// gone and every leg answers transient, the probe holds no negative
+// information: the model is not dropped, its legs keep the retry chain and the
+// ledger leaves it pending for the next refresh.
+func TestModelsRefreshRecordedDropWithoutNegativeStaysPending(t *testing.T) {
+	var anthropicHits atomic.Int32
+	h := newRepeatDropHarness(t, &anthropicHits, map[string]runtimewire.ModelUpstream{
+		"live":  {Present: true, Callable: true},
+		"stale": {Present: true, Dropped: true, Pending: true},
+	}, staleNoNegative(&anthropicHits))
+
+	immediate, status, ran := runRepeatDropRefresh(t, h, false)
+	if !ran || immediate.Total != 2 {
+		t.Fatalf("default refresh = ran %v total %d, want a probe job over both models", ran, immediate.Total)
+	}
+	if got := anthropicHits.Load(); got != int32(1+len(modelsRefreshRetryDelays)) {
+		t.Fatalf("anthropic probe rounds for stale = %d, want %d (first round + the whole retry chain)", got, 1+len(modelsRefreshRetryDelays))
+	}
+	// The counters end on the last retry round: only the pending model.
+	if status.State != "done" || status.Total != 1 || status.Completed != 1 {
+		t.Fatalf("final status = %s %d/%d, want done 1/1", status.State, status.Completed, status.Total)
+	}
+	if status.Result == nil || !reflect.DeepEqual(status.Result.Pending, []string{"stale"}) ||
+		len(status.Result.ProbeDropped) != 0 || len(status.Result.Added) != 0 {
+		t.Fatalf("result = %+v, want stale pending: neither dropped nor added", status.Result)
+	}
+	if got := h.configModels(t, "zp"); !reflect.DeepEqual(got, []string{"live"}) {
+		t.Fatalf("config models = %v, want [live]", got)
+	}
+	if record := h.replacedUpstream()["stale"]; record.Dropped || !record.Pending || record.Callable {
+		t.Fatalf("ledger record for stale = %+v, want pending and not dropped", record)
+	}
+}
+
 // TestModelsRefreshDisabledModelIsNeverProbed locks the operator-disable
 // contract on the daemon refresh: a disabled model draws no probe in a default
 // OR a forced refresh, stays in the model list unconditionally and carries its
@@ -481,5 +767,251 @@ func TestModelsRefreshDisabledModelIsNeverProbed(t *testing.T) {
 	}
 	if got := offHits.Load(); got != 0 {
 		t.Fatalf("the disabled model was probed %d time(s); disabled models are never probed", got)
+	}
+}
+
+// TestModelsRefreshReusesCachedCallableVerdicts: a default refresh reuses a
+// configured model's complete, proven-callable cached verdict instead of
+// re-probing it, while still probing new models, configured models with a
+// pending transient leg, and configured models delisted from /models. Force
+// re-probes cached models too.
+func TestModelsRefreshReusesCachedCallableVerdicts(t *testing.T) {
+	var cachedHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.Contains(string(body), `"model":"cached"`):
+			cachedHits.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		case strings.Contains(string(body), `"model":"delisted"`):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"model not found"}}`))
+		case r.URL.Path == "/chat/completions":
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	configFile := writeRefreshConfig(t, srv.URL, "cached, partial, delisted")
+	cfg := refreshTestConfig(srv.URL, []string{"cached", "partial", "delisted"})
+	h := newRefreshHarness(t, cfg, configFile, &refreshFakeProv{fetched: []string{"cached", "partial", "fresh"}})
+	cachedVerdict := runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.No}
+	partialVerdict := runtimewire.ModelProtocols{
+		Chat: runtimewire.Yes, Anthropic: runtimewire.No,
+		Responses: runtimewire.Unknown, ResponsesCause: runtimewire.ModelLegTransient,
+	}
+	stored := map[string]runtimewire.ModelProtocols{
+		"cached":   cachedVerdict,
+		"partial":  partialVerdict,
+		"delisted": cachedVerdict,
+	}
+	inner := h.service.ports.ModelRefreshRuntime
+	h.service.ports.ModelRefreshRuntime = func(name string) ModelRefreshRuntime {
+		runtime := inner(name)
+		runtime.StoredModelCaps = func(model string) (runtimewire.ModelProtocols, bool) {
+			mp, ok := stored[model]
+			return mp, ok
+		}
+		return runtime
+	}
+
+	immediate, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", false)
+	if err != nil || job == nil {
+		t.Fatalf("PrepareModelsRefresh(default) = job %v, err %v", job, err)
+	}
+	if immediate.Total != 3 {
+		t.Fatalf("default probe candidates = %d, want 3 (partial + delisted + fresh; cached reused)", immediate.Total)
+	}
+	if err := job.Run(context.Background()); err != nil {
+		t.Fatalf("job.Run: %v", err)
+	}
+	if got := cachedHits.Load(); got != 0 {
+		t.Fatalf("cached configured model was probed %d time(s) on default refresh, want 0", got)
+	}
+	final := job.Result()
+	if !reflect.DeepEqual(final.Kept, []string{"cached", "fresh", "partial"}) {
+		t.Fatalf("kept = %v, want [cached fresh partial]", final.Kept)
+	}
+	if !reflect.DeepEqual(final.Added, []string{"fresh"}) || !reflect.DeepEqual(final.Removed, []string{"delisted"}) {
+		t.Fatalf("diff = added %v removed %v, want [fresh] / [delisted]", final.Added, final.Removed)
+	}
+	matrix, _ := h.replacedMatrix()
+	if got, ok := matrix["cached"]; !ok || got != cachedVerdict {
+		t.Fatalf("cached model matrix = (%+v, %v), want preserved %+v", got, ok, cachedVerdict)
+	}
+	if _, ok := matrix["delisted"]; ok {
+		t.Fatalf("dropped delisted model survived in replaced matrix: %+v", matrix["delisted"])
+	}
+	if up := h.replacedUpstream()["cached"]; !up.Callable || up.Dropped || up.Pending {
+		t.Fatalf("cached model upstream ledger = %+v, want Callable=true Dropped=false Pending=false", up)
+	}
+
+	// Shift+click / force re-probes cached models too (sync in-memory cfg with
+	// what the first refresh wrote to provider.json, mirroring a live reload).
+	provCfg := cfg.Providers["zp"]
+	provCfg.Models = h.configModels(t, "zp")
+	cfg.Providers["zp"] = provCfg
+	forcedImmediate, forcedJob, err := h.service.PrepareModelsRefresh(context.Background(), "zp", true)
+	if err != nil || forcedJob == nil {
+		t.Fatalf("PrepareModelsRefresh(force) = job %v, err %v", forcedJob, err)
+	}
+	if forcedImmediate.Total != 3 {
+		t.Fatalf("forced probe candidates = %d, want all 3 (cached + partial + fresh)", forcedImmediate.Total)
+	}
+	if err := forcedJob.Run(context.Background()); err != nil {
+		t.Fatalf("forcedJob.Run: %v", err)
+	}
+	if got := cachedHits.Load(); got == 0 {
+		t.Fatal("force refresh did not re-probe the cached model")
+	}
+}
+
+// TestModelsRefreshAllCachedSkipsProbeJob: when every configured model already
+// has a reusable cached verdict and upstream only lists those plus previously
+// settled drops, a default refresh finishes synchronously with zero probe
+// requests and clears any stale prior job summary. Also checks that dropping
+// one newly-listed bad model while cached models stay healthy does not trip the
+// all-models outage warning.
+func TestModelsRefreshAllCachedSkipsProbeJob(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		hits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"message":"model not found"}}`))
+	}))
+	defer srv.Close()
+	configFile := writeRefreshConfig(t, srv.URL, "live-a, live-b")
+	cfg := refreshTestConfig(srv.URL, []string{"live-a", "live-b"})
+	prov := &refreshFakeProv{fetched: []string{"live-a", "live-b", "dead"}}
+	h := newRefreshHarness(t, cfg, configFile, prov)
+	cachedVerdict := runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.No}
+	inner := h.service.ports.ModelRefreshRuntime
+	h.service.ports.ModelRefreshRuntime = func(name string) ModelRefreshRuntime {
+		runtime := inner(name)
+		runtime.StoredModelCaps = func(model string) (runtimewire.ModelProtocols, bool) {
+			return cachedVerdict, model == "live-a" || model == "live-b"
+		}
+		runtime.Upstream = map[string]runtimewire.ModelUpstream{
+			"dead": {Present: true, Dropped: true},
+		}
+		return runtime
+	}
+
+	immediate, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", false)
+	if err != nil {
+		t.Fatalf("PrepareModelsRefresh: %v", err)
+	}
+	if job != nil || immediate.Probing || immediate.Total != 0 {
+		t.Fatalf("all-cached refresh = job %v, result %+v; want synchronous completion with 0 probes", job, immediate)
+	}
+	if !reflect.DeepEqual(immediate.Kept, []string{"live-a", "live-b"}) || immediate.ConfigUpdated {
+		t.Fatalf("all-cached result = %+v, want kept [live-a live-b] and config unchanged", immediate)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("all-cached refresh sent %d upstream probe(s), want 0", got)
+	}
+	up := h.replacedUpstream()
+	if !up["live-a"].Callable || !up["live-b"].Callable || !up["dead"].Dropped {
+		t.Fatalf("upstream ledger = %+v, want live-a/live-b callable and dead dropped", up)
+	}
+	status := h.service.ModelsDocument().Refreshes["zp"]
+	if status.State != "done" || status.Total != 0 || status.Result == nil || !reflect.DeepEqual(status.Result.Kept, []string{"live-a", "live-b"}) {
+		t.Fatalf("status after synchronous all-cached refresh = %+v", status)
+	}
+
+	// Upstream adds one uncallable model while live-a and live-b stay cached:
+	// only new-bad is probed and dropped; cached models stay healthy (no
+	// "failed for ALL models" outage warning and cached verdicts survive).
+	prov.fetched = []string{"live-a", "live-b", "dead", "new-bad"}
+	immediate, job, err = h.service.PrepareModelsRefresh(context.Background(), "zp", false)
+	if err != nil || job == nil {
+		t.Fatalf("PrepareModelsRefresh(new-bad) = job %v, err %v", job, err)
+	}
+	if immediate.Total != 1 {
+		t.Fatalf("candidates with 1 new model = %d, want 1", immediate.Total)
+	}
+	if err := job.Run(context.Background()); err != nil {
+		t.Fatalf("job.Run: %v", err)
+	}
+	final := job.Result()
+	if final.Warning != "" {
+		t.Fatalf("unexpected outage warning when cached models are healthy: %q", final.Warning)
+	}
+	if !reflect.DeepEqual(final.Kept, []string{"live-a", "live-b"}) {
+		t.Fatalf("kept = %v, want [live-a live-b]", final.Kept)
+	}
+	if len(final.ProbeDropped) != 1 || final.ProbeDropped[0].Model != "new-bad" {
+		t.Fatalf("probe_dropped = %+v, want [new-bad]", final.ProbeDropped)
+	}
+	matrix, _ := h.replacedMatrix()
+	if matrix["live-a"] != cachedVerdict || matrix["live-b"] != cachedVerdict {
+		t.Fatalf("replaced matrix lost cached verdicts: %+v", matrix)
+	}
+}
+
+// TestModelsRefreshDecisionsProviderCacheReuse: a decisions-protocol provider
+// (typesafe) stores all-No in the 3-leg matrix and proves callability in the
+// upstream ledger. A boot-synthesized entry with no ledger Callable proof is
+// still probed on the first refresh; once the refresh records Callable=true,
+// the next default refresh reuses the cache without probing.
+func TestModelsRefreshDecisionsProviderCacheReuse(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer srv.Close()
+	configFile := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configFile, []byte("listen: 127.0.0.1:0\nproviders:\n  ts: {provider_id: typesafe, decisions_base_url: "+srv.URL+", models: [jev-1]}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &configdomain.Config{
+		Listen: "127.0.0.1:0",
+		Providers: map[string]configdomain.Provider{
+			"ts": {Provider: "typesafe", DecisionsBaseURL: srv.URL, Models: []string{"jev-1"}},
+		},
+	}
+	h := newRefreshHarness(t, cfg, configFile, &refreshFakeProv{fetched: []string{"jev-1"}})
+	allNo := runtimewire.ModelProtocols{Chat: runtimewire.No, Anthropic: runtimewire.No, Responses: runtimewire.No}
+	inner := h.service.ports.ModelRefreshRuntime
+	h.service.ports.ModelRefreshRuntime = func(name string) ModelRefreshRuntime {
+		runtime := inner(name)
+		runtime.StoredModelCaps = func(model string) (runtimewire.ModelProtocols, bool) {
+			return allNo, model == "jev-1"
+		}
+		if committed := h.replacedUpstream(); committed != nil {
+			runtime.Upstream = committed
+		}
+		return runtime
+	}
+
+	// First refresh: no ledger Callable proof yet → must probe.
+	_, job, err := h.service.PrepareModelsRefresh(context.Background(), "ts", false)
+	if err != nil || job == nil {
+		t.Fatalf("first decisions refresh = job %v, err %v; want probe", job, err)
+	}
+	if err := job.Run(context.Background()); err != nil {
+		t.Fatalf("job.Run: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("first decisions refresh hits = %d, want 1", got)
+	}
+	if !h.replacedUpstream()["jev-1"].Callable {
+		t.Fatalf("ledger after first refresh = %+v, want Callable=true", h.replacedUpstream()["jev-1"])
+	}
+
+	// Second default refresh: ledger proved Callable=true → cached, 0 probes.
+	immediate, job, err := h.service.PrepareModelsRefresh(context.Background(), "ts", false)
+	if err != nil {
+		t.Fatalf("second decisions refresh: %v", err)
+	}
+	if job != nil || immediate.Probing || immediate.Total != 0 {
+		t.Fatalf("second decisions refresh = job %v result %+v; want cached skip", job, immediate)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("second decisions refresh probed again: hits = %d, want 1", got)
 	}
 }

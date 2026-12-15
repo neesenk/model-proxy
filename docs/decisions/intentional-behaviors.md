@@ -94,6 +94,8 @@
 78. **daemon 启动先用磁盘上的 models.dev 缓存（不论新旧），超过 TTL 才后台刷新，没有缓存才在监听前同步加载**（2026-12-10，12-09 日检）—— `docs/architecture/request-routing.md`「模块边界」
 79. **aqp（compass）CQP key：手里有 key 就直接用，到期由后台换新；只有没有 key 时请求才同步换一次（共用、最多等 5 秒）；TTL 是配置项 `aqp_key_ttl`，默认 6h**（2026-12-10，12-09 日检）—— `docs/backend-contracts.md`「compass 网关契约（实测）」
 80. **models.dev 目录由后台循环保持新鲜：缺失或过期就刷新，失败按 1 分钟退避重试；守护进程后台拉取的上限是 1 分钟，失败带各阶段耗时**（2026-12-10，12-09 日检）—— `docs/architecture/request-routing.md`「模块边界」
+81. **models refresh：重复台账已记录的淘汰即终局——不进重试轮、不标 pending；首次淘汰仍走重试链并由下一次默认刷新复查一次**（2026-12-14，用户报告 shopee 刷新对 12 个恒定失败的模型反复重试）—— `docs/architecture/routing-and-failure.md`「基本路由语义」
+82. **models refresh：默认刷新复用已配置且有完整可用缓存的模型，只探新模型、缺缓存、有瞬态未结论腿或本次从 `/models` 新下架的模型（`--force` / Shift+点击才全量重探）**（2026-12-14，用户指出上一次探测过的模型结果应缓存而非重复探测）—— `docs/architecture/routing-and-failure.md`「基本路由语义」
 83. **落在已声明上限之下的并发拒绝是容量不是失败：账号按递增间隔短暂停派，请求不计重试轮次、只受等空位时间预算约束**（2026-12-15，12-14 日检）—— `docs/architecture/routing-and-failure.md`「并发上限（在途门禁）」
 84. **reload 沿用 aqp 已 mint 的 key：同名账号、同一 mint 端点就把旧实例手里的 key 交给重建的实例（保留原 mint 时刻），不再在请求路径同步换新或提前重新换新**（2026-12-15，12-14 日检）—— `docs/backend-contracts.md`「compass 网关契约（实测）」
 

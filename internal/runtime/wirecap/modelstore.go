@@ -64,6 +64,29 @@ func (mp ModelProtocols) Concluded() bool {
 	return mp.Chat != Unknown && mp.Anthropic != Unknown && mp.Responses != Unknown
 }
 
+// ProvenCallable reports whether at least one protocol leg in the 3-leg matrix
+// has concluded Yes.
+func (mp ModelProtocols) ProvenCallable() bool {
+	return mp.Chat == Yes || mp.Anthropic == Yes || mp.Responses == Yes
+}
+
+// CachedCallable reports whether a stored matrix (already verified against the
+// provider's current protocol config fingerprint) is a complete, proven-callable
+// verdict that a default refresh can reuse without re-probing. Any probe-pending
+// leg disqualifies it so a refresh finishes settling transient unknowns.
+// Providers whose protocol sits outside the 3-leg chat/anthropic/responses
+// matrix (nonMatrix = true, e.g. decisions) record No on every chat leg by
+// design and prove callability through the upstream ledger instead.
+func (mp ModelProtocols) CachedCallable(nonMatrix bool, upstream ModelUpstream, hasUpstream bool) bool {
+	if mp.ProbePending() {
+		return false
+	}
+	if nonMatrix {
+		return hasUpstream && upstream.Callable && !upstream.Dropped && !upstream.Pending
+	}
+	return mp.ProvenCallable()
+}
+
 // ProviderModelCaps is one provider's persisted model-level capability state.
 // Fingerprint invalidates the whole entry when the provider's
 // protocol-relevant config changes (base urls / provider_id / headers) — a
@@ -151,6 +174,24 @@ func (store *ModelStore) ProviderFingerprint(parent string) (string, bool) {
 	defer store.mu.RUnlock()
 	entry, ok := store.caps[parent]
 	return entry.Fingerprint, ok
+}
+
+// ProviderState returns detached copies of one provider's stored model
+// capability matrix and upstream ledger ONLY when the entry's fingerprint
+// matches the caller's current protocol config fingerprint. Missing entries or
+// a stale fingerprint return (nil, nil), preventing callers from reusing
+// verdicts computed against a superseded base URL or header set.
+func (store *ModelStore) ProviderState(parent, fingerprint string) (map[string]ModelProtocols, map[string]ModelUpstream) {
+	if store == nil || fingerprint == "" {
+		return nil, nil
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	entry, ok := store.caps[parent]
+	if !ok || entry.Fingerprint != fingerprint {
+		return nil, nil
+	}
+	return maps.Clone(entry.Models), maps.Clone(entry.Upstream)
 }
 
 // Put records one model's protocol matrix, stamping the provider's

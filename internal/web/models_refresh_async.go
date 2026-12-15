@@ -19,7 +19,9 @@ import (
 
 // modelsRefreshRetryDelays bounds retries for transient unknown protocol legs
 // after a refresh round. Existing and newly discovered models share the same
-// bounded asynchronous recovery; quota/auth outcomes never enter the chain.
+// bounded asynchronous recovery; quota/auth outcomes never enter the chain,
+// and neither does a drop that repeats the ledger's recorded drop (see
+// modelsRefreshJob.recordedDropped).
 var modelsRefreshRetryDelays = []time.Duration{15 * time.Second, 30 * time.Second, 60 * time.Second}
 
 type modelsRefreshJobs struct {
@@ -39,16 +41,32 @@ type modelsRefreshJob struct {
 	existing []string
 	probeIDs []string
 	riders   []string
+	// cached holds configured models skipped on a default (non-force) refresh
+	// because they already carry a complete, proven-callable verdict under the
+	// captured provider fingerprint (and remain listed in /models when a live
+	// list was fetched). Unlike disabled riders, cached models are healthy
+	// positive evidence for the refresh and are re-probed when force=true.
+	cached   []string
 	liveList bool
+	// recordedDropped holds the probe ids whose upstream ledger record was
+	// already dropped when the job was prepared. The first drop of a model is
+	// no evidence of a deterministic failure — a blip on its only working leg
+	// looks the same — so it keeps the retry chain and one recheck by the next
+	// default refresh (the drop is recorded pending). A drop that merely
+	// repeats the recorded one is final: without this the transient leg such
+	// models also answer with (a gateway's 500 instead of 404, a 429 or a
+	// timeout) kept them pending, re-probed and retried by every refresh.
+	recordedDropped map[string]bool
 
-	mu       sync.RWMutex
-	result   ModelsRefreshResult
-	status   ModelsRefreshStatus
-	folds    map[string]runtimewire.ModelLegFold
-	rawLegs  map[string][]probe.LegResult
-	matrix   map[string]runtimewire.ModelProtocols
-	upstream map[string]runtimewire.ModelUpstream
-	healthy  bool
+	mu         sync.RWMutex
+	result     ModelsRefreshResult
+	status     ModelsRefreshStatus
+	folds      map[string]runtimewire.ModelLegFold
+	rawLegs    map[string][]probe.LegResult
+	matrix     map[string]runtimewire.ModelProtocols
+	upstream   map[string]runtimewire.ModelUpstream
+	finalDrops map[string]bool
+	healthy    bool
 }
 
 // PrepareModelsRefresh performs only the live-list/diff half synchronously.
@@ -132,14 +150,39 @@ func (s *AdminService) PrepareModelsRefresh(ctx context.Context, name string, fo
 	for _, id := range existing {
 		existingSet[id] = true
 	}
+	var delistedSet map[string]bool
+	if len(result.UpstreamDelisted) > 0 {
+		delistedSet = make(map[string]bool, len(result.UpstreamDelisted))
+		for _, id := range result.UpstreamDelisted {
+			delistedSet[id] = true
+		}
+	}
+	nonMatrix := isNonMatrixProtocol(provCfg)
 	probeIDs := make([]string, 0, len(policyKept))
 	riders := []string{}
+	cached := []string{}
 	for _, id := range policyKept {
 		if runtime.Disabled[id] {
 			riders = append(riders, id)
 			continue
 		}
-		if force || existingSet[id] || !liveList {
+		if force {
+			probeIDs = append(probeIDs, id)
+			continue
+		}
+		if existingSet[id] {
+			// Reuse a configured model's complete, proven-callable cached
+			// verdict under the current fingerprint instead of re-probing it,
+			// unless this live /models fetch newly delisted it (probe once to
+			// confirm whether it still serves or should be removed from config).
+			if !delistedSet[id] && hasCachedCallableVerdict(nonMatrix, runtime, id) {
+				cached = append(cached, id)
+				continue
+			}
+			probeIDs = append(probeIDs, id)
+			continue
+		}
+		if !liveList {
 			probeIDs = append(probeIDs, id)
 			continue
 		}
@@ -169,21 +212,92 @@ func (s *AdminService) PrepareModelsRefresh(ctx context.Context, name string, fo
 			upstream[id] = record
 		}
 	}
+	recordedDropped := make(map[string]bool, len(probeIDs))
+	for _, id := range probeIDs {
+		if record, known := runtime.Upstream[id]; known && record.Dropped {
+			recordedDropped[id] = true
+		}
+	}
 	job := &modelsRefreshJob{
 		service: s, provider: name, runtime: runtime, expected: provCfg,
-		existing: existing, probeIDs: probeIDs, riders: riders, liveList: liveList,
-		result: result, folds: map[string]runtimewire.ModelLegFold{}, rawLegs: map[string][]probe.LegResult{},
+		existing: existing, probeIDs: probeIDs, riders: riders, cached: cached, liveList: liveList,
+		recordedDropped: recordedDropped,
+		result:          result, folds: map[string]runtimewire.ModelLegFold{}, rawLegs: map[string][]probe.LegResult{},
 		matrix: map[string]runtimewire.ModelProtocols{}, upstream: upstream,
 	}
 	job.status = ModelsRefreshStatus{State: "running", StartedAt: time.Now(), Total: len(probeIDs), Result: modelsRefreshResultPtr(job.result)}
 	if len(probeIDs) == 0 {
+		s.ports.refreshJobs.mu.RLock()
+		if current := s.ports.refreshJobs.byProvider[name]; current != nil {
+			status := current.statusSnapshot()
+			if status.State == "running" || status.State == "retrying" {
+				s.ports.refreshJobs.mu.RUnlock()
+				return current.Result(), nil, nil
+			}
+		}
+		s.ports.refreshJobs.mu.RUnlock()
+
+		kept := make([]string, 0, len(cached)+len(riders))
+		matrix := map[string]runtimewire.ModelProtocols{}
+		for _, id := range cached {
+			kept = append(kept, id)
+			if runtime.StoredModelCaps != nil {
+				if stored, ok := runtime.StoredModelCaps(id); ok {
+					matrix[id] = stored
+				}
+			}
+			if liveList {
+				record := upstream[id]
+				record.Callable = true
+				record.Dropped = false
+				record.Pending = false
+				upstream[id] = record
+			}
+		}
+		for _, id := range riders {
+			kept = append(kept, id)
+			if runtime.StoredModelCaps != nil {
+				if stored, ok := runtime.StoredModelCaps(id); ok {
+					matrix[id] = stored
+				}
+			}
+		}
+		sort.Strings(kept)
 		result.Probing = false
-		result.Kept = append([]string(nil), existing...)
-		sort.Strings(result.Kept)
+		result.Kept = dedupeSorted(kept)
+		result.Added, result.Removed = diffIDs(existing, result.Kept)
 		normalizeModelsRefreshResult(&result)
+		if !sameIDs(existing, result.Kept) {
+			warning, err := s.writeProviderModelsAndReload(ctx, name, provCfg, result.Kept)
+			if err != nil {
+				return result, nil, err
+			}
+			if warning != "" {
+				result.Warning = joinWarning(result.Warning, "reload applied with warning: "+warning)
+			}
+			result.ConfigUpdated = true
+			if len(matrix) > 0 && s.ports.ModelCapsReplace != nil {
+				if !s.ports.ModelCapsReplace(name, runtime.Fingerprint, matrix) {
+					return result, nil, NewHTTPError(http.StatusConflict, "provider changed during model refresh; retry")
+				}
+			}
+		}
 		if liveList && s.ports.ModelUpstreamReplace != nil && !s.ports.ModelUpstreamReplace(name, runtime.Fingerprint, upstream) {
 			return result, nil, NewHTTPError(http.StatusConflict, "provider changed during model refresh; retry")
 		}
+		s.ports.refreshJobs.mu.Lock()
+		if current := s.ports.refreshJobs.byProvider[name]; current != nil {
+			status := current.statusSnapshot()
+			if status.State == "running" || status.State == "retrying" {
+				s.ports.refreshJobs.mu.Unlock()
+				return current.Result(), nil, nil
+			}
+		}
+		now := time.Now()
+		job.result = result
+		job.status = ModelsRefreshStatus{State: "done", StartedAt: now, FinishedAt: &now, Total: 0, Result: modelsRefreshResultPtr(result)}
+		s.ports.refreshJobs.byProvider[name] = job
+		s.ports.refreshJobs.mu.Unlock()
 		return result, nil, nil
 	}
 
@@ -242,8 +356,8 @@ func (j *modelsRefreshJob) probeRound(ctx context.Context, ids []string) error {
 	// Decisions-protocol providers (e.g. typesafe) have no chat/anthropic/
 	// responses legs: probe via probe.CallableWithEvidence instead of the chat
 	// 3-leg matrix (mirroring CLI CheckProviderModels).
-	if hint := provider.ProtocolHint(j.expected.Provider, ""); hint != "" &&
-		hint != "openai" && hint != "anthropic" && hint != "responses" {
+	if isNonMatrixProtocol(j.expected) {
+		hint := provider.ProtocolHint(j.expected.Provider, "")
 		outcomes := make([]probe.ModelLegs, 0, len(ids))
 		for _, id := range ids {
 			if err := ctx.Err(); err != nil {
@@ -308,6 +422,7 @@ func (j *modelsRefreshJob) recomputeLocked(existingSet map[string]bool) {
 	matrix := map[string]runtimewire.ModelProtocols{}
 	dropped := []ModelsRefreshDrop{}
 	pending := []string{}
+	finalDrops := map[string]bool{}
 	probedKept := 0
 	allDropped := len(j.folds) > 0
 	for _, id := range j.probeIDs {
@@ -317,13 +432,23 @@ func (j *modelsRefreshJob) recomputeLocked(existingSet map[string]bool) {
 			continue
 		}
 		mp := fold.Matrix()
-		if !fold.Keep() {
+		keep := fold.Keep()
+		if !keep {
 			dropped = append(dropped, ModelsRefreshDrop{Model: id, Reason: probe.LegsSummary(j.legResults(id))})
 		} else {
 			allDropped = false
 		}
+		// A drop that repeats the ledger's recorded drop is final. The
+		// transient leg it may still carry already had the retry chain on the
+		// first drop and this recheck; probing it again cannot tell a
+		// deterministic failure from a blip, and recording it pending is what
+		// put the model back into every default refresh.
+		finalDrop := j.recordedDropped[id] && !keep
+		if finalDrop {
+			finalDrops[id] = true
+		}
 		switch {
-		case existingSet[id] && fold.Keep():
+		case existingSet[id] && keep:
 			kept = append(kept, id)
 			matrix[id] = mp
 			probedKept++
@@ -331,17 +456,19 @@ func (j *modelsRefreshJob) recomputeLocked(existingSet map[string]bool) {
 			kept = append(kept, id)
 			matrix[id] = mp
 			probedKept++
-		case !existingSet[id] && fold.Keep():
+		case !existingSet[id] && keep:
 			pending = append(pending, id)
 		}
 		record := j.upstream[id]
 		record.Callable = fold.Callable()
-		record.Dropped = !fold.Keep()
-		record.Pending = fold.Pending()
+		record.Dropped = !keep
+		// fold.Pending covers the decisions probe leg too (not only the matrix).
+		record.Pending = fold.Pending() && !finalDrop
 		j.upstream[id] = record
 	}
-	j.healthy = probedKept > 0
-	if allDropped && len(j.probeIDs) > 0 {
+	j.finalDrops = finalDrops
+	j.healthy = probedKept > 0 || len(j.cached) > 0
+	if allDropped && len(j.probeIDs) > 0 && len(j.cached) == 0 {
 		// A total definitive outage must not wipe configured models. New ids
 		// still do not enter unvalidated: they have no positive evidence.
 		kept = kept[:0]
@@ -353,6 +480,21 @@ func (j *modelsRefreshJob) recomputeLocked(existingSet map[string]bool) {
 		}
 		j.healthy = false
 		j.result.Warning = joinWarning(j.result.Warning, "endpoint probe failed for ALL models (likely not logged in / network); configured models written unvalidated")
+	}
+	for _, id := range j.cached {
+		kept = append(kept, id)
+		if j.runtime.StoredModelCaps != nil {
+			if stored, ok := j.runtime.StoredModelCaps(id); ok {
+				matrix[id] = stored
+			}
+		}
+		if j.liveList {
+			record := j.upstream[id]
+			record.Callable = true
+			record.Dropped = false
+			record.Pending = false
+			j.upstream[id] = record
+		}
 	}
 	for _, id := range j.riders {
 		kept = append(kept, id)
@@ -374,6 +516,27 @@ func (j *modelsRefreshJob) recomputeLocked(existingSet map[string]bool) {
 
 func (j *modelsRefreshJob) legResults(id string) []probe.LegResult {
 	return j.rawLegs[id]
+}
+
+// isNonMatrixProtocol reports whether prov uses a protocol hint outside the
+// 3-leg chat/anthropic/responses matrix (e.g. typesafe → decisions).
+func isNonMatrixProtocol(prov configdomain.Provider) bool {
+	hint := provider.ProtocolHint(prov.Provider, "")
+	return hint != "" && hint != "openai" && hint != "anthropic" && hint != "responses"
+}
+
+// hasCachedCallableVerdict reports whether id carries a complete,
+// proven-callable cached verdict under the captured provider fingerprint.
+func hasCachedCallableVerdict(nonMatrix bool, runtime ModelRefreshRuntime, id string) bool {
+	if runtime.StoredModelCaps == nil {
+		return false
+	}
+	mp, ok := runtime.StoredModelCaps(id)
+	if !ok {
+		return false
+	}
+	up, hasUp := runtime.Upstream[id]
+	return mp.CachedCallable(nonMatrix, up, hasUp)
 }
 
 func (j *modelsRefreshJob) commit(ctx context.Context) error {
@@ -417,11 +580,16 @@ func (j *modelsRefreshJob) commit(ctx context.Context) error {
 	return nil
 }
 
+// retryIDs lists the models a retry round re-probes: those with a leg still
+// probe-pending, minus the drops that repeated their recorded drop.
 func (j *modelsRefreshJob) retryIDs() []string {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	ids := []string{}
 	for _, id := range j.probeIDs {
+		if j.finalDrops[id] {
+			continue
+		}
 		if fold, ok := j.folds[id]; ok && fold.Pending() {
 			ids = append(ids, id)
 		}

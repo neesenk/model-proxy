@@ -368,16 +368,19 @@ func (p *Proxy) modelRefreshRuntime(name string) webtransport.ModelRefreshRuntim
 	impl := implOrFirstPooled(p.providers, p.poolIndex, name)
 	vids := p.poolIndex[name]
 	p.mu.RUnlock()
+	fp := providerbuild.ProtocolConfigFingerprint(cfg.Providers[name])
+	storedModels, upstream := p.modelCaps.ProviderState(name, fp)
 	return webtransport.ModelRefreshRuntime{
 		Config:      cfg,
 		Provider:    impl,
-		Fingerprint: providerbuild.ProtocolConfigFingerprint(cfg.Providers[name]),
+		Fingerprint: fp,
 		Client:      &http.Client{Timeout: probe.BoundModelProbeTimeout(cfg.Scheduling.Timeout()), Transport: p.transportFor(cfg, parentOf, name)},
 		Disabled:    disabledModelSet(p.runtimeState.DisabledModels(), vids, name),
 		StoredModelCaps: func(model string) (runtimewire.ModelProtocols, bool) {
-			return p.modelCaps.Get(name, model)
+			mp, ok := storedModels[model]
+			return mp, ok
 		},
-		Upstream: p.modelCaps.Upstream(name),
+		Upstream: upstream,
 	}
 }
 

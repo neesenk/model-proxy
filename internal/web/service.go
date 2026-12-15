@@ -178,9 +178,11 @@ type ModelRefreshRuntime struct {
 	// they ride along in the kept list and their stored verdicts are
 	// preserved verbatim in the cache replace.
 	Disabled map[string]bool
-	// StoredModelCaps reads one model's currently stored verdict matrix —
-	// the cache-preservation seam for disabled models (not probed ≠ dropped).
-	// Nil-safe: a nil seam reports no entry.
+	// StoredModelCaps reads one model's stored verdict matrix captured under
+	// Fingerprint (detached snapshot — never reads live reload-owned state).
+	// Used both to preserve disabled models' frozen verdicts and to reuse
+	// complete, proven-callable verdicts on default (non-force) refreshes
+	// without re-probing. Nil-safe: a nil seam reports no entry.
 	StoredModelCaps func(model string) (runtimewire.ModelProtocols, bool)
 	// Upstream is the provider's upstream listing ledger captured in the same
 	// generation. The async job diffs and updates this snapshot without

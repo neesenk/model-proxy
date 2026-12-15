@@ -287,7 +287,12 @@ type probeAndWriteModelsOps struct {
 	// disabled partitions the policy-kept ids into (probeIDs, disabledIDs):
 	// operator-disabled models are not probed but always kept.
 	disabled func(*configdomain.Config, string, []string) ([]string, []string)
-	probe    func(*configdomain.Config, string, []string, []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, map[string]bool, bool, error)
+	// cached partitions probe candidates into (toProbe, cachedIDs,
+	// cachedProtocols) on a default (!force) refresh: configured models with a
+	// complete, proven-callable verdict under the current fingerprint ride
+	// along without re-probing. Nil is a no-op (unit-test seams).
+	cached func(cfg *configdomain.Config, provName string, ids, existing, fetched []string, liveList, force bool) ([]string, []string, map[string]runtimewire.ModelProtocols)
+	probe  func(*configdomain.Config, string, []string, []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, map[string]bool, bool, error)
 	// upstreamNames (may be nil): live display names from the provider's
 	// /models (provider.ModelInfoLister), shown in the kept table's NAME
 	// column ahead of the id fallback.
@@ -300,6 +305,7 @@ func productionProbeAndWriteModelsOps() probeAndWriteModelsOps {
 	return probeAndWriteModelsOps{
 		filter:   ApplyProviderModelFilter,
 		disabled: SplitDisabledModelIDs,
+		cached:   splitCachedCallableIDs,
 		probe:    CheckProviderModels,
 		display: func(cfg *configdomain.Config, provName string, policyDropped []string, dropped []DropReason, protocols map[string]runtimewire.ModelProtocols, upstreamNames map[string]string, perr error, allProbeFailed bool) {
 			cat, _ := configdomain.LoadModelsCatalog(HomeDir(), false)
@@ -332,14 +338,28 @@ func probeAndWriteModelsWithUpstream(cfg *configdomain.Config, provName string, 
 	// and refresh must not fight it (or burn probe quota on models that are
 	// out of rotation).
 	probeIDs, disabledIDs := ops.disabled(cfg, provName, policyKept)
+	force := HasFlagValue(args, "--force")
 	if liveList {
-		probeIDs = filterKnownDroppedProbeIDs(probeIDs, existing, loadUpstreamForRefresh(cfg, provName), HasFlagValue(args, "--force"))
+		probeIDs = filterKnownDroppedProbeIDs(probeIDs, existing, loadUpstreamForRefresh(cfg, provName), force)
 	}
-	kept, dropped, protocols, callable, probePending, capsPersisted, perr := ops.probe(cfg, provName, probeIDs, disabledIDs)
-	// allProbeFailed is judged on the PROBED outcome only (ops.probe returns
-	// kept WITHOUT the disabled ids) — disabled ids ride along
-	// unconditionally and must not mask a total probe outage.
-	allProbeFailed := perr == nil && len(probeIDs) > 0 && len(kept) == 0
+	var cachedIDs []string
+	var cachedProtocols map[string]runtimewire.ModelProtocols
+	if ops.cached != nil {
+		probeIDs, cachedIDs, cachedProtocols = ops.cached(cfg, provName, probeIDs, existing, fetched, liveList, force)
+	}
+	carryIDs := disabledIDs
+	if len(cachedIDs) > 0 {
+		carryIDs = make([]string, 0, len(disabledIDs)+len(cachedIDs))
+		carryIDs = append(carryIDs, disabledIDs...)
+		carryIDs = append(carryIDs, cachedIDs...)
+	}
+	kept, dropped, protocols, callable, probePending, capsPersisted, perr := ops.probe(cfg, provName, probeIDs, carryIDs)
+	// allProbeFailed is judged on the PROBED + CACHED outcome (ops.probe
+	// returns kept WITHOUT disabled or cached ids): disabled ids ride along
+	// unconditionally and must not mask a total outage, whereas cached models
+	// already carry proven-callable verdicts for this fingerprint so dropping a
+	// newly-listed uncallable model is not a provider outage.
+	allProbeFailed := perr == nil && len(probeIDs) > 0 && len(kept) == 0 && len(cachedIDs) == 0
 	if perr != nil {
 		// Probe infra unavailable (e.g. provider not logged in). Fall back to
 		// the policy-filtered set unvalidated rather than silently dropping
@@ -356,6 +376,24 @@ func probeAndWriteModelsWithUpstream(cfg *configdomain.Config, provName string, 
 					kept = append(kept, id)
 				}
 			}
+		}
+		if len(cachedIDs) > 0 {
+			if protocols == nil {
+				protocols = map[string]runtimewire.ModelProtocols{}
+			}
+			if callable == nil {
+				callable = map[string]bool{}
+			}
+			// A reused verdict is complete by construction — it has no
+			// probePending entry, so the upstream ledger records the model
+			// callable and settled.
+			for _, id := range cachedIDs {
+				if mp, ok := cachedProtocols[id]; ok {
+					protocols[id] = mp
+				}
+				callable[id] = true
+			}
+			kept = append(kept, cachedIDs...)
 		}
 		// Disabled ids ride along unvalidated in every non-error outcome.
 		kept = append(kept, disabledIDs...)

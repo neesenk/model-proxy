@@ -445,6 +445,196 @@ func TestFilterKnownDroppedProbeIDs(t *testing.T) {
 	}
 }
 
+func TestSplitCachedCallableIDs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	prov := configdomain.Provider{Provider: "static", OpenAIBaseURL: "http://example.test/v1"}
+	tsProv := configdomain.Provider{Provider: "typesafe", DecisionsBaseURL: "http://ts.example.test"}
+	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"zp": prov, "ts": tsProv}}
+	settled := runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.No}
+	partial := runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.Unknown, AnthropicCause: runtimewire.ModelLegTransient, Responses: runtimewire.No}
+	allNo := runtimewire.ModelProtocols{Chat: runtimewire.No, Anthropic: runtimewire.No, Responses: runtimewire.No}
+	if err := runtimewire.SaveModelCapsFile(modelCapsFilePath(), map[string]runtimewire.ProviderModelCaps{
+		"zp": {
+			Fingerprint: providerbuild.ProtocolConfigFingerprint(prov),
+			ProbedAt:    time.Now(),
+			Models: map[string]runtimewire.ModelProtocols{
+				"cached":   settled,
+				"partial":  partial,
+				"unproven": allNo,
+				"delisted": settled,
+				"fresh":    settled, // not in existing — still probed
+			},
+		},
+		"ts": {
+			Fingerprint: providerbuild.ProtocolConfigFingerprint(tsProv),
+			ProbedAt:    time.Now(),
+			Models:      map[string]runtimewire.ModelProtocols{"jev-ok": allNo, "jev-boot": allNo},
+			Upstream: map[string]runtimewire.ModelUpstream{
+				"jev-ok": {Present: true, Callable: true},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ids := []string{"cached", "partial", "unproven", "delisted", "fresh"}
+	existing := []string{"cached", "partial", "unproven", "delisted"}
+	fetched := []string{"cached", "partial", "unproven", "fresh"}
+
+	// Live list default refresh: only configured + non-delisted + settled callable is cached.
+	toProbe, cached, cachedCaps := splitCachedCallableIDs(cfg, "zp", ids, existing, fetched, true, false)
+	if want := []string{"partial", "unproven", "delisted", "fresh"}; !reflect.DeepEqual(toProbe, want) {
+		t.Fatalf("live default toProbe = %v, want %v", toProbe, want)
+	}
+	if want := []string{"cached"}; !reflect.DeepEqual(cached, want) || cachedCaps["cached"] != settled {
+		t.Fatalf("live default cached = %v caps=%+v, want [cached] with %+v", cached, cachedCaps, settled)
+	}
+
+	// Previously delisted model already probed and kept (Present=false in ledger)
+	// is not newly delisted and reuses its cache on subsequent default refreshes.
+	loaded, err := runtimewire.LoadModelCapsFile(modelCapsFilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	zpEntry := loaded["zp"]
+	zpEntry.Upstream = map[string]runtimewire.ModelUpstream{
+		"cached":   {Present: true, Callable: true},
+		"delisted": {Present: false, Callable: true},
+	}
+	loaded["zp"] = zpEntry
+	if err := runtimewire.SaveModelCapsFile(modelCapsFilePath(), loaded); err != nil {
+		t.Fatal(err)
+	}
+	toProbe, cached, _ = splitCachedCallableIDs(cfg, "zp", ids, existing, fetched, true, false)
+	if want := []string{"partial", "unproven", "fresh"}; !reflect.DeepEqual(toProbe, want) {
+		t.Fatalf("already-unlisted toProbe = %v, want %v", toProbe, want)
+	}
+	if want := []string{"cached", "delisted"}; !reflect.DeepEqual(cached, want) {
+		t.Fatalf("already-unlisted cached = %v, want %v", cached, want)
+	}
+	// Restore empty upstream ledger for the remaining subcases.
+	zpEntry.Upstream = nil
+	loaded["zp"] = zpEntry
+	if err := runtimewire.SaveModelCapsFile(modelCapsFilePath(), loaded); err != nil {
+		t.Fatal(err)
+	}
+
+	// --force re-probes everything.
+	toProbe, cached, cachedCaps = splitCachedCallableIDs(cfg, "zp", ids, existing, fetched, true, true)
+	if !reflect.DeepEqual(toProbe, ids) || len(cached) != 0 || len(cachedCaps) != 0 {
+		t.Fatalf("forced = probe %v cached %v caps %v, want all probed", toProbe, cached, cachedCaps)
+	}
+
+	// Fallback (!liveList): delisted check does not apply, so delisted is cached too.
+	toProbe, cached, _ = splitCachedCallableIDs(cfg, "zp", ids, existing, nil, false, false)
+	if want := []string{"partial", "unproven", "fresh"}; !reflect.DeepEqual(toProbe, want) {
+		t.Fatalf("non-live toProbe = %v, want %v", toProbe, want)
+	}
+	if want := []string{"cached", "delisted"}; !reflect.DeepEqual(cached, want) {
+		t.Fatalf("non-live cached = %v, want %v", cached, want)
+	}
+
+	// Stale fingerprint invalidates cache.
+	staleCfg := &configdomain.Config{Providers: map[string]configdomain.Provider{
+		"zp": {Provider: "static", OpenAIBaseURL: "http://changed.example.test/v1"},
+	}}
+	toProbe, cached, _ = splitCachedCallableIDs(staleCfg, "zp", ids, existing, fetched, true, false)
+	if !reflect.DeepEqual(toProbe, ids) || len(cached) != 0 {
+		t.Fatalf("stale fingerprint = probe %v cached %v, want all probed", toProbe, cached)
+	}
+
+	// Decisions provider: requires Upstream.Callable proof.
+	toProbe, cached, _ = splitCachedCallableIDs(cfg, "ts", []string{"jev-ok", "jev-boot"}, []string{"jev-ok", "jev-boot"}, []string{"jev-ok", "jev-boot"}, true, false)
+	if want := []string{"jev-boot"}; !reflect.DeepEqual(toProbe, want) {
+		t.Fatalf("decisions toProbe = %v, want %v", toProbe, want)
+	}
+	if want := []string{"jev-ok"}; !reflect.DeepEqual(cached, want) {
+		t.Fatalf("decisions cached = %v, want %v", cached, want)
+	}
+}
+
+func TestProbeAndWriteModelsWithUpstream_ReusesCachedCallableVerdicts(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	prov := configdomain.Provider{Provider: "static", OpenAIBaseURL: "http://example.test/v1", Models: []string{"cached", "off"}}
+	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"zp": prov}}
+	settled := runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.No}
+	if err := runtimewire.SaveModelCapsFile(modelCapsFilePath(), map[string]runtimewire.ProviderModelCaps{
+		"zp": {
+			Fingerprint: providerbuild.ProtocolConfigFingerprint(prov),
+			ProbedAt:    time.Now(),
+			Models:      map[string]runtimewire.ModelProtocols{"cached": settled, "off": settled},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var probedIDs, carriedIDs []string
+	var displayProtocols map[string]runtimewire.ModelProtocols
+	var displayAllFailed bool
+	writeCalls := 0
+	pendingVerdict := runtimewire.ModelProtocols{
+		Chat: runtimewire.Unknown, ChatCause: runtimewire.ModelLegTransient, Anthropic: runtimewire.No, Responses: runtimewire.No,
+	}
+	ops := probeAndWriteModelsOps{
+		filter: func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) { return ids, nil },
+		disabled: func(_ *configdomain.Config, _ string, ids []string) ([]string, []string) {
+			return []string{"cached", "new-bad", "new-pending"}, []string{"off"}
+		},
+		cached: splitCachedCallableIDs,
+		probe: func(_ *configdomain.Config, _ string, ids, carry []string) ([]string, []DropReason, map[string]runtimewire.ModelProtocols, map[string]bool, map[string]bool, bool, error) {
+			probedIDs = append([]string(nil), ids...)
+			carriedIDs = append([]string(nil), carry...)
+			// Of the two newly-listed models one fails 404 and the other only
+			// answers a transient unknown (still pending); cached + disabled
+			// are not probed and must not inherit that pending mark.
+			return []string{"new-pending"}, []DropReason{{Model: "new-bad", Status: 404, Reason: "chat HTTP 404"}},
+				map[string]runtimewire.ModelProtocols{"new-pending": pendingVerdict}, map[string]bool{}, map[string]bool{"new-pending": true}, true, nil
+		},
+		display: func(_ *configdomain.Config, _ string, _ []string, _ []DropReason, protocols map[string]runtimewire.ModelProtocols, _ map[string]string, _ error, allFailed bool) {
+			displayProtocols = protocols
+			displayAllFailed = allFailed
+		},
+		write:  func(string, string, []string) error { writeCalls++; return nil },
+		reload: func([]string, *configdomain.Config) {},
+	}
+
+	fetched := []string{"cached", "off", "new-bad", "new-pending"}
+	if err := probeAndWriteModelsWithUpstream(cfg, "zp", fetched, []string{"cached", "off"}, nil, nil, "config.yaml", fetched, true, ops); err != nil {
+		t.Fatalf("probeAndWriteModelsWithUpstream: %v", err)
+	}
+	if !reflect.DeepEqual(probedIDs, []string{"new-bad", "new-pending"}) {
+		t.Fatalf("probed ids = %v, want only the two new models", probedIDs)
+	}
+	if !reflect.DeepEqual(carriedIDs, []string{"off", "cached"}) {
+		t.Fatalf("carried ids passed to probe = %v, want [off cached]", carriedIDs)
+	}
+	if displayAllFailed {
+		t.Fatal("allProbeFailed tripped despite healthy cached models")
+	}
+	if displayProtocols["cached"] != settled {
+		t.Fatalf("display protocols[cached] = %+v, want %+v", displayProtocols["cached"], settled)
+	}
+	if !reflect.DeepEqual(cfg.Providers["zp"].Models, []string{"cached", "off"}) || writeCalls != 0 {
+		t.Fatalf("final models = %v writeCalls=%d, want [cached off] unchanged", cfg.Providers["zp"].Models, writeCalls)
+	}
+	loaded, err := runtimewire.LoadModelCapsFile(modelCapsFilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := loaded["zp"].Upstream
+	if !up["cached"].Callable || up["cached"].Dropped || up["cached"].Pending {
+		t.Fatalf("upstream[cached] = %+v, want Callable=true Dropped=false Pending=false", up["cached"])
+	}
+	if !up["new-bad"].Dropped || up["new-bad"].Pending {
+		t.Fatalf("upstream[new-bad] = %+v, want Dropped=true Pending=false", up["new-bad"])
+	}
+	if up["new-pending"].Dropped || !up["new-pending"].Pending || up["new-pending"].Callable {
+		t.Fatalf("upstream[new-pending] = %+v, want Pending=true Dropped=false Callable=false", up["new-pending"])
+	}
+}
+
 func TestProbeAndWriteModelsNewUnknownStaysOutOfConfig(t *testing.T) {
 	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{
 		"aqp": {Models: []string{"old-model"}},

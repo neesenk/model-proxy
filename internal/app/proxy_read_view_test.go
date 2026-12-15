@@ -337,3 +337,66 @@ func TestAdminModelRefreshRejectsPreReloadFingerprint(t *testing.T) {
 		t.Fatalf("fresh matrix = %+v, present=%v", got, ok)
 	}
 }
+
+// TestAdminModelRefreshStoredModelCapsFingerprint: ModelRefreshRuntime captures
+// StoredModelCaps and Upstream as a single fingerprint-scoped snapshot — a
+// matching fingerprint serves the cached verdicts, a later store mutation does
+// not bleed into the captured snapshot, and a base-URL reload (new fingerprint)
+// invalidates the cached verdicts immediately.
+func TestAdminModelRefreshStoredModelCapsFingerprint(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte(`{}`)) }))
+	defer up.Close()
+	t.Setenv("MP_MODELSDEV_URL", up.URL)
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	write := func(base string) *configdomain.Config {
+		t.Helper()
+		text := fmt.Sprintf("listen: 127.0.0.1:0\nproviders:\n  up: {provider_id: zhipu, openai_base_url: %s, models: [m]}\n", base)
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := configdomain.LoadConfig(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	p := newTestProxy(t, write(up.URL+"/v1"))
+	ports := p.adminPorts(func() string { return file }, nil, nil)
+	fp := ports.ModelRefreshRuntime("up").Fingerprint
+	wantMP := runtimewire.ModelProtocols{Chat: runtimewire.Yes, Anthropic: runtimewire.No, Responses: runtimewire.No}
+	p.modelCaps.Put("up", fp, "m", wantMP, time.Now())
+	p.modelCaps.ReplaceUpstream("up", fp, map[string]runtimewire.ModelUpstream{
+		"m": {Present: true, Callable: true},
+	})
+
+	snap := ports.ModelRefreshRuntime("up")
+	if got, ok := snap.StoredModelCaps("m"); !ok || got != wantMP {
+		t.Fatalf("captured StoredModelCaps(m) = (%+v, %v), want (%+v, true)", got, ok, wantMP)
+	}
+	if !snap.Upstream["m"].Callable {
+		t.Fatalf("captured Upstream[m] = %+v, want Callable=true", snap.Upstream["m"])
+	}
+
+	// Mutating the live store after capture must not bleed into the snapshot.
+	p.modelCaps.Put("up", fp, "m", runtimewire.ModelProtocols{Chat: runtimewire.No, Anthropic: runtimewire.No, Responses: runtimewire.No}, time.Now())
+	if got, ok := snap.StoredModelCaps("m"); !ok || got != wantMP {
+		t.Fatalf("live store mutation bled into captured snapshot: (%+v, %v), want (%+v, true)", got, ok, wantMP)
+	}
+
+	// Changing the endpoint base URL changes the fingerprint and invalidates
+	// both StoredModelCaps and Upstream for the next refresh capture.
+	write(up.URL + "/v2")
+	if err := reloadWithFixtures(t, p, file); err != nil {
+		t.Fatal(err)
+	}
+	after := ports.ModelRefreshRuntime("up")
+	if after.Fingerprint == fp {
+		t.Fatal("expected a new fingerprint after base URL change")
+	}
+	if got, ok := after.StoredModelCaps("m"); ok {
+		t.Fatalf("stale-fingerprint StoredModelCaps(m) = (%+v, true), want miss", got)
+	}
+	if len(after.Upstream) != 0 {
+		t.Fatalf("stale-fingerprint Upstream = %+v, want empty", after.Upstream)
+	}
+}
