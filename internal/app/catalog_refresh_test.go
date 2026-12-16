@@ -348,13 +348,30 @@ func TestAnUnreachableCatalogSourceCostsOneRefreshPerBackoff(t *testing.T) {
 // to leave the proxy without request-aware routing until the next reload. The
 // background refresh takes over at once and installs the catalog once the
 // source answers.
+//
+// The refresh starts inside startCatalog on a goroutine of its own, so whether
+// it has installed the catalog by the time startCatalog returns is the
+// scheduler's call. On a slow CI box it won that race (run 49460850894): the
+// "nothing installed yet" check read the catalog the refresh had just
+// installed. The refresh's load therefore parks until the test has seen what
+// the boot path left.
 func TestAProcessWithoutACatalogKeepsTryingForOne(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	p := newTestProxy(t, proxyTestConfig(""))
 	fresh := freshApplicationCatalog(t, "fresh-model", 8192)
+	refreshParked := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	// Registered after newTestProxy's own cleanup, so it runs first: the
+	// parked refresh is let go before Close stops and waits for it.
+	release := sync.OnceFunc(func() { close(releaseRefresh) })
+	t.Cleanup(release)
 	loads := &catalogLoads{answer: func(call int, _ catalog.RefreshOptions) (*catalog.Catalog, error) {
-		if call == 1 {
+		switch call {
+		case 1:
 			return nil, errCatalogSourceUnreachable // the load on the boot path
+		case 2:
+			close(refreshParked)
+			<-releaseRefresh
 		}
 		return fresh, nil
 	}}
@@ -362,12 +379,29 @@ func TestAProcessWithoutACatalogKeepsTryingForOne(t *testing.T) {
 
 	p.startCatalog()
 	if p.catalogSnapshot() != nil {
-		t.Fatalf("catalog right after a failed first load = %v, want none: the first load is synchronous", p.catalogSnapshot())
+		t.Fatalf("catalog right after a failed first load = %v, want none: the boot path installs nothing and the background refresh is still loading", p.catalogSnapshot())
 	}
+	// The background refresh takes over without waiting for a loop beat.
+	testsyn.WaitUntil(t, "the background refresh to take over", func() bool {
+		select {
+		case <-refreshParked:
+			return true
+		default:
+			return false
+		}
+	})
+	if p.catalogSnapshot() != nil || !catalogRefreshingNow(p) {
+		t.Fatalf("catalog while its refresh is still loading = %v (refreshing %v), want none under a refresh under way",
+			p.catalogSnapshot(), catalogRefreshingNow(p))
+	}
+	release()
 	testsyn.WaitUntil(t, "the background refresh to install the catalog", func() bool {
 		_, ok := p.catalogSnapshot().Lookup("fresh-model")
 		return ok
 	})
+	if got := loads.count(); got != 2 {
+		t.Fatalf("catalog loads = %d, want 2: the boot path's and the background refresh's", got)
+	}
 }
 
 // TestTheDaemonsCatalogFetchIsBoundByTheMinute: the daemon's background fetch
