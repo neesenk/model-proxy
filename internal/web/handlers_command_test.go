@@ -800,6 +800,16 @@ func TestCommandLoginContract(t *testing.T) {
 		requireCommandResponse(t, commandRequest(server, http.MethodPost, "/api/login/nil/start", ""), http.StatusInternalServerError, map[string]any{"error": "login flow returned no job"})
 		requireCommandResponse(t, commandRequest(server, http.MethodGet, "/api/login/unknown/poll", ""), http.StatusNotFound, map[string]any{"error": "unknown or expired session"})
 	})
+	t.Run("panicking job ends the session as an error", func(t *testing.T) {
+		server := newCommandTestServer(t, &commandFake{begin: func(context.Context, string) (LoginStart, error) {
+			return LoginStart{Provider: "aqp", LoginURL: "https://login.example", Job: loginJobFunc(func(context.Context) LoginUpdate {
+				panic("secret-panic-value")
+			})}, nil
+		}})
+		id, _ := commandJSON(t, commandRequest(server, http.MethodPost, "/api/login/aqp/start", ""))["session_id"].(string)
+		server.Close()
+		requireCommandResponse(t, commandRequest(server, http.MethodGet, "/api/login/"+id+"/poll", ""), http.StatusOK, map[string]any{"state": "error", "detail": "https://login.example", "result": errTaskPanicked.Error(), "warning": ""})
+	})
 	t.Run("shutdown rejects a new job and records terminal error", func(t *testing.T) {
 		server := newCommandTestServer(t, &commandFake{begin: func(context.Context, string) (LoginStart, error) {
 			return LoginStart{Provider: "aqp", LoginURL: "https://login.example", Job: completedLogin{}}, nil
@@ -1005,6 +1015,30 @@ func TestHandleModelsRefreshAdmissionFailureAbortsJob(t *testing.T) {
 	}
 	if err := <-job.aborted; err == nil {
 		t.Fatal("job was not aborted after task admission failed")
+	}
+}
+
+type panickingRefreshJob struct{ fakeModelsRefreshJob }
+
+func (*panickingRefreshJob) Run(context.Context) error { panic("secret-panic-value") }
+
+func TestHandleModelsRefreshPanicAbortsJob(t *testing.T) {
+	job := &panickingRefreshJob{fakeModelsRefreshJob{aborted: make(chan error, 1)}}
+	server := newCommandTestServer(t, &commandFake{refreshMdls: func(context.Context, string, bool) (ModelsRefreshResult, ModelsRefreshJob, error) {
+		return ModelsRefreshResult{Provider: "zp", Probing: true}, job, nil
+	}})
+	if recorder := commandRequest(server, http.MethodPost, "/api/models/refresh", `{"provider":"zp"}`); recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+	}
+	// Close waits for the task, so the abort has already been delivered.
+	server.Close()
+	select {
+	case err := <-job.aborted:
+		if !errors.Is(err, errTaskPanicked) {
+			t.Fatalf("abort error = %v, want the fixed panic error", err)
+		}
+	default:
+		t.Fatal("panicked job was not aborted before the task finished")
 	}
 }
 

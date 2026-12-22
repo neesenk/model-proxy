@@ -1015,3 +1015,40 @@ func TestModelsRefreshDecisionsProviderCacheReuse(t *testing.T) {
 		t.Fatalf("second decisions refresh probed again: hits = %d, want 1", got)
 	}
 }
+
+// With no recorded ledger AND a failed /models fetch nothing ever allocated the
+// job's upstream map, and the first probe verdict wrote into nil: the panic
+// killed the whole worker (2026-12-22, a typesafe refresh).
+func TestModelsRefreshWithoutLedgerSurvivesModelsEndpointFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer srv.Close()
+	for name, prov := range map[string]configdomain.Provider{
+		"decisions": {Provider: "typesafe", DecisionsBaseURL: srv.URL, Models: []string{"m1"}},
+		"matrix":    {Provider: "zhipu", OpenAIBaseURL: srv.URL, Models: []string{"m1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"zp": prov}}
+			h := newRefreshHarness(t, cfg, writeRefreshConfig(t, srv.URL, ""), &refreshFakeProv{fetchErr: errors.New("models down")})
+			_, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", false)
+			if err != nil || job == nil {
+				t.Fatalf("prepare = job %v, err %v; want a probe job", job, err)
+			}
+			if err := job.Run(context.Background()); err != nil {
+				t.Fatalf("job.Run: %v", err)
+			}
+			if got := job.Result(); !reflect.DeepEqual(got.Kept, []string{"m1"}) || len(got.ProbeDropped) != 0 || !strings.Contains(got.Warning, "models down") {
+				t.Fatalf("result = %+v; want m1 kept with the endpoint warning", got)
+			}
+			if status := h.service.modelsRefreshStatuses()["zp"]; status.State != "done" {
+				t.Fatalf("status = %+v, want done", status)
+			}
+			// Without a live list the ledger must not be committed.
+			if got := h.replacedUpstream(); got != nil {
+				t.Fatalf("ledger committed without a live list: %+v", got)
+			}
+		})
+	}
+}

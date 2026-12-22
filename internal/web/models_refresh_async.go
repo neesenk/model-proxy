@@ -203,6 +203,11 @@ func (s *AdminService) PrepareModelsRefresh(ctx context.Context, name string, fo
 	normalizeModelsRefreshResult(&result)
 
 	upstream := maps.Clone(runtime.Upstream)
+	if upstream == nil {
+		// No ledger recorded yet (Clone keeps nil): the probe rounds write
+		// into this map even when /models failed and nothing is merged below.
+		upstream = map[string]runtimewire.ModelUpstream{}
+	}
 	if liveList {
 		upstream = runtimewire.MergeUpstreamModels(runtime.Upstream, existing, fetched, time.Now())
 		for _, id := range policyDropped {

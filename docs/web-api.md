@@ -91,6 +91,11 @@ probe client、按当前 fingerprint 分离快照的已存模型矩阵（`ModelS
 等待使用 web task owner 的 context（关闭时取消并等待），异步分支不重读 reload-owned 状态。
 提交之前取消不写 config、不 reload、不替换 verdict/台账，也不能被当成“上游全失败”的未校验写入。
 
+**后台任务 panic 不带崩网关**：web task owner（`internal/web/tasks.go`，模型刷新、登录轮询与 session GC 共用）在任务自身的
+goroutine 上 recover，把 panic 值与堆栈写进 serve.log（`[web] background task "<name>" panicked`），并把任务置为终态：
+刷新 `state=error`（可再次发起）、登录会话 `state=error`。对外只给固定文案，不带 panic 值。任务自己再起的 goroutine
+（如并发协议探测）不在保护范围内。
+
 写入在 config 锁内重新比较该 provider 的完整配置（含模型名单），被并发编辑/删除则返回
 **409 Conflict**，保留其他写入者的结果。进入原子写提交阶段后，完成 save + reload 或 rollback，
 不因客户端断开中断事务。缓存替换只携带探测开始时的 fingerprint，并在 `Proxy.mu` 读锁下

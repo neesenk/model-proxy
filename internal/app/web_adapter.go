@@ -397,15 +397,23 @@ func (p *Proxy) replaceModelUpstream(name, fingerprint string, upstream map[stri
 }
 
 func (p *Proxy) replaceModelCaps(name, fingerprint string, apply func()) bool {
+	if !p.applyModelCaps(name, fingerprint, apply) {
+		return false
+	}
+	p.persistModelCaps()
+	return true
+}
+
+// applyModelCaps is replaceModelCaps' locked half. The unlock is deferred: web
+// tasks recover panics, and a leaked read lock would block every later reload.
+func (p *Proxy) applyModelCaps(name, fingerprint string, apply func()) bool {
 	p.mu.RLock()
+	defer p.mu.RUnlock()
 	provCfg, ok := p.cfg.Providers[name]
 	if !ok || providerbuild.ProtocolConfigFingerprint(provCfg) != fingerprint {
-		p.mu.RUnlock()
 		return false
 	}
 	apply()
-	p.mu.RUnlock()
-	p.persistModelCaps()
 	return true
 }
 

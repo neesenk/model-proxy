@@ -40,7 +40,7 @@ func (s *Server) handleModelsRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if job != nil {
-		if !s.tasks.Run(func(ctx context.Context) { _ = job.Run(ctx) }) {
+		if !s.tasks.Run("models refresh", func(ctx context.Context) { _ = job.Run(ctx) }, job.Abort) {
 			err := errors.New("server is shutting down")
 			job.Abort(err)
 			writeJSONErr(w, http.StatusServiceUnavailable, err.Error())
@@ -352,7 +352,11 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 		detail = start.VerifyURL + "  code: " + start.UserCode
 	}
 	id := s.sessions.Create(start.Provider, detail)
-	if !s.tasks.Run(func(ctx context.Context) { s.sessions.Update(id, start.Job.Run(ctx)) }) {
+	if !s.tasks.Run("login", func(ctx context.Context) {
+		s.sessions.Update(id, start.Job.Run(ctx))
+	}, func(err error) {
+		s.sessions.Update(id, LoginUpdate{State: "error", Detail: detail, Result: err.Error()})
+	}) {
 		err := "server is shutting down"
 		s.sessions.Update(id, LoginUpdate{State: "error", Detail: err})
 		writeJSONErr(w, http.StatusServiceUnavailable, err)

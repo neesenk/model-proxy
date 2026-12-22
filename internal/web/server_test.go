@@ -106,12 +106,12 @@ func TestWebTaskOwnerCloseCancelsAndWaitsThroughAdmittedCommit(t *testing.T) {
 	cancelled := make(chan struct{})
 	release := make(chan struct{})
 
-	if !owner.Run(func(ctx context.Context) {
+	if !owner.Run("test", func(ctx context.Context) {
 		close(started)
 		<-ctx.Done()
 		close(cancelled)
 		<-release
-	}) {
+	}, nil) {
 		t.Fatal("task was not admitted before close")
 	}
 	<-started
@@ -146,7 +146,7 @@ func TestWebTaskOwnerRejectsTasksAfterClose(t *testing.T) {
 	owner.Close()
 
 	ran := make(chan struct{})
-	if owner.Run(func(context.Context) { close(ran) }) {
+	if owner.Run("test", func(context.Context) { close(ran) }, nil) {
 		t.Fatal("task was admitted after close")
 	}
 	select {

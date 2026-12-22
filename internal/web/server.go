@@ -170,7 +170,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 
 // Start begins transport-owned maintenance. It returns false after Close.
 func (s *Server) Start() bool {
-	return s.tasks.Run(func(ctx context.Context) {
+	return s.tasks.Run("session gc", func(ctx context.Context) {
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -181,7 +181,7 @@ func (s *Server) Start() bool {
 				s.sessions.GC()
 			}
 		}
-	})
+	}, nil)
 }
 
 func (s *Server) Close() { s.tasks.Close() }

@@ -1051,3 +1051,22 @@ func TestModelCaps_ConcurrentPersistNeverRollsBackPuts(t *testing.T) {
 		}
 	}
 }
+
+// Web tasks recover panics, so the caps commit must not leak Proxy.mu: a held
+// read lock would block the next reload and then every request behind it.
+func TestReplaceModelCapsReleasesLockOnPanic(t *testing.T) {
+	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"zp": {Provider: "zhipu"}}}
+	p := &Proxy{cfg: cfg}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("panic did not reach the caller")
+			}
+		}()
+		p.replaceModelCaps("zp", providerbuild.ProtocolConfigFingerprint(cfg.Providers["zp"]), func() { panic("boom") })
+	}()
+	if !p.mu.TryLock() {
+		t.Fatal("Proxy.mu still held after the panic")
+	}
+	p.mu.Unlock()
+}
