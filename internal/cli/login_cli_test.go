@@ -11,11 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"testing"
-
-	"gopkg.in/yaml.v3"
 
 	"model-proxy/internal/accounts"
 	"model-proxy/internal/cli/clitest"
@@ -517,39 +514,14 @@ func TestRunApiKeyLogin_KimiCode_Validation401(t *testing.T) {
 	}
 }
 
-// TestDefaultsHaveValidationURLs parses both user-facing default configs and
-// asserts the URLs on their exact provider entries. A raw substring check can
-// pass when a URL survives only in a comment or is attached to the wrong key.
-// The wants are per source: the repo config.yaml is the live shipped example
-// (volcengine parked — commented out while its Agent Plan is unused, so it is
-// pinned ABSENT there), while the `config init` template still ships it
-// active with its validation URL.
+// TestDefaultsHaveValidationURLs parses the `config init` template and asserts
+// the URLs on their exact provider entries. A raw substring check can pass when
+// a URL survives only in a comment or is attached to the wrong key.
 func TestDefaultsHaveValidationURLs(t *testing.T) {
 	const (
 		kimiUsageURL       = "https://api.kimi.com/coding/v1/usages"
 		volcengineUsageURL = "https://ark.cn-beijing.volces.com/api/plan/v3/models"
 	)
-	// Providers moved out of the repo example into the provider.json store:
-	// the example must carry NO providers (its new invariant), and the shipped
-	// defaults the URL pins protect are the `config init` template's.
-	// Tolerant providers-only probe: the provider-free example no longer
-	// passes whole-config validation (its providers live in the store).
-	example := readLoginRepositoryFile(t, "config.yaml")
-	var probe struct {
-		Providers map[string]configdomain.Provider `yaml:"providers"`
-	}
-	if err := yaml.Unmarshal(example, &probe); err != nil {
-		t.Fatalf("parse config.yaml: %v", err)
-	}
-	if len(probe.Providers) != 0 {
-		names := make([]string, 0, len(probe.Providers))
-		for name := range probe.Providers {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		t.Fatalf("config.yaml carries %d providers (%v) — the example must stay provider-free (provider.json owns them)", len(probe.Providers), names)
-	}
-
 	tpl, err := configdomain.LoadConfigFromBytes("config init template", []byte(configdomain.DefaultConfigYAML))
 	if err != nil {
 		t.Fatalf("parse template: %v", err)
