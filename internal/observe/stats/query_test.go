@@ -976,3 +976,28 @@ func TestRepro_QueryAgentsMissesPooledProvider(t *testing.T) {
 		t.Fatalf("BUG REPRODUCED: QueryAgents(provider=\"aqp\") returned %d rows, want 1 matching aqp#acct1", len(rows))
 	}
 }
+
+// TestNormalizeBucket covers the granularity-spec parser: durations, bare
+// seconds, defaults, clamping, and round-up-to-60-multiple.
+func TestNormalizeBucket(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int64
+	}{
+		{"", 60},       // default -> raw 1m
+		{"0", 60},      // explicit zero -> raw 1m
+		{"1m", 60},     // 1 minute
+		{"10m", 600},   // 10 minutes
+		{"1h", 3600},   // 1 hour
+		{"24h", 86400}, // 1 day (as 24h; "d" is not a Go duration unit)
+		{"30", 60},     // 30s < 60 -> clamp to 60
+		{"90", 120},    // 90s not a 60-multiple -> round up to 120
+		{"120", 120},   // exact multiple
+		{"garbage", 60},
+	}
+	for _, c := range cases {
+		if got := NormalizeBucket(c.in); got != c.want {
+			t.Errorf("NormalizeBucket(%q) = %d, want %d", c.in, got, c.want)
+		}
+	}
+}

@@ -860,38 +860,6 @@ func TestFetchProviderModels_Unknown(t *testing.T) {
 // can't easily inject a mock — covered indirectly by provider-side
 // TestZhipuFetchModels_FromEndpoint instead.
 
-// --- listArkAgentPlanModelIDs: no AK/SK → error ---
-
-func TestListArkAgentPlanModelIDs_NoCreds(t *testing.T) {
-	// loadVolcengineCreds reads ~/.model-proxy/<provName>_apikey.json. With HOME
-	// in a temp dir, the file is absent → error.
-	t.Setenv("HOME", t.TempDir())
-	_, err := providerbuild.ListArkAgentPlanModelIDs(context.Background(), "volcengine", "", "", "")
-	if err == nil || !strings.Contains(err.Error(), "AK/SK") {
-		t.Errorf("no creds: err=%v want AK/SK error", err)
-	}
-}
-
-func TestListArkAgentPlanModelIDs_DeadProxy(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	credDir := filepath.Join(home, ".model-proxy")
-	os.MkdirAll(credDir, 0o700)
-	os.WriteFile(filepath.Join(credDir, "volcengine_apikey.json"),
-		[]byte(`{"api_key":"ark","access_key":"AK","secret_key":"SK"}`), 0o600)
-	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	addr := dead.Listener.Addr().String()
-	dead.Close()
-	t.Setenv("HTTPS_PROXY", "http://"+addr)
-	t.Setenv("HTTP_PROXY", "http://"+addr)
-	// Empty AK/SK: the legacy single-account file (on disk, with AK/SK) feeds
-	// the signed call, which then dies on the dead proxy.
-	_, err := providerbuild.ListArkAgentPlanModelIDs(context.Background(), "volcengine", "", "", "")
-	if err == nil {
-		t.Error("listArkAgentPlanModelIDs (dead proxy): want error, got nil")
-	}
-}
-
 type reproDecisionsProv struct{}
 
 func (*reproDecisionsProv) AuthHeaders(*http.Request) error                              { return nil }

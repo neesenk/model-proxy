@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"model-proxy/internal/cli/clitest"
 	config "model-proxy/internal/config"
 	"model-proxy/internal/takeover"
 )
@@ -28,13 +29,7 @@ func decisionsAndChatConfig() *config.Config {
 func offlineHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
-	dir := filepath.Join(home, ".model-proxy")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "models_catalog.json"), []byte(`{}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	clitest.SeedFreshModelsCatalog(t, home)
 	return home
 }
 

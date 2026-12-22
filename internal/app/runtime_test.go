@@ -590,44 +590,38 @@ func assertCredentialBoundaryUnavailable(t *testing.T, p *Proxy, upstream *crede
 	}
 }
 
-func TestBuildProviders_CorruptPluralFailsClosed(t *testing.T) {
-	setPoolHome(t, t.TempDir())
+// A plural pool that yields no usable account — corrupt, an entry without a
+// key, or emptied by logout (a credential tombstone) — leaves the provider
+// unrunnable, and nothing reaches its upstream.
+func TestBuildProviders_UnusablePluralPoolFailsClosed(t *testing.T) {
 	const name = "zhipu"
-	if err := os.WriteFile(accounts.NewStore(accounts.HomeDir()).PoolPath(name), []byte(`{`), 0o600); err != nil {
-		t.Fatal(err)
+	raw := func(content string) func(*testing.T) {
+		return func(t *testing.T) {
+			if err := os.WriteFile(accounts.NewStore(accounts.HomeDir()).PoolPath(name), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
-
-	upstream := newCredentialBoundaryUpstream(t)
-	cfg := credentialBoundaryConfig(name, "zhipu", upstream.server.URL)
-	p := newTestProxy(t, cfg)
-	assertCredentialBoundaryUnavailable(t, p, upstream, name)
-}
-
-func TestBuildProviders_EmptyAPIKeyPluralFailsClosed(t *testing.T) {
-	setPoolHome(t, t.TempDir())
-	const name = "zhipu"
-	if err := os.WriteFile(accounts.NewStore(accounts.HomeDir()).PoolPath(name),
-		[]byte(`{"version":1,"accounts":[{"id":"invalid","api_key":""}]}`), 0o600); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name string
+		seed func(*testing.T)
+	}{
+		{"corrupt file", raw(`{`)},
+		{"entry without a key", raw(`{"version":1,"accounts":[{"id":"invalid","api_key":""}]}`)},
+		{"empty pool tombstone", func(t *testing.T) {
+			if err := accounts.NewStore(accounts.HomeDir()).Save(name, "zhipu", accounts.Pool{Version: 1}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setPoolHome(t, t.TempDir())
+			tc.seed(t)
+			upstream := newCredentialBoundaryUpstream(t)
+			p := newTestProxy(t, credentialBoundaryConfig(name, "zhipu", upstream.server.URL))
+			assertCredentialBoundaryUnavailable(t, p, upstream, name)
+		})
 	}
-
-	upstream := newCredentialBoundaryUpstream(t)
-	cfg := credentialBoundaryConfig(name, "zhipu", upstream.server.URL)
-	p := newTestProxy(t, cfg)
-	assertCredentialBoundaryUnavailable(t, p, upstream, name)
-}
-
-func TestBuildProviders_EmptyPluralIsCredentialTombstone(t *testing.T) {
-	setPoolHome(t, t.TempDir())
-	const name = "zhipu"
-	if err := accounts.NewStore(accounts.HomeDir()).Save(name, "zhipu", accounts.Pool{Version: 1}); err != nil {
-		t.Fatal(err)
-	}
-
-	upstream := newCredentialBoundaryUpstream(t)
-	cfg := credentialBoundaryConfig(name, "zhipu", upstream.server.URL)
-	p := newTestProxy(t, cfg)
-	assertCredentialBoundaryUnavailable(t, p, upstream, name)
 }
 
 func TestBuildProviders_StaticProviderUsesPluralCredential(t *testing.T) {

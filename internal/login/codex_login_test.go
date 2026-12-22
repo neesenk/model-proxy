@@ -2,7 +2,6 @@ package login
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -216,24 +215,6 @@ func TestExchangeCodeForTokens_Non200KeepsBodyEcho(t *testing.T) {
 	_, err := ExchangeCodeForTokensContext(context.Background(), opts, provider.CodexOAuthClientID, "authcode", "verifier")
 	if err == nil || !strings.Contains(err.Error(), "upstream auth broker broken") {
 		t.Errorf("non-200 error must keep the body echo, got %v", err)
-	}
-}
-
-// TestAccountIDFromTokens verifies id_token JWT parsing for account_id.
-func TestAccountIDFromTokens(t *testing.T) {
-	// build a fake id_token JWT with the chatgpt_account_id claim
-	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-xyz"}}`))
-	got := provider.AccountIDFromTokens("h."+payload+".s", "")
-	if got != "acct-xyz" {
-		t.Errorf("got %q", got)
-	}
-	// stored field wins
-	if got := provider.AccountIDFromTokens("h."+payload+".s", "stored"); got != "stored" {
-		t.Errorf("stored should win, got %q", got)
-	}
-	// empty
-	if got := provider.AccountIDFromTokens("", ""); got != "" {
-		t.Errorf("empty should give empty, got %q", got)
 	}
 }
 

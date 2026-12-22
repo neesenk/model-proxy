@@ -30,16 +30,26 @@ func TestCLI_ModelsRefreshNoProvider(t *testing.T) {
 	}
 }
 
-// --- models refresh <unknown> → non-zero ---
-
-func TestCLI_ModelsRefreshUnknownProvider(t *testing.T) {
-	cfg := clitest.WriteTempConfig(t, clitest.MinimalConfig)
-	_, stderr, code := clitest.RunCLI(t, "models", cfg, "refresh", "nope")
-	if code == 0 {
-		t.Error("models refresh nope: exit=0 want non-zero")
-	}
-	if !strings.Contains(stderr, "unknown provider") {
-		t.Errorf("models refresh nope stderr missing 'unknown provider':\n%s", stderr)
+// Every command that takes a provider name refuses an unconfigured one with a
+// non-zero exit and says so on stderr.
+func TestCLI_UnknownProviderExitsNonZero(t *testing.T) {
+	for _, args := range [][]string{
+		{"login", "nope"},
+		{"logout", "nope"},
+		{"usage", "nope"},
+		{"models", "nope"},
+		{"models", "refresh", "nope"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			cfg := clitest.WriteTempConfig(t, clitest.MinimalConfig)
+			_, stderr, code := clitest.RunCLI(t, args[0], cfg, args[1:]...)
+			if code == 0 {
+				t.Error("exit=0 want non-zero")
+			}
+			if !strings.Contains(stderr, "unknown provider") {
+				t.Errorf("stderr missing 'unknown provider':\n%s", stderr)
+			}
+		})
 	}
 }
 
@@ -556,17 +566,6 @@ func TestCLI_ModelsOneProvider(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "glm-5.2") {
 		t.Errorf("models aqp output missing glm-5.2:\n%s", stdout)
-	}
-}
-
-func TestCLI_ModelsUnknownProviderExits(t *testing.T) {
-	cfg := clitest.WriteTempConfig(t, clitest.MinimalConfig)
-	_, stderr, code := clitest.RunCLI(t, "models", cfg, "nope")
-	if code == 0 {
-		t.Error("models nope: exit=0 want non-zero")
-	}
-	if !strings.Contains(stderr, "unknown provider") {
-		t.Errorf("models nope stderr missing 'unknown provider':\n%s", stderr)
 	}
 }
 

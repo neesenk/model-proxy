@@ -1,19 +1,16 @@
 package app
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"model-proxy/internal/catalog"
 	configdomain "model-proxy/internal/config"
-	"model-proxy/internal/provider"
 	"model-proxy/internal/upstreamproxy"
 )
 
@@ -165,42 +162,6 @@ func TestReloadRefreshesCatalogThroughLoader(t *testing.T) {
 	}
 	if m, ok := p.catalogSnapshot().Lookup("glm-5"); !ok || m.Context != 128 {
 		t.Fatalf("installed catalog metadata = %+v, want glm-5 ctx 128", m)
-	}
-}
-
-// TestQuotaPersist_ConcurrentTrackersNoRenameRace (bug 3): two+ trackers
-// sharing one state file — as parallel NewProxy tests under one binary create —
-// must not lose a rename to ENOENT. The fixed ".tmp" name guarded only by a
-// per-instance mutex made the loser's rename fail (the visible symptom: the
-// /api/health/reset handler returned 500 "persist failed: rename ...: no such
-// file or directory"); unique same-dir temp files remove the contention and keep
-// the final file valid (atomic rename → last writer wins).
-func TestQuotaPersist_ConcurrentTrackersNoRenameRace(t *testing.T) {
-	dir := t.TempDir()
-	path := dir + "/quota_state.json"
-	cfg := func() *configdomain.Config { return &configdomain.Config{} }
-	provs := func() map[string]provider.Provider { return nil }
-	var wg sync.WaitGroup
-	const trackers, persists = 3, 30
-	for i := 0; i < trackers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			tr := newStandaloneQuotaTracker(path, cfg, provs)
-			for j := 0; j < persists; j++ {
-				if err := tr.Persist(); err != nil {
-					t.Errorf("persist failed: %v", err)
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("state file missing after persists: %v", err)
-	}
-	if !json.Valid(data) {
-		t.Errorf("state file not valid JSON after concurrent persists: %s", data)
 	}
 }
 

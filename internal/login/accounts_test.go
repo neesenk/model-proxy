@@ -94,7 +94,7 @@ func TestAddApikeyAccountCore_ValidationFail(t *testing.T) {
 		w.Write([]byte(`unauthorized`))
 	}))
 	defer srv.Close()
-	cfg, _ := configdomain.LoadConfigFromBytes("test", []byte("providers:\n  zhipu:\n    provider_id: zhipu\n    openai_base_url: https://x\n    usage_url: "+srv.URL+"\n"))
+	cfg, _ := configdomain.LoadConfigFromBytes("test", []byte("providers:\n  zhipu:\n    provider_id: zhipu\n    openai_base_url: "+srv.URL+"\n    usage_url: "+srv.URL+"\n"))
 	prov := cfg.Providers["zhipu"]
 	_, err := AddApikeyAccount(cfg, "zhipu", prov, accounts.Credentials{APIKey: "bad"}, "", false)
 	if err == nil || !strings.Contains(err.Error(), "validation failed") {

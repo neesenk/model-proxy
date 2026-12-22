@@ -43,11 +43,16 @@ func TestCallableOpenAISuccess(t *testing.T) {
 	}
 }
 
+// With anthropic_base_url set the probe switches BOTH base and shape (path,
+// body, anthropic-version header): {anthropic_base}/chat/completions 404s on
+// strict bases (deepseek) and tests the wrong protocol on lenient ones (zhipu).
 func TestCallableAnthropicBaseUsesMessages(t *testing.T) {
-	var gotPath, gotVersion string
+	var gotPath, gotVersion, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotVersion = r.Header.Get("anthropic-version")
+		body, _ := io.ReadAll(r.Body)
+		gotBody = string(body)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
@@ -58,6 +63,9 @@ func TestCallableAnthropicBaseUsesMessages(t *testing.T) {
 	}
 	if gotPath != "/v1/messages" || gotVersion != "2023-06-01" {
 		t.Errorf("path=%q version=%q", gotPath, gotVersion)
+	}
+	if !strings.Contains(gotBody, `"messages"`) || !strings.Contains(gotBody, `"m"`) {
+		t.Errorf("probe body not anthropic-shaped: %s", gotBody)
 	}
 }
 
@@ -318,6 +326,10 @@ func TestStripRequestID(t *testing.T) {
 	if got := StripRequestID("plain"); got != "plain" {
 		t.Errorf("got %q", got)
 	}
+	// The marker is matched case-insensitively and needs no sentence before it.
+	if got := StripRequestID("err REQUEST ID: abc"); got != "err" {
+		t.Errorf("upper-case marker: got %q, want err", got)
+	}
 }
 
 func TestReasonForBodyFallback(t *testing.T) {
@@ -325,4 +337,98 @@ func TestReasonForBodyFallback(t *testing.T) {
 	if got := reasonForBody([]byte(long)); len([]rune(got)) != 161 {
 		t.Errorf("truncated len = %d", len([]rune(got)))
 	}
+}
+
+func TestCallableCancelsUpstreamRequest(t *testing.T) {
+	started := make(chan struct{})
+	upstreamCanceled := make(chan struct{})
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		close(started)
+		<-r.Context().Done()
+		close(upstreamCanceled)
+		return nil, r.Context().Err()
+	})}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var (
+		ok     bool
+		status int
+		reason string
+	)
+	go func() {
+		ok, status, reason = Callable(
+			ctx,
+			client,
+			configdomain.Provider{OpenAIBaseURL: "https://probe.invalid", Provider: "static"},
+			stubImpl{},
+			"cancel-me",
+		)
+		close(done)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("probe did not reach upstream")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("probe did not return after request context cancellation")
+	}
+	if ok || status != 0 || !strings.Contains(reason, context.Canceled.Error()) {
+		t.Fatalf("cancelled probe = ok=%v status=%d reason=%q", ok, status, reason)
+	}
+	select {
+	case <-upstreamCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("upstream request context was not cancelled")
+	}
+}
+
+func TestCallable404Reason(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(404)
+		w.Write([]byte(`{"error":{"code":"UnsupportedModel","message":"does not support the agent plan feature"}}`))
+	}))
+	defer srv.Close()
+
+	impl := stubImpl{}
+	prov := configdomain.Provider{OpenAIBaseURL: srv.URL, Provider: "volcengine"}
+	ok, status, reason := Callable(context.Background(), srv.Client(), prov, impl, "doubao-seedance-1.5-pro")
+	if ok {
+		t.Errorf("404 probe: ok=true want false")
+	}
+	if status != 404 {
+		t.Errorf("404 probe: status=%d want 404", status)
+	}
+	if !strings.Contains(reason, "UnsupportedModel") || !strings.Contains(reason, "agent plan") {
+		t.Errorf("404 reason=%q want code+message extracted", reason)
+	}
+}
+
+func TestCallable500RawBodyReason(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(500)
+		w.Write([]byte(`InternalServiceError`))
+	}))
+	defer srv.Close()
+
+	impl := stubImpl{}
+	prov := configdomain.Provider{OpenAIBaseURL: srv.URL, Provider: "volcengine"}
+	ok, status, reason := Callable(context.Background(), srv.Client(), prov, impl, "doubao-embedding-vision")
+	if ok || status != 500 {
+		t.Errorf("500 probe: ok=%v status=%d want false,500", ok, status)
+	}
+	if !strings.Contains(reason, "InternalServiceError") {
+		t.Errorf("500 reason=%q want raw body excerpt", reason)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }

@@ -134,3 +134,32 @@ func TestPreferRouteProvidersLadder(t *testing.T) {
 		t.Fatalf("disjoint provider set must be a no-op: %+v", same)
 	}
 }
+
+func TestRouteModelsForProvider(t *testing.T) {
+	cfg := &configdomain.Config{Routes: map[string][]configdomain.RouteTarget{
+		"glm-5.2":           {{Provider: "zhipu", Model: "glm-5.2"}, {Provider: "aqp", Model: "glm-5.2"}},
+		"deepseek-v4-pro":   {{Provider: "aqp", Model: "deepseek-v4-pro"}, {Provider: "deepseek", Model: "deepseek-v4-pro"}},
+		"deepseek-v4-flash": {{Provider: "aqp", Model: "deepseek-v4-flash"}},
+		"gpt-5.5":           {{Provider: "codex", Model: "gpt-5.5"}},
+	}}
+	// aqp is targeted by 3 distinct models across routes; glm-5.2 appears in
+	// two routes but must be deduped. Sorted for deterministic order.
+	got := RouteModelsForProvider(cfg, "aqp")
+	want := []string{"deepseek-v4-flash", "deepseek-v4-pro", "glm-5.2"}
+	if len(got) != len(want) {
+		t.Fatalf("RouteModelsForProvider(aqp)=%v want %v", got, want)
+	}
+	for i, m := range want {
+		if got[i] != m {
+			t.Errorf("RouteModelsForProvider(aqp)[%d]=%q want %q (sorted, deduped)", i, got[i], m)
+		}
+	}
+	// A provider not targeted by any route -> empty (no panic).
+	if got := RouteModelsForProvider(cfg, "volcengine"); len(got) != 0 {
+		t.Errorf("RouteModelsForProvider(volcengine)=%v want empty", got)
+	}
+	// No routes at all -> empty.
+	if got := RouteModelsForProvider(&configdomain.Config{}, "aqp"); len(got) != 0 {
+		t.Errorf("RouteModelsForProvider(no-routes)=%v want empty", got)
+	}
+}

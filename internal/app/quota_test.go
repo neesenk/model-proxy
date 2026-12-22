@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -39,108 +38,15 @@ func (s *snapshotProv) ProbeRequest(modelID string) provider.ProbeRequest {
 func (s *snapshotProv) ExtraHeaders(*http.Request, []byte, string, string)   {}
 func (s *snapshotProv) FilterModelIDs(ids []string) (kept, dropped []string) { return ids, nil }
 
-// quotaCallProv wraps snapshotProv, counting Quota() calls (with an optional
-// delay so concurrent refreshOne calls overlap and hit the in-flight guard).
+// quotaCallProv wraps snapshotProv, counting Quota() calls.
 type quotaCallProv struct {
 	snapshotProv
 	calls *atomic.Int32
-	delay time.Duration
-}
-
-type blockingQuotaProv struct {
-	snapshotProv
-	calls   atomic.Int32
-	started chan struct{}
-	release chan struct{}
-}
-
-func (q *blockingQuotaProv) AuthHeaders(*http.Request) error { return nil }
-func (q *blockingQuotaProv) Refresh() error                  { return nil }
-func (q *blockingQuotaProv) Quota() (*provider.QuotaSnapshot, error) {
-	if q.calls.Add(1) == 1 {
-		close(q.started)
-	}
-	<-q.release
-	return &provider.QuotaSnapshot{Billing: provider.BillingPlan, RemainingPct: 0.5, AsOf: time.Now()}, nil
 }
 
 func (q *quotaCallProv) Quota() (*provider.QuotaSnapshot, error) {
 	q.calls.Add(1)
-	if q.delay > 0 {
-		time.Sleep(q.delay)
-	}
 	return &provider.QuotaSnapshot{Billing: provider.BillingPlan, RemainingPct: 0.5, AsOf: time.Now()}, nil
-}
-
-// TestQuotaTracker_RefreshOneCoalescesConcurrent: many concurrent refreshOne
-// calls for one provider collapse to a single Quota() call (in-flight guard).
-func TestQuotaTracker_RefreshOneCoalescesConcurrent(t *testing.T) {
-	prov := &blockingQuotaProv{started: make(chan struct{}), release: make(chan struct{})}
-	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"x": {Provider: "zhipu"}}}
-	tr := newStandaloneQuotaTracker(filepath.Join(t.TempDir(), "q.json"),
-		func() *configdomain.Config { return cfg },
-		func() map[string]provider.Provider { return map[string]provider.Provider{"x": prov} })
-	var first sync.WaitGroup
-	first.Add(1)
-	go func() { defer first.Done(); tr.RefreshOne("x") }()
-	<-prov.started
-
-	var coalesced sync.WaitGroup
-	for i := 0; i < 11; i++ {
-		coalesced.Add(1)
-		go func() { defer coalesced.Done(); tr.RefreshOne("x") }()
-	}
-	coalesced.Wait()
-	close(prov.release)
-	first.Wait()
-	if got := prov.calls.Load(); got != 1 {
-		t.Fatalf("concurrent refreshOne: Quota() called %d times, want exactly 1", got)
-	}
-	if got := tr.Snapshot("x"); got == nil || got.RemainingPct != 0.5 {
-		t.Fatalf("coalesced refresh snapshot = %+v, want RemainingPct=0.5", got)
-	}
-}
-
-// TestQuotaTracker_RefreshOneDebouncesSequential: a second refreshOne within
-// pollInterval/2 of the first is dropped (debounce).
-func TestQuotaTracker_RefreshOneDebouncesSequential(t *testing.T) {
-	var calls atomic.Int32
-	prov := &quotaCallProv{calls: &calls} // pollInterval default 5m -> half 2.5m
-	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"x": {Provider: "zhipu"}}}
-	tr := newStandaloneQuotaTracker(filepath.Join(t.TempDir(), "q.json"),
-		func() *configdomain.Config { return cfg },
-		func() map[string]provider.Provider { return map[string]provider.Provider{"x": prov} })
-	tr.RefreshOne("x") // calls=1, sets last
-	tr.RefreshOne("x") // within 2.5m -> debounced
-	if got := calls.Load(); got != 1 {
-		t.Errorf("sequential refreshOne: Quota() called %d times, want 1 (debounced)", got)
-	}
-}
-
-// TestQuotaTracker_StickyPersistLoad: persist() writes sticky from the atomic
-// full snapshot and load() restores it into loadedSticky, so the proxy resumes
-// parking on the same providers after a restart.
-func TestQuotaTracker_StickyPersistLoad(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "quota_state.json")
-	tr := newStandaloneQuotaTracker(path, func() *configdomain.Config { return &configdomain.Config{} }, func() map[string]provider.Provider { return nil })
-	since := time.Unix(123, 0)
-	tr.FullSnapshot = func() runtimestate.PersistedFullSnapshot {
-		return runtimestate.PersistedFullSnapshot{
-			Sticky: map[string]runtimestate.Sticky{
-				"glm-5.2": {Provider: "zhipu", Since: since},
-			},
-		}
-	}
-	if err := tr.Persist(); err != nil {
-		t.Fatal(err)
-	}
-
-	tr2 := newStandaloneQuotaTracker(path, func() *configdomain.Config { return &configdomain.Config{} }, func() map[string]provider.Provider { return nil })
-	tr2.Load()
-	got := tr2.LoadedSticky["glm-5.2"]
-	if got.Provider != "zhipu" || !got.Since.Equal(since) {
-		t.Fatalf("sticky not restored: %+v", got)
-	}
 }
 
 // TestQuotaPersist_DaemonNotesRoundTrip (d473cb2 follow-up): the daemon wires
@@ -301,51 +207,6 @@ func TestQuotaPersist_DaemonAllowedVerdictsOnDisk(t *testing.T) {
 }
 
 // ---- quota_test_support_test.go ----
-
-// newStandaloneQuotaTracker builds a QuotaTracker with an isolated Manager for
-// tests (no Proxy lifecycle).
-func newStandaloneQuotaTracker(
-	path string,
-	cfg func() *configdomain.Config,
-	provs func() map[string]provider.Provider,
-) *runtimestate.QuotaTracker {
-	manager := &runtimestate.Manager{}
-	manager.ReplaceGeneration(0, nil)
-	return runtimestate.NewQuotaTracker(path, cfg, provs, manager)
-}
-
-// ---- quota_poll_test.go ----
-
-// ---- quota_tracker_lifecycle_test.go ----
-
-// --- runtimestate.QuotaTracker.stop / pollAfter ---
-
-func TestQuotaTracker_PollAfter(t *testing.T) {
-	dir := t.TempDir()
-	cfg := func() *configdomain.Config { return &configdomain.Config{} }
-	var called atomic.Int32
-	provs := func() map[string]provider.Provider {
-		called.Add(1)
-		return nil
-	}
-	tr := newStandaloneQuotaTracker(dir+"/q.json", cfg, provs)
-	tr.Start()
-	defer tr.Stop()
-	// pollAfter → pollAll → provs(). Measure the delta: start()'s bootstrap poll
-	// (10s) and the ticker (5m default) can't fire within this window, so any
-	// provs() call after dispatch must come from the pollAfter path.
-	before := called.Load()
-	tr.PollAfter(50 * time.Millisecond)
-	// Deadline poll instead of a fixed sleep: on a slow machine the poll fires
-	// after the fixed window and the assertion flakes.
-	deadline := time.Now().Add(5 * time.Second)
-	for called.Load()-before < 1 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := called.Load() - before; got < 1 {
-		t.Errorf("pollAfter did not trigger a poll: provs called %d more times", got)
-	}
-}
 
 // TestSchedulePreviewsUseFrozenQuotaFreshnessWindow pins the preview paths to
 // the same freshness window as real scheduling. The tracker freezes the window

@@ -451,8 +451,7 @@ providers:
 		t.Fatal(err)
 	}
 	clitest.SeedProviderStoreFromConfig(t, home, cfgPath)
-	// Seed an empty catalog cache so tests stay 100% offline.
-	_ = os.WriteFile(filepath.Join(home, ".model-proxy", "models_catalog.json"), []byte(`{}`), 0o600)
+	clitest.SeedFreshModelsCatalog(t, home)
 	return cfgPath
 }
 

@@ -176,19 +176,6 @@ func TestCLI_LogoutInvalidSelectionExits(t *testing.T) {
 	}
 }
 
-// -- T4: `logout <unknown>` exits non-zero with "unknown provider" ---
-
-func TestCLI_LogoutUnknownProvider(t *testing.T) {
-	cfg := clitest.WriteTempConfig(t, clitest.MinimalConfig)
-	_, stderr, code := clitest.RunCLI(t, "logout", cfg, "nope")
-	if code == 0 {
-		t.Error("logout nope: exit=0 want non-zero")
-	}
-	if !strings.Contains(stderr, "unknown provider") {
-		t.Errorf("logout nope stderr missing 'unknown provider':\n%s", stderr)
-	}
-}
-
 // -- T5: `logout <provider>` removes the credential file ---
 
 func TestCLI_LogoutRemovesCredFile(t *testing.T) {

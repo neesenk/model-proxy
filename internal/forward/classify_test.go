@@ -3,7 +3,6 @@ package forward
 import (
 	"net/http"
 	"testing"
-	"time"
 
 	configdomain "model-proxy/internal/config"
 	"model-proxy/internal/provider"
@@ -49,107 +48,6 @@ type vendorDialect struct {
 // translator renders.
 func dialect(translator provider.ErrorTranslator) *vendorDialect {
 	return &vendorDialect{ErrorTranslator: translator}
-}
-
-// TestClassifyFailureVendorWordingIsTheVendorsOwn is the narrowing the
-// translation seam exists for: a vendor's wording means something only on
-// that vendor. Through a provider that translates nothing, the very bytes
-// that bench an account, cool it down or teach a lesson are an ordinary
-// answer. One block per vendor whose dialect has been migrated.
-func TestClassifyFailureVendorWordingIsTheVendorsOwn(t *testing.T) {
-	spoken := []struct {
-		vendor     string
-		translator provider.ErrorTranslator
-		replies    map[string]UpstreamReply
-	}{
-		{
-			vendor:     "step-plan",
-			translator: provider.StepPlanErrorTranslator{},
-			replies: map[string]UpstreamReply{
-				"spent credit 402":      {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"you have no left credit for step plan","type":"insufficient_credit"}}`)},
-				"lapsed plan 400":       {Status: http.StatusBadRequest, Body: []byte(`{"error":{"message":"you have no active step plan subscription","type":"request_params_invalid"}}`)},
-				"concurrency limit 429": {Status: http.StatusTooManyRequests, Body: []byte(`{"error":{"message":"concurrency reached, current: 11, limit: 10"}}`)},
-			},
-		},
-		{
-			vendor:     "aqp",
-			translator: provider.AqpErrorTranslator{},
-			replies: map[string]UpstreamReply{
-				"project out of budget 402": {Status: http.StatusPaymentRequired, Body: []byte(`{"retcode":40200,"message":"Project: 0123456789abcdef0123456789abcdef, no available budget"}`)},
-				"model not served 400":      {Status: http.StatusBadRequest, Body: []byte(`{"retcode":40403,"message":"Model not supported by this endpoint"}`)},
-				"thinking adaptive 400":     {Status: http.StatusBadRequest, Body: []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\""}}`)},
-			},
-		},
-		{
-			vendor:     "openrouter",
-			translator: provider.OpenRouterErrorTranslator{},
-			replies: map[string]UpstreamReply{
-				"limit_source 402":       {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"Not enough credits: 0.05 required, but only 0.02 remaining on your key.","code":402,"metadata":{"limit_source":"openrouter_credits"}}}`)},
-				"credits message on 403": {Status: http.StatusForbidden, Body: []byte(`{"error":{"message":"Not enough credits: 10 required, but only 1 remaining."}}`)},
-			},
-		},
-		{
-			vendor:     "kimi-code",
-			translator: provider.KimiCodeErrorTranslator{},
-			replies: map[string]UpstreamReply{
-				"spent plan window 403": {Status: http.StatusForbidden, Body: []byte(`{"error":{"message":"You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends."}}`)},
-				"developer role 400":    {Status: http.StatusBadRequest, Body: []byte(`{"error":{"message":"role 'developer' is not a valid role"}}`)},
-			},
-		},
-		{
-			vendor:     "deepseek",
-			translator: provider.DeepSeekErrorTranslator{},
-			replies: map[string]UpstreamReply{
-				"developer role 400":       {Status: http.StatusBadRequest, Body: []byte("{\"error\":{\"message\":\"Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `developer`, expected one of `system`\"}}")},
-				"developer role 422":       {Status: http.StatusUnprocessableEntity, Body: []byte("{\"error\":{\"message\":\"Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `developer`, expected one of `system`\"}}")},
-				"insufficient balance 402": {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"Insufficient Balance","type":"insufficient_balance","param":null,"code":"invalid_request_error"}}`)},
-				"余额不足 402":                 {Status: http.StatusPaymentRequired, Body: []byte(`{"error":{"message":"余额不足，请充值后重试"}}`)},
-			},
-		},
-		{
-			vendor:     "zhipu",
-			translator: provider.ZhipuErrorTranslator{},
-			replies: map[string]UpstreamReply{
-				"role information incorrect 400": {Status: http.StatusBadRequest, Body: []byte(`{"code":"1214","message":"角色信息不正确"}`)},
-				"balance or resource pack 429":   {Status: http.StatusTooManyRequests, Body: []byte(`{"error":{"code":"1113","message":"余额不足或无可用资源包,请充值。"}}`)},
-			},
-		},
-		{
-			vendor:     "qwen-plan",
-			translator: provider.QwenPlanErrorTranslator{},
-			replies: map[string]UpstreamReply{
-				"allocated quota exceeded 429": {Status: http.StatusTooManyRequests, Body: []byte(`{"code":"ArrearQuotaExceeded","message":"Allocated quota exceeded"}`)},
-			},
-		},
-		{
-			vendor:     "typesafe",
-			translator: provider.TypeSafeErrorTranslator{},
-			replies: map[string]UpstreamReply{
-				"unknown model 400": {Status: http.StatusBadRequest, Body: []byte(`api_usage_error: Unknown model`)},
-			},
-		},
-	}
-	for _, spoken := range spoken {
-		t.Run(spoken.vendor, func(t *testing.T) {
-			for name, reply := range spoken.replies {
-				t.Run(name, func(t *testing.T) {
-					if got := provider.ClassifyFailure(dialect(spoken.translator), reply); got.Fault == FaultNone {
-						t.Errorf("on the vendor = %+v, want its dialect translated", got)
-					}
-					// The same bytes on a provider that translates nothing:
-					// 429 is a rate limit by its status alone, everything else
-					// is not a fault the common layer knows.
-					want := FaultNone
-					if reply.Status == http.StatusTooManyRequests {
-						want = FaultRateLimited
-					}
-					if got := provider.ClassifyFailure(&executorTestProvider{}, reply); got.Fault != want || got.Limit != "" || got.ConcurrencyLimit != 0 {
-						t.Errorf("off the vendor = %+v, want fault %d with nothing read from the wording", got, want)
-					}
-				})
-			}
-		})
-	}
 }
 
 // TestExecutorPolicyIsKeyedByTheTranslatedFault is the executable form of the
@@ -291,35 +189,5 @@ func TestExecutorTranslatedContextOverflowRetriesLargerTargets(t *testing.T) {
 	result = (Executor{Client: &sequenceDoer{responses: []*http.Response{testResponse(http.StatusBadRequest, `vendor wording`)}}, Effects: effects}).Execute(attempt)
 	if !result.Committed || writer.Code != http.StatusBadRequest {
 		t.Fatalf("without a larger target: committed=%v status=%d, want the answer passed through", result.Committed, writer.Code)
-	}
-}
-
-// TestDecideRateLimit takes the horizon from the translation first, then from
-// the rules that name no vendor (Retry-After, the generic reset-hint grammar,
-// the kind's scheduling default).
-func TestDecideRateLimit(t *testing.T) {
-	now := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
-	scheduling := configdomain.Scheduling{RateLimitBackoff: "60s", QuotaCooldown: "2h"}
-
-	if got := provider.DecideRateLimit(provider.Translation{Fault: provider.FaultRateLimited, Limit: provider.LimitConcurrency, ConcurrencyLimit: 7}, UpstreamReply{Status: 429}, now, scheduling.QuotaCooldownDuration(), scheduling.RateBackoff(), 3); got != (RateLimitDecision{Until: now, Kind: RateLimitConcurrency, ConcurrencyLimit: 7, ConcurrencyInflight: 3}) {
-		t.Errorf("stated concurrency limit = %+v", got)
-	}
-	quota := provider.Translation{Fault: provider.FaultRateLimited, Limit: provider.LimitQuota}
-	if got := provider.DecideRateLimit(quota, UpstreamReply{Status: 402}, now, scheduling.QuotaCooldownDuration(), scheduling.RateBackoff(), 0); got != (RateLimitDecision{Kind: RateLimitQuota, Until: now.Add(2 * time.Hour)}) {
-		t.Errorf("quota default = %+v", got)
-	}
-	reset := now.Add(90 * time.Minute)
-	if got := provider.DecideRateLimit(provider.Translation{Fault: provider.FaultRateLimited, Limit: provider.LimitQuota, ResetAt: reset}, UpstreamReply{Status: 402}, now, scheduling.QuotaCooldownDuration(), scheduling.RateBackoff(), 0); got != (RateLimitDecision{Kind: RateLimitQuota, Until: reset}) {
-		t.Errorf("vendor-stated reset = %+v", got)
-	}
-	if got := provider.DecideRateLimit(quota, UpstreamReply{Status: 402, Header: http.Header{"Retry-After": []string{"120"}}}, now, scheduling.QuotaCooldownDuration(), scheduling.RateBackoff(), 0); got != (RateLimitDecision{Kind: RateLimitQuota, Until: now.Add(2 * time.Minute)}) {
-		t.Errorf("Retry-After outranks the default = %+v", got)
-	}
-	// An unqualified rate limit leaves the kind to the common rules.
-	if got := provider.DecideRateLimit(provider.Translation{Fault: provider.FaultRateLimited}, UpstreamReply{Status: 429, Body: []byte(`{"error":{"code":"insufficient_quota"}}`)}, now, scheduling.QuotaCooldownDuration(), scheduling.RateBackoff(), 0); got.Kind != RateLimitQuota {
-		t.Errorf("common quota code = %+v", got)
-	}
-	if got := provider.DecideRateLimit(provider.Translation{Fault: provider.FaultRateLimited}, UpstreamReply{Status: 429, Body: []byte(`slow down`)}, now, scheduling.QuotaCooldownDuration(), scheduling.RateBackoff(), 0); got != (RateLimitDecision{Kind: RateLimitTransient, Until: now.Add(60 * time.Second)}) {
-		t.Errorf("plain 429 = %+v", got)
 	}
 }

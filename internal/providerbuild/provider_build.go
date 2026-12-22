@@ -319,8 +319,7 @@ func BuildOpts() BuildOptions {
 
 // errVolcengineAKSKNeeded is the login-required error for volcengine's signed
 // model list: returned when a bound chat-only virtual has no AK/SK of its own
-// (it must not borrow another account's), and when the legacy single-account
-// store has none either (missing/incomplete).
+// (it must not borrow another account's).
 func errVolcengineAKSKNeeded(provName string) error {
 	//lint:ignore ST1005 "Agent Plan" is a product noun and the message is a CLI action hint
 	return fmt.Errorf("Agent Plan model list needs AK/SK — run `model-proxy login %s`", provName)
@@ -328,9 +327,9 @@ func errVolcengineAKSKNeeded(provName string) error {
 
 // ListArkAgentPlanModelIDs calls the Volcengine signed OpenAPI ListArkAgentPlanModel
 // and returns the Agent Plan's supported model IDs. ak/sk are the caller's own
-// credentials (the pool virtual's bound pair); when empty, the legacy
-// single-account file is read via credstore (so keychain mode is covered) and
-// a missing/incomplete store yields the login-required error. proxyURL is the
+// credentials (the pool virtual's bound pair); when either is empty the call is
+// refused with the login-required error and no stored credential is consulted.
+// proxyURL is the
 // provider's own providers.<name>.proxy_url: the listing is one of its
 // account-maintenance calls and travels through it, empty = the global chain.
 func ListArkAgentPlanModelIDs(ctx context.Context, provName, ak, sk, proxyURL string) ([]string, error) {

@@ -48,17 +48,6 @@ func TestCLI_UsageSingleAccount(t *testing.T) {
 	}
 }
 
-func TestCLI_UsageUnknownProvider(t *testing.T) {
-	cfg := clitest.WriteTempConfig(t, clitest.MinimalConfig)
-	_, stderr, code := clitest.RunCLI(t, "usage", cfg, "nope")
-	if code == 0 {
-		t.Error("usage nope: exit=0 want non-zero")
-	}
-	if !strings.Contains(stderr, "unknown provider") {
-		t.Errorf("usage nope stderr missing 'unknown provider':\n%s", stderr)
-	}
-}
-
 func TestCLI_UsageNotLoggedIn(t *testing.T) {
 	cfg := clitest.WriteTempConfig(t, clitest.MinimalConfig)
 	// HOME is isolated by runCLI → no aqp_oauth_auth.json exists.

@@ -105,7 +105,6 @@ var testSleepSnapshot = map[string]map[string]int{
 	"internal/app/proxy_mcp_route_test.go":   {"TestMCPRoute_RequestLogProjection": 1, "TestMCPRoute_ToolsCallStatsCreditBackend": 1, "(*fakeRouteBackend).serve": 1},
 	"internal/app/proxy_mcp_test.go":         {"TestMCPGateway_LegacySSE": 1, "TestMCPGateway_LiveEndCarriesTool": 1, "TestMCPGateway_LiveEventAttribution": 1, "TestMCPGateway_LiveEvents": 1, "TestMCPGateway_LiveProviderIsServingAccount": 1, "TestMCPGateway_RequestLogAttribution": 2, "TestMCPGateway_RequestLogKind": 1, "TestMCPGateway_RequestLogSplitStream": 1, "TestMCPGateway_StatsSurfaced": 1},
 	"internal/app/proxy_race_test.go":        {"TestForward_CfgReadNoRaceWithReload": 2},
-	"internal/app/quota_test.go":             {"(*quotaCallProv).Quota": 1, "TestQuotaTracker_PollAfter": 1},
 	"internal/app/request_log_test.go":       {"TestForward_RequestLog_CapturesAgent": 1, "TestRequestLog_SmallCapTruncatesBodiesEndToEnd": 1},
 	"internal/app/state_isolation_test.go":   {"TestReloadRefreshesCatalogThroughLoader": 1},
 	"internal/app/web_accounts_test.go":      {"waitForLoginDone": 1},

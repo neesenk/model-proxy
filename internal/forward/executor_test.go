@@ -438,34 +438,25 @@ func TestExecutor402AqpBudgetBodyRateLimits(t *testing.T) {
 	assertExecutorQuotaRateLimit(t, provider.AqpErrorTranslator{}, 402, body, "no available budget")
 }
 
-// A 402 without quota proof in the body must keep the generic path: committed
-// to the client as-is, no cooldown, no failover (payment-required is not
-// inherently quota exhaustion).
-func TestExecutor402PlainBodyCommits(t *testing.T) {
-	provider := &executorTestProvider{}
-	attempt, _ := testAttempt(provider, `{}`, Policy{})
-	state := &executorState{}
-	effects := &executorEffects{}
-	result := (Executor{
-		Client: &sequenceDoer{responses: []*http.Response{testResponse(402, `{"error":{"message":"payment required"}}`)}}, State: state, Effects: effects,
-	}).Execute(attempt)
-	if !result.Committed || state.rateLimits != 0 || effects.rateLimits != 0 || effects.failovers != 0 {
-		t.Fatalf("402 plain result=%+v state=%+v effects=%+v", result, state, effects)
-	}
-}
-
-// A 403 without quota proof in the body must keep the generic path: committed
-// to the client as-is, no cooldown, no failover (intentional-behaviors #3).
-func TestExecutor403PlainBodyCommits(t *testing.T) {
-	provider := &executorTestProvider{}
-	attempt, _ := testAttempt(provider, `{}`, Policy{})
-	state := &executorState{}
-	effects := &executorEffects{}
-	result := (Executor{
-		Client: &sequenceDoer{responses: []*http.Response{testResponse(403, `{"error":"forbidden"}`)}}, State: state, Effects: effects,
-	}).Execute(attempt)
-	if !result.Committed || state.rateLimits != 0 || effects.rateLimits != 0 || effects.failovers != 0 {
-		t.Fatalf("plain 403 result=%+v state=%+v effects=%+v", result, state, effects)
+// A 402 or 403 without quota proof in the body must keep the generic path:
+// committed to the client as-is, no cooldown, no failover (neither status is
+// inherently quota exhaustion; 403: intentional-behaviors #3).
+func TestExecutorPlain402And403BodiesCommit(t *testing.T) {
+	for status, body := range map[int]string{
+		402: `{"error":{"message":"payment required"}}`,
+		403: `{"error":"forbidden"}`,
+	} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			attempt, _ := testAttempt(&executorTestProvider{}, `{}`, Policy{})
+			state := &executorState{}
+			effects := &executorEffects{}
+			result := (Executor{
+				Client: &sequenceDoer{responses: []*http.Response{testResponse(status, body)}}, State: state, Effects: effects,
+			}).Execute(attempt)
+			if !result.Committed || state.rateLimits != 0 || effects.rateLimits != 0 || effects.failovers != 0 {
+				t.Fatalf("plain %d result=%+v state=%+v effects=%+v", status, result, state, effects)
+			}
+		})
 	}
 }
 
@@ -924,110 +915,54 @@ func fastFailConnError(unwrapped error) error {
 	return &url.Error{Op: "Post", URL: "https://upstream.test/v1/chat/completions", Err: unwrapped}
 }
 
-// TestExecutorRedispatchesFastFailConnThen200: one unexpected-EOF on an
-// established connection is absorbed by a same-target redispatch — committed
-// 200, two Do calls, and NO failure recorded (the breaker must not see the
-// blip at all when the fresh connection succeeds).
+// TestExecutorRedispatchesFastFailConnThen200: one connection-level failure on
+// an established connection is absorbed by a same-target redispatch —
+// committed 200, two Do calls with the same body, and NO failure recorded (the
+// breaker must not see the blip at all when the fresh connection succeeds).
 func TestExecutorRedispatchesFastFailConnThen200(t *testing.T) {
-	provider := &executorTestProvider{}
-	attempt, writer := testAttempt(provider, `{"model":"model"}`, Policy{LastTarget: true})
-	doer := &sequenceDoer{
-		errors:    []error{fastFailConnError(io.ErrUnexpectedEOF), nil},
-		responses: []*http.Response{nil, testResponse(200, `{"ok":true}`)},
-	}
-	state := &executorState{}
-	effects := &executorEffects{}
-	result := (Executor{Client: doer, State: state, Effects: effects}).Execute(attempt)
-	if !result.Committed || doer.calls != 2 || provider.refreshes != 0 ||
-		state.success != 1 || state.failures != 0 || state.releases != 0 ||
-		effects.failures != 0 || effects.failovers != 0 || effects.commits != 1 || writer.Code != 200 {
-		t.Fatalf("result=%+v calls=%d state=%+v effects=%+v status=%d",
-			result, doer.calls, state, effects, writer.Code)
-	}
-	if string(doer.bodies[0]) != string(doer.bodies[1]) {
-		t.Fatalf("redispatch mutated the body: %q vs %q", doer.bodies[0], doer.bodies[1])
-	}
-}
-
-// TestExecutorRedispatchesAddrNotAvailThen200: EADDRNOTAVAIL on an established
-// connection's read (macOS: the connection's local address vanished — a default
-// interface switch or a TUN adapter rebuild, 2026-12-04 18:08–18:22) is the
-// same external-path hiccup as ECONNRESET: a fresh connection works, so one
-// same-target redispatch must absorb it WITHOUT recording a failure. Treating
-// it as a provider hard failure instead charged the circuit + failure metric
-// and burned a cross-target failover hop for 92 requests that day — the waves
-// at 18:18:43/18:20:04 landed after the network was already back.
-func TestExecutorRedispatchesAddrNotAvailThen200(t *testing.T) {
-	provider := &executorTestProvider{}
-	attempt, writer := testAttempt(provider, `{"model":"model"}`, Policy{LastTarget: true})
-	doer := &sequenceDoer{
-		errors:    []error{fastFailConnError(syscall.EADDRNOTAVAIL), nil},
-		responses: []*http.Response{nil, testResponse(200, `{"ok":true}`)},
-	}
-	state := &executorState{}
-	effects := &executorEffects{}
-	result := (Executor{Client: doer, State: state, Effects: effects}).Execute(attempt)
-	if !result.Committed || doer.calls != 2 || provider.refreshes != 0 ||
-		state.success != 1 || state.failures != 0 || state.releases != 0 ||
-		effects.failures != 0 || effects.failovers != 0 || effects.commits != 1 || writer.Code != 200 {
-		t.Fatalf("result=%+v calls=%d state=%+v effects=%+v status=%d",
-			result, doer.calls, state, effects, writer.Code)
-	}
-}
-
-// TestExecutorRedispatchesGoAwayThen200: a server-initiated HTTP/2 GOAWAY
-// (upstream connection recycle) takes the same fast-fail redispatch path —
-// the stream was past LastStreamID, the server never processed the request,
-// so one fresh-connection redispatch on the SAME target is safe. Observed
-// live as periodic LastStreamID≈2000 ErrCode=NO_ERROR recycles killing every
-// in-flight request at once (2026-10-14); without this, GOAWAY burned a
-// failover hop plus a circuit tick for a routine connection recycle.
-func TestExecutorRedispatchesGoAwayThen200(t *testing.T) {
-	provider := &executorTestProvider{}
-	attempt, writer := testAttempt(provider, `{"model":"model"}`, Policy{LastTarget: true})
-	doer := &sequenceDoer{
-		errors: []error{
-			fastFailConnError(goAwayTestError()),
-			nil,
-		},
-		responses: []*http.Response{nil, testResponse(200, `{"ok":true}`)},
-	}
-	state := &executorState{}
-	effects := &executorEffects{}
-	result := (Executor{Client: doer, State: state, Effects: effects}).Execute(attempt)
-	if !result.Committed || doer.calls != 2 || provider.refreshes != 0 ||
-		state.success != 1 || state.failures != 0 ||
-		effects.failures != 0 || effects.failovers != 0 || effects.commits != 1 || writer.Code != 200 {
-		t.Fatalf("result=%+v calls=%d state=%+v effects=%+v status=%d",
-			result, doer.calls, state, effects, writer.Code)
-	}
-}
-
-// TestExecutorRedispatchesHTTP2ForceCloseThen200: the local HTTP/2 transport
-// force-closes a client connection whose write side is dead, and every other
-// in-flight stream on it fails with errClientConnForceClosed before any
-// response header. That is the same external-path hiccup as the broken pipe
-// that triggered it: one same-target redispatch on a fresh connection, and on
-// success no failure is counted. Before this, one dead connection on
-// 2026-12-07 12:35:09 cost 7 circuit ticks and 7 failover hops.
-func TestExecutorRedispatchesHTTP2ForceCloseThen200(t *testing.T) {
-	provider := &executorTestProvider{}
-	attempt, writer := testAttempt(provider, `{"model":"model"}`, Policy{LastTarget: true})
-	doer := &sequenceDoer{
-		errors: []error{
-			fastFailConnError(errors.New("http2: client connection force closed via ClientConn.Close")),
-			nil,
-		},
-		responses: []*http.Response{nil, testResponse(200, `{"ok":true}`)},
-	}
-	state := &executorState{}
-	effects := &executorEffects{}
-	result := (Executor{Client: doer, State: state, Effects: effects}).Execute(attempt)
-	if !result.Committed || doer.calls != 2 || provider.refreshes != 0 ||
-		state.success != 1 || state.failures != 0 ||
-		effects.failures != 0 || effects.failovers != 0 || effects.commits != 1 || writer.Code != 200 {
-		t.Fatalf("result=%+v calls=%d state=%+v effects=%+v status=%d",
-			result, doer.calls, state, effects, writer.Code)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"unexpected EOF", io.ErrUnexpectedEOF},
+		// macOS: the connection's local address vanished — a default interface
+		// switch or a TUN adapter rebuild (2026-12-04 18:08–18:22). Treating it
+		// as a provider hard failure charged the circuit and burned a failover
+		// hop for 92 requests that day, some after the network was back.
+		{"EADDRNOTAVAIL", syscall.EADDRNOTAVAIL},
+		// A server-initiated HTTP/2 GOAWAY (connection recycle): the stream was
+		// past LastStreamID, the server never processed the request, so a
+		// redispatch on the SAME target is safe. Observed live as periodic
+		// LastStreamID≈2000 recycles killing every in-flight request at once
+		// (2026-10-14).
+		{"HTTP/2 GOAWAY", goAwayTestError()},
+		// The local HTTP/2 transport force-closes a connection whose write side
+		// is dead, and every other in-flight stream on it fails with
+		// errClientConnForceClosed before any response header. One such
+		// connection cost 7 circuit ticks and 7 failover hops (2026-12-07
+		// 12:35:09).
+		{"HTTP/2 force close", errors.New("http2: client connection force closed via ClientConn.Close")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &executorTestProvider{}
+			attempt, writer := testAttempt(provider, `{"model":"model"}`, Policy{LastTarget: true})
+			doer := &sequenceDoer{
+				errors:    []error{fastFailConnError(tc.err), nil},
+				responses: []*http.Response{nil, testResponse(200, `{"ok":true}`)},
+			}
+			state := &executorState{}
+			effects := &executorEffects{}
+			result := (Executor{Client: doer, State: state, Effects: effects}).Execute(attempt)
+			if !result.Committed || doer.calls != 2 || provider.refreshes != 0 ||
+				state.success != 1 || state.failures != 0 || state.releases != 0 ||
+				effects.failures != 0 || effects.failovers != 0 || effects.commits != 1 || writer.Code != 200 {
+				t.Fatalf("result=%+v calls=%d state=%+v effects=%+v status=%d",
+					result, doer.calls, state, effects, writer.Code)
+			}
+			if string(doer.bodies[0]) != string(doer.bodies[1]) {
+				t.Fatalf("redispatch mutated the body: %q vs %q", doer.bodies[0], doer.bodies[1])
+			}
+		})
 	}
 }
 

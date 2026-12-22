@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"model-proxy/internal/accounts"
 	configdomain "model-proxy/internal/config"
@@ -158,3 +159,19 @@ routes:
   glm-5.2:
     - {provider: aqp, model: glm-5.2, priority: 1}
 `
+
+// SeedFreshModelsCatalog writes a models.dev cache under home that production
+// accepts as current, so nothing the test starts fetches the catalog. The
+// loader refetches when the file is misnamed, older than the TTL or holds no
+// model, hence the placeholder entry.
+func SeedFreshModelsCatalog(t *testing.T, home string) {
+	t.Helper()
+	path := configdomain.ModelsCatalogPath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"fetched_at":"` + time.Now().Format(time.RFC3339) + `","by_name":{"offline-placeholder":{}}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

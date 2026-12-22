@@ -215,39 +215,21 @@ func TestValidate_RejectsZcodeProviderID(t *testing.T) {
 	}
 }
 
-func TestValidate_AcceptsQwenPlanProviderID(t *testing.T) {
-	c := &Config{Listen: "127.0.0.1:8787", Providers: map[string]Provider{
-		"qwen-plan": {Provider: "qwen-plan", OpenAIBaseURL: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"},
-	}}
-	if err := c.validate(); err != nil {
-		t.Errorf("qwen-plan provider_id rejected: %v", err)
-	}
-}
-
-func TestValidate_AcceptsOpenRouterProviderID(t *testing.T) {
-	c := &Config{Listen: "127.0.0.1:8787", Providers: map[string]Provider{
-		"openrouter": {Provider: "openrouter", OpenAIBaseURL: "https://openrouter.ai/api/v1"},
-	}}
-	if err := c.validate(); err != nil {
-		t.Errorf("openrouter provider_id rejected: %v", err)
-	}
-}
-
-func TestValidate_AcceptsOpenCodeProviderID(t *testing.T) {
-	c := &Config{Listen: "127.0.0.1:8787", Providers: map[string]Provider{
-		"opencode-go": {Provider: "opencode-go", OpenAIBaseURL: "https://opencode.ai/zen/go/v1"},
-	}}
-	if err := c.validate(); err != nil {
-		t.Errorf("opencode-go provider_id rejected: %v", err)
-	}
-}
-
-func TestValidate_AcceptsStepPlanProviderID(t *testing.T) {
-	c := &Config{Listen: "127.0.0.1:8787", Providers: map[string]Provider{
-		"step-plan": {Provider: "step-plan", OpenAIBaseURL: "https://api.stepfun.com/step_plan/v1"},
-	}}
-	if err := c.validate(); err != nil {
-		t.Errorf("step-plan provider_id rejected: %v", err)
+func TestValidate_AcceptsPlanAndGatewayProviderIDs(t *testing.T) {
+	for id, base := range map[string]string{
+		"qwen-plan":   "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+		"openrouter":  "https://openrouter.ai/api/v1",
+		"opencode-go": "https://opencode.ai/zen/go/v1",
+		"step-plan":   "https://api.stepfun.com/step_plan/v1",
+	} {
+		t.Run(id, func(t *testing.T) {
+			c := &Config{Listen: "127.0.0.1:8787", Providers: map[string]Provider{
+				id: {Provider: id, OpenAIBaseURL: base},
+			}}
+			if err := c.validate(); err != nil {
+				t.Errorf("%s provider_id rejected: %v", id, err)
+			}
+		})
 	}
 }
 

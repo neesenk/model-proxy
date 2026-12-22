@@ -1,11 +1,9 @@
 package cli
 
 import (
-	"context"
 	"io"
 	"model-proxy/internal/cli/clitest"
 	configdomain "model-proxy/internal/config"
-	"model-proxy/internal/probe"
 	"model-proxy/internal/protocol"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +16,6 @@ import (
 	"time"
 
 	"model-proxy/internal/catalog"
-	"model-proxy/internal/provider"
 	"model-proxy/internal/providerbuild"
 	"model-proxy/internal/routing"
 	runtimewire "model-proxy/internal/runtime/wirecap"
@@ -27,42 +24,6 @@ import (
 // models_check_test.go covers the endpoint probe (models_check.go):
 // probeModelCallable's per-protocol path/body/headers, error-body reason
 // extraction, and checkProviderModels' kept/dropped split + stable order.
-
-// fakeProviderImpl is a minimal provider.Provider for probe tests: AuthHeaders
-// sets a marker Bearer, RewriteRequest records the path it received, ProbeRequest
-// returns a fixed OpenAI-style probe (path/body). Used when the test wants to
-// assert the probe FLOW (2xx/4xx/reason extraction) WITHOUT the full
-// buildProviders auth wiring. Per-provider path/body assertions live in
-// provider/probe_test.go (they test the real provider implementations directly).
-type fakeProviderImpl struct {
-	rewritePath string
-	mu          sync.Mutex
-}
-
-func (f *fakeProviderImpl) AuthHeaders(req *http.Request) error {
-	req.Header.Set("Authorization", "Bearer TEST")
-	return nil
-}
-func (f *fakeProviderImpl) RewriteRequest(targetURL string, body []byte, path string) (string, []byte) {
-	f.mu.Lock()
-	f.rewritePath = path
-	f.mu.Unlock()
-	return targetURL, body
-}
-func (f *fakeProviderImpl) Refresh() error                                { return nil }
-func (f *fakeProviderImpl) FetchModels(context.Context) ([]string, error) { return nil, nil }
-func (f *fakeProviderImpl) Quota() (*provider.QuotaSnapshot, error) {
-	return &provider.QuotaSnapshot{Billing: provider.BillingUnknown}, nil
-}
-func (f *fakeProviderImpl) ProbeRequest(modelID string) provider.ProbeRequest {
-	return provider.ProbeRequest{
-		Method: http.MethodPost,
-		Path:   "/chat/completions",
-		Body:   []byte(`{"model":"` + modelID + `","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stream":false}`),
-	}
-}
-func (f *fakeProviderImpl) ExtraHeaders(req *http.Request, _ []byte, _ string, path string) {}
-func (f *fakeProviderImpl) FilterModelIDs(ids []string) (kept, dropped []string)            { return ids, nil }
 
 // readAll is a tiny test helper (io.ReadAll without the import noise at call sites).
 func readAll(r io.Reader) []byte {
@@ -100,161 +61,6 @@ func grabStderr(t *testing.T, fn func()) string {
 	out := <-done
 	read = true
 	return out
-}
-
-// --- probeModelCallable: openai 2xx = callable ---
-
-func TestProbeModelCallable_OpenAI2xx(t *testing.T) {
-	var gotPath string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		w.WriteHeader(200)
-		w.Write([]byte(`{}`))
-	}))
-	defer srv.Close()
-
-	impl := &fakeProviderImpl{}
-	prov := configdomain.Provider{OpenAIBaseURL: srv.URL, Provider: "zhipu"}
-	ok, status, reason := probe.Callable(context.Background(), srv.Client(), prov, impl, "glm-5.2")
-	if !ok || status != 200 || reason != "" {
-		t.Errorf("2xx probe: ok=%v status=%d reason=%q want ok=true,200,empty", ok, status, reason)
-	}
-	if gotPath != "/chat/completions" {
-		t.Errorf("openai probe path=%q want /chat/completions", gotPath)
-	}
-}
-
-func TestProbeModelCallableContext_CancelsUpstreamRequest(t *testing.T) {
-	started := make(chan struct{})
-	upstreamCanceled := make(chan struct{})
-	client := &http.Client{Transport: modelProbeRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
-		close(started)
-		<-r.Context().Done()
-		close(upstreamCanceled)
-		return nil, r.Context().Err()
-	})}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	var (
-		ok     bool
-		status int
-		reason string
-	)
-	go func() {
-		ok, status, reason = probe.Callable(
-			ctx,
-			client,
-			configdomain.Provider{OpenAIBaseURL: "https://probe.invalid", Provider: "static"},
-			&fakeProviderImpl{},
-			"cancel-me",
-		)
-		close(done)
-	}()
-
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("probe did not reach upstream")
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("probe did not return after request context cancellation")
-	}
-	if ok || status != 0 || !strings.Contains(reason, context.Canceled.Error()) {
-		t.Fatalf("cancelled probe = ok=%v status=%d reason=%q", ok, status, reason)
-	}
-	select {
-	case <-upstreamCanceled:
-	case <-time.After(time.Second):
-		t.Fatal("upstream request context was not cancelled")
-	}
-}
-
-type modelProbeRoundTripperFunc func(*http.Request) (*http.Response, error)
-
-func (f modelProbeRoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
-
-// --- probeModelCallable: anthropic base → anthropic-shaped probe ---
-
-// Regression: with anthropic_base_url set, the probe must switch BOTH base and
-// shape (path /v1/messages + anthropic body + anthropic-version header) —
-// probing {anthropic_base}/chat/completions 404s on strict bases (deepseek)
-// and tests the wrong protocol on lenient ones (zhipu).
-func TestProbeModelCallable_AnthropicBaseUsesAnthropicShape(t *testing.T) {
-	var gotPath, gotVersion, gotBody string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		gotVersion = r.Header.Get("anthropic-version")
-		b, _ := io.ReadAll(r.Body)
-		gotBody = string(b)
-		w.WriteHeader(200)
-		w.Write([]byte(`{}`))
-	}))
-	defer srv.Close()
-
-	impl := &fakeProviderImpl{}
-	prov := configdomain.Provider{OpenAIBaseURL: "http://openai-unused", AnthropicBaseURL: srv.URL, Provider: "deepseek"}
-	ok, _, _ := probe.Callable(context.Background(), srv.Client(), prov, impl, "deepseek-v4-pro")
-	if !ok {
-		t.Error("anthropic-base probe: ok=false want true")
-	}
-	if gotPath != "/v1/messages" {
-		t.Errorf("probe path=%q want /v1/messages", gotPath)
-	}
-	if gotVersion == "" {
-		t.Error("anthropic-version header missing")
-	}
-	if !strings.Contains(gotBody, `"messages"`) || !strings.Contains(gotBody, `"deepseek-v4-pro"`) {
-		t.Errorf("probe body not anthropic-shaped: %s", gotBody)
-	}
-}
-
-// --- probeModelCallable: 404 with error body -> reason extracted ---
-
-func TestProbeModelCallable_404Reason(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(404)
-		w.Write([]byte(`{"error":{"code":"UnsupportedModel","message":"does not support the agent plan feature"}}`))
-	}))
-	defer srv.Close()
-
-	impl := &fakeProviderImpl{}
-	prov := configdomain.Provider{OpenAIBaseURL: srv.URL, Provider: "volcengine"}
-	ok, status, reason := probe.Callable(context.Background(), srv.Client(), prov, impl, "doubao-seedance-1.5-pro")
-	if ok {
-		t.Errorf("404 probe: ok=true want false")
-	}
-	if status != 404 {
-		t.Errorf("404 probe: status=%d want 404", status)
-	}
-	if !strings.Contains(reason, "UnsupportedModel") || !strings.Contains(reason, "agent plan") {
-		t.Errorf("404 reason=%q want code+message extracted", reason)
-	}
-}
-
-// --- probeModelCallable: 500 with non-JSON body -> raw body fallback ---
-
-func TestProbeModelCallable_500RawBody(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(500)
-		w.Write([]byte(`InternalServiceError`))
-	}))
-	defer srv.Close()
-
-	impl := &fakeProviderImpl{}
-	prov := configdomain.Provider{OpenAIBaseURL: srv.URL, Provider: "volcengine"}
-	ok, status, reason := probe.Callable(context.Background(), srv.Client(), prov, impl, "doubao-embedding-vision")
-	if ok || status != 500 {
-		t.Errorf("500 probe: ok=%v status=%d want false,500", ok, status)
-	}
-	if !strings.Contains(reason, "InternalServiceError") {
-		t.Errorf("500 reason=%q want raw body excerpt", reason)
-	}
 }
 
 // --- probeModelCallable: anthropic path + codex /responses path ---
@@ -699,37 +505,6 @@ func TestMergeStringIDs(t *testing.T) {
 	}
 }
 
-// --- routeModelsForProvider: route-target models for one provider, deduped+sorted ---
-
-func TestRouteModelsForProvider(t *testing.T) {
-	cfg := &configdomain.Config{Routes: map[string][]configdomain.RouteTarget{
-		"glm-5.2":           {{Provider: "zhipu", Model: "glm-5.2"}, {Provider: "aqp", Model: "glm-5.2"}},
-		"deepseek-v4-pro":   {{Provider: "aqp", Model: "deepseek-v4-pro"}, {Provider: "deepseek", Model: "deepseek-v4-pro"}},
-		"deepseek-v4-flash": {{Provider: "aqp", Model: "deepseek-v4-flash"}},
-		"gpt-5.5":           {{Provider: "codex", Model: "gpt-5.5"}},
-	}}
-	// aqp is targeted by 3 distinct models across routes; glm-5.2 appears in
-	// two routes but must be deduped. Sorted for deterministic order.
-	got := routing.RouteModelsForProvider(cfg, "aqp")
-	want := []string{"deepseek-v4-flash", "deepseek-v4-pro", "glm-5.2"}
-	if len(got) != len(want) {
-		t.Fatalf("RouteModelsForProvider(aqp)=%v want %v", got, want)
-	}
-	for i, m := range want {
-		if got[i] != m {
-			t.Errorf("RouteModelsForProvider(aqp)[%d]=%q want %q (sorted, deduped)", i, got[i], m)
-		}
-	}
-	// A provider not targeted by any route -> empty (no panic).
-	if got := routing.RouteModelsForProvider(cfg, "volcengine"); len(got) != 0 {
-		t.Errorf("RouteModelsForProvider(volcengine)=%v want empty", got)
-	}
-	// No routes at all -> empty.
-	if got := routing.RouteModelsForProvider(&configdomain.Config{}, "aqp"); len(got) != 0 {
-		t.Errorf("RouteModelsForProvider(no-routes)=%v want empty", got)
-	}
-}
-
 func TestSameStringSet(t *testing.T) {
 	if !SameStringSet([]string{"a", "b"}, []string{"b", "a"}) {
 		t.Errorf("same set {a,b}=={b,a} want true")
@@ -757,24 +532,6 @@ func TestDiffStringSets(t *testing.T) {
 // --- applyProviderModelFilter: volcengine policy pass moved to
 // provider/probe_test.go (TestVolcengineFilterModelIDs / TestDefaultFilterPassthrough),
 // testing the real VolcengineProvider.FilterModelIDs override directly. ---
-
-// --- stripRequestID: trims trailing "Request id: <hex>" noise ---
-
-func TestStripRequestID(t *testing.T) {
-	in := "AccessDenied: does not have access to messages api Request id: 021783844191650eb717b7491a66ffdd25ddc462b95700bc69454"
-	want := "AccessDenied: does not have access to messages api"
-	if got := probe.StripRequestID(in); got != want {
-		t.Errorf("stripRequestID=%q want %q", got, want)
-	}
-	// no request id -> unchanged
-	if got := probe.StripRequestID("plain error"); got != "plain error" {
-		t.Errorf("probe.StripRequestID(no-id)=%q want unchanged", got)
-	}
-	// case-insensitive
-	if got := probe.StripRequestID("err REQUEST ID: abc"); got != "err" {
-		t.Errorf("probe.StripRequestID(upper)=%q want 'err'", got)
-	}
-}
 
 func TestPrintKeptModels(t *testing.T) {
 	// models.dev metadata for two kept models: one with full metadata, one default.

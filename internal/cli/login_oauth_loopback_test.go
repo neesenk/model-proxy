@@ -197,19 +197,6 @@ func TestExtractLoginURL_Coverage(t *testing.T) {
 	}
 }
 
-// TestCookieHeader verifies both the raw-value and prefixed storage forms.
-func TestCookieHeader(t *testing.T) {
-	if got := provider.CookieHeader("abc"); got != "SSO_C=abc" {
-		t.Errorf("bare value: got %q", got)
-	}
-	if got := provider.CookieHeader("SSO_C=abc"); got != "SSO_C=abc" {
-		t.Errorf("prefixed: got %q", got)
-	}
-	if got := provider.CookieHeader(""); got != "" {
-		t.Errorf("empty: got %q", got)
-	}
-}
-
 // TestLoopbackServer_RejectsForeignHost verifies the callback origin check
 // rejects non-loopback hosts with 403 — and, critically, that the rejection
 // does NOT abort the login flow: any local process can hit the port with a

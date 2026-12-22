@@ -719,17 +719,6 @@ func TestRunProviderLogin_ApiKeyDispatch(t *testing.T) {
 	}
 }
 
-func TestCLI_LoginUnknownProvider(t *testing.T) {
-	cfg := clitest.WriteTempConfig(t, clitest.MinimalConfig)
-	_, stderr, code := clitest.RunCLI(t, "login", cfg, "nope")
-	if code == 0 {
-		t.Error("login nope: exit=0 want non-zero")
-	}
-	if !strings.Contains(stderr, "unknown provider") {
-		t.Errorf("login nope stderr missing 'unknown provider':\n%s", stderr)
-	}
-}
-
 // --- login credential import (--from-codex / --from-env) -------------------
 //
 // Subprocess coverage for the flag wiring in clilogin.CmdLogin. All

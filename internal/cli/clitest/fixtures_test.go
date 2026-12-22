@@ -2,10 +2,12 @@ package clitest
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"model-proxy/internal/accounts"
@@ -108,5 +110,26 @@ func TestSeedProviderStoreFromConfig(t *testing.T) {
 	SeedProviderStoreFromConfig(t, home, emptyCfg)
 	if after, err := configdomain.LoadProviderStore(configdomain.ProviderStorePathUnder(home)); err != nil || after["aqp"].Provider != "aqp" {
 		t.Fatalf("existing store must not be overwritten: (%+v, %v)", after, err)
+	}
+}
+
+// TestSeedFreshModelsCatalog: the seeded cache must satisfy the production
+// loader without a fetch — the endpoint counts any request that escapes.
+func TestSeedFreshModelsCatalog(t *testing.T) {
+	var fetches atomic.Int32
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer source.Close()
+	t.Setenv("MP_MODELSDEV_URL", source.URL)
+
+	home := t.TempDir()
+	SeedFreshModelsCatalog(t, home)
+	if _, err := configdomain.LoadModelsCatalog(home, false); err != nil {
+		t.Fatalf("seeded catalog rejected: %v", err)
+	}
+	if got := fetches.Load(); got != 0 {
+		t.Fatalf("seeded catalog still fetched %d time(s)", got)
 	}
 }

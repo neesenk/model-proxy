@@ -842,3 +842,153 @@ func TestPollContainsProviderQuotaPanic(t *testing.T) {
 		t.Fatalf("after recovery snapshot = %+v, errors = %+v", s, tr.SyncErrors())
 	}
 }
+
+// newStandaloneTracker builds a QuotaTracker with an isolated Manager for
+// tests (no Proxy lifecycle).
+func newStandaloneTracker(
+	path string,
+	cfg func() *configdomain.Config,
+	provs func() map[string]provider.Provider,
+) *QuotaTracker {
+	manager := &Manager{}
+	manager.ReplaceGeneration(0, nil)
+	return NewQuotaTracker(path, cfg, provs, manager)
+}
+
+// TestQuotaTracker_RefreshOneCoalescesConcurrent: many concurrent refreshOne
+// calls for one provider collapse to a single Quota() call (in-flight guard).
+func TestQuotaTracker_RefreshOneCoalescesConcurrent(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	prov := &quotaFake{quota: func() (*provider.QuotaSnapshot, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return &provider.QuotaSnapshot{Billing: provider.BillingPlan, RemainingPct: 0.5, AsOf: time.Now()}, nil
+	}}
+	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"x": {Provider: "zhipu"}}}
+	tr := newStandaloneTracker(filepath.Join(t.TempDir(), "q.json"),
+		func() *configdomain.Config { return cfg },
+		func() map[string]provider.Provider { return map[string]provider.Provider{"x": prov} })
+	var first sync.WaitGroup
+	first.Add(1)
+	go func() { defer first.Done(); tr.RefreshOne("x") }()
+	<-started
+
+	var coalesced sync.WaitGroup
+	for i := 0; i < 11; i++ {
+		coalesced.Add(1)
+		go func() { defer coalesced.Done(); tr.RefreshOne("x") }()
+	}
+	coalesced.Wait()
+	close(release)
+	first.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("concurrent refreshOne: Quota() called %d times, want exactly 1", got)
+	}
+	if got := tr.Snapshot("x"); got == nil || got.RemainingPct != 0.5 {
+		t.Fatalf("coalesced refresh snapshot = %+v, want RemainingPct=0.5", got)
+	}
+}
+
+// TestQuotaTracker_RefreshOneDebouncesSequential: a second refreshOne within
+// pollInterval/2 of the first is dropped (debounce).
+func TestQuotaTracker_RefreshOneDebouncesSequential(t *testing.T) {
+	var calls atomic.Int32
+	prov := &quotaFake{quota: func() (*provider.QuotaSnapshot, error) {
+		calls.Add(1) // pollInterval default 5m -> half 2.5m
+		return &provider.QuotaSnapshot{Billing: provider.BillingPlan, RemainingPct: 0.5, AsOf: time.Now()}, nil
+	}}
+	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"x": {Provider: "zhipu"}}}
+	tr := newStandaloneTracker(filepath.Join(t.TempDir(), "q.json"),
+		func() *configdomain.Config { return cfg },
+		func() map[string]provider.Provider { return map[string]provider.Provider{"x": prov} })
+	tr.RefreshOne("x") // calls=1, sets last
+	tr.RefreshOne("x") // within 2.5m -> debounced
+	if got := calls.Load(); got != 1 {
+		t.Errorf("sequential refreshOne: Quota() called %d times, want 1 (debounced)", got)
+	}
+}
+
+// TestQuotaTracker_StickyPersistLoad: persist() writes sticky from the atomic
+// full snapshot and load() restores it into loadedSticky, so the proxy resumes
+// parking on the same providers after a restart.
+func TestQuotaTracker_StickyPersistLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "quota_state.json")
+	tr := newStandaloneTracker(path, func() *configdomain.Config { return &configdomain.Config{} }, func() map[string]provider.Provider { return nil })
+	since := time.Unix(123, 0)
+	tr.FullSnapshot = func() PersistedFullSnapshot {
+		return PersistedFullSnapshot{
+			Sticky: map[string]Sticky{
+				"glm-5.2": {Provider: "zhipu", Since: since},
+			},
+		}
+	}
+	if err := tr.Persist(); err != nil {
+		t.Fatal(err)
+	}
+
+	tr2 := newStandaloneTracker(path, func() *configdomain.Config { return &configdomain.Config{} }, func() map[string]provider.Provider { return nil })
+	tr2.Load()
+	got := tr2.LoadedSticky["glm-5.2"]
+	if got.Provider != "zhipu" || !got.Since.Equal(since) {
+		t.Fatalf("sticky not restored: %+v", got)
+	}
+}
+
+func TestQuotaTracker_PollAfter(t *testing.T) {
+	dir := t.TempDir()
+	cfg := func() *configdomain.Config { return &configdomain.Config{} }
+	var called atomic.Int32
+	provs := func() map[string]provider.Provider {
+		called.Add(1)
+		return nil
+	}
+	tr := newStandaloneTracker(dir+"/q.json", cfg, provs)
+	tr.Start()
+	defer tr.Stop()
+	// pollAfter → pollAll → provs(). Measure the delta: start()'s bootstrap poll
+	// (10s) and the ticker (5m default) can't fire within this window, so any
+	// provs() call after dispatch must come from the pollAfter path.
+	before := called.Load()
+	tr.PollAfter(50 * time.Millisecond)
+	pollFor(t, func() bool { return called.Load() > before }, 5*time.Second,
+		"PollAfter did not trigger a poll")
+}
+
+// TestQuotaPersist_ConcurrentTrackersNoRenameRace (bug 3): two+ trackers
+// sharing one state file — as parallel NewProxy tests under one binary create —
+// must not lose a rename to ENOENT. The fixed ".tmp" name guarded only by a
+// per-instance mutex made the loser's rename fail (the visible symptom: the
+// /api/health/reset handler returned 500 "persist failed: rename ...: no such
+// file or directory"); unique same-dir temp files remove the contention and keep
+// the final file valid (atomic rename → last writer wins).
+func TestQuotaPersist_ConcurrentTrackersNoRenameRace(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/quota_state.json"
+	cfg := func() *configdomain.Config { return &configdomain.Config{} }
+	provs := func() map[string]provider.Provider { return nil }
+	var wg sync.WaitGroup
+	const trackers, persists = 3, 30
+	for i := 0; i < trackers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tr := newStandaloneTracker(path, cfg, provs)
+			for j := 0; j < persists; j++ {
+				if err := tr.Persist(); err != nil {
+					t.Errorf("persist failed: %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("state file missing after persists: %v", err)
+	}
+	if !json.Valid(data) {
+		t.Errorf("state file not valid JSON after concurrent persists: %s", data)
+	}
+}

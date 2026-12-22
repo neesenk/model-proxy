@@ -2,9 +2,11 @@ package stats
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	obscounters "model-proxy/internal/observe/counters"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1221,5 +1223,146 @@ func TestStatsMCPCoalescingPreservesKeysForQueue1OnlyItems(t *testing.T) {
 	}
 	if !foundTool {
 		t.Fatalf("persisted minute-60 mcp tool rows missing srv-new/tool-new: %+v", toolRows)
+	}
+}
+
+type failAgentOnceSink struct {
+	*Store
+	mu        sync.Mutex
+	failAgent bool
+}
+
+func (sink *failAgentOnceSink) FlushAgentsContext(
+	ctx context.Context,
+	minute int64,
+	deltas map[AgentKey]AgentCounters,
+) error {
+	sink.mu.Lock()
+	fail := sink.failAgent
+	sink.failAgent = false
+	sink.mu.Unlock()
+	if fail {
+		return errors.New("injected agent flush failure")
+	}
+	return sink.Store.FlushAgentsContext(ctx, minute, deltas)
+}
+
+func TestStatsFlusherRetriesPipelinesIndependently(t *testing.T) {
+	store := newTestStore(t, 0)
+	sink := &failAgentOnceSink{Store: store, failAgent: true}
+	metrics := obscounters.NewMetricsStore()
+	agents := obscounters.NewAgentCounter()
+	flusher := NewFlusher(sink, metrics, obscounters.NewTokenCounter(), agents, nil, nil)
+
+	for range 2 {
+		metrics.Inc("provider", "model", obscounters.EvRequests)
+	}
+	for range 3 {
+		agents.IncRequests("codex", "provider", "model")
+	}
+	if !flusher.Flush(time.Unix(120, 0)) {
+		t.Fatal("primary success should report a durable write")
+	}
+	cumulative, _ := store.LoadCumulative()
+	if got := cumulative[Key{Provider: "provider", Model: "model"}].Requests; got != 2 {
+		t.Fatalf("primary first flush = %d requests, want 2", got)
+	}
+	if rows, _ := store.QueryAgents(0, 300, "", "", "", 60); len(rows) != 0 {
+		t.Fatalf("failed agent pipeline unexpectedly advanced: %+v", rows)
+	}
+
+	metrics.Inc("provider", "model", obscounters.EvRequests)
+	agents.IncRequests("codex", "provider", "model")
+	if !flusher.Flush(time.Unix(180, 0)) {
+		t.Fatal("recovery flush did not persist deltas")
+	}
+	cumulative, _ = store.LoadCumulative()
+	if got := cumulative[Key{Provider: "provider", Model: "model"}].Requests; got != 3 {
+		t.Errorf("primary total = %d, want 3 without duplicate retry", got)
+	}
+	agentRows, _ := store.QueryAgents(0, 300, "", "", "", 60)
+	if len(agentRows) != 2 ||
+		agentRows[0].Minute != 60 || agentRows[0].Requests != 3 ||
+		agentRows[1].Minute != 120 || agentRows[1].Requests != 1 {
+		t.Errorf("agent retry = %+v, want original 60:3 batch then 120:1 batch", agentRows)
+	}
+}
+
+func TestStatsFlusherPrunesDuringIdleMinute(t *testing.T) {
+	now := time.Unix(10_000, 0)
+	store := newTestStore(t, time.Hour)
+	old := now.Add(-2*time.Hour).Unix() / 60 * 60
+	if err := store.Flush(old, map[Key]Counters{
+		{Provider: "old", Model: "model"}: {Requests: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FlushAgents(old, map[AgentKey]AgentCounters{
+		{Agent: "codex", Provider: "old", Model: "model"}: {Requests: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	flusher := NewFlusher(
+		store, obscounters.NewMetricsStore(), obscounters.NewTokenCounter(), obscounters.NewAgentCounter(), nil, nil)
+	if flusher.Flush(now) {
+		t.Fatal("idle prune reported a counter write")
+	}
+	rows, _ := store.QueryRange(0, now.Unix()+60, "", "", 60)
+	agentRows, _ := store.QueryAgents(0, now.Unix()+60, "", "", "", 60)
+	if len(rows) != 0 || len(agentRows) != 0 {
+		t.Fatalf("idle minute did not prune both tables: stats=%+v agents=%+v", rows, agentRows)
+	}
+}
+
+type blockingShutdownStatsSink struct {
+	*Store
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (sink *blockingShutdownStatsSink) FlushContext(
+	ctx context.Context,
+	_ int64,
+	_ map[Key]Counters,
+) error {
+	sink.once.Do(func() {
+		close(sink.entered)
+	})
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestStatsShutdownFlushHonorsContextDeadline(t *testing.T) {
+	store := newTestStore(t, 0)
+	metrics := obscounters.NewMetricsStore()
+	tokens := obscounters.NewTokenCounter()
+	agents := obscounters.NewAgentCounter()
+	sink := &blockingShutdownStatsSink{
+		Store: store, entered: make(chan struct{}),
+	}
+	flusher := NewFlusher(sink, metrics, tokens, agents, nil, nil)
+	metrics.Inc("provider", "model", obscounters.EvRequests)
+	agents.IncRequests("codex", "provider", "model")
+	usage := obscounters.TokenUsage{Input: 5}
+	tokens.Commit(obscounters.TokenKey{Provider: "provider", Model: "model"}, usage)
+	agents.AddTokens("codex", "provider", "model", usage)
+
+	const timeout = 75 * time.Millisecond
+	start := time.Now()
+	flusher.FlushForShutdown(timeout)
+	elapsed := time.Since(start)
+	select {
+	case <-sink.entered:
+	default:
+		t.Fatal("shutdown did not enter the context-aware Store port")
+	}
+	if elapsed < timeout/2 || elapsed > 2*time.Second {
+		t.Errorf("shutdown flush elapsed = %v, want a bounded wait near %v", elapsed, timeout)
+	}
+	providerPending, agentPending := flusher.PendingCounts()
+	if providerPending != 1 || agentPending != 1 {
+		t.Errorf("pending after deadline = provider:%d agent:%d, want 1/1",
+			providerPending, agentPending)
 	}
 }

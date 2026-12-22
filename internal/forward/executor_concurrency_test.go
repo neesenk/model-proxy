@@ -304,57 +304,6 @@ func TestExecutorConcurrency429TeachesLimitInsteadOfCooldown(t *testing.T) {
 	}
 }
 
-// TestParseRateLimitConcurrency: a 429 whose body states a concurrency limit
-// is read as such by every caller (the limit is the vendor's translator's to
-// read — the stated wording below is step-plan's); a markerless 429 is
-// concurrency only from the vantage point of a request that had company, and
-// a quota or daily proof always outranks that inference.
-func TestParseRateLimitConcurrency(t *testing.T) {
-	now := time.Now()
-	scheduling := configdomain.Scheduling{}
-	stated := []byte(`{"error":{"message":"concurrency reached, current: 11, limit: 10","type":"rate_limited"}}`)
-	statedBy := func(impl provider.Provider) RateLimitDecision {
-		reply := UpstreamReply{Status: http.StatusTooManyRequests, Body: stated}
-		return provider.DecideRateLimit(provider.ClassifyFailure(impl, reply), reply, now, scheduling.QuotaCooldownDuration(), scheduling.RateBackoff(), 0)
-	}
-	decideRateLimit := func(header http.Header, body []byte, now time.Time, scheduling configdomain.Scheduling, inflight int) RateLimitDecision {
-		reply := UpstreamReply{Status: http.StatusTooManyRequests, Header: header, Body: body}
-		return provider.DecideRateLimit(provider.ClassifyFailure(nil, reply), reply, now, scheduling.QuotaCooldownDuration(), scheduling.RateBackoff(), inflight)
-	}
-	if got := statedBy(dialect(provider.StepPlanErrorTranslator{})); got != (RateLimitDecision{Kind: RateLimitConcurrency, ConcurrencyLimit: 10, ConcurrencyInflight: 0, Until: now}) {
-		t.Fatalf("stated limit = %+v, want concurrency / 10 / 0", got)
-	}
-	// Off its vendor the wording states nothing: alone on the account it is
-	// the transient cooldown (with company the vantage-point rule infers one).
-	if got := statedBy(&executorTestProvider{}); got.Kind != RateLimitTransient || got.ConcurrencyLimit != 0 {
-		t.Fatalf("stated wording off its vendor = %+v, want the transient cooldown and no stated limit", got)
-	}
-
-	markerless := []byte(`{"type":"error","error":{"type":"rate_limit_error","code":"1302","message":"[1302][您的账户已达到速率限制，请您控制请求频率][20261126001642]"}}`)
-	if got := decideRateLimit(nil, markerless, now, scheduling, 4); got != (RateLimitDecision{Kind: RateLimitConcurrency, ConcurrencyInflight: 4, Until: now}) {
-		t.Fatalf("markerless with company = %+v, want concurrency inferred at 4", decideRateLimit(nil, markerless, now, scheduling, 4))
-	}
-	if got := decideRateLimit(nil, markerless, now, scheduling, 0); got.Kind != RateLimitTransient || got.Until != now.Add(scheduling.RateBackoff()) {
-		t.Fatalf("markerless alone = %+v, want the unchanged transient cooldown", decideRateLimit(nil, markerless, now, scheduling, 0))
-	}
-	if got := decideRateLimit(nil, []byte(`{"error":{"message":"Too many concurrent requests"}}`), now, scheduling, 3); got.Kind != RateLimitConcurrency || got.ConcurrencyLimit != 0 || got.ConcurrencyInflight != 3 {
-		t.Fatalf("concurrency in words without a number = %+v, want concurrency inferred at 3", got)
-	}
-
-	quota := []byte(`{"error":{"message":"You exceeded your current quota","code":"insufficient_quota"}}`)
-	if got := decideRateLimit(nil, quota, now, scheduling, 5); got.Kind != RateLimitQuota || got.ConcurrencyInflight != 0 {
-		t.Fatalf("quota proof with company = %+v, want quota with no concurrency inference", got)
-	}
-	// A reset hint is the upstream dating its own limit: time-based, so the
-	// hint wins over what the request's company would suggest.
-	if got := decideRateLimit(nil, []byte(`rate limit exceeded, retry after 30s`), now, scheduling, 5); got.Kind != RateLimitTransient || got.Until != now.Add(30*time.Second) {
-		t.Fatalf("markerless 429 with a reset hint = %+v, want the transient horizon from the hint", got)
-	}
-	if got := decideRateLimit(http.Header{"Retry-After": []string{"7"}}, markerless, now, scheduling, 5); got.Kind != RateLimitTransient || got.Until != now.Add(7*time.Second) {
-		t.Fatalf("markerless 429 with Retry-After = %+v, want the transient horizon from the header", got)
-	}
-}
-
 // TestExecutorConcurrency429UnderStatedCapHoldsTheAccount: a concurrency 429
 // that refused a request the stated cap had room for leaves the cap alone and
 // starts no cooldown — and is reported as what it is, the upstream counting a

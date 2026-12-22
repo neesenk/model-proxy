@@ -401,3 +401,13 @@ func TestAuthenticatedProvidersForHome_VolcengineInstanceSafe(t *testing.T) {
 		t.Fatalf("FetchModels: err=%v, want a not-configured error (no panic)", err)
 	}
 }
+
+// TestListArkAgentPlanModelIDs_NoCreds: without AK/SK the listing is refused
+// with the login hint before any request is built.
+func TestListArkAgentPlanModelIDs_NoCreds(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	_, err := ListArkAgentPlanModelIDs(context.Background(), "volcengine", "", "", "")
+	if err == nil || !strings.Contains(err.Error(), "AK/SK") {
+		t.Errorf("no creds: err=%v want AK/SK error", err)
+	}
+}

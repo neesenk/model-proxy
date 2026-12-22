@@ -154,7 +154,7 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   `internal/app/proxy_transport_test.go`（`TestNewUpstreamTransportNegotiatesHTTP1AgainstHTTP2Server`：
   以 DefaultTransport 已带 h2 ALPN 为前提，对支持 HTTP/2 的 TLS 服务端协商出 HTTP/1.1）。
 - **跳的计时起点是首次派发**（`forward.AttemptDTO.Started`，2026-12-04）：同一 target 内的 in-place retry——连接快失败重派、401 刷新、剥参/缩图/developer-role 改写/thinking 自适应——不另起一跳，调用方等过了每一次尝试。已提交行的 `latency_ms`/`ttft_ms`、serve.log 请求行的耗时与 stats 的 LAT（上游响应头到达）/TTFT/duration 样本都从本跳**首次**派发起算，与失败腿「该跳的墙钟耗时」同一口径（此前 `Started` 在 executor 每次循环重置：12-03 一笔首跳停顿 60s 后 `unexpected EOF`、重派成功的 aqp 请求落档 51s / TTFT 30s，首跳停顿不进任何时延样本；全日 169 次重派）。唯一按**最后**一次派发计的是客户端写入的尾宽限预算（`clientWriteDeadline`：配置的超时减去重试已花的时间）。**取舍**（决策 71）：TTFT 延迟样本看到的是调用方真实等到的首 token 时间，而快失败本身仍不记失败、不进熔断（决策 49 不变）；LAT（上游响应头到达）与 TTFT 同源起算，两条均值在重试请求上仍可比；不回填历史——旧行的 `latency_ms`/`ttft_ms` 与旧桶保持原样。此前失败腿早已按整跳墙钟落档（forward 在 Execute 之前记 `hopStarted`），成功的一跳却不是，同一事件两处口径不同。锁定测试：`internal/forward/executor_hop_clock_test.go`、`internal/app/forward_first_byte_test.go`。
-- **熔断需要 streak 持续**（`circuit_persist`，默认 6s，`"0"` 关闭）：连续失败除了达到 `circuit_threshold`，还必须**跨至少 persist 窗口**才开熔断——"N 连败"从"N 次尝试碰噪音"升级为"N 次新鲜连接确认不可达持续了一段时间"。persist 只延迟**新请求**不再考虑该 provider 的时刻；单个请求的 failover 照旧立即发生，重派后的失败也照常计数。成功重置 streak 起点与计数。动机（决策 49）：IDC 语义的「N 连败即熔断」隐含两个对外网络不成立的假设——连接失败≈独立观察（代理链回收、LB 滚动一次杀 N 条在途连接是常态噪音），一次失败=一次事件（同毫秒的 N 个 EOF 会被读成 N 个独立死亡证据，几连败就秒开熔断、级联把流量打到别的目标）。重派与persist 门槛两层都**不改**单请求 failover 语义。锁定测试 `internal/forward/executor_test.go`（`TestExecutorRedispatchesFastFailConnThen200` 等四条、`TestExecutorRedispatchesHTTP2ForceCloseThen200`）、`internal/runtime/manager_health_test.go`（`TestRecordFailurePersistGate*`，fake clock）。
+- **熔断需要 streak 持续**（`circuit_persist`，默认 6s，`"0"` 关闭）：连续失败除了达到 `circuit_threshold`，还必须**跨至少 persist 窗口**才开熔断——"N 连败"从"N 次尝试碰噪音"升级为"N 次新鲜连接确认不可达持续了一段时间"。persist 只延迟**新请求**不再考虑该 provider 的时刻；单个请求的 failover 照旧立即发生，重派后的失败也照常计数。成功重置 streak 起点与计数。动机（决策 49）：IDC 语义的「N 连败即熔断」隐含两个对外网络不成立的假设——连接失败≈独立观察（代理链回收、LB 滚动一次杀 N 条在途连接是常态噪音），一次失败=一次事件（同毫秒的 N 个 EOF 会被读成 N 个独立死亡证据，几连败就秒开熔断、级联把流量打到别的目标）。重派与persist 门槛两层都**不改**单请求 failover 语义。锁定测试 `internal/forward/executor_test.go`（`TestExecutorRedispatchesFastFailConnThen200`：EOF、`EADDRNOTAVAIL`、GOAWAY、HTTP/2 强制关闭四种错误形态）、`internal/runtime/manager_health_test.go`（`TestRecordFailurePersistGate*`，fake clock）。
 - **客户端取消不计熔断**：调用方断开（`exchange.Request.Context()` 取消，
   含调用方自身 deadline）不是上游判决——不记 `RecordFailure`、不计
   `evFailures`，executor 返回 `OutcomeClientGone`，`serveOnce` 立即终止
@@ -733,7 +733,7 @@ text/plain`——通用类型、无 `error.code`，配额冷却与账号停用�
 订阅失效没有可预期的恢复时刻，`quota_cooldown` 只是凭空造一个 horizon，所以走熔断 + 半开探针（订阅恢复后至多一个 `circuit_cooldown` 自动回归）而不是 `quota_cooldown`。代价是开路前先有 `circuit_threshold` 笔（且跨 `circuit_persist`）请求各多一跳 failover（请求本身成功）。其它 provider 的「无有效订阅」措辞待实测后再按证据扩展。触发时另打一行 Info（`body proves the account has no
 active plan subscription — failing over (auth circuit)`），serve.log 单文件可答。锁定测试：
 `TestExecutorLapsedPlanSubscriptionFailsOver`、`TestExecutorQuotaProofOutranksSubscriptionAttribution`、
-`TestClassifyFailureVendorWordingIsTheVendorsOwn`（`internal/forward`）、
+`TestClassifyFailureVendorWordingIsTheVendorsOwn`（`internal/provider`）、
 `TestStepPlanTranslateError`（`internal/provider`）与 `TestForward_LapsedPlanSubscriptionFailsOverE2E`
 （`internal/app`）。
 
@@ -865,7 +865,7 @@ operator 冻结（frozen）的兄弟也在这份集合里，但它**没有恢复
   `TestStepPlanTranslateError`）：message 证明无有效订阅 → 认证失败记账 + failover、末候选终态
   502、腿带上游错误体；轮转池里无请求吸收该 400；套餐档位不含该模型、请求内容回显措辞、普通
   400 均不归因；配额佐证优先于订阅失效；同一份字节在不翻译的 provider 上按普通 4xx 提交。
-- 错误翻译协议（`internal/forward` 的 `TestExecutorPolicyIsKeyedByTheTranslatedFault`、`TestClassifyFailureVendorWordingIsTheVendorsOwn`，
+- 错误翻译协议（`internal/forward` 的 `TestExecutorPolicyIsKeyedByTheTranslatedFault`、`internal/provider` 的 `TestClassifyFailureVendorWordingIsTheVendorsOwn`，
   `internal/app` 的 `TestForward_BodyProvenQuotaFailsOverE2E`）：策略只按翻译出的公共语义选；
   厂商措辞只在带该厂商翻译器的 provider 上生效。
 - 公共词表白名单（`internal/archtest/architecture_error_vocabulary_contract_test.go`）：

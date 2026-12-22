@@ -331,3 +331,84 @@ func TestDecideRateLimitExplicitTransientSkipsConcurrencyInference(t *testing.T)
 		t.Fatalf("inferred concurrency = %+v, want Until=%v ConcurrencyInflight=2", inferred, now)
 	}
 }
+
+// TestDecideRateLimit takes the horizon from the translation first, then from
+// the rules that name no vendor (Retry-After, the generic reset-hint grammar,
+// the kind's scheduling default).
+func TestDecideRateLimit(t *testing.T) {
+	now := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	scheduling := testRateLimitScheduling{quotaCooldown: 2 * time.Hour, rateBackoff: time.Minute}
+
+	if got := DecideRateLimit(Translation{Fault: FaultRateLimited, Limit: LimitConcurrency, ConcurrencyLimit: 7}, UpstreamReply{Status: 429}, now, scheduling.quotaCooldown, scheduling.rateBackoff, 3); got != (RateLimitDecision{Until: now, Kind: RateLimitConcurrency, ConcurrencyLimit: 7, ConcurrencyInflight: 3}) {
+		t.Errorf("stated concurrency limit = %+v", got)
+	}
+	quota := Translation{Fault: FaultRateLimited, Limit: LimitQuota}
+	if got := DecideRateLimit(quota, UpstreamReply{Status: 402}, now, scheduling.quotaCooldown, scheduling.rateBackoff, 0); got != (RateLimitDecision{Kind: RateLimitQuota, Until: now.Add(2 * time.Hour)}) {
+		t.Errorf("quota default = %+v", got)
+	}
+	reset := now.Add(90 * time.Minute)
+	if got := DecideRateLimit(Translation{Fault: FaultRateLimited, Limit: LimitQuota, ResetAt: reset}, UpstreamReply{Status: 402}, now, scheduling.quotaCooldown, scheduling.rateBackoff, 0); got != (RateLimitDecision{Kind: RateLimitQuota, Until: reset}) {
+		t.Errorf("vendor-stated reset = %+v", got)
+	}
+	if got := DecideRateLimit(quota, UpstreamReply{Status: 402, Header: http.Header{"Retry-After": []string{"120"}}}, now, scheduling.quotaCooldown, scheduling.rateBackoff, 0); got != (RateLimitDecision{Kind: RateLimitQuota, Until: now.Add(2 * time.Minute)}) {
+		t.Errorf("Retry-After outranks the default = %+v", got)
+	}
+	// An unqualified rate limit leaves the kind to the common rules.
+	if got := DecideRateLimit(Translation{Fault: FaultRateLimited}, UpstreamReply{Status: 429, Body: []byte(`{"error":{"code":"insufficient_quota"}}`)}, now, scheduling.quotaCooldown, scheduling.rateBackoff, 0); got.Kind != RateLimitQuota {
+		t.Errorf("common quota code = %+v", got)
+	}
+	if got := DecideRateLimit(Translation{Fault: FaultRateLimited}, UpstreamReply{Status: 429, Body: []byte(`slow down`)}, now, scheduling.quotaCooldown, scheduling.rateBackoff, 0); got != (RateLimitDecision{Kind: RateLimitTransient, Until: now.Add(60 * time.Second)}) {
+		t.Errorf("plain 429 = %+v", got)
+	}
+}
+
+// TestParseRateLimitConcurrency: a 429 whose body states a concurrency limit
+// is read as such by every caller (the limit is the vendor's translator's to
+// read — the stated wording below is step-plan's); a markerless 429 is
+// concurrency only from the vantage point of a request that had company, and
+// a quota or daily proof always outranks that inference.
+func TestParseRateLimitConcurrency(t *testing.T) {
+	now := time.Now()
+	scheduling := testRateLimitScheduling{quotaCooldown: time.Hour, rateBackoff: time.Minute}
+	stated := []byte(`{"error":{"message":"concurrency reached, current: 11, limit: 10","type":"rate_limited"}}`)
+	statedBy := func(impl Provider) RateLimitDecision {
+		reply := UpstreamReply{Status: http.StatusTooManyRequests, Body: stated}
+		return DecideRateLimit(ClassifyFailure(impl, reply), reply, now, scheduling.quotaCooldown, scheduling.rateBackoff, 0)
+	}
+	decideRateLimit := func(header http.Header, body []byte, now time.Time, scheduling testRateLimitScheduling, inflight int) RateLimitDecision {
+		reply := UpstreamReply{Status: http.StatusTooManyRequests, Header: header, Body: body}
+		return DecideRateLimit(ClassifyFailure(nil, reply), reply, now, scheduling.quotaCooldown, scheduling.rateBackoff, inflight)
+	}
+	if got := statedBy(dialectImpl(StepPlanErrorTranslator{})); got != (RateLimitDecision{Kind: RateLimitConcurrency, ConcurrencyLimit: 10, ConcurrencyInflight: 0, Until: now}) {
+		t.Fatalf("stated limit = %+v, want concurrency / 10 / 0", got)
+	}
+	// Off its vendor the wording states nothing: alone on the account it is
+	// the transient cooldown (with company the vantage-point rule infers one).
+	if got := statedBy(untranslatedImpl{}); got.Kind != RateLimitTransient || got.ConcurrencyLimit != 0 {
+		t.Fatalf("stated wording off its vendor = %+v, want the transient cooldown and no stated limit", got)
+	}
+
+	markerless := []byte(`{"type":"error","error":{"type":"rate_limit_error","code":"1302","message":"[1302][您的账户已达到速率限制，请您控制请求频率][20261126001642]"}}`)
+	if got := decideRateLimit(nil, markerless, now, scheduling, 4); got != (RateLimitDecision{Kind: RateLimitConcurrency, ConcurrencyInflight: 4, Until: now}) {
+		t.Fatalf("markerless with company = %+v, want concurrency inferred at 4", decideRateLimit(nil, markerless, now, scheduling, 4))
+	}
+	if got := decideRateLimit(nil, markerless, now, scheduling, 0); got.Kind != RateLimitTransient || got.Until != now.Add(scheduling.rateBackoff) {
+		t.Fatalf("markerless alone = %+v, want the unchanged transient cooldown", decideRateLimit(nil, markerless, now, scheduling, 0))
+	}
+	if got := decideRateLimit(nil, []byte(`{"error":{"message":"Too many concurrent requests"}}`), now, scheduling, 3); got.Kind != RateLimitConcurrency || got.ConcurrencyLimit != 0 || got.ConcurrencyInflight != 3 {
+		t.Fatalf("concurrency in words without a number = %+v, want concurrency inferred at 3", got)
+	}
+
+	quota := []byte(`{"error":{"message":"You exceeded your current quota","code":"insufficient_quota"}}`)
+	if got := decideRateLimit(nil, quota, now, scheduling, 5); got.Kind != RateLimitQuota || got.ConcurrencyInflight != 0 {
+		t.Fatalf("quota proof with company = %+v, want quota with no concurrency inference", got)
+	}
+	// A reset hint is the upstream dating its own limit: time-based, so the
+	// hint wins over what the request's company would suggest.
+	if got := decideRateLimit(nil, []byte(`rate limit exceeded, retry after 30s`), now, scheduling, 5); got.Kind != RateLimitTransient || got.Until != now.Add(30*time.Second) {
+		t.Fatalf("markerless 429 with a reset hint = %+v, want the transient horizon from the hint", got)
+	}
+	if got := decideRateLimit(http.Header{"Retry-After": []string{"7"}}, markerless, now, scheduling, 5); got.Kind != RateLimitTransient || got.Until != now.Add(7*time.Second) {
+		t.Fatalf("markerless 429 with Retry-After = %+v, want the transient horizon from the header", got)
+	}
+}

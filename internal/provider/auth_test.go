@@ -559,3 +559,34 @@ type reproBlobStore struct{ blob []byte }
 func (s *reproBlobStore) Load() ([]byte, error) { return s.blob, nil }
 func (s *reproBlobStore) Save(v []byte) error   { s.blob = v; return nil }
 func (s *reproBlobStore) Delete() error         { s.blob = nil; return nil }
+
+// TestCookieHeader verifies both the raw-value and prefixed storage forms.
+func TestCookieHeader(t *testing.T) {
+	if got := CookieHeader("abc"); got != "SSO_C=abc" {
+		t.Errorf("bare value: got %q", got)
+	}
+	if got := CookieHeader("SSO_C=abc"); got != "SSO_C=abc" {
+		t.Errorf("prefixed: got %q", got)
+	}
+	if got := CookieHeader(""); got != "" {
+		t.Errorf("empty: got %q", got)
+	}
+}
+
+// TestAccountIDFromTokens verifies id_token JWT parsing for account_id.
+func TestAccountIDFromTokens(t *testing.T) {
+	// build a fake id_token JWT with the chatgpt_account_id claim
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-xyz"}}`))
+	got := AccountIDFromTokens("h."+payload+".s", "")
+	if got != "acct-xyz" {
+		t.Errorf("got %q", got)
+	}
+	// stored field wins
+	if got := AccountIDFromTokens("h."+payload+".s", "stored"); got != "stored" {
+		t.Errorf("stored should win, got %q", got)
+	}
+	// empty
+	if got := AccountIDFromTokens("", ""); got != "" {
+		t.Errorf("empty should give empty, got %q", got)
+	}
+}

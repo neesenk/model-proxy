@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"model-proxy/internal/cli"
+	"model-proxy/internal/cli/clitest"
 	"model-proxy/internal/observe/logx"
 )
 
@@ -38,6 +39,7 @@ func TestServeLogLevelFiltering(t *testing.T) {
 	if err := os.MkdirAll(mpDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	keepServeOffline(t, home)
 	provJSON := `{"version":1,"providers":{"p":{"provider_id":"static","openai_base_url":"http://127.0.0.1:1/v1","models":["m"]}}}`
 	if err := os.WriteFile(filepath.Join(mpDir, "provider.json"), []byte(provJSON), 0o600); err != nil {
 		t.Fatal(err)
@@ -106,6 +108,7 @@ func TestServeDefaultGoMemLimitLogRespectsLevelFlagsAndLogFile(t *testing.T) {
 		if err := os.MkdirAll(mpDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		keepServeOffline(t, home)
 		provJSON := `{"version":1,"providers":{"p":{"provider_id":"static","openai_base_url":"http://127.0.0.1:1/v1","models":["m"]}}}`
 		if err := os.WriteFile(filepath.Join(mpDir, "provider.json"), []byte(provJSON), 0o600); err != nil {
 			t.Fatal(err)
@@ -174,4 +177,12 @@ func TestServeDefaultGoMemLimitLogRespectsLevelFlagsAndLogFile(t *testing.T) {
 			t.Fatalf("GOMEMLIMIT line missing microseconds timestamp: %q", got)
 		}
 	})
+}
+
+// keepServeOffline gives a booting serve a current models.dev cache and points
+// its pricing source at a closed loopback port, so boot reaches no real host.
+func keepServeOffline(t *testing.T, home string) {
+	t.Helper()
+	clitest.SeedFreshModelsCatalog(t, home)
+	t.Setenv("MP_PRICING_URL", "http://127.0.0.1:1/models")
 }
