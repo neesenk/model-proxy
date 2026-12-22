@@ -21,6 +21,7 @@ yarn-error.log*
 # Build artifacts (Go binaries built inside the source dir, repo root).
 # .new is restart_serve.sh's build target (swapped in on success); .old is its
 # rollback snapshot (the binary that ran before the last --build swap).
+config.yaml
 /model-proxy
 /model-proxy.new
 /model-proxy.old
