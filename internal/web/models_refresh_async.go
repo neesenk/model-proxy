@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"regexp"
 	"sort"
 	"sync"
 	"time"
 
 	configdomain "model-proxy/internal/config"
+	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/probe"
 	"model-proxy/internal/provider"
 	"model-proxy/internal/routing"
@@ -111,6 +113,7 @@ func (s *AdminService) PrepareModelsRefresh(ctx context.Context, name string, fo
 			return result, nil, ctx.Err()
 		}
 		if err != nil {
+			logx.Warnf("[models] %s: models endpoint unavailable during refresh: %s", name, loggableFetchError(err))
 			merged = mergeIDs(existing, routing.RouteModelsForProvider(cfg, name))
 			result.Warning = fmt.Sprintf("models endpoint unavailable (%v); probed route-configured models instead", err)
 		} else {
@@ -318,6 +321,19 @@ func (s *AdminService) PrepareModelsRefresh(ctx context.Context, name string, fo
 	s.ports.refreshJobs.byProvider[name] = job
 	s.ports.refreshJobs.mu.Unlock()
 	return result, job, nil
+}
+
+var fetchErrorStatus = regexp.MustCompile(`HTTP \d{3}`)
+
+// loggableFetchError cuts a FetchModels error after its HTTP status: what
+// follows is an excerpt of the upstream response body, which must not reach
+// the log (the requesting admin still sees it in the result's warning).
+func loggableFetchError(err error) string {
+	text := err.Error()
+	if loc := fetchErrorStatus.FindStringIndex(text); loc != nil {
+		return text[:loc[1]]
+	}
+	return text
 }
 
 // Run executes the asynchronous probe rounds and config commit.

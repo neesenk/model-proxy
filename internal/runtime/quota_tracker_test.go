@@ -800,3 +800,45 @@ func TestCredentialErrClassIgnoresProxyOutage(t *testing.T) {
 		t.Errorf("CredentialErrClass(401) = %q, want auth", class)
 	}
 }
+
+// A provider whose Quota panics is a failed sync of that provider alone: its
+// last snapshot stays, siblings commit, and a later good poll recovers it.
+func TestPollContainsProviderQuotaPanic(t *testing.T) {
+	cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"bad": {}, "good": {}}}
+	var calls atomic.Int32
+	var healed atomic.Bool
+	bad := &quotaFake{quota: func() (*provider.QuotaSnapshot, error) {
+		calls.Add(1)
+		if !healed.Load() {
+			panic("secret-panic-value")
+		}
+		return &provider.QuotaSnapshot{Billing: provider.BillingPlan, RemainingPct: 0.9}, nil
+	}}
+	tr := NewQuotaTracker("", func() *configdomain.Config { return cfg },
+		func() map[string]provider.Provider {
+			return map[string]provider.Provider{"bad": bad, "good": planQuota(0.5)}
+		}, newTestManager(0))
+	tr.SetSnapshot("bad", &provider.QuotaSnapshot{Billing: provider.BillingPlan, RemainingPct: 0.3})
+
+	tr.PollAll(time.Now())
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("panicking Quota called %d times, want 1 (no retry)", got)
+	}
+	if s := tr.Snapshot("bad"); s == nil || s.RemainingPct != 0.3 {
+		t.Fatalf("bad snapshot = %+v, want the last good one (0.3)", s)
+	}
+	if s := tr.Snapshot("good"); s == nil || s.RemainingPct != 0.5 {
+		t.Fatalf("good snapshot = %+v, want 0.5", s)
+	}
+	if got := tr.SyncErrors()["bad"].Err; got != quotaPanicErr {
+		t.Fatalf("sync error = %q, want the fixed text", got)
+	}
+
+	healed.Store(true)
+	if !tr.PollOne("bad") {
+		t.Fatal("PollOne after recovery was not applied")
+	}
+	if s := tr.Snapshot("bad"); s == nil || s.RemainingPct != 0.9 || len(tr.SyncErrors()) != 0 {
+		t.Fatalf("after recovery snapshot = %+v, errors = %+v", s, tr.SyncErrors())
+	}
+}

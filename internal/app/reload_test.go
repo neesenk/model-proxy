@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"model-proxy/internal/providerbuild"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -602,5 +603,35 @@ func TestReload_CarriesTheMintedKeyToTheRebuiltProvider(t *testing.T) {
 	}
 	if mints := stub.count(); mints != 1 {
 		t.Fatalf("mints = %d, want 1: the key minted before the reload must follow the account across it", mints)
+	}
+}
+
+// Reload runs on goroutines that recover panics (web tasks, HTTP handlers): a
+// panic inside the generation swap must release Proxy.mu, or every later
+// request and reload would block on it. The nil config is the injected fault.
+func TestReload_PanicInsideSwapReleasesLock(t *testing.T) {
+	setPoolHome(t, t.TempDir())
+	p := newTestProxy(t, mustLoadConfigFile(t, writeConfigFile(t, testConfigYAML())))
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("swap to a nil config did not panic")
+			}
+		}()
+		p.swapGeneration(nil, providerbuild.Build{}, nil, nil, nil, nil)
+	}()
+	if !p.mu.TryLock() {
+		p.mu.Unlock() // release the leaked lock so the cleanup Close can run
+		t.Fatal("Proxy.mu still held after the panic")
+	}
+	p.mu.Unlock()
+	if err := reloadWithFixtures(t, p, writeConfigFile(t, `listen: 127.0.0.1:0
+providers:
+  deepseek: {provider_id: deepseek, openai_base_url: https://y}
+`)); err != nil {
+		t.Fatalf("reload after the panic: %v", err)
+	}
+	if got := p.cfgSnapshot().Providers["deepseek"].Provider; got != "deepseek" {
+		t.Fatalf("config after recovery = %q, want deepseek live", got)
 	}
 }

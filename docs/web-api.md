@@ -93,8 +93,11 @@ probe client、按当前 fingerprint 分离快照的已存模型矩阵（`ModelS
 
 **后台任务 panic 不带崩网关**：web task owner（`internal/web/tasks.go`，模型刷新、登录轮询与 session GC 共用）在任务自身的
 goroutine 上 recover，把 panic 值与堆栈写进 serve.log（`[web] background task "<name>" panicked`），并把任务置为终态：
-刷新 `state=error`（可再次发起）、登录会话 `state=error`。对外只给固定文案，不带 panic 值。任务自己再起的 goroutine
-（如并发协议探测）不在保护范围内。
+刷新 `state=error`（可再次发起）、登录会话 `state=error`。对外只给固定文案，不带 panic 值。
+并发协议探测的 panic 会转回任务的 goroutine，同样受此保护；全局规则见 `docs/architecture/runtime-state.md`「后台 panic 的边界」。
+
+**`/models` 拉取失败**除写入结果的 `warning` 外，另记一行 `[models] <provider>: models endpoint unavailable during refresh: …` warn；
+日志只保留到 HTTP 状态码，不含上游响应体片段。
 
 写入在 config 锁内重新比较该 provider 的完整配置（含模型名单），被并发编辑/删除则返回
 **409 Conflict**，保留其他写入者的结果。进入原子写提交阶段后，完成 save + reload 或 rollback，

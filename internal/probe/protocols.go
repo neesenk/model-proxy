@@ -70,19 +70,23 @@ type LegResult struct {
 //
 // Each leg goes through doCallability (so the max_completion_tokens retry
 // applies per leg). Classification of the outcomes into yes/no/unknown
-// verdicts is the caller's business (internal/runtime/wirecap).
+// verdicts is the caller's business (internal/runtime/wirecap). A panic on a
+// leg goroutine is rethrown here, on the caller's goroutine (panicRelay).
 func ProbeModelProtocols(ctx context.Context, client *http.Client, prov configdomain.Provider, impl provider.Provider, model string) []LegResult {
 	pr := impl.ProbeRequest(model)
 	results := make([]LegResult, len(Legs))
 	var wg sync.WaitGroup
+	var relay panicRelay
 	for i, leg := range Legs {
 		wg.Add(1)
 		go func(i int, leg Leg) {
 			defer wg.Done()
+			defer relay.capture()
 			results[i] = probeLeg(ctx, client, prov, impl, pr, model, leg)
 		}(i, leg)
 	}
 	wg.Wait()
+	relay.rethrow()
 	return results
 }
 
@@ -194,11 +198,13 @@ func ProbeModelsWithCallback(ctx context.Context, client *http.Client, prov conf
 	out := make([]ModelLegs, len(ids))
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
+	var relay panicRelay
 	for i, id := range ids {
 		out[i].ID = id
 		wg.Add(1)
 		go func(i int, id string) {
 			defer wg.Done()
+			defer relay.capture()
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
@@ -215,6 +221,7 @@ func ProbeModelsWithCallback(ctx context.Context, client *http.Client, prov conf
 		}(i, id)
 	}
 	wg.Wait()
+	relay.rethrow()
 	return out
 }
 

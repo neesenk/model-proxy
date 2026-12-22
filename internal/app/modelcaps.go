@@ -28,6 +28,7 @@ import (
 	configdomain "model-proxy/internal/config"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -237,6 +238,13 @@ func (p *Proxy) probeAllModelCaps(ctx context.Context) {
 			wg.Add(1)
 			go func(name string, provCfg configdomain.Provider, impl provider.Provider, client *http.Client, fp, model string) {
 				defer wg.Done()
+				// One model's panic must not take the gateway down: its verdict
+				// stays unstored, like an aborted probe, and siblings continue.
+				defer func() {
+					if value := recover(); value != nil {
+						logx.Errorf("[modelcaps] %s/%s probe panicked: %v\n%s", name, model, value, debug.Stack())
+					}
+				}()
 				select {
 				case sem <- struct{}{}:
 				case <-ctx.Done():

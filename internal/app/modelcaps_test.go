@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"model-proxy/internal/provider"
 	"model-proxy/internal/providerbuild"
 	runtimewire "model-proxy/internal/runtime/wirecap"
 )
@@ -1069,4 +1070,36 @@ func TestReplaceModelCapsReleasesLockOnPanic(t *testing.T) {
 		t.Fatal("Proxy.mu still held after the panic")
 	}
 	p.mu.Unlock()
+}
+
+type panickingProbeProv struct{ testProv }
+
+func (*panickingProbeProv) ProbeRequest(string) provider.ProbeRequest { panic("boom") }
+
+// One provider's probe panic leaves its own models unprobed; the pass still
+// finishes and stores every other provider's verdicts.
+func TestModelCaps_ProbePanicIsContainedPerModel(t *testing.T) {
+	up := newMatrixUpstream(t, nil)
+	prov := configdomain.Provider{OpenAIBaseURL: up.srv.URL, Provider: testProviderID, Models: []string{"m1"}}
+	p := newTestProxy(t, &configdomain.Config{
+		Providers: map[string]configdomain.Provider{"bad": prov, "good": prov},
+		Routes:    map[string][]configdomain.RouteTarget{},
+	})
+	p.providers["bad"] = &panickingProbeProv{}
+	p.providers["good"] = &testProv{key: "k"}
+
+	p.probeAllModelCaps(context.Background())
+	if mp, ok := p.modelCaps.Get("bad", "m1"); ok {
+		t.Errorf("panicked probe stored a verdict: %+v", mp)
+	}
+	if mp, ok := p.modelCaps.Get("good", "m1"); !ok || mp.Chat != runtimewire.Yes {
+		t.Errorf("good verdict = %+v (ok=%v), want chat yes", mp, ok)
+	}
+
+	// The missing verdict keeps the model eligible: the next pass probes it.
+	p.providers["bad"] = &testProv{key: "k"}
+	p.probeAllModelCaps(context.Background())
+	if mp, ok := p.modelCaps.Get("bad", "m1"); !ok || mp.Chat != runtimewire.Yes {
+		t.Errorf("verdict after recovery = %+v (ok=%v), want chat yes", mp, ok)
+	}
 }

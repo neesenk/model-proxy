@@ -352,3 +352,32 @@ func TestLegsSummary(t *testing.T) {
 		t.Fatalf("LegsSummary(nil) = %q, want an empty summary", got)
 	}
 }
+
+type panicImpl struct{ stubImpl }
+
+func (panicImpl) AuthHeaders(*http.Request) error { panic("boom") }
+
+// Both fan-outs rethrow a probe goroutine's panic on the caller's goroutine,
+// after every sibling is done, carrying the origin stack.
+func TestProbeFanOutRethrowsPanicOnCaller(t *testing.T) {
+	prov := configdomain.Provider{OpenAIBaseURL: "http://127.0.0.1:1", AnthropicBaseURL: "http://127.0.0.1:1"}
+	for name, call := range map[string]func(){
+		"legs": func() { ProbeModelProtocols(context.Background(), http.DefaultClient, prov, panicImpl{}, "m") },
+		"models": func() {
+			ProbeModels(context.Background(), http.DefaultClient, prov, panicImpl{}, []string{"a", "b"}, 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				relayed, ok := recover().(*relayedPanic)
+				if !ok {
+					t.Fatal("caller did not receive the relayed panic")
+				}
+				if relayed.value != "boom" || !strings.Contains(relayed.String(), "panicImpl.AuthHeaders") {
+					t.Fatalf("relayed panic lost its origin: %s", relayed)
+				}
+			}()
+			call()
+		})
+	}
+}

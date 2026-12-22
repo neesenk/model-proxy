@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1016,39 +1017,148 @@ func TestModelsRefreshDecisionsProviderCacheReuse(t *testing.T) {
 	}
 }
 
-// With no recorded ledger AND a failed /models fetch nothing ever allocated the
-// job's upstream map, and the first probe verdict wrote into nil: the panic
-// killed the whole worker (2026-12-22, a typesafe refresh).
-func TestModelsRefreshWithoutLedgerSurvivesModelsEndpointFailure(t *testing.T) {
+// The refresh inputs that vary independently — recorded ledger, /models
+// outcome, probe protocol, probe answer, force — crossed, each case run to its
+// terminal state. "No ledger" x "/models failed" is the pair no
+// single-dimension test hit: it wrote a verdict into a nil map and the panic
+// killed the worker (2026-12-22, a typesafe refresh).
+func TestModelsRefreshStateMatrixReachesTerminalState(t *testing.T) {
+	old := modelsRefreshRetryDelays
+	modelsRefreshRetryDelays = []time.Duration{time.Millisecond}
+	t.Cleanup(func() { modelsRefreshRetryDelays = old })
+	for _, decisions := range []bool{false, true} {
+		for _, ledger := range []bool{false, true} {
+			for _, fetchOK := range []bool{false, true} {
+				for _, callable := range []bool{false, true} {
+					for _, force := range []bool{false, true} {
+						name := fmt.Sprintf("decisions=%v/ledger=%v/fetchOK=%v/callable=%v/force=%v", decisions, ledger, fetchOK, callable, force)
+						t.Run(name, func(t *testing.T) {
+							var hits atomic.Int32
+							srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+								_, _ = io.ReadAll(r.Body)
+								hits.Add(1)
+								if !callable {
+									w.WriteHeader(http.StatusNotFound)
+									_, _ = w.Write([]byte(`{"error":{"message":"model not found"}}`))
+									return
+								}
+								_, _ = w.Write([]byte(`{"choices":[]}`))
+							}))
+							defer srv.Close()
+							prov := configdomain.Provider{Provider: "zhipu", OpenAIBaseURL: srv.URL, Models: []string{"m1"}}
+							if decisions {
+								prov = configdomain.Provider{Provider: "typesafe", DecisionsBaseURL: srv.URL, Models: []string{"m1"}}
+							}
+							impl := &refreshFakeProv{fetched: []string{"m1"}}
+							if !fetchOK {
+								impl = &refreshFakeProv{fetchErr: errors.New("models down")}
+							}
+							cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"zp": prov}}
+							h := newRefreshHarness(t, cfg, writeRefreshConfig(t, srv.URL, ""), impl)
+							if ledger {
+								inner := h.service.ports.ModelRefreshRuntime
+								h.service.ports.ModelRefreshRuntime = func(name string) ModelRefreshRuntime {
+									runtime := inner(name)
+									runtime.Upstream = map[string]runtimewire.ModelUpstream{"m1": {Present: true}}
+									return runtime
+								}
+							}
+
+							_, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", force)
+							if err != nil || job == nil {
+								t.Fatalf("prepare = job %v, err %v; want a probe job", job, err)
+							}
+							if err := job.Run(context.Background()); err != nil {
+								t.Fatalf("job.Run: %v", err)
+							}
+							if hits.Load() == 0 {
+								t.Fatal("no probe reached the upstream")
+							}
+							if status := h.service.modelsRefreshStatuses()["zp"]; status.State != "done" || status.FinishedAt == nil {
+								t.Fatalf("status = %+v, want a finished done", status)
+							}
+							got := job.Result()
+							// The only configured model is kept either way: proven
+							// callable, or by the total-outage guard.
+							if !reflect.DeepEqual(got.Kept, []string{"m1"}) || got.ConfigUpdated || got.Probing {
+								t.Fatalf("result = %+v; want m1 kept and config untouched", got)
+							}
+							if dropped := len(got.ProbeDropped) == 1; dropped == callable {
+								t.Fatalf("probe_dropped = %+v with callable=%v", got.ProbeDropped, callable)
+							}
+							if warned := strings.Contains(got.Warning, "models down"); warned == fetchOK {
+								t.Fatalf("endpoint warning = %q with fetchOK=%v", got.Warning, fetchOK)
+							}
+							if warned := strings.Contains(got.Warning, "failed for ALL models"); warned == callable {
+								t.Fatalf("outage warning = %q with callable=%v", got.Warning, callable)
+							}
+							// The ledger commits only from a live list.
+							record, committed := h.replacedUpstream()["m1"]
+							if committed != fetchOK {
+								t.Fatalf("ledger committed = %v, want %v", committed, fetchOK)
+							}
+							if committed && (record.Callable != callable || record.Dropped == callable) {
+								t.Fatalf("ledger record = %+v with callable=%v", record, callable)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+type panickingAuthProv struct {
+	refreshFakeProv
+	panicking atomic.Bool
+}
+
+func (p *panickingAuthProv) AuthHeaders(req *http.Request) error {
+	if p.panicking.Load() {
+		panic("secret-panic-value")
+	}
+	return p.refreshFakeProv.AuthHeaders(req)
+}
+
+// A panic on a probe goroutine — two fan-outs below the web task — must reach
+// the task owner, end the job as an error and leave the provider refreshable.
+func TestModelsRefreshProbeGoroutinePanicEndsJobAsError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.ReadAll(r.Body)
 		_, _ = w.Write([]byte(`{"choices":[]}`))
 	}))
 	defer srv.Close()
-	for name, prov := range map[string]configdomain.Provider{
-		"decisions": {Provider: "typesafe", DecisionsBaseURL: srv.URL, Models: []string{"m1"}},
-		"matrix":    {Provider: "zhipu", OpenAIBaseURL: srv.URL, Models: []string{"m1"}},
+	impl := &panickingAuthProv{refreshFakeProv: refreshFakeProv{fetched: []string{"m1"}}}
+	impl.panicking.Store(true)
+	h := newRefreshHarness(t, refreshTestConfig(srv.URL, []string{"m1"}), writeRefreshConfig(t, srv.URL, ""), impl)
+	run := func() ModelsRefreshStatus {
+		t.Helper()
+		server, err := New(Options{Service: h.service})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec := commandRequest(server, http.MethodPost, "/api/models/refresh", `{"provider":"zp"}`); rec.Code != http.StatusOK {
+			t.Fatalf("refresh = %d %s", rec.Code, rec.Body.String())
+		}
+		server.tasks.wg.Wait()
+		server.Close()
+		return h.service.modelsRefreshStatuses()["zp"]
+	}
+	if status := run(); status.State != "error" || status.Error != errTaskPanicked.Error() {
+		t.Fatalf("status after panic = %+v, want the fixed error", status)
+	}
+	impl.panicking.Store(false)
+	if status := run(); status.State != "done" {
+		t.Fatalf("status after retry = %+v, want done", status)
+	}
+}
+
+func TestLoggableFetchErrorDropsResponseBody(t *testing.T) {
+	for in, want := range map[string]string{
+		"fetch models: HTTP 401: {\"error\":\"bad key sk-secret\"}": "fetch models: HTTP 401",
+		"fetch models: dial tcp: connection refused":                "fetch models: dial tcp: connection refused",
 	} {
-		t.Run(name, func(t *testing.T) {
-			cfg := &configdomain.Config{Providers: map[string]configdomain.Provider{"zp": prov}}
-			h := newRefreshHarness(t, cfg, writeRefreshConfig(t, srv.URL, ""), &refreshFakeProv{fetchErr: errors.New("models down")})
-			_, job, err := h.service.PrepareModelsRefresh(context.Background(), "zp", false)
-			if err != nil || job == nil {
-				t.Fatalf("prepare = job %v, err %v; want a probe job", job, err)
-			}
-			if err := job.Run(context.Background()); err != nil {
-				t.Fatalf("job.Run: %v", err)
-			}
-			if got := job.Result(); !reflect.DeepEqual(got.Kept, []string{"m1"}) || len(got.ProbeDropped) != 0 || !strings.Contains(got.Warning, "models down") {
-				t.Fatalf("result = %+v; want m1 kept with the endpoint warning", got)
-			}
-			if status := h.service.modelsRefreshStatuses()["zp"]; status.State != "done" {
-				t.Fatalf("status = %+v, want done", status)
-			}
-			// Without a live list the ledger must not be committed.
-			if got := h.replacedUpstream(); got != nil {
-				t.Fatalf("ledger committed without a live list: %+v", got)
-			}
-		})
+		if got := loggableFetchError(errors.New(in)); got != want {
+			t.Errorf("loggableFetchError(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"model-proxy/internal/observe/logx"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,9 @@ import (
 	"model-proxy/internal/provider"
 	runtimewire "model-proxy/internal/runtime/wirecap"
 )
+
+// quotaPanicErr is the sync error recorded for a panicked provider Quota call.
+const quotaPanicErr = "internal error: quota sync panicked; see the server log"
 
 // QuotaTracker polls providers' Quota() periodically, caches the results in
 // memory + a file (~/.model-proxy/quota_state.json), and serves them to the
@@ -553,8 +557,17 @@ func (t *QuotaTracker) maxEtaGap() time.Duration {
 // on the error until the next interval. Non-transient errors (auth, retcode,
 // 4xx, missing credentials) return immediately - retrying those just wastes
 // time. Returns the final snapshot (Err set if all attempts failed); never nil.
-func (t *QuotaTracker) FetchQuota(p provider.Provider, now time.Time) *provider.QuotaSnapshot {
-	var s *provider.QuotaSnapshot
+//
+// A panic in the provider's Quota (vendor response parsing) is contained as a
+// failed sync: the last snapshot stays and the next poll tries again. It is not
+// retried here, and only the fixed text reaches the snapshot.
+func (t *QuotaTracker) FetchQuota(p provider.Provider, now time.Time) (s *provider.QuotaSnapshot) {
+	defer func() {
+		if value := recover(); value != nil {
+			logx.Errorf("[quota] sync panicked: %v\n%s", value, debug.Stack())
+			s = &provider.QuotaSnapshot{Billing: provider.BillingUnknown, AsOf: now, Err: quotaPanicErr}
+		}
+	}()
 	for attempt := 0; attempt < t.retryAttempts(); attempt++ {
 		s, _ = p.Quota()
 		if s == nil {

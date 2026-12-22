@@ -56,7 +56,7 @@ func (p *Proxy) Reload(configPath string) error {
 	// p.mu — the file I/O): serialized against async persists, an in-flight
 	// persist cannot rename between this read and its baseline note, and this
 	// re-read cannot baseline a file a concurrent persist is about to replace.
-	// Both locked spans in this function unlock by defer: Reload also runs on
+	// This span and swapGeneration unlock by defer: Reload also runs on
 	// goroutines that recover panics (web tasks, net/http handlers), where a
 	// leaked lock would wedge the whole gateway instead of crashing it.
 	modelCapsOnDisk := func() map[string]runtimewire.ProviderModelCaps {
@@ -85,54 +85,7 @@ func (p *Proxy) Reload(configPath string) error {
 	// Build the guard scanner OUTSIDE the lock (regexp compilation + secret
 	fingerprints := protocolFingerprints(cfg)
 	newDerived := routing.DeriveRoutesFrom(cfg)
-	// Switch config and runtime state as one generation. Persist snapshots take
-	// the same lock order, and request mutations carry the generation captured by
-	// forward, so an old in-flight request cannot repopulate the cleared maps.
-	var (
-		generation uint64
-		hw         []string
-		liveKeys   map[string]bool
-	)
-	func() {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		generation = p.configGeneration.Add(1)
-		p.cfg = cfg
-		p.providers = built.Providers
-		// Rebuild the pool index + expanded routes from the single buildProviders
-		// pass. Doing this under the write lock means request readers (which take
-		// the read lock) see a consistent cfg/providers/poolIndex/expandedRoutes.
-		p.poolIndex = built.PoolIndex
-		p.parentOf = built.ParentOf
-		p.derivedRoutes = newDerived
-		p.expandedRoutes = p.buildExpandedRoutes(notReady)
-		p.routeKeys = routeKeySet(p.expandedRoutes)
-		hw = routing.ConfigRoutingWarnings(cfg, p.expandedRoutes)
-		p.routeWarnings = hw
-		// S2 auth sources follow the config generation (validate guarantees both
-		// files exist for non-loopback listens; loopback may have either unset).
-		p.applyAuthSources(cfg)
-		liveKeys = providerKeySet(p.providers)
-		p.runtimeState.ReplaceGeneration(generation, liveKeys)
-		// Quota snapshots are backend-synced observations, not config-derived
-		// state: they survived the generation swap above as the last-known-good
-		// cache (switch happens only when the post-reload PollAsync SUCCEEDS).
-		// Wiping them here used to demote every un-declared-billing provider to
-		// the unknown tier for the poll window, flipping tier ordering (a
-		// declared-plan provider jumped above a measured-plan provider with
-		// better priority). Only keys the new provider set no longer serves are
-		// pruned (atomically with the swap); a failed poll keeps the previous
-		// snapshot (Manager guard), so a broken usage endpoint degrades via
-		// honest staleness aging instead of a hard reset.
-		// Re-validate model-level protocol verdicts against the new generation's
-		// fingerprints: entries whose protocol-relevant config changed are dropped
-		// now (under the same lock the snapshot readers serialize on), and the
-		// fingerprint map arms ModelStore.Put's stale-generation guard so a still
-		// in-flight pre-reload probe pass cannot write its verdicts back. The
-		// restore source is the DISK re-read above, so CLI-written verdicts reach
-		// the running daemon on the refresh-triggered SIGHUP.
-		p.modelCaps.Restore(modelCapsOnDisk, fingerprints)
-	}()
+	generation, hw, liveKeys := p.swapGeneration(cfg, built, newDerived, notReady, modelCapsOnDisk, fingerprints)
 	// Prune tracker-side failed-sync records (SyncErrors / credential_alerts)
 	// outside p.mu (no lock order with Proxy.mu): ReplaceGeneration pruned
 	// Manager.quotas and Manager.denials, while syncErrs lives on QuotaTracker
@@ -178,6 +131,59 @@ func (p *Proxy) Reload(configPath string) error {
 		logx.Warnf("[reload] request_log.enabled is true but logging is not active (reload cannot start it); restart the daemon to enable request logging")
 	}
 	return appliedWarning
+}
+
+// swapGeneration is Reload's locked half: it switches config and runtime state
+// as one generation. Persist snapshots take the same lock order, and request
+// mutations carry the generation captured by forward, so an old in-flight
+// request cannot repopulate the cleared maps.
+func (p *Proxy) swapGeneration(
+	cfg *configdomain.Config,
+	built providerbuild.Build,
+	newDerived map[string][]configdomain.RouteTarget,
+	notReady map[string]bool,
+	modelCapsOnDisk map[string]runtimewire.ProviderModelCaps,
+	fingerprints map[string]string,
+) (generation uint64, hw []string, liveKeys map[string]bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	generation = p.configGeneration.Add(1)
+	p.cfg = cfg
+	p.providers = built.Providers
+	// Rebuild the pool index + expanded routes from the single buildProviders
+	// pass. Doing this under the write lock means request readers (which take
+	// the read lock) see a consistent cfg/providers/poolIndex/expandedRoutes.
+	p.poolIndex = built.PoolIndex
+	p.parentOf = built.ParentOf
+	p.derivedRoutes = newDerived
+	p.expandedRoutes = p.buildExpandedRoutes(notReady)
+	p.routeKeys = routeKeySet(p.expandedRoutes)
+	hw = routing.ConfigRoutingWarnings(cfg, p.expandedRoutes)
+	p.routeWarnings = hw
+	// S2 auth sources follow the config generation (validate guarantees both
+	// files exist for non-loopback listens; loopback may have either unset).
+	p.applyAuthSources(cfg)
+	liveKeys = providerKeySet(p.providers)
+	p.runtimeState.ReplaceGeneration(generation, liveKeys)
+	// Quota snapshots are backend-synced observations, not config-derived
+	// state: they survived the generation swap above as the last-known-good
+	// cache (switch happens only when the post-reload PollAsync SUCCEEDS).
+	// Wiping them here used to demote every un-declared-billing provider to
+	// the unknown tier for the poll window, flipping tier ordering (a
+	// declared-plan provider jumped above a measured-plan provider with
+	// better priority). Only keys the new provider set no longer serves are
+	// pruned (atomically with the swap); a failed poll keeps the previous
+	// snapshot (Manager guard), so a broken usage endpoint degrades via
+	// honest staleness aging instead of a hard reset.
+	// Re-validate model-level protocol verdicts against the new generation's
+	// fingerprints: entries whose protocol-relevant config changed are dropped
+	// now (under the same lock the snapshot readers serialize on), and the
+	// fingerprint map arms ModelStore.Put's stale-generation guard so a still
+	// in-flight pre-reload probe pass cannot write its verdicts back. The
+	// restore source is the DISK re-read above, so CLI-written verdicts reach
+	// the running daemon on the refresh-triggered SIGHUP.
+	p.modelCaps.Restore(modelCapsOnDisk, fingerprints)
+	return generation, hw, liveKeys
 }
 
 // authNotReady precomputes the provider ids whose impl reports no stored

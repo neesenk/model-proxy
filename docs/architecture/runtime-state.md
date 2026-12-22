@@ -253,6 +253,20 @@ accepting 检查与 `WaitGroup.Add`；shutdown 顺序为：
 `StartRuntimeServices` 启动的 request logger 才由 lifecycle 关闭，测试手工注入
 但未启动的 logger 不得在 Close 中等待一个不存在的 loop。
 
+### 后台 panic 的边界
+
+转发与后台任务同进程，单个任务的 panic 不应中断全部在途请求；但 recover 之后状态必须仍然可用。
+
+- **隔离**（记堆栈，任务得到明确的失败结果）：web task owner（见 `docs/web-api.md`「模型刷新提交边界」）；
+  `QuotaTracker.FetchQuota`——按一次失败的同步处理，保留上一份快照，下轮再试；`probeAllModelCaps` 的单模型探测——
+  不写结论，下轮重探。
+- **转交**：`internal/probe` 的并发扇出等全部子 goroutine 结束后，在调用方 goroutine 上重新抛出（`panicRelay`，带原始堆栈）。
+  由调用方决定：daemon 的 owner 隔离，CLI 照常崩溃。
+- **不隔离**：`Lifecycle` 与 quota tracker 的常驻循环、aqp 换新等其余 goroutine。循环被 recover 后会静默停摆，
+  不如崩溃由 supervisor 重启。
+- 会在可 recover 的 goroutine 上执行的持锁段（`Proxy.Reload` 的 `swapGeneration`、`applyModelCaps`）一律 `defer` 解锁：泄漏 `Proxy.mu`
+  会卡死全部请求，比崩溃更糟。
+
 ### HTTP transport 关闭
 
 HTTP listener、在途 handler、SIGHUP reload loop，以及 `internal/web` task owner
