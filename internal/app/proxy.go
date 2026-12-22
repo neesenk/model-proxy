@@ -8,6 +8,7 @@ import (
 	"model-proxy/internal/catalog"
 	configdomain "model-proxy/internal/config"
 	mcpkg "model-proxy/internal/mcp"
+	observealert "model-proxy/internal/observe/alert"
 	obscounters "model-proxy/internal/observe/counters"
 	"model-proxy/internal/observe/logx"
 	"model-proxy/internal/observe/requestlog"
@@ -80,6 +81,8 @@ type processServices struct {
 	mcpStats         *obscounters.MCPStats         // /mcp/ per-name call counters (process-lifetime in-memory counters, also fed to the persistent mcp_buckets flusher; deliberately separate from the LLM metrics pipeline)
 	responsesState   *protocol.ResponsesStateStore // previous_response_id replay for Responses clients bridged to stateless backends
 	events           *obscounters.Hub              // live request monitor fan-out hub (SSE /api/events); always non-nil
+	alerts           *observealert.Manager         // background operational alert dispatcher (SeaTalk notification-service); nil until StartRuntimeServices (or test injection)
+	alertStorePath   string                        // optional override for ~/.model-proxy/alert.json (empty = config.AlertStorePath; tests inject isolated paths)
 	catalog          *catalog.Catalog              // models.dev metadata (context window + modalities) for request-aware routing; survives reload; refreshed async best-effort; nil = unavailable, degrade gracefully
 	// Catalog refresh state, guarded by p.mu like catalog: the background
 	// refresh's single-flight flag, when a failed refresh may be retried, and
@@ -301,6 +304,7 @@ func NewProxyWithStatePath(cfg *configdomain.Config, qpath string) *Proxy {
 		&p.runtimeState)
 	p.quota.Generation = p.configGeneration.Load
 	p.quota.FullSnapshot = p.snapshotPersistedState
+	p.quota.OnSyncOutcome = p.alertQuotaSyncOutcome
 	p.quota.Start()
 	p.metrics = obscounters.NewMetricsStore()
 	// SSE token counter. Persistence (baseline restore + per-minute flush) is
@@ -321,6 +325,9 @@ func NewProxyWithStatePath(cfg *configdomain.Config, qpath string) *Proxy {
 	// memory, a fresh process re-seeds from here. Not fingerprint-gated —
 	// see runtime/disabled_file.go for the reasoning.
 	p.disabledModelsPath = runtimewire.DisabledModelsPath(qpath)
+	if qpath != "" {
+		p.alertStorePath = filepath.Join(filepath.Dir(qpath), "alert.json")
+	}
 	p.seedDisabledModels()
 	// Restore the per-route sticky selections persisted before the last restart,
 	// so the proxy resumes parking on the same providers (prompt-cache-friendly).

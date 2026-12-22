@@ -61,6 +61,7 @@ func (p *Proxy) initRequestLog(config configdomain.RequestLogConfig) {
 		MaxUsedPercent:  guardMaxUsed,
 		Index:           p.reqLogIndex,
 		AggregateStream: aggregateLoggedStream(config.AggregateStreams),
+		OnDiskGuard:     p.alertDiskGuard,
 	})
 	// The split MCP stream: same policy values, its own directory, mcp- file
 	// prefix, and its own write-through SQLite index.
@@ -81,6 +82,7 @@ func (p *Proxy) initRequestLog(config configdomain.RequestLogConfig) {
 			MinFreeBytes:   guardMinFree,
 			MaxUsedPercent: guardMaxUsed,
 			Index:          p.mcpReqLogIndex,
+			OnDiskGuard:    p.alertDiskGuard,
 		})
 	}
 	guardNote := ""

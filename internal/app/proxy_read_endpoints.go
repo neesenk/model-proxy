@@ -37,13 +37,15 @@ func (p *Proxy) recordSuccess(name, model string, generation uint64) {
 // circuit (for cooldown) once the streak reaches the threshold AND has
 // persisted for Scheduling.Persist. Clears any half-open slot.
 func (p *Proxy) recordFailure(name string, sched configdomain.Scheduling, generation uint64) {
-	p.runtimeState.RecordFailure(
+	if p.runtimeState.RecordFailure(
 		name,
 		sched.Threshold(),
 		sched.Cooldown(),
 		sched.Persist(),
 		generation,
-	)
+	) {
+		p.alertCircuitOpen(name, sched.Cooldown())
+	}
 }
 
 // modelLocked is the lock-taking variant for tryTarget's entry check.

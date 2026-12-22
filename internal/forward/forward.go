@@ -502,6 +502,9 @@ func (p pipeline) writeAllTargetsFailed(
 	})
 	http.Error(w, msg, status)
 	p.logAllTargetsFailed(req, st, w.Header(), []byte(msg+"\n"), status)
+	if p.svc.OnRouteExhausted != nil {
+		p.svc.OnRouteExhausted(req.exposed, status, st.attempt, st.passes, st.lastErr)
+	}
 }
 
 // terminalLogProvider is the provider of the all-targets-failed terminal row:
@@ -619,6 +622,7 @@ type serveState struct {
 	// role composition: paid at most once per request, only when the request
 	// log is enabled (the sweep is log-only value, not routing value).
 	logProfiled bool
+	lastErr     string
 	logProfile  *requestlog.RequestProfile
 	// fitNote explains a request-aware reroute (see DescribeFitReroute): set
 	// when ApplyWithProfile dropped in-route targets or replaced the chain
@@ -1042,6 +1046,15 @@ func (p pipeline) serveOnce(req serveRequest, st *serveState) serveResult {
 		// leg row carries when the hop is not committed.
 		hopStarted := time.Now()
 		result := p.targetExecutor(attempt.Runtime(), runtime, t.Provider).Execute(attempt)
+		if result.AuthLayerErr && p.svc.OnAuthError != nil {
+			p.svc.OnAuthError(t.Provider, result.AttemptStatus, string(result.AttemptBody))
+		}
+		if result.TransportErr && p.svc.OnTransportError != nil {
+			p.svc.OnTransportError(t.Provider, string(result.AttemptBody))
+		}
+		if !result.Committed && len(result.AttemptBody) > 0 {
+			st.lastErr = string(result.AttemptBody)
+		}
 		switch result.Outcome {
 		case OutcomeFailedHard:
 			res.tried[t.Provider] = true

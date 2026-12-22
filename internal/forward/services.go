@@ -55,6 +55,11 @@ type Services struct {
 	// It is the one duration the pipeline adds up across its own waits, so it
 	// is the one place a test hands in a clock it advances itself.
 	Now func() time.Time
+
+	// Optional operational-alert observers (nil-safe; wired by internal/app).
+	OnAuthError      func(provider string, status int, detail string)
+	OnTransportError func(provider string, detail string)
+	OnRouteExhausted func(exposed string, status, hops, passes int, lastErr string)
 }
 
 // WaitState is the single-snapshot availability view of a route's targets for

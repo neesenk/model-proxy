@@ -43,12 +43,15 @@ func (g proxyState) ReleaseHalfOpenSlot(provider string) {
 }
 func (g proxyState) RecordSuccess(target configdomain.RouteTarget) {
 	g.proxy.runtimeState.RecordSuccess(target.Provider, target.Model, g.generation)
+	g.proxy.alertProviderSucceeded(target.Provider)
 }
 func (g proxyState) RecordFailure(provider string) {
 	g.proxy.recordFailure(provider, g.scheduling, g.generation)
 }
 func (g proxyState) RecordGatewayRefusal(provider string) {
-	g.proxy.runtimeState.RecordGatewayRefusal(provider, g.scheduling.Cooldown(), g.scheduling.Persist(), g.generation)
+	if g.proxy.runtimeState.RecordGatewayRefusal(provider, g.scheduling.Cooldown(), g.scheduling.Persist(), g.generation) {
+		g.proxy.alertGatewayRefusalOpen(provider, g.scheduling.Cooldown())
+	}
 }
 func (g proxyState) RecordModelFailure(target configdomain.RouteTarget) {
 	g.proxy.recordModelFailure(target.Provider, target.Model, g.scheduling, g.generation)
@@ -83,6 +86,7 @@ func (g proxyState) NoteConcurrencyRefusal(provider string, inflight int, retryW
 }
 func (g proxyState) RecordCredentialDenied(provider string, kind forward.CredentialDenialKind, evidence []byte) {
 	g.proxy.runtimeState.RecordCredentialDenial(provider, string(kind), string(evidence), g.generation)
+	g.proxy.alertCredential(provider, string(kind), "forward", string(evidence))
 }
 func (g proxyState) NoteWireResponsesMiss(target configdomain.RouteTarget) {
 	providerName, model := target.Provider, target.Model
@@ -384,6 +388,9 @@ func (effects targetExecutionEffects) Committed(attempt forward.AttemptDTO) {
 			CacheRead:     attempt.Usage.CacheRead,
 			CacheCreation: attempt.Usage.CacheCreation,
 		})
+	}
+	if success {
+		effects.proxy.alertRouteRecovered(attempt.Scope.Log.Exposed)
 	}
 }
 

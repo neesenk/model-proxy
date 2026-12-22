@@ -46,6 +46,9 @@ func (p *Proxy) forwardServices() forward.Services {
 		Schedule: func(cfg *configdomain.Config, parentOf map[string]string, exposed, sessionKey string, stickyOff bool, targets []configdomain.RouteTarget, routeKeys map[string]bool, generation uint64) ([]configdomain.RouteTarget, string, string) {
 			return p.schedule(cfg, parentOf, exposed, sessionKey, stickyOff, targets, routeKeys, generation)
 		},
+		OnAuthError:      p.alertAuthLayerError,
+		OnTransportError: p.alertTransportError,
+		OnRouteExhausted: p.alertRouteExhausted,
 	}
 }
 

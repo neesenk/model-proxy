@@ -55,6 +55,22 @@ type Options struct {
 	// AggregateStream, when set (request_log.aggregate_streams), folds a
 	// completed 2xx LLM SSE body into its aggregated JSON response.
 	AggregateStream func(protocol string, body []byte) ([]byte, error)
+	// OnDiskGuard, when set, observes each disk-guard evaluation (both
+	// triggered sweeps and healthy non-triggered sweeps for recovery).
+	OnDiskGuard func(DiskGuardEvent)
+}
+
+// DiskGuardEvent reports the outcome of one disk-space guard check.
+type DiskGuardEvent struct {
+	Dir           string
+	Prefix        string
+	Triggered     bool
+	RemovedFiles  int
+	FreedBytes    int64
+	FreeBytes     int64
+	TotalBytes    int64
+	InFlightCount int
+	InFlightBytes int64
 }
 
 // defaultShutdownSyncBudget bounds the index catch-up at Shutdown when the
@@ -590,6 +606,15 @@ func (l *Logger) guard(activePath string) {
 		return
 	}
 	if !l.guardTriggered(free, total) {
+		if l.opts.OnDiskGuard != nil {
+			l.opts.OnDiskGuard(DiskGuardEvent{
+				Dir:        l.opts.Directory,
+				Prefix:     l.opts.FilePrefix,
+				Triggered:  false,
+				FreeBytes:  free,
+				TotalBytes: total,
+			})
+		}
 		return
 	}
 	activeName := ""
@@ -627,10 +652,34 @@ func (l *Logger) guard(activePath string) {
 	}
 	if removed == 0 {
 		logx.Warnf("[request_log] disk guard: triggered but no rotated file is deletable (the active file and index are never removed)%s", inFlightNote)
+		if l.opts.OnDiskGuard != nil {
+			l.opts.OnDiskGuard(DiskGuardEvent{
+				Dir:           l.opts.Directory,
+				Prefix:        l.opts.FilePrefix,
+				Triggered:     true,
+				FreeBytes:     free,
+				TotalBytes:    total,
+				InFlightCount: inFlightCount,
+				InFlightBytes: inFlightBytes,
+			})
+		}
 		return
 	}
 	logx.Infof("[request_log] disk guard: deleted %d rotated file(s) (%s), volume free now ~%s%s",
 		removed, formatGiB(freed), formatGiB(free), inFlightNote)
+	if l.opts.OnDiskGuard != nil {
+		l.opts.OnDiskGuard(DiskGuardEvent{
+			Dir:           l.opts.Directory,
+			Prefix:        l.opts.FilePrefix,
+			Triggered:     true,
+			RemovedFiles:  removed,
+			FreedBytes:    freed,
+			FreeBytes:     free,
+			TotalBytes:    total,
+			InFlightCount: inFlightCount,
+			InFlightBytes: inFlightBytes,
+		})
+	}
 }
 
 func (l *Logger) guardTriggered(free, total int64) bool {

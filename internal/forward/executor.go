@@ -267,9 +267,11 @@ func (executor Executor) Execute(attempt Attempt) Result {
 			if authErrHTTPStatus(err) == http.StatusForbidden && provider.IsGatewayRefusal(err) {
 				logx.Warnf("[proto=%s provider=%s] gateway refused at the auth layer: %v", plan.ClientProtocol(), target.Provider, err)
 				executor.noteGatewayRefusal(target)
-			} else {
-				logx.Warnf("[proto=%s provider=%s] auth error: %v", plan.ClientProtocol(), target.Provider, err)
+				executor.failover(target)
+				executor.release(target.Provider)
+				return Result{Outcome: OutcomeFailedHard, AttemptStatus: authErrHTTPStatus(err), AttemptBody: []byte(err.Error())}
 			}
+			logx.Warnf("[proto=%s provider=%s] auth error: %v", plan.ClientProtocol(), target.Provider, err)
 			executor.failover(target)
 			executor.release(target.Provider)
 			// Auth-layer failure: no upstream-model response exists, but the
@@ -278,7 +280,7 @@ func (executor Executor) Execute(attempt Attempt) Result {
 			// the real status instead of the synthetic 502, with the error
 			// text as the body evidence. 0 (network/parse failure, no
 			// observed status) keeps forward's 502 fallback.
-			return Result{Outcome: OutcomeFailedHard, AttemptStatus: authErrHTTPStatus(err), AttemptBody: []byte(err.Error())}
+			return Result{Outcome: OutcomeFailedHard, AttemptStatus: authErrHTTPStatus(err), AttemptBody: []byte(err.Error()), AuthLayerErr: true}
 		}
 		if err := plan.ApplyConfiguredHeaders(req.Header); err != nil {
 			logx.Warnf("[proto=%s provider=%s] header resolve error: %v", plan.ClientProtocol(), target.Provider, err)
@@ -335,7 +337,7 @@ func (executor Executor) Execute(attempt Attempt) Result {
 			}
 			logx.Warnf("[proto=%s provider=%s] upstream error: %v", plan.ClientProtocol(), target.Provider, err)
 			executor.failure(target, true)
-			return Result{Outcome: OutcomeFailedHard, AttemptStatus: http.StatusBadGateway, AttemptBody: []byte(err.Error())}
+			return Result{Outcome: OutcomeFailedHard, AttemptStatus: http.StatusBadGateway, AttemptBody: []byte(err.Error()), TransportErr: true}
 		}
 		dto := AttemptDTO{
 			Target:               target,

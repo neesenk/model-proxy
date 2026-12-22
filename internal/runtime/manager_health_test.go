@@ -994,3 +994,35 @@ func TestRepro_TakeHalfOpenSlotIgnoresFrozen(t *testing.T) {
 		t.Fatalf("BUG REPRODUCED: TakeHalfOpenSlot returned true for a frozen account")
 	}
 }
+
+func TestRecordFailureAndGatewayRefusalReturnOpenedTransition(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	m := newTestManager(1)
+	m.now = func() time.Time { return now }
+
+	if m.RecordFailure("p1", 2, 10*time.Minute, 5*time.Second, 1) {
+		t.Fatal("1st failure must not report circuit opened")
+	}
+	now = now.Add(6 * time.Second)
+	if !m.RecordFailure("p1", 2, 10*time.Minute, 5*time.Second, 1) {
+		t.Fatal("2nd failure past persist window must report circuit opened")
+	}
+	// Already open: subsequent failure does not report a new transition.
+	if m.RecordFailure("p1", 2, 10*time.Minute, 5*time.Second, 1) {
+		t.Fatal("already-open circuit must not re-report opened")
+	}
+
+	// Gateway refusal transition after GatewayRefusalThreshold across persist.
+	for i := 0; i < GatewayRefusalThreshold-1; i++ {
+		if m.RecordGatewayRefusal("p2", 10*time.Minute, 5*time.Second, 1) {
+			t.Fatalf("refusal %d must not open circuit yet", i+1)
+		}
+	}
+	now = now.Add(6 * time.Second)
+	if !m.RecordGatewayRefusal("p2", 10*time.Minute, 5*time.Second, 1) {
+		t.Fatal("threshold refusal past persist must report circuit opened")
+	}
+	if m.RecordGatewayRefusal("p2", 10*time.Minute, 5*time.Second, 1) {
+		t.Fatal("already-open gateway refusal circuit must not re-report opened")
+	}
+}

@@ -448,4 +448,24 @@ providers:
 # Per-model price overrides (USD per 1M tokens) for models the catalog misses:
 # prices:
 #   glm-5.2: {input: 0.60, output: 2.20, cache_read: 0.11}
+
+# Operational alerting via notification-service (SeaTalk Bot, hot-reloadable).
+# Like ~/.model-proxy/provider.json, all alert configuration lives in a single
+# mode-0600 file ~/.model-proxy/alert.json (nothing enters config.yaml):
+#   {
+#     "version": 1,
+#     "enabled": true,
+#     "base_url": "http://127.0.0.1:18080",
+#     "client_id": "model-proxy",
+#     "client_secret": "<secret>",
+#     "subject": "model-proxy",
+#     "proxy_url": "off",
+#     "cooldown": "30m",
+#     "critical_alert": true,
+#     "targets": [
+#       {"type": "single", "email": "ops@example.com"},
+#       {"type": "group", "group_id": "your_seatalk_group_id"}
+#     ],
+#     "rules": {"account": true, "network": true, "quota": true, "disk_guard": true, "recovery": true}
+#   }
 `

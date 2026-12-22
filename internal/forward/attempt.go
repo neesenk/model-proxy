@@ -149,4 +149,10 @@ type Result struct {
 	// refused for CONCURRENCY: capacity, not a failure of the account — the
 	// pipeline spends no retry round on it (serveResult.capacityRefused).
 	Concurrency bool
+	// AuthLayerErr marks a non-gateway-refusal error from provider.AuthHeaders
+	// (e.g. session expired / mint auth failure / proxy unreachable at auth).
+	AuthLayerErr bool
+	// TransportErr marks an upstream HTTP transport failure from Client.Do
+	// (after any fast-fail redispatch).
+	TransportErr bool
 }

@@ -307,3 +307,10 @@ mcp_routes:
       - {mcp: zhipu-zread, tools: {repo_doc_search: search_doc, repo_read_file: read_file, repo_tree: get_repo_structure}}
       - {mcp: deepwiki, tools: {wiki_qa: ask_question, wiki_contents: read_wiki_contents, wiki_structure: read_wiki_structure}}
       - {mcp: context7, tools: {lib_resolve: resolve-library-id, lib_docs: query-docs}}
+
+# Operational alerting via notification-service (SeaTalk Bot, hot-reloadable).
+# Like ~/.model-proxy/provider.json, all alert settings live in ~/.model-proxy/alert.json (mode 0600):
+#   {"version": 1, "enabled": true, "base_url": "http://127.0.0.1:18080",
+#    "client_id": "model-proxy", "client_secret": "<secret>", "subject": "model-proxy",
+#    "proxy_url": "off", "cooldown": "30m", "critical_alert": true,
+#    "targets": [{"type": "single", "email": "ops@example.com"}]}

@@ -20,7 +20,15 @@ const providerKeyRefreshBeat = time.Minute
 // provider name (the failure's text): a failure is logged when it starts, not
 // on every pass. Owned by the loop's goroutine — its passes run one at a
 // time, so it needs no lock.
-type keyRefreshState map[string]string
+// keyRefreshFailure records the active failing streak for one provider's key
+// refresh loop: lastErr suppresses identical log lines, streak drives alerting
+// for sustained non-credential refresh failures.
+type keyRefreshFailure struct {
+	lastErr string
+	streak  int
+}
+
+type keyRefreshState map[string]keyRefreshFailure
 
 // providerKeyRefreshLoop replaces providers' minted credentials off the
 // request path (provider.KeyRefresher — aqp's key). The first pass runs at
@@ -97,18 +105,24 @@ func (p *Proxy) refreshProviderKeys(ctx context.Context, failing keyRefreshState
 		}
 		switch {
 		case err != nil:
-			if failing[name] != err.Error() {
+			prev := failing[name]
+			if prev.lastErr != err.Error() {
 				logx.Warnf("[provider=%s] key refresh failed: %v", name, err)
 			}
-			failing[name] = err.Error()
+			prev.lastErr = err.Error()
+			prev.streak++
+			failing[name] = prev
+			p.alertKeyRefreshFailed(name, err, prev.streak)
 		case refreshed:
 			delete(failing, name)
+			p.alertKeyRefreshRecovered(name)
 			logx.Infof("[provider=%s] key refreshed in %s (TTL %s)", name,
 				time.Since(started).Round(time.Millisecond), refresher.KeyTTL())
-		case failing[name] != "":
+		case failing[name].streak > 0:
 			// Nothing is due and nothing failed after a failing streak — the
 			// request path minted, or a reload brought in a fresh key.
 			delete(failing, name)
+			p.alertKeyRefreshRecovered(name)
 			logx.Infof("[provider=%s] key refresh recovered", name)
 		}
 	}

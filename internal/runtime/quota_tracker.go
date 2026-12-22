@@ -57,9 +57,13 @@ type QuotaTracker struct {
 	// loadedSticky is populated by load() on boot; NewProxy restores it through
 	// the runtime Manager.
 	LoadedSticky map[string]Sticky
-	// fullSnapshot is installed by Proxy and atomically snapshots config
+	// FullSnapshot is installed by Proxy and atomically snapshots config
 	// fingerprint + health/sticky + quota under the repository lock order.
 	FullSnapshot func() PersistedFullSnapshot
+	// OnSyncOutcome, when installed by the composition root, observes each
+	// generation-valid quota sync result outside the tracker lock (used for
+	// credential / proxy / quota-exhaustion alerting and recovery).
+	OnSyncOutcome func(name string, snapshot *provider.QuotaSnapshot)
 	// loadedHealth is populated by load() on boot; NewProxy applies it (future-
 	// dated entries only) through the runtime Manager.
 	LoadedHealth map[string]PersistedHealth
@@ -349,10 +353,16 @@ func (t *QuotaTracker) recordSyncOutcome(name string, s *provider.QuotaSnapshot,
 	if s == nil || s.Err == "" {
 		delete(t.syncErrs, name)
 		t.mu.Unlock()
+		if t.OnSyncOutcome != nil {
+			t.OnSyncOutcome(name, s)
+		}
 		return
 	}
 	t.syncErrs[name] = QuotaSyncError{Err: s.Err, At: now}
 	t.mu.Unlock()
+	if t.OnSyncOutcome != nil {
+		t.OnSyncOutcome(name, s)
+	}
 	if prev := t.runtime.Quota(name); prev != nil {
 		logx.Warnf("[quota] %s sync failed (%s); keeping last snapshot from %s", name, s.Err, prev.AsOf.UTC().Format(time.RFC3339))
 		return

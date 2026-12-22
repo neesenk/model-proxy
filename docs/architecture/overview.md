@@ -170,6 +170,8 @@ keepalive 由应用层 `internal/app/proxy_http.go` 与 `internal/web/server.go`
 订阅测试归内部包，HTTP、forward 事件契约的集成测试在
 `internal/app`。
 
+`internal/observe/alert` 拥有后台运行态告警的 `notification-service` HTTP 客户端（JWT 缓存/提前刷新/401 重试）与异步去重/冷却/恢复派发器（`Manager`）：全部告警配置（凭据、目标与规则）独立存 `~/.model-proxy/alert.json`（`0600`，由 `internal/config` 读写，与 `provider.json` 同结构），热路径只做非阻塞入队/零锁快路径判断，worker goroutine 归 `internal/runtime.Lifecycle` 拥有并在关停时立即取消在途请求；应用层 `internal/app/alerts.go` 将账号凭据、熔断/WAF/代理不可达/路由全灭、配额耗尽、Key 换新与磁盘护栏信号适配到 `alert.Manager`（契约见 `docs/architecture/observe.md` Alerts 节）。
+
 `internal/observe/requestlog` 统一拥有请求访问日志的 JSONL Record schema、body/header
 截断与白名单、非阻塞队列与单 writer（按天+大小不改名轮转 `<prefix>YYYYMMDD-NNNN.log`、
 retention 过期清理、`disk_guard` 磁盘护栏、zstd 冷层归档、CLI `Prunable`/`Prune`）以及直写
@@ -365,7 +367,7 @@ application → serveAssembly → applicationRuntime → Proxy
   `upstreamproxy`、`webauth`；
 - `app → accounts, catalog,
   config, display, forward, login, mcp,
-  observe/counters, observe/logx, observe/requestlog, observe/stats,
+  observe/alert, observe/counters, observe/logx, observe/requestlog, observe/stats,
   probe, protocol, provider, providerbuild, routing, runtime, runtime/wirecap,
   upstreamproxy, web, webauth`；
 - `cli → accounts, catalog, config, display, login, mcp,
@@ -380,6 +382,7 @@ application → serveAssembly → applicationRuntime → Proxy
   observe/logx, observe/requestlog, protocol, provider, routing,
   runtime/wirecap, webauth`（请求转发管线与单目标执行：schedule/failover 编排、target
   plan/attempt/executor、流传输与 `BodyCaptureReader`；wirecap 提供冻结的协议能力视图与纯选择策略，webauth 是请求上下文里的 forward-key id；不得回依赖 app/web/cli）；
+- `observe/alert → config, observe/logx, upstreamproxy`（后台运行态告警客户端与异步去重派发器：接入 notification-service，配置独立存 `~/.model-proxy/alert.json`）；
 - `observe/requestlog → config, observe/logx, webauth`（config 是生效值 accessor 所需的值类型；webauth 是 BuildInput 从请求上下文取 forward-key id）；
 - `observe/stats → observe/counters, observe/logx`；
 - `probe → config, provider`（`provider.ClassifyFailure` 是上游错误语义的共享入口；wirecap 仍拥有模型协议 verdict 与重试策略）；

@@ -140,6 +140,21 @@ routes:  # claude-* 别名 = 普通显式路由（全协议生效）；也可在
 #   aggregate_streams: true # 已完成的 2xx SSE 应答按聚合后的 JSON 落盘（标 response_aggregated，
 #                           # 客户端字节不变；流式应答每输出 token 约 100 字节 chunk 信封，聚合后
 #                           # 通常小 20-40 倍）。截断/非 2xx/无终止/流内报错的流保留原始 SSE。默认关，重启生效
+# alerts: 后台运行态告警（对接 notification-service SeaTalk Bot，支持 SIGHUP 热重载）
+# 与 provider.json 一致，全部告警配置独立存在 ~/.model-proxy/alert.json（权限 0600，不进 config.yaml）：
+# {
+#   "version": 1, "enabled": true,
+#   "base_url": "http://127.0.0.1:18080", "client_id": "model-proxy",
+#   "client_secret": "<secret>", "subject": "model-proxy",
+#   "proxy_url": "off", "timeout": "10s", "cooldown": "30m", "critical_alert": true,
+#   "route_exhausted_threshold": 2, "route_exhausted_window": "5m",
+#   "targets": [
+#     {"type": "single", "email": "ops@example.com"},
+#     {"type": "group", "group_id": "your_seatalk_group_id"}
+#   ],
+#   "rules": {"account": true, "network": true, "quota": true, "disk_guard": true, "recovery": true}
+# }
+# （rules 默认全开；client_secret 也支持 env:VAR；文件不存在则告警默认关闭）
 # mcp:                      # MCP 网关：把远程 MCP 服务挂到 daemon 的 /mcp/<name> 端点，
 #                           # 客户端（.mcp.json / opencode / Codex）指向代理，凭据不出代理
 #   zhipu-search:           # provider 型：复用该 provider 账号池凭据（会话粘单账号，401 轮换一次）

@@ -138,6 +138,7 @@ func (p *Proxy) Reload(configPath string) error {
 	// Manager.quotas and Manager.denials, while syncErrs lives on QuotaTracker
 	// and would otherwise keep advertising a deleted account/provider forever.
 	p.quota.PruneSyncErrors(generation, liveKeys)
+	p.reloadAlerts(cfg, liveKeys)
 	// Re-publish the config-level global proxy for the automatic chain used by
 	// non-forwarding outbound calls (see NewProxyWithStatePath).
 	upstreamproxy.SetDefaultProxy(cfg.Proxy)

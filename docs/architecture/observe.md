@@ -67,9 +67,24 @@ Close-once 回调，日志 schema、入队与 replay 判断不进入 transport p
 
 `internal/app/observe_adapters.go` 负责把 `RequestLogConfig` 适配为 `OpenIndex` + `requestlog.New`；`internal/observe/requestlog.BuildInput` 负责 `LogCtx`/HTTP/`RouteTarget` 到 `Input` 的映射。
 
+## Alerts
+
+`internal/observe/alert` 拥有后台运行态告警的客户端（`Client`）与异步去重派发器（`Manager`），对接 `notification-service` HTTP API（`POST /api/v1/auth/token` 签发 JWT + `POST /api/v1/notifications/send` 统一推送 SeaTalk 单聊/群聊，支持 `usable_critical_alert` 强提醒与 UTF-8 4096 字节安全截断；JWT 内存缓存、过期前 60s 主动刷新、遇到 401 自动失效并重试一次）。
+
+- **单一独立配置文件（`~/.model-proxy/alert.json`）**：全部告警配置（`enabled`、`base_url`、`client_id`、`client_secret`、`subject`、`proxy_url`、`timeout`、`cooldown`、`critical_alert`、`route_exhausted_*`、`targets`、`rules`）统一存在 `~/.model-proxy/alert.json`（权限 `0600`，与 `~/.model-proxy/provider.json` 同结构），`config.yaml` 不承载任何告警凭据、接收人邮箱/工号/群 ID 或内网地址。`client_secret` 支持明文（受 0600 文件保护）或 `env:VAR` 间接引用；文件缺失表示告警关闭。错误摘要与告警正文经 `upstreamproxy.Redact` 脱敏，不泄露任何 secret/token。
+- **非阻塞与生命周期**：热路径 `Fire`/`Resolve` 永不执行 HTTP I/O；`Resolve`/`ResolveRoute` 在无活跃事件时经原子计数零锁快路径返回。派发通过有界通道（容量 128，满时计数丢弃）交由单 worker goroutine 异步发送，由 `Proxy.lifecycle` 接纳，进程停止时立即取消在途 HTTP 请求上下文，绝不拖延 8s 关闭窗口。
+- **告警覆盖与多源归并/恢复**：
+  - `account`：转发路径凭据拒绝（`auth`/`account-disabled`/`plan-inactive`）、`AuthHeaders` 认证失败、配额同步凭据异常（`session-expired`/`auth`）、`providerKeyRefreshLoop` 换新失败（凭据错误即时、非凭据网络错误连续 3 轮）。同一 provider 的多源共享 `account:<provider>` 活跃事件表并记录活跃 source 集合——多源同时报错不重复刷屏，且仅当所有活跃 source 各自恢复时才发送恢复通知（避免控制台型 provider 的零 HTTP `Quota()` 误清除转发路径凭据拒绝，或 aqp 缓存 key 仍 2xx 时误清除 SSO 过期）。
+  - `network`：Provider 硬失败熔断开启（`RecordFailure` 返回 `opened` 跃迁）、网关/WAF 连续拒绝熔断开启（`RecordGatewayRefusal` 返回 `opened` 跃迁）、出站代理不可达（`ProxyUnreachableText`，覆盖转发/鉴权/配额同步/Key 换新四路径）、路由全灭终态 502（`route_exhausted_window` 内累计达 `route_exhausted_threshold` 次，2xx 提交清窗并恢复）。
+  - `quota`：plan 账号配额同步确认 `QuotaExhaustedUntil` 非零（ultimate 窗口归零或上游 `allowed=false`）；后续同步恢复余量后发恢复通知。
+  - `disk_guard`：`request_log` 磁盘护栏回调（清理历史文件为 Warning，无文件可删升级为 Critical；后续 sweep 空间恢复发恢复通知）。
+  - `recovery`：已触发告警的活跃事件关闭时补发恢复通知（含持续时长；从不置 `usable_critical_alert`）。
+- **热重载**：`Proxy.Reload` 在 `p.mu` 锁外重读 `~/.model-proxy/alert.json` 并调用 `alerts.Update` 热生效配置/目标/规则（若文件损坏或校验失败则打 Warn 并保留上一份生效配置），同时调用 `alerts.PruneProviders` 静默清理已移除账号的活跃事件（不发误报恢复通知）。
+
 
 ## 回归测试
 
 - request log 写入/不改名轮转/同日续写/聚合落盘/retention/disk_guard/zstd 冷归档/prune（`internal/observe/requestlog/logger_test.go`）。
 - request log 直写索引/损坏自愈/`user_version` 重建/截断重同步/failover 折叠/facets/Detail seek 与 ENOENT 清理/Sessions/KeyUsage/MCP 拆分前缀（`internal/observe/requestlog/index_test.go`）。
+- 后台告警：配置与 `alert.json` 凭据隔离校验（`internal/config/alert_test.go`）、通知客户端 JWT 缓存/刷新/401 重试/4096B 截断与脱敏（`internal/observe/alert/client_test.go`）、去重/冷却/升级/多源恢复/滑动窗口/关停取消与泄漏核算（`internal/observe/alert/manager_test.go`）、转发/熔断/配额/换新/磁盘护栏/热重载端到端集成（`internal/app/alerts_test.go`）。
 - lifecycle 在 shutdown 后拒绝新任务，并等待已接纳的后台任务退出（`internal/app/lifecycle_test.go`）。

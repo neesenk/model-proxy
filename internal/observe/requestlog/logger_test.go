@@ -1347,3 +1347,42 @@ func TestLoggerShutdownCatchUpIsBoundedWhenIndexSyncNeeded(t *testing.T) {
 	<-shutdownDone
 	<-done
 }
+
+func TestDiskGuardOnDiskGuardCallback(t *testing.T) {
+	dir := t.TempDir()
+	rotated := filepath.Join(dir, "requests-20261215-0001.log")
+	if err := os.WriteFile(rotated, make([]byte, 1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var events []DiskGuardEvent
+	var freeBytes int64 = 100
+	l := New(Options{
+		Directory:    dir,
+		MinFreeBytes: 500,
+		OnDiskGuard: func(ev DiskGuardEvent) {
+			events = append(events, ev)
+		},
+	})
+	l.freeSpace = func(string) (int64, int64, error) { return freeBytes, 10000, nil }
+
+	// 1. Triggered and deletes rotated file.
+	l.guard("")
+	// 2. Triggered again with no rotated files remaining.
+	l.guard("")
+	// 3. Space recovered -> non-triggered event.
+	freeBytes = 5000
+	l.guard("")
+
+	if len(events) != 3 {
+		t.Fatalf("got %d disk-guard events, want 3: %+v", len(events), events)
+	}
+	if !events[0].Triggered || events[0].RemovedFiles != 1 || events[0].FreedBytes != 1024 {
+		t.Fatalf("events[0] = %+v", events[0])
+	}
+	if !events[1].Triggered || events[1].RemovedFiles != 0 {
+		t.Fatalf("events[1] = %+v", events[1])
+	}
+	if events[2].Triggered || events[2].FreeBytes != 5000 {
+		t.Fatalf("events[2] = %+v", events[2])
+	}
+}

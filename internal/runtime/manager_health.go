@@ -238,27 +238,11 @@ func (m *Manager) RecordSuccess(name, model string, generation uint64) {
 // persist window (0 = the threshold alone opens it). persist is a span gate,
 // not a rate limit: each individual request still fails over immediately; the
 // gate only delays when NEW requests stop considering this provider.
-func (m *Manager) RecordFailure(name string, threshold int, cooldown, persist time.Duration, generation uint64) {
-	now := m.nowTime()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ensureLocked()
-	if !m.generationMatchesLocked(generation) {
-		return
-	}
-	state := m.health[name]
-	if state == nil {
-		state = &providerHealth{}
-		m.health[name] = state
-	}
-	state.consecutiveFailures++
-	if state.consecutiveFailures == 1 {
-		state.streakStartedAt = now
-	}
-	state.halfOpenInFlight = false
-	if state.consecutiveFailures >= threshold && now.Sub(state.streakStartedAt) >= persist {
-		state.circuitOpenUntil = now.Add(cooldown)
-	}
+// Returns true when this call transitions the circuit into the open state.
+func (m *Manager) RecordFailure(name string, threshold int, cooldown, persist time.Duration, generation uint64) bool {
+	return m.recordCircuitStreak(name, threshold, cooldown, persist, generation, func(s *providerHealth) (*int, *time.Time) {
+		return &s.consecutiveFailures, &s.streakStartedAt
+	})
 }
 
 // GatewayRefusalThreshold is how many CONSECUTIVE gateway refusals (spanning
@@ -276,27 +260,44 @@ const GatewayRefusalThreshold = 6
 // record. Once GatewayRefusalThreshold consecutive refusals span persist the
 // circuit opens for the same cooldown a hard failure gets, with the same
 // single half-open probe afterwards.
-func (m *Manager) RecordGatewayRefusal(name string, cooldown, persist time.Duration, generation uint64) {
+// Returns true when this call transitions the circuit into the open state.
+func (m *Manager) RecordGatewayRefusal(name string, cooldown, persist time.Duration, generation uint64) bool {
+	return m.recordCircuitStreak(name, GatewayRefusalThreshold, cooldown, persist, generation, func(s *providerHealth) (*int, *time.Time) {
+		return &s.gatewayRefusals, &s.refusalStreakStartedAt
+	})
+}
+
+func (m *Manager) recordCircuitStreak(
+	name string,
+	threshold int,
+	cooldown, persist time.Duration,
+	generation uint64,
+	streakFields func(*providerHealth) (*int, *time.Time),
+) bool {
 	now := m.nowTime()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.ensureLocked()
 	if !m.generationMatchesLocked(generation) {
-		return
+		return false
 	}
 	state := m.health[name]
 	if state == nil {
 		state = &providerHealth{}
 		m.health[name] = state
 	}
-	state.gatewayRefusals++
-	if state.gatewayRefusals == 1 {
-		state.refusalStreakStartedAt = now
+	wasOpen := !state.circuitOpenUntil.IsZero() && now.Before(state.circuitOpenUntil)
+	count, started := streakFields(state)
+	*count++
+	if *count == 1 {
+		*started = now
 	}
 	state.halfOpenInFlight = false
-	if state.gatewayRefusals >= GatewayRefusalThreshold && now.Sub(state.refusalStreakStartedAt) >= persist {
+	if *count >= threshold && now.Sub(*started) >= persist {
 		state.circuitOpenUntil = now.Add(cooldown)
+		return !wasOpen
 	}
+	return false
 }
 
 func (m *Manager) modelLockedLocked(providerName, model string, now time.Time) bool {
