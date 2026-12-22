@@ -9,10 +9,7 @@ import (
 
 func specfixFrames(t *testing.T, raw []byte) []map[string]any {
 	t.Helper()
-	events, err := parseWireSSE(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	events := parseWireSSE(raw)
 	frames := make([]map[string]any, 0, len(events))
 	for _, event := range events {
 		var payload map[string]any
@@ -222,10 +219,7 @@ func TestSpecfixParseWireSSEFoldedDoneTerminates(t *testing.T) {
 	raw := "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n" +
 		"data: [DONE]\n" +
 		"data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"leak\"},\"finish_reason\":\"stop\"}]}\n\n"
-	events, err := parseWireSSE([]byte(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
+	events := parseWireSSE([]byte(raw))
 	if len(events) != 2 || events[1].data != "[DONE]" {
 		t.Fatalf("recovered events = %#v, want the first chunk then [DONE] and nothing after", events)
 	}

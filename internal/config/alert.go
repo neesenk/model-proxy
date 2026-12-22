@@ -103,18 +103,14 @@ type AlertRulesConfig struct {
 	Recovery  *bool `json:"recovery,omitempty"`
 }
 
-func boolPtrOrDefault(p *bool, def bool) bool {
-	if p == nil {
-		return def
-	}
-	return *p
-}
+// ruleEnabled reads one category toggle: an omitted field is on.
+func ruleEnabled(toggle *bool) bool { return toggle == nil || *toggle }
 
-func (r AlertRulesConfig) AccountEnabled() bool   { return boolPtrOrDefault(r.Account, true) }
-func (r AlertRulesConfig) NetworkEnabled() bool   { return boolPtrOrDefault(r.Network, true) }
-func (r AlertRulesConfig) QuotaEnabled() bool     { return boolPtrOrDefault(r.Quota, true) }
-func (r AlertRulesConfig) DiskGuardEnabled() bool { return boolPtrOrDefault(r.DiskGuard, true) }
-func (r AlertRulesConfig) RecoveryEnabled() bool  { return boolPtrOrDefault(r.Recovery, true) }
+func (r AlertRulesConfig) AccountEnabled() bool   { return ruleEnabled(r.Account) }
+func (r AlertRulesConfig) NetworkEnabled() bool   { return ruleEnabled(r.Network) }
+func (r AlertRulesConfig) QuotaEnabled() bool     { return ruleEnabled(r.Quota) }
+func (r AlertRulesConfig) DiskGuardEnabled() bool { return ruleEnabled(r.DiskGuard) }
+func (r AlertRulesConfig) RecoveryEnabled() bool  { return ruleEnabled(r.Recovery) }
 
 // AlertStorePathUnder returns the alert.json location under an explicit home.
 func AlertStorePathUnder(home string) string {

@@ -155,7 +155,7 @@ func (p *Proxy) Handler(w http.ResponseWriter, r *http.Request) {
 
 // serveModels lists all exposed models (from routes) merged with provider
 // metadata (context/output from providers[].models).
-func (p *Proxy) serveModels(w http.ResponseWriter, r *http.Request) {
+func (p *Proxy) serveModels(w http.ResponseWriter, _ *http.Request) {
 	data := p.exposedModelsJSON()
 	writeModels(w, data)
 }

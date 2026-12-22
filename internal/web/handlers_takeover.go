@@ -9,7 +9,7 @@ import (
 // handlers_takeover.go — HTTP transport for /api/takeover: surface read,
 // preview, run, and restore.
 
-func (s *Server) handleTakeover(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleTakeover(w http.ResponseWriter, _ *http.Request) {
 	surface, err := s.reads.TakeoverSurface()
 	if err != nil {
 		writePortErr(w, http.StatusInternalServerError, err)

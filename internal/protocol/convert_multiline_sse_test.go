@@ -123,26 +123,17 @@ func TestSSE_EmptyDataLinesFoldPerSpec(t *testing.T) {
 // the folded payload, a lone empty data line still dispatches a frame, and a
 // trailing frame without its final blank line dispatches too.
 func TestSSE_LeadingEmptyDataLineOpensFrame(t *testing.T) {
-	events, err := parseWireSSE([]byte("data:\ndata: x\n\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	events := parseWireSSE([]byte("data:\ndata: x\n\n"))
 	if len(events) != 1 || events[0].data != "\nx" {
 		t.Fatalf("leading-empty-line frame = %#v, want one frame with data %q", events, "\nx")
 	}
 
-	events, err = parseWireSSE([]byte("data:\n\ndata: y\n\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	events = parseWireSSE([]byte("data:\n\ndata: y\n\n"))
 	if len(events) != 2 || events[0].data != "" || events[1].data != "y" {
 		t.Fatalf("lone empty data line = %#v, want an empty-payload frame then %q", events, "y")
 	}
 
-	events, err = parseWireSSE([]byte("data:\ndata: z"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	events = parseWireSSE([]byte("data:\ndata: z"))
 	if len(events) != 1 || events[0].data != "\nz" {
 		t.Fatalf("trailing frame without blank line = %#v, want one frame with data %q", events, "\nz")
 	}
@@ -222,10 +213,7 @@ func TestSSE_MergedFramesKeepPerDataEventAssociation(t *testing.T) {
 		"data: {\"type\":\"message_stop\"}\n\n"
 
 	raw := readAllChecked(t, newAnthropicToResponsesSSE(strings.NewReader(in), "fallback-model"))
-	events, err := parseWireSSE(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	events := parseWireSSE(raw)
 	completed := 0
 	for _, event := range events {
 		if event.event == "response.completed" {

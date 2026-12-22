@@ -9,7 +9,7 @@ import (
 // FuzzParseWireSSE pins the wire parser's framing contract on arbitrary
 // upstream bytes (malformed SSE is routine in the wild — missing blank
 // lines, CRLF, comments, truncated frames). Invariants:
-//   - an error (oversized payload) yields no events; otherwise no panic;
+//   - no panic: malformed framing is skipped, never an error;
 //   - parsing is deterministic;
 //   - every emitted event is verbatim input material: event names are
 //     copied from "event:" lines, and any single-line data payload (the
@@ -37,16 +37,10 @@ func FuzzParseWireSSE(f *testing.F) {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		events, err := parseWireSSE(raw)
-		if err != nil {
-			if len(events) != 0 {
-				t.Fatalf("parseWireSSE errored yet returned %d events", len(events))
-			}
-			return
-		}
-		again, err2 := parseWireSSE(raw)
-		if err2 != nil || len(again) != len(events) {
-			t.Fatalf("parseWireSSE not deterministic: %d vs %d events (err2=%v)", len(events), len(again), err2)
+		events := parseWireSSE(raw)
+		again := parseWireSSE(raw)
+		if len(again) != len(events) {
+			t.Fatalf("parseWireSSE not deterministic: %d vs %d events", len(events), len(again))
 		}
 		for i := range events {
 			if again[i].event != events[i].event || again[i].data != events[i].data {

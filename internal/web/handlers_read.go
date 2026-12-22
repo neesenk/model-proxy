@@ -26,7 +26,7 @@ func normalizeGranularity(g string) (string, bool) {
 	return "", false
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	v := s.reads.Dashboard(time.Now())
 	// credential_alerts: nil renders as null, matching the absent-warnings
 	// convention; the UI treats null and [] identically.
@@ -104,7 +104,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"lines": lines})
 }
 
-func (s *Server) handleMCPSurface(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleMCPSurface(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.reads.MCPSurface())
 }
 

@@ -56,19 +56,15 @@ func metadataOnly(p Pool, inlineOAuth map[string]bool) Pool {
 	return out
 }
 
-// writeMetadataFile persists the metadata-only pool via the same atomic
-// 0600 write as file mode. Callers that migrated every secret pass a nil
-// inlineOAuth set.
-func (s Store) writeMetadataFile(name string, p Pool) error {
-	return s.writeMetadataFileWithInline(name, p, nil)
-}
-
+// writeMetadataFileWithInline persists the metadata-only pool via the same
+// atomic 0600 write as file mode. A nil inlineOAuth means every secret lives in
+// the keychain.
 func (s Store) writeMetadataFileWithInline(name string, p Pool, inlineOAuth map[string]bool) error {
 	data, err := json.MarshalIndent(metadataOnly(p, inlineOAuth), "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal pool %s: %w", name, err)
 	}
-	return atomicWriteFile(s.PoolPath(name), data, 0o600)
+	return atomicWriteFile(s.PoolPath(name), data)
 }
 
 // loadSnapshotKeychain is the keychain-mode LoadSnapshot: hydrate secret
@@ -188,7 +184,7 @@ func (s Store) loadSnapshotKeychain(name, providerID string) (Snapshot, error) {
 		if err != nil {
 			return Snapshot{Source: SourcePlural}, fmt.Errorf("marshal pool %s: %w", s.PoolPath(name), err)
 		}
-		if err := atomicWriteFile(s.PoolPath(name), data, 0o600); err != nil {
+		if err := atomicWriteFile(s.PoolPath(name), data); err != nil {
 			return Snapshot{Source: SourcePlural}, fmt.Errorf("rewrite pool %s metadata-only: %w", s.PoolPath(name), err)
 		}
 	}
@@ -344,7 +340,7 @@ func (s Store) saveKeychain(name, providerID string, p Pool) error {
 	if err != nil {
 		return fmt.Errorf("marshal pool %s: %w", name, err)
 	}
-	if err := atomicWriteFile(s.PoolPath(name), data, 0o600); err != nil {
+	if err := atomicWriteFile(s.PoolPath(name), data); err != nil {
 		return fmt.Errorf("write pool %s: %w", s.PoolPath(name), err)
 	}
 	return nil

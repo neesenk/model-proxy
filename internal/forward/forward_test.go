@@ -459,10 +459,10 @@ func TestForceProvider(t *testing.T) {
 	}
 }
 
-// TestScheduleForceRules: the two force-provider rules the live path and the
-// /debug/route preview share. A forced request opts out of session affinity
-// exactly like x-mp-sticky: off, and its schedule source of record is the
-// override, never the engine that ranked the narrowed chain.
+// TestScheduleForceRules: the two force-provider rules of scheduling. A forced
+// request opts out of session affinity exactly like x-mp-sticky: off, and its
+// schedule source of record is the override, never the engine that ranked the
+// narrowed chain.
 func TestScheduleForceRules(t *testing.T) {
 	for _, tc := range []struct {
 		stickyOff, wantOff bool

@@ -14,7 +14,7 @@ import (
 )
 
 // handleAPIKeys serves GET /api/keys — the Keys page's list.
-func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAPIKeys(w http.ResponseWriter, _ *http.Request) {
 	result, err := s.commands.APIKeys()
 	if err != nil {
 		writePortErr(w, http.StatusBadGateway, err)

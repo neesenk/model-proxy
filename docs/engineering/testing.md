@@ -429,7 +429,7 @@ Fuzz 语料补充规则：`FuzzConvertSSE` 的 seed 阶段会从协议包读取�
 | `FuzzConvertRequest`（protocol） | 12 个请求/响应 converter 任意输入不 panic |
 | `FuzzConvertSSE`（protocol） | 6 个流式 transformer：不 panic、输出有界 `128×len+16KiB`、终态唯一、added/done 配对 |
 | `FuzzParseToolArgs` / `FuzzSanitizeToolUseID`（protocol） | 确定性；sanitize 字符集 `^[a-zA-Z0-9_-]+$` |
-| `FuzzParseWireSSE`（protocol） | wire 帧解析：错误⇒零事件、确定性、event 名与单行 data 必须逐字来自输入（recover 只切分不改写） |
+| `FuzzParseWireSSE`（protocol） | wire 帧解析：不 panic（无错误返回）、确定性、event 名与单行 data 必须逐字来自输入（recover 只切分不改写） |
 | `FuzzExtractModelDifferential`（protocol） | sonic 流式快路径 == encoding/json 全量解析（有效且无重复 model 键的 body；重复键双方允许分歧） |
 | `FuzzRequestWantsStreamDifferential`（protocol） | 同上，`stream` 仅字面 true 计真 |
 | `FuzzParseVolcengineQuota`（provider） | 恒四窗、固定序、恰一 Ultimate/Short、remaining 有限且 ∈ {-1} ∪ [0,∞)、快照基数 == Ultimate 窗（首跑即抓到 ±Inf 溢出，已修） |

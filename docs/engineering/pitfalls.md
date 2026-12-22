@@ -136,7 +136,7 @@
     会话键过 `protocol.HeaderSessionID` 的可打印 ASCII 卫生、route 名是 config 模型名，两者都
     不可能含该字符；改动任一侧的键卫生时要保住这一点。
 31. 条目保留：`budgets:` 月度预算告警及其 watcher 已随 96d705c1 移除。
-32. **会话身份双轨**：调度粘滞键（`forward.AffinityKey`：可信头 → body 会话级字段 → 允许列表其他头 →
+32. **会话身份双轨**：调度粘滞键（`internal/forward` 的 `affinityKey`：可信头 → body 会话级字段 → 允许列表其他头 →
     `metadata.user_id`，见 `docs/architecture/routing-and-failure.md`「会话键的取法」）之外，观测面（request log / live events / `/api/sessions`）的
     `session_id` 来自 `request_log.session_headers` 允许列表（`requestlog.SessionID`，
     有序取第一个非空头）。（原第三轨 guard 域随 Guard 子系统一并移除。）

@@ -160,7 +160,7 @@ func (s Store) restoreFromKeychain(name, providerID string, p Pool) (Snapshot, e
 	if err != nil {
 		return Snapshot{Source: SourcePlural}, fmt.Errorf("marshal pool %s: %w", s.PoolPath(name), err)
 	}
-	if err := atomicWriteFile(s.PoolPath(name), data, 0o600); err != nil {
+	if err := atomicWriteFile(s.PoolPath(name), data); err != nil {
 		return Snapshot{Source: SourcePlural}, fmt.Errorf("rewrite pool %s plaintext: %w", s.PoolPath(name), err)
 	}
 	return Snapshot{Pool: pool, Source: SourcePlural}, nil

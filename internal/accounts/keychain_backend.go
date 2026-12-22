@@ -29,8 +29,9 @@ var (
 
 // atomicWriteFile writes via a unique temp file in the target directory plus
 // fsync and rename, preventing truncation on crash during credential rotations
-// (docs/engineering/pitfalls.md #18).
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+// (docs/engineering/pitfalls.md #18). The mode is always 0600: every file this
+// package writes may carry credentials.
+func atomicWriteFile(path string, data []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
@@ -50,7 +51,7 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Chmod(tmpName, perm); err != nil {
+	if err := os.Chmod(tmpName, 0o600); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}

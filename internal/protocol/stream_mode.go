@@ -43,16 +43,13 @@ func WantsStream(body []byte) bool {
 	return node.TypeSafe() == ast.V_TRUE
 }
 
-func parseWireSSE(raw []byte) ([]wireSSEEvent, error) {
-	rawEvents, err := parseRawWireSSEWithWarn(raw, true)
-	if err != nil {
-		return nil, err
-	}
+func parseWireSSE(raw []byte) []wireSSEEvent {
+	rawEvents := parseRawWireSSEWithWarn(raw, true)
 	out := make([]wireSSEEvent, len(rawEvents))
 	for i, e := range rawEvents {
 		out[i] = wireSSEEvent{event: e.event, data: string(e.data)}
 	}
-	return out, nil
+	return out
 }
 
 var (
@@ -61,7 +58,7 @@ var (
 	sseDoneLiteral = []byte("[DONE]")
 )
 
-func parseRawWireSSEWithWarn(raw []byte, warn bool) ([]rawWireSSEEvent, error) {
+func parseRawWireSSEWithWarn(raw []byte, warn bool) []rawWireSSEEvent {
 	var out []rawWireSSEEvent
 	event := ""
 	var pend []byte
@@ -124,7 +121,7 @@ func parseRawWireSSEWithWarn(raw []byte, warn bool) ([]rawWireSSEEvent, error) {
 	if dataLines > 0 {
 		dispatch()
 	}
-	return out, nil
+	return out
 }
 
 // appendRecoveredWireSSEFrames gives the aggregation path the same per-data-line
@@ -196,10 +193,7 @@ func aggregateSSEToResponse(raw []byte, proto string) ([]byte, error) {
 }
 
 func aggregateSSEToResponseWithWarn(raw []byte, proto string, warn bool) ([]byte, error) {
-	events, err := parseRawWireSSEWithWarn(raw, warn)
-	if err != nil {
-		return nil, err
-	}
+	events := parseRawWireSSEWithWarn(raw, warn)
 	switch proto {
 	case "responses":
 		return aggregateResponsesSSE(events)

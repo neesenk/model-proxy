@@ -384,7 +384,7 @@ func (s *Server) handleLoginPoll(w http.ResponseWriter, r *http.Request) {
 
 // handlePresetsList serves GET /api/presets: the shared preset catalog for
 // the Add-Provider wizard.
-func (s *Server) handlePresetsList(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePresetsList(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"presets": s.reads.Presets()})
 }
 

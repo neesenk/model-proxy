@@ -163,8 +163,8 @@ func Fits(cat *catalog.Catalog, capabilities map[string][]string, model string, 
 
 // FitVerdict is Fits plus the reason for the verdict: declared capabilities
 // outrank the catalog, and the context check reports the estimate/window
-// ratio even on success. It backs the /debug/route preview; the scheduling
-// hot path uses Fits (same semantics, no reason strings).
+// ratio even on success. It backs the planner's record of why a target was
+// dropped; filtering itself uses Fits (same semantics, no reason strings).
 func FitVerdict(cat *catalog.Catalog, capabilities map[string][]string, model string, profile Profile) (bool, string) {
 	if declared, ok := capabilities[model]; ok {
 		if profile.HasImage && !hasCapability(declared, "image") {

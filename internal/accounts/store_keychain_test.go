@@ -63,7 +63,7 @@ func seedLegacyKeychainPool(t *testing.T, dir, name string, pool Pool) Store {
 			}
 		}
 	}
-	if err := s.writeMetadataFile(name, pool); err != nil {
+	if err := s.writeMetadataFileWithInline(name, pool, nil); err != nil {
 		t.Fatalf("seed legacy metadata: %v", err)
 	}
 	return s

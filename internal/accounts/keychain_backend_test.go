@@ -23,7 +23,7 @@ func TestAtomicWriteFileRoundTripAndCleanup(t *testing.T) {
 	if err := os.WriteFile(staleTmp, []byte("stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := atomicWriteFile(path, []byte(`{"version":1}`), 0o600); err != nil {
+	if err := atomicWriteFile(path, []byte(`{"version":1}`)); err != nil {
 		t.Fatalf("atomicWriteFile: %v", err)
 	}
 	got, err := os.ReadFile(path)
@@ -44,7 +44,7 @@ func TestAtomicWriteFileRoundTripAndCleanup(t *testing.T) {
 
 func TestAtomicWriteFileErrorsFailClosed(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "no-such-dir", "pool.json")
-	if err := atomicWriteFile(missing, []byte(`{}`), 0o600); err == nil {
+	if err := atomicWriteFile(missing, []byte(`{}`)); err == nil {
 		t.Fatal("expected error for missing parent dir")
 	}
 
@@ -53,7 +53,7 @@ func TestAtomicWriteFileErrorsFailClosed(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(target, "child"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := atomicWriteFile(target, []byte(`{}`), 0o600); err == nil {
+	if err := atomicWriteFile(target, []byte(`{}`)); err == nil {
 		t.Fatal("expected rename error over non-empty dir")
 	}
 	entries, err := os.ReadDir(dir)

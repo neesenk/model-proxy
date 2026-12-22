@@ -554,19 +554,6 @@ func (p pipeline) logAllTargetsFailed(req *serveRequest, st *serveState, header 
 // It is also the first candidate of the routing affinity key.
 const trustedSessionHeader = "x-claude-code-session-id"
 
-// AffinityKey derives the routing-sticky (affinity) key for one request from
-// its headers and body — the single definition shared by the forward path
-// and the /debug/route preview, so a preview binds exactly like the request
-// it previews.
-func AffinityKey(r *http.Request, body []byte, sessionHeaders []string) string {
-	return affinityKey(
-		r,
-		protocol.HeaderSessionID(r.Header.Get(trustedSessionHeader)),
-		protocol.BodySessionIdentity(body),
-		sessionHeaders,
-	)
-}
-
 // affinityKey is the precedence of the routing-sticky key, finest identity
 // first. An OpenAI/Anthropic SDK client sends no bespoke session header: its
 // conversation lives in the spec-defined body fields, and without them it was
@@ -1320,9 +1307,7 @@ const ScheduleSourceForce = "force"
 // forced request is a one-shot intent, not an affinity signal — it must
 // neither read nor write a sticky binding, because committing the forced
 // provider into a shared (session or route-key) slot would drag every client
-// on that slot onto the forced provider for a full dwell. The live path and
-// the /debug/route preview share this rule so the preview orders what a real
-// request would get.
+// on that slot onto the forced provider for a full dwell.
 func ScheduleStickyOff(stickyOff bool, forcedProvider string) bool {
 	return stickyOff || forcedProvider != ""
 }

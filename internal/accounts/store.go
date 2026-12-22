@@ -329,7 +329,7 @@ func (s Store) Save(name, providerID string, p Pool) error {
 	if err != nil {
 		return fmt.Errorf("marshal pool %s: %w", name, err)
 	}
-	return atomicWriteFile(path, data, 0o600)
+	return atomicWriteFile(path, data)
 }
 
 // WithLock runs fn while holding a cross-process lock for the named pool.

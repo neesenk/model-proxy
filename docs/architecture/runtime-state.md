@@ -180,7 +180,7 @@ static）零 HTTP、返回本地 Notes snapshot。config 的 `billing:` 标签**
 模型刷新端口的单次快照、旧 fingerprint 拒绝、取消与 config 提交边界见
 [`Web/API — 模型刷新提交边界`](../web-api.md#模型刷新提交边界)。
 
-陈旧超过 `3 × quota_poll_interval` 或带错误的 quota snapshot 视为 `BillingUnknown`，不得误当 pay-as-you-go。这里的 maxAge 唯一来源是 `QuotaTracker.FreshnessMaxAge`（在 tracker `Start()` 时与轮询 cadence 一起冻结）；真实调度、`/debug/schedule`、`/debug/route`、失败分类以及 `blocked`/`skipped` 归因都必须消费同一值，不得用热改后的配置重算。
+陈旧超过 `3 × quota_poll_interval` 或带错误的 quota snapshot 视为 `BillingUnknown`，不得误当 pay-as-you-go。这里的 maxAge 唯一来源是 `QuotaTracker.FreshnessMaxAge`（在 tracker `Start()` 时与轮询 cadence 一起冻结）；真实调度、`/debug/schedule`、失败分类以及 `blocked`/`skipped` 归因都必须消费同一值，不得用热改后的配置重算。
 
 **新鲜度 = 距上次成功同步的时间**，不是上游观测本身的年龄：tracker 的 `FetchQuota`（`PollAll`/`PollOne`/`RefreshOne` 的共同取数口）把每个返回快照的 `AsOf` 规范化为该次**本地 poll 时刻**，provider 解析器写进 `AsOf` 的上游观测时间（如 step-plan 的 `observed_at_ms`）到不了 runtime 的 aging 判定。因此下文所有 `AsOf+maxAge` 边界（tier 档位、配额耗尽跳过与恢复上界、冷却恢复证明）量的都是「这份测量是多久前成功同步来的」——一份较旧但刚成功取得的观测不会仅因上游时间戳陈旧而 fail-open；反过来，同步持续失败时存量快照按本地时间自然失鲜。上游时间戳只在校验层起作用（step-plan：必须为正、且不得比本地时钟晚超过 1 分钟）。
 
@@ -392,17 +392,6 @@ config generation 时取得的这一个 DashboardSnapshot 计算，不得再次�
 顺序），`first` 仍是 pin 生效时的实际首选，`pin`/`pin_expires` 标注覆盖关系——
 操作员能同时看到 pin 的覆盖效果与被覆盖的默认链。
 
-`POST /debug/route`（`internal/app/proxy_read_endpoints.go`，body = 客户端原样请求体，
-`?proto=` 覆盖协议，默认 anthropic）是**单请求版**的决策预览：复刻 forward 的早期
-步骤（model 提取、route 查找、pin/force 收窄），粘滞键与真实请求同一个
-`forward.AffinityKey`（按收到的原始 body 派生，`session_key` 字段回显），
-排序同样走 `PreviewOrder`（`Commit=false`，不推进 spread、不落 sticky）；force 收窄与
-真实请求同规则（`forward.ScheduleStickyOff` / `forward.ScheduleSourceOf`：不读会话绑定，
-`schedule_source` 为 `force`），并输出
-per-target 的 request-fit 判定（`routing.FitVerdict`，与 `Planner.Apply` 同语义，
-带 reason：能力缺失或 `estimated/context` 比例）。
-预览不发起上游调用。
-
 ## Sticky
 
 route sticky 记录 current provider 和 since。在 `sticky_dwell` 内优先当前 provider；驻留期结束后，只有 tier、priority 或 surplus margin 足够更优才切换。
@@ -423,7 +412,7 @@ availability 过滤（发生在 sticky 判定之前）除了熔断/限频/模型
 - **零 ultimate 与拒绝并存**：走上面的 first-zero 旧边界——`Allowed=false` 不改写它。
 - 失鲜边界按「距上次成功同步」计（见上文 quotaTracker 节），恢复上界永不在过去。
 
-session sticky 的会话键按 `forward.AffinityKey` 取（`x-claude-code-session-id` → body 的 `client_metadata.session_id` / `prompt_cache_key` → 其他允许列表会话头 → `metadata.user_id`；取法与边界的权威定义在 `routing-and-failure.md`「会话键的取法」）；没有会话键才退回 route key。session-keyed sticky 不落盘，route-keyed sticky 可落盘。session sticky 的 dwell 计的是**空闲时间**：绑定在 `schedule()` 提交引擎决策时写入、在该请求的响应结束时由 `Manager.RefreshSticky` 重新盖章（`Schedule` 端口的第三个返回值报告调度器写了哪个绑定，forward 在每轮 serveOnce 返回后逐个刷新；中途被清扫掉的条目写回，同会话更晚的重新绑定不动，按 generation 门控），因此连续活跃的会话会一直停留在当前 provider，直到闲置超过 dwell（quota 路由 `sticky_dwell`、load_balance 路由 `load_balance_dwell`，由 `ScheduleInput.DwellForRoute` 按每条绑定自己的路由解析）或其失败熔断——"会话中不得仅因 quota surplus 边际变化迁移账号"（见 provider-pools.md）。route-keyed sticky 只在（重新）选中它的那一笔上写入：`schedule()` 落槽、同一笔的响应结束时盖一次章，之后保持粘滞的请求既不写也不刷新——连续流量下 dwell 到期照常重估。`x-mp-sticky: off` 与 forward 层的 force-provider 收窄（一次性意图，非引擎决策）都不写槽也不刷新——后者若写入会把被 force 的提供方钉进共享槽，拖累全部共用该槽的客户端。sticky 与熔断/限频/模型锁/配额不可用（ultimate=0 或显式拒绝）/并发饱和/operator 开关的完整交互矩阵（失败绑定不复活、recover-and-return、failover 复核配额）是路由正确性契约，权威定义在 `docs/architecture/routing-and-failure.md` 的「粘滞×可用性×配额 交互矩阵」一节。
+session sticky 的会话键按 `internal/forward` 的 `affinityKey` 取（`x-claude-code-session-id` → body 的 `client_metadata.session_id` / `prompt_cache_key` → 其他允许列表会话头 → `metadata.user_id`；取法与边界的权威定义在 `routing-and-failure.md`「会话键的取法」）；没有会话键才退回 route key。session-keyed sticky 不落盘，route-keyed sticky 可落盘。session sticky 的 dwell 计的是**空闲时间**：绑定在 `schedule()` 提交引擎决策时写入、在该请求的响应结束时由 `Manager.RefreshSticky` 重新盖章（`Schedule` 端口的第三个返回值报告调度器写了哪个绑定，forward 在每轮 serveOnce 返回后逐个刷新；中途被清扫掉的条目写回，同会话更晚的重新绑定不动，按 generation 门控），因此连续活跃的会话会一直停留在当前 provider，直到闲置超过 dwell（quota 路由 `sticky_dwell`、load_balance 路由 `load_balance_dwell`，由 `ScheduleInput.DwellForRoute` 按每条绑定自己的路由解析）或其失败熔断——"会话中不得仅因 quota surplus 边际变化迁移账号"（见 provider-pools.md）。route-keyed sticky 只在（重新）选中它的那一笔上写入：`schedule()` 落槽、同一笔的响应结束时盖一次章，之后保持粘滞的请求既不写也不刷新——连续流量下 dwell 到期照常重估。`x-mp-sticky: off` 与 forward 层的 force-provider 收窄（一次性意图，非引擎决策）都不写槽也不刷新——后者若写入会把被 force 的提供方钉进共享槽，拖累全部共用该槽的客户端。sticky 与熔断/限频/模型锁/配额不可用（ultimate=0 或显式拒绝）/并发饱和/operator 开关的完整交互矩阵（失败绑定不复活、recover-and-return、failover 复核配额）是路由正确性契约，权威定义在 `docs/architecture/routing-and-failure.md` 的「粘滞×可用性×配额 交互矩阵」一节。
 
 ## Pin
 
@@ -453,7 +442,7 @@ Disable/Enable）是 (provider, model) 粒度的 operator 覆盖，状态归
 - **对外隐藏**：`GET /v1/models` 跳过全部目标被禁用的暴露名（部分禁用的
   多 provider 模型照常列出并 failover）；forward 路由查找在 pin 之前
   同样过滤，全禁用模型终局 404 `model … is disabled`（与未知模型的 502
-  not-found 分开）；`/debug/route` 预览同步反映；`/api/status.schedule` 与
+  not-found 分开）；`/api/status.schedule` 与
   `/debug/schedule` 的 route 列表**整条跳过全禁用 route**（空链块不输出），
   部分禁用 route 的 `blocked`/`skipped` 归因也**不列被禁 target**
   （`blockedReasons` 头部剔除——禁用是显式可逆的 operator 状态，

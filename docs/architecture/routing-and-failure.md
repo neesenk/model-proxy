@@ -201,14 +201,14 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
 
 **绑定键 = `StickyKey(sessionKey, exposed)`**：会话粘滞以「(会话, 路由)」为粒度——同一会话在不同路由上的粘滞互相独立（会话粘滞键含路由名；同一会话访问不同模型各粘各的）。
 
-**会话键的取法**（`forward.AffinityKey`，forward 路径与 `/debug/route` 预览共用一个定义）——按序取第一个非空：
+**会话键的取法**（`internal/forward` 的 `affinityKey`，唯一定义）——按序取第一个非空：
 
 1. `x-claude-code-session-id`（可信头）；
 2. 请求体的会话级 spec 字段：`client_metadata.session_id`（Codex Responses）→ `prompt_cache_key`（OpenAI Chat/Responses）。OpenAI SDK 客户端不带自定义会话头，会话就在这里；
 3. `request_log.session_headers` 允许列表里的其他会话头（`x-session-affinity`、`x-session-id`、`x-opencode-session`）；
 4. 请求体的 `metadata.user_id`（Anthropic Messages）。
 
-每个候选都过 `protocol.HeaderSessionID` / `bodySessionToken` 的 opaque-token 卫生（trim、≤256、可打印 ASCII），无效值跳过而不是截断；全部落空 = 无会话键（quota 落到路由键，等价于匿名请求的路由粘滞；load_balance 逐请求轮转）。会话级 body 字段排在原生会话头之前、`metadata.user_id` 排在最后：后两者可能是**整个客户端共用的标签**（有客户端的会话头等于它每笔请求都相同的 `user` 字段），按它粘滞会把整批流量压到单个槽位。**边界**：该键只供调度粘滞使用，亲和是客户端给自己的请求指路，不影响安全策略或其它路由状态。粗粒度键的取舍：一个按用户固定的 `metadata.user_id` 同样会把该用户的全部请求当成一个会话停在一个槽位——接受客户端可控键的固有代价，与 quota 下路由键把全部匿名流量停在同一个 provider 同形（决策 68）；quota 路由下，无会话客户端也因此从「共享路由键」变成「各会话各粘各的」。锁定测试 `internal/forward/affinity_key_test.go`（优先级表、跨路由 pool 同键、latch 不受影响）、`internal/protocol/session_body_test.go`（`TestBodySessionIdentity`）、`internal/app/affinity_key_test.go`（`TestLoadBalanceStickyKeyFromBodySession`、`/debug/route` 预览同键）。
+每个候选都过 `protocol.HeaderSessionID` / `bodySessionToken` 的 opaque-token 卫生（trim、≤256、可打印 ASCII），无效值跳过而不是截断；全部落空 = 无会话键（quota 落到路由键，等价于匿名请求的路由粘滞；load_balance 逐请求轮转）。会话级 body 字段排在原生会话头之前、`metadata.user_id` 排在最后：后两者可能是**整个客户端共用的标签**（有客户端的会话头等于它每笔请求都相同的 `user` 字段），按它粘滞会把整批流量压到单个槽位。**边界**：该键只供调度粘滞使用，亲和是客户端给自己的请求指路，不影响安全策略或其它路由状态。粗粒度键的取舍：一个按用户固定的 `metadata.user_id` 同样会把该用户的全部请求当成一个会话停在一个槽位——接受客户端可控键的固有代价，与 quota 下路由键把全部匿名流量停在同一个 provider 同形（决策 68）；quota 路由下，无会话客户端也因此从「共享路由键」变成「各会话各粘各的」。锁定测试 `internal/forward/affinity_key_test.go`（优先级表、跨路由 pool 同键、latch 不受影响）、`internal/protocol/session_body_test.go`（`TestBodySessionIdentity`）、`internal/app/affinity_key_test.go`（`TestLoadBalanceStickyKeyFromBodySession`）。
 
 **同 provider 内 retry 不换账号**：executor 的参数级重试（剥参/缩图/role 改写/thinking 自适应、连接快失败重派等 in-place retry）留在原 provider；粘滞在 dwell 内保持指向该 provider。跨 provider 的移动只发生在 fallback（沿 ordered 链）与 wait-retry 重排（整轮重调度）。
 
@@ -332,20 +332,19 @@ cooldown 与 detached dashboard/persistence snapshot 看到一致状态；reload
   永不上行。
 - **force-provider 不参与亲和**：`x-mp-force-provider` 收窄后的目标集仍经调度器
   排序，但该请求**不读、不写任何 sticky 槽**（与 `x-mp-sticky: off` 同一抑制路径，
-  由 forward 层在调度前合成：`forward.ScheduleStickyOff`，`/debug/route` 预览共用同一定义）。force 是"这一笔"的一次性意图，不是引擎决策：若
+  由 forward 层在调度前合成：`forward.ScheduleStickyOff`）。force 是"这一笔"的一次性意图，不是引擎决策：若
   写入 sticky，被 force 的提供方会占用共享槽（会话键或无 session 客户端共用的裸
   路由键）整整一个 dwell，把全部匿名流量拖到被 force 的提供方上（实测：force 探测
   落到按量付费官方 API，把整个分析风暴拖离 plan 池）。锚点
-  `TestForceProviderDoesNotWriteSticky`；预览同规则由
-  `TestDebugRoutePreviewMatchesForceProviderRules` 钉住。
+  `TestForceProviderDoesNotWriteSticky`；规则本身由
+  `TestScheduleForceRules` 钉住。
 - **调度决策出处 `schedule.source`**：每条 attempt 的 request log 携带
   `schedule.source` 词表：`quota`（tier→priority→surplus 新选/切换）、`sticky`
   （(会话, 路由) 绑定保持）、`pin`（操作员 pin 收窄）、`load_balance`（轮转分
   配）、`force`（force-provider 收窄——由 forward 层盖章（`forward.ScheduleSourceOf`），
   调度器只看到收窄后的目标集）。优先级 force > pin > sticky > 引擎。与 `routing` 字段（route_policy
   层的 band/latch/selector/fallback）**正交**：`schedule` 记录调度器给出的基础
-  顺序，`routing` 记录策略层在其上的重排。`/debug/route` 预览同源带出
-  `schedule_source`。词表常量权威在 `internal/runtime`（`ScheduleSource*`），
+  顺序，`routing` 记录策略层在其上的重排。词表常量权威在 `internal/runtime`（`ScheduleSource*`），
   forward 层的 force 常量与 runtime 的等值由
   `TestScheduleSourceForceVocabulary` 钉住。
 

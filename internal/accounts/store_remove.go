@@ -39,7 +39,7 @@ func (s Store) writeRestoredKeychainMarker(name string, p Pool) error {
 	if err != nil {
 		return fmt.Errorf("marshal keychain restore marker for pool %s: %w", name, err)
 	}
-	if err := atomicWriteFile(s.restoredKeychainMarkerPath(name), data, 0o600); err != nil {
+	if err := atomicWriteFile(s.restoredKeychainMarkerPath(name), data); err != nil {
 		return fmt.Errorf("write keychain restore marker for pool %s: %w", name, err)
 	}
 	return nil
@@ -296,7 +296,7 @@ func (s Store) cleanupRestoredKeychain(name string, selected map[string]struct{}
 	if err != nil {
 		return fmt.Errorf("marshal keychain restore marker for pool %s: %w", name, err)
 	}
-	if err := atomicWriteFile(s.restoredKeychainMarkerPath(name), data, 0o600); err != nil {
+	if err := atomicWriteFile(s.restoredKeychainMarkerPath(name), data); err != nil {
 		return fmt.Errorf("update keychain restore marker for pool %s: %w", name, err)
 	}
 	return nil

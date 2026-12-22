@@ -2,8 +2,8 @@
 // override (Web Status→Models Disable/Enable, POST /api/models/disable):
 // scheduling drops disabled (provider, model) targets, a fully disabled
 // exposed name disappears from GET /v1/models and answers 404 (distinct from
-// the unknown-model 502), a partially disabled route fails over to its
-// remaining targets, and the /debug/route preview mirrors the live path.
+// the unknown-model 502), and a partially disabled route fails over to its
+// remaining targets.
 package app
 
 import (
@@ -103,8 +103,7 @@ func TestModelDisable_PartialDisableFailsOver(t *testing.T) {
 // TestModelDisable_FullyDisabledModelHidesAndAnswers404 pins both halves for
 // a model whose every target is disabled: hidden from GET /v1/models, and a
 // direct request answers 404 "is disabled" — distinct from the unknown-model
-// 502 "not found in routes". The /debug/route preview mirrors the same
-// verdict without an upstream call.
+// 502 "not found in routes".
 func TestModelDisable_FullyDisabledModelHidesAndAnswers404(t *testing.T) {
 	var pHits atomic.Int32
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
