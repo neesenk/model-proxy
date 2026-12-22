@@ -38,7 +38,7 @@
     删掉 `providers:` 段（其余段落注释保留；失败时返回错误，因为 yaml 副本会在 reload 时盖回）。只读
     store 的写路径会让 `provider rm/set`、`models refresh`、Web 编辑报告成功却被 yaml 副本静默掩盖（2026-12 回归）。
     `config init` 因此不再把模板的 `providers:` 写进 config.yaml。安全敏感的 `guard:` 顶层键保留墓碑拒绝加载，避免旧部署误以为 DLP 仍生效。
-13. 新顶层配置字段必须四步同步：`internal/config.Config`（`rawConfig` 通过 `yaml:",inline"` 直接嵌入，无需镜像拷贝；仅当需要特殊解码或默认非零值时再改 `parseConfigBytes`）→ validate → 该包的 YAML 加载测试（yaml.v3 会静默忽略未知键，不能只直接构造 Config）→ 示例与文档（`config.yaml` 模板/README）。根包不承载字段或默认值逻辑（`config_compat.go` 已删除）。
+13. 新顶层配置字段必须四步同步：`internal/config.Config`（`rawConfig` 通过 `yaml:",inline"` 直接嵌入，无需镜像拷贝；仅当需要特殊解码或默认非零值时再改 `parseConfigBytes`）→ validate → 该包的 YAML 加载测试（yaml.v3 会静默忽略未知键，不能只直接构造 Config）→ 示例与文档（`DefaultConfigYAML` 模板/README）。根包不承载字段或默认值逻辑（`config_compat.go` 已删除）。
 14. duration 字段必须在加载期经 `internal/config` 的 `durationChecks` 校验（写错单位如 `"3d"` 一律拒绝加载）；只有该表标了 `allowZero` 的字段接受 `"0"`，零值语义写在各字段契约里：`scheduling.circuit_persist: "0"`（关闭 streak 持续门槛）、`scheduling.retry_wait: "0"`（关闭冷却等待重试）、`scheduling.stream_keepalive: "0"`（关闭 SSE 心跳）、`stats.retention: "0"` 与 `request_log.retention: "0"`（永久保留）、`request_log.hot_retention: "0"`（关闭冷层归档）。新增 duration 字段必须进该表并明确 `allowZero`。
 15. `BillingClass` iota 不是调度顺序，必须通过独立 `schedulingTier` 映射 `plan < unknown < payg`。
 43. config 引用「随二进制内置的 stdio 子命令」（`command: [<path>/model-proxy, mcp-server,

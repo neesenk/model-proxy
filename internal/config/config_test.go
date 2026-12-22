@@ -2,32 +2,12 @@ package config
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"gopkg.in/yaml.v3"
 )
-
-// TestConfig_ExampleHasNoProviders pins the post-migration normal form of the
-// repository example: providers live in ~/.model-proxy/provider.json, so the
-// example yaml must NOT carry a providers: section (the boot absorbs any
-// straggler entries — a lingering section here means the example drifted).
-func TestConfig_ExampleHasNoProviders(t *testing.T) {
-	example, rerr := os.ReadFile(filepath.Join("..", "..", "config.yaml"))
-	if rerr != nil {
-		t.Skipf("repo example unreadable in this checkout: %v", rerr)
-	}
-	cfg, err := parseConfigBytes(example)
-	if err != nil {
-		t.Fatalf("parse repo example: %v", err)
-	}
-	if len(cfg.Providers) != 0 {
-		t.Fatalf("repo config.yaml carries %d providers (%v) — the example must stay provider-free (provider.json owns them)", len(cfg.Providers), cfg.ProviderNames())
-	}
-}
 
 // TestConfig_ProviderBaseURLs validates the template's base URLs
 // against the two path-construction mistakes the proxy's URL joining can hit:
@@ -38,10 +18,8 @@ func TestConfig_ExampleHasNoProviders(t *testing.T) {
 // It does NOT validate version-segment presence in general (e.g. zhipu's
 // /api/paas/v4 has its own shape) — only the doubling regressions above.
 func TestConfig_ProviderBaseURLs(t *testing.T) {
-	// Providers moved out of the repo example into the provider.json store
-	// (internal/providerstore) — the shipped DEFAULTS the URL guard protects
-	// are the `config init` template's. The example file's new invariant
-	// (no providers: section) is pinned by TestConfig_ExampleHasNoProviders.
+	// Providers live in the provider.json store; the shipped DEFAULTS the URL
+	// guard protects are the `config init` template's.
 	cfg, err := LoadConfigFromBytes("template", []byte(DefaultConfigYAML))
 	if err != nil {
 		t.Fatalf("parse template: %v", err)

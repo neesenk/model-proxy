@@ -13,7 +13,7 @@ model-proxy 是单进程模块化单体：根 `package main` 只负责进程入�
 3. nil runtime impl、请求/响应转换失败必须 fail-closed；凭据不得进入 config、代码、日志、测试输出或文档示例。
 4. pin/force-provider 是硬选择，不得跨 route failover。
 5. 模块边界只进不出；直接仓库依赖和关键 owner/callsite 由 `internal/archtest` 的闭合契约保护，不能只放宽测试来迁就实现。
-6. 实现、测试、文档和示例必须同步；用户可见变化更新 `README.md`/`config.yaml`，内部契约更新对应专题文档。
+6. 实现、测试、文档和示例必须同步；用户可见变化更新 `README.md` 与 `config init` 内置模板（`internal/config` 的 `DefaultConfigYAML`；仓库根 `config.yaml` 是本机配置，不入库），内部契约更新对应专题文档。
 
 ## 文档路由
 
