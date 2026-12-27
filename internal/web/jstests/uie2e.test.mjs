@@ -1079,6 +1079,56 @@ test('accounts 页 Token usage 时间范围选择器驱动窗口化拉取 (弹�
   assert.deepEqual(await ctx.pageErrors(), [], 'accounts 时间选择器不得有 JS 错误');
 });
 
+test('accounts 页同 provider 多账号的 Token usage 时间选择彼此独立 (弹层族)', async (t) => {
+  if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
+  // 给 dummy 临时加第二个账号，验证修改一个账号的时间范围不会联动改写另一个账号。
+  const addRes = await fetch(`${ctx.baseUrl}/api/accounts/dummy`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ api_key: 'e2e-second-key-for-independent-range', label: 'e2e-second' }),
+  });
+  assert.equal(addRes.status, 200, 'adding temporary second dummy account must succeed');
+  const added = await addRes.json();
+  try {
+    await ctx.ev(`document.querySelector('[data-tab="accounts"]').click()`);
+    await ctx.waitFor('two account pickers mounted', () => ctx.ev(
+      `document.querySelectorAll('.acc-range-host').length === 2`));
+    await ctx.ev(`(() => {
+      document.querySelectorAll('details.acct-section[data-sec="tokens"]').forEach((d) => { d.open = true; });
+      return true;
+    })()`);
+    // 前序用例把第 1 个账号改成了 Last 7d；新加入的第 2 个账号应仍独立停在默认 All Time。
+    await ctx.waitFor('second account starts independent on All Time', () => ctx.ev(`(() => {
+      const vals = [...document.querySelectorAll('.acc-range-host .tr-value')].map(el => el.textContent.trim());
+      return vals.length === 2 && vals[0] === 'Last 7d' && vals[1] === 'All Time';
+    })()`));
+    // 把第 2 个账号改选为 Today → 仅第 2 个账号变为 Today，第 1 个账号保持 Last 7d。
+    await ctx.ev(`document.querySelectorAll('.acc-range-host .tr-trigger')[1].click()`);
+    await ctx.waitFor('second account popover open', () => ctx.ev(`(() => {
+      const hosts = [...document.querySelectorAll('.acc-range-host')];
+      return !hosts[0].querySelector('.tr-popover[data-popup]:not([hidden])')
+        && !!hosts[1].querySelector('.tr-popover[data-popup]:not([hidden])');
+    })()`));
+    await ctx.ev(`[...document.querySelectorAll('.acc-range-host')[1].querySelectorAll('.tr-presets button')]
+      .find(b => b.textContent.includes('Today')).click()`);
+    await ctx.waitFor('only second account changed to Today', () => ctx.ev(`(() => {
+      const vals = [...document.querySelectorAll('.acc-range-host .tr-value')].map(el => el.textContent.trim());
+      const hints = [...document.querySelectorAll('.acct-section[data-sec="tokens"] .acct-hint')].map(el => el.textContent);
+      return vals.length === 2 && vals[0] === 'Last 7d' && vals[1] === 'Today'
+        && hints[0].includes('Last 7d') && hints[1].includes('Today');
+    })()`));
+    assert.deepEqual(await ctx.pageErrors(), [], '多账号独立时间选择器不得有 JS 错误');
+  } finally {
+    if (added && added.id) {
+      await fetch(`${ctx.baseUrl}/api/accounts/dummy/${encodeURIComponent(added.id)}`, { method: 'DELETE' });
+      // 刷新 Accounts 面板使后续用例看到原始单账号 dummy。
+      await ctx.ev(`document.querySelector('[data-tab="accounts"]').click()`);
+      await ctx.waitFor('restored single dummy account', () => ctx.ev(
+        `document.querySelectorAll('.acc-range-host').length === 1`));
+    }
+  }
+});
+
 test('accounts 页行内改名账号：label 即时生效、id 不变 (mutation 族)', async (t) => {
   if (ctx.skipReason) { t.skip(ctx.skipReason); return; }
   await ctx.ev(`(() => {

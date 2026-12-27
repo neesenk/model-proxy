@@ -42,6 +42,7 @@ import assert from 'node:assert/strict';
 import {
   esc, keyUsageTableHTML, keyCreatedBannerHTML,
   accountProviderKey, quotaUsageFromSec, tokensRangeQuery,
+  resolveSelectedProvider, accountTokenQueriesPlan, tokensQueryMinuteKey,
   analyticsGranOptions, analyticsGranularity, analyticsMetricAllowed,
   requestTableHeadHTML,
   staleDataText, seqGuard,
@@ -762,7 +763,8 @@ test('F14 analytics: the latest failure is still reported — stale banner over 
 // Accounts tab (F14)
 // ---------------------------------------------------------------------------
 
-const usage = (requests) => [{ model: 'm', requests }];
+const usageFor = (provider, requests) => [{ provider, model: 'm', requests }];
+const P1 = { name: 'p1', pooled: true, accounts: [{ id: 'a1' }] };
 
 function accountsWorld() {
   const doc = fakeDocument();
@@ -783,16 +785,17 @@ function accountsWorld() {
       throw new Error(`harness has no stand-in for accounts selector ${selector}`);
     },
   };
-  const owned = ['accountsCache', 'accountsQuota', 'accountsTokens', 'accountsSelectedProvider', 'accountsRange',
-    'accountsTokensQueryLast', 'accountsReqSeq'];
+  const owned = ['accountsCache', 'accountsQuota', 'accountsTokensByKey', 'accountsTokensQueryByKey',
+    'accountsSelectedProvider', 'accountsRanges', 'accountsReqSeq'];
   w.app = fragment({
     state: owned,
-    fns: ['accountsQuotaFromSec', 'accountsEffectiveRange', 'accountsTokensQuery', 'loadAccountsData'],
+    fns: ['accountRange', 'setAccountRange', 'loadAccountsData'],
     deps: {
       document: doc,
       panels: { accounts: panel },
       apiGet: apiRecorder(calls).apiGet,
-      accountProviderKey, quotaUsageFromSec, tokensRangeQuery, // the real window derivation
+      accountProviderKey, quotaUsageFromSec, tokensRangeQuery,
+      resolveSelectedProvider, accountTokenQueriesPlan, tokensQueryMinuteKey,
       deferAutoRefresh: interactionGate(w),
       renderAccountsNav: (providers) => { navs.push(providers); panel.rendered = true; },
       renderCredBanner: (st) => credBanners.push(st),
@@ -802,46 +805,42 @@ function accountsWorld() {
       showMsg: (host, kind, text) => msgs.push({ host, kind, text }),
       seqGuard: spawner.seqGuard,
     },
-    exposes: 'setRange(range) { accountsRange = range; }',
   });
   return guardBooked(spawner, declaredGuards(owned), [(w) => w.app.loadAccountsData()], w);
 }
 
 // landAccounts settles the accounts load whose calls start at `from`
-// (/api/status, then /api/accounts + /api/tokens in parallel).
-async function landAccounts(w, from, usageRows) {
-  w.calls[from].resolve({ quota: {} });
+// (/api/status + /api/accounts in parallel, then /api/tokens).
+async function landAccounts(w, from, usageRows, providers = [P1], quota = {}) {
+  w.calls[from].resolve({ quota });
+  w.calls[from + 1].resolve({ providers });
   await flush();
-  w.calls[from + 1].resolve({ providers: [{ name: 'p1' }] });
   w.calls[from + 2].resolve({ usage: usageRows });
 }
 
 // tickThenRangeChange runs the brief's race: the 30s background tick is past
-// its /api/status stage waiting on the all-time token query, the user applies
-// a 7d range (a foreground re-fetch), and the foreground lands first.
-// Returns the superseded tick's completion promise (boxed — see
-// providerSwitch).
+// its /api/status + /api/accounts stage waiting on the all-time token query,
+// the user applies a 7d range on p1#a1 (a foreground re-fetch), and the
+// foreground lands first. Returns the superseded tick's completion promise.
 async function tickThenRangeChange(w) {
-  // The tick consults the commit gate if its landing is not dropped first:
-  // let it through, so a surviving stale commit shows up as the data bug
-  // itself rather than as an unplanned gate ask.
   w.gatePlan.push(false);
   const tick = w.app.loadAccountsData(true);
   w.calls[0].resolve({ quota: {} });
+  w.calls[1].resolve({ providers: [P1] });
   await flush();
   assert.deepEqual(w.calls.map((c) => c.path), ['/api/status', '/api/accounts', '/api/tokens']);
-  w.app.setRange({ preset: '7d', customStart: '', customEnd: '' }); // the picker's apply path
+  w.app.setAccountRange('p1#a1', { preset: '7d', customStart: '', customEnd: '' });
   const foreground = w.app.loadAccountsData();
   w.calls[3].resolve({ quota: {} });
+  w.calls[4].resolve({ providers: [P1] });
   await flush();
   assert.equal(w.calls.length, 6);
   assert.notEqual(w.calls[5].path, '/api/tokens', 'the foreground load queries the 7d window');
-  w.calls[4].resolve({ providers: [{ name: 'p1' }] });
-  w.calls[5].resolve({ usage: usage(7) });
+  w.calls[5].resolve({ usage: usageFor('p1#a1', 7) });
   await foreground;
-  assert.deepEqual(w.app.accountsTokens, usage(7));
-  assert.deepEqual(w.navs, [[{ name: 'p1' }]]);
-  assert.equal(w.app.accountsTokensQueryLast, w.calls[5].path.slice('/api/tokens'.length),
+  assert.deepEqual(w.app.accountsTokensByKey['p1#a1'], usageFor('p1#a1', 7));
+  assert.deepEqual(w.navs, [[P1]]);
+  assert.equal(w.app.accountsTokensQueryByKey['p1#a1'], w.calls[5].path.slice('/api/tokens'.length),
     'the landed payload is recorded with its own query');
   return { tick };
 }
@@ -849,13 +848,13 @@ async function tickThenRangeChange(w) {
 test('F14 accounts: a background tick landing after a range change must not put the previous window back', async () => {
   const w = accountsWorld();
   const { tick } = await tickThenRangeChange(w);
-  const landedQuery = w.app.accountsTokensQueryLast;
-  w.calls[1].resolve({ providers: [{ name: 'p1-stale' }] }); // the tick's payload lands last
-  w.calls[2].resolve({ usage: usage(99) });
+  const landedQuery = w.app.accountsTokensQueryByKey['p1#a1'];
+  w.calls[2].resolve({ usage: usageFor('p1#a1', 99) }); // the tick's payload lands last
   await tick;
-  assert.deepEqual(w.app.accountsTokens, usage(7), 'the superseded tick must not restore the all-time rows');
-  assert.deepEqual(w.navs, [[{ name: 'p1' }]], 'the superseded tick must not re-render the nav');
-  assert.equal(w.app.accountsTokensQueryLast, landedQuery);
+  assert.deepEqual(w.app.accountsTokensByKey['p1#a1'], usageFor('p1#a1', 7),
+    'the superseded tick must not restore the all-time rows');
+  assert.deepEqual(w.navs, [[P1]], 'the superseded tick must not re-render the nav');
+  assert.equal(w.app.accountsTokensQueryByKey['p1#a1'], landedQuery);
   assert.equal(w.gate.asks, 0,
     'the foreground load is user-initiated and the superseded tick is dropped before the commit gate');
 });
@@ -863,40 +862,41 @@ test('F14 accounts: a background tick landing after a range change must not put 
 test('F14 accounts: a late failure of a superseded tick must not raise the stale banner', async () => {
   const w = accountsWorld();
   const { tick } = await tickThenRangeChange(w);
-  w.calls[1].reject(new Error('daemon down'));
+  w.calls[2].reject(new Error('daemon down'));
   await tick;
   assert.deepEqual(w.banners, [null], 'a superseded failure must not mark the fresh view as stale');
   assert.deepEqual(w.conns, [], 'a superseded failure must not flip the connection indicator');
-  assert.deepEqual(w.app.accountsTokens, usage(7));
+  assert.deepEqual(w.app.accountsTokensByKey['p1#a1'], usageFor('p1#a1', 7));
   assert.equal(w.navs.length, 1);
 });
 
-test('F14 accounts: a load superseded during its /api/status stage stops there', async () => {
+test('F14 accounts: a load superseded during its /api/status+/api/accounts stage stops there', async () => {
   const w = accountsWorld();
   const tick = w.app.loadAccountsData(true);
   const foreground = w.app.loadAccountsData();
-  w.calls[1].resolve({ quota: { fresh: true } }); // the NEWER load's status lands first
+  w.calls[2].resolve({ quota: { fresh: true } }); // the NEWER load's status + accounts land first
+  w.calls[3].resolve({ providers: [P1] });
   await flush();
-  assert.equal(w.calls.length, 4, "status x2 + the newer load's accounts + tokens");
-  w.calls[0].resolve({ quota: { stale: true } }); // the older status lands last
+  assert.equal(w.calls.length, 5, "status+accounts x2 + the newer load's tokens");
+  w.calls[0].resolve({ quota: { stale: true } }); // the older status + accounts land last
+  w.calls[1].resolve({ providers: [{ name: 'p1-stale', pooled: true, accounts: [{ id: 'a1' }] }] });
   await flush();
   assert.deepEqual(w.app.accountsQuota, { fresh: true }, 'a superseded load must not overwrite the quota snapshot');
   assert.deepEqual(w.credBanners, [{ quota: { fresh: true } }], 'only the latest load feeds the credential banner');
-  assert.equal(w.calls.length, 4, 'a superseded load must not go on to fetch accounts/tokens');
+  assert.equal(w.calls.length, 5, 'a superseded load must not go on to fetch tokens');
   await tick;
   assert.equal(w.gate.asks, 0, 'a superseded background load never reaches the commit gate');
-  w.calls[2].resolve({ providers: [{ name: 'p1' }] });
-  w.calls[3].resolve({ usage: usage(7) });
+  w.calls[4].resolve({ usage: usageFor('p1#a1', 7) });
   await foreground;
-  assert.deepEqual(w.app.accountsTokens, usage(7));
-  assert.deepEqual(w.navs, [[{ name: 'p1' }]]);
+  assert.deepEqual(w.app.accountsTokensByKey['p1#a1'], usageFor('p1#a1', 7));
+  assert.deepEqual(w.navs, [[P1]]);
 });
 
 test('F14 accounts: the background commit gate is unchanged — a landing background load parks, a foreground load never asks', async () => {
   const w = accountsWorld();
   w.gatePlan.push(true);
   const tick = w.app.loadAccountsData(true);
-  await landAccounts(w, 0, usage(1));
+  await landAccounts(w, 0, usageFor('p1#a1', 1));
   await tick;
   assert.equal(w.gate.asks, 1);
   assert.equal(w.navs.length, 0, 'a load parked at the commit gate must not render');
@@ -906,31 +906,31 @@ test('F14 accounts: the background commit gate is unchanged — a landing backgr
   w.gatePlan.push(false);
   assert.deepEqual(w.parked.map((cb) => cb.toString()), ['() => loadAccountsData(true)']);
   const rerun = w.parked[0]();
-  assert.equal(w.calls.length, 4, 'the parked callback re-fetches /api/status');
-  await landAccounts(w, 3, usage(1));
+  assert.equal(w.calls.length, 5, 'the parked callback re-fetches /api/status + /api/accounts');
+  await landAccounts(w, 3, usageFor('p1#a1', 1));
   await rerun;
   assert.equal(w.gate.asks, 2, 'the re-run is a background load');
-  assert.deepEqual(w.navs, [[{ name: 'p1' }]]);
+  assert.deepEqual(w.navs, [[P1]]);
 });
 
 test('F14 accounts: a superseded background tick is dropped before the commit gate — it parks no redundant re-fetch', async () => {
   const w = accountsWorld();
   const tick = w.app.loadAccountsData(true);
   w.calls[0].resolve({ quota: {} });
+  w.calls[1].resolve({ providers: [P1] });
   await flush();
-  w.app.setRange({ preset: '7d', customStart: '', customEnd: '' });
+  w.app.setAccountRange('p1#a1', { preset: '7d', customStart: '', customEnd: '' });
   const foreground = w.app.loadAccountsData();
   w.calls[3].resolve({ quota: {} });
+  w.calls[4].resolve({ providers: [P1] });
   await flush();
-  w.calls[4].resolve({ providers: [{ name: 'p1' }] });
-  w.calls[5].resolve({ usage: usage(7) });
+  w.calls[5].resolve({ usage: usageFor('p1#a1', 7) });
   await foreground;
   // The user is interacting now — a background landing would be parked.
   w.gatePlan.push(true);
-  w.calls[1].resolve({ providers: [{ name: 'p1-stale' }] });
-  w.calls[2].resolve({ usage: usage(99) });
+  w.calls[2].resolve({ usage: usageFor('p1#a1', 99) });
   await tick;
-  assert.deepEqual(w.app.accountsTokens, usage(7));
+  assert.deepEqual(w.app.accountsTokensByKey['p1#a1'], usageFor('p1#a1', 7));
   assert.equal(w.navs.length, 1);
   assert.equal(w.gate.asks, 0, 'a dropped load never reaches the commit gate');
   assert.equal(w.parked.length, 0, 'a superseded tick must not leave a hold watcher re-fetching behind');
@@ -940,29 +940,68 @@ test('F14 accounts: the latest failure is still reported — stale banner over a
   const w = accountsWorld();
   w.gatePlan.push(false);
   const warm = w.app.loadAccountsData(true);
-  await landAccounts(w, 0, usage(1));
+  await landAccounts(w, 0, usageFor('p1#a1', 1));
   await warm;
   const failing = w.app.loadAccountsData(true);
   w.calls[3].resolve({ quota: {} });
-  await flush();
   w.calls[4].reject(new Error('daemon down'));
   await failing;
   assert.deepEqual(w.banners, [null, staleDataText('refresh failed', ['accounts'])]);
   assert.deepEqual(w.conns, ['err']);
-  assert.deepEqual(w.app.accountsTokens, usage(1), 'the previous rows stay on screen');
+  assert.deepEqual(w.app.accountsTokensByKey['p1#a1'], usageFor('p1#a1', 1), 'the previous rows stay on screen');
   assert.equal(w.navs.length, 1);
   // First load, nothing rendered: the inline message carries the backend text.
   const cold = accountsWorld();
   const first = cold.app.loadAccountsData();
-  // /api/accounts is the load's hard half (a failed /api/status is settled
-  // per-part and never fails the load).
   cold.calls[0].resolve({ quota: {} });
-  await flush();
   cold.calls[1].reject(new Error('daemon down'));
   await first;
   assert.deepEqual(cold.msgs, [{ host: cold.msgHost, kind: 'err', text: 'daemon down' }]);
   assert.deepEqual(cold.conns, ['err']);
   assert.deepEqual(cold.banners, []);
+});
+
+test('accounts: multi-account provider fetches each account over its own Quota Window and independent range', async () => {
+  const w = accountsWorld();
+  const multi = { name: 'step-plan', pooled: true, accounts: [{ id: 'a1' }, { id: 'a2' }] };
+  const from1 = '2026-12-21T00:00:00Z';
+  const from2 = '2026-12-23T00:00:00Z';
+  const sec1 = Math.floor(new Date(from1).getTime() / 1000);
+  const sec2 = Math.floor(new Date(from2).getTime() / 1000);
+  const quota = {
+    'step-plan#a1': { UsageFrom: from1 },
+    'step-plan#a2': { UsageFrom: from2 },
+  };
+
+  // Initial load: each account queries its OWN Quota Window in parallel.
+  const load1 = w.app.loadAccountsData();
+  w.calls[0].resolve({ quota });
+  w.calls[1].resolve({ providers: [multi] });
+  await flush();
+  assert.equal(w.calls.length, 4, 'status + accounts + 2 distinct quota-window /api/tokens queries');
+  assert.ok(w.calls[2].path.startsWith(`/api/tokens?from=${sec1}&to=`), `a1 queries its own quota from=${sec1}`);
+  assert.ok(w.calls[3].path.startsWith(`/api/tokens?from=${sec2}&to=`), `a2 queries its own quota from=${sec2}`);
+  // Each response may contain rows for both accounts; each account keeps ONLY the rows from ITS query.
+  w.calls[2].resolve({ usage: [...usageFor('step-plan#a1', 11), ...usageFor('step-plan#a2', 999)] });
+  w.calls[3].resolve({ usage: [...usageFor('step-plan#a1', 888), ...usageFor('step-plan#a2', 22)] });
+  await load1;
+  assert.deepEqual(w.app.accountsTokensByKey['step-plan#a1'], usageFor('step-plan#a1', 11));
+  assert.deepEqual(w.app.accountsTokensByKey['step-plan#a2'], usageFor('step-plan#a2', 22));
+
+  // Changing ONLY a1 to All Time keeps a2 on its Quota Window.
+  w.app.setAccountRange('step-plan#a1', { preset: 'all', customStart: '', customEnd: '' });
+  const load2 = w.app.loadAccountsData();
+  w.calls[4].resolve({ quota });
+  w.calls[5].resolve({ providers: [multi] });
+  await flush();
+  assert.equal(w.calls.length, 8);
+  assert.equal(w.calls[6].path, '/api/tokens', 'a1 switched to All Time');
+  assert.ok(w.calls[7].path.startsWith(`/api/tokens?from=${sec2}&to=`), 'a2 stays on its own Quota Window');
+  w.calls[6].resolve({ usage: usageFor('step-plan#a1', 100) });
+  w.calls[7].resolve({ usage: usageFor('step-plan#a2', 22) });
+  await load2;
+  assert.deepEqual(w.app.accountsTokensByKey['step-plan#a1'], usageFor('step-plan#a1', 100));
+  assert.deepEqual(w.app.accountsTokensByKey['step-plan#a2'], usageFor('step-plan#a2', 22));
 });
 
 // ---------------------------------------------------------------------------

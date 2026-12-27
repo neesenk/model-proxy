@@ -21,6 +21,8 @@ import {
   WEEKDAYS, monthTitle, calendarMonthGrid, twoMonthWindow, shiftMonth, ymd,
   isFutureDay, rangePick, customRangeLabel, tokenRangeTriggerLabel, tokenRangePickerHTML,
   quotaUsageFromSec, quotaWindowFromSec, quotaWindowForProvider,
+  accountEffectiveRange, accountRangeLabel, accountTokensQuery,
+  resolveSelectedProvider, accountTokenQueriesPlan, tokensQueryMinuteKey, accountsNeedsTokensRefetch,
   prettyJSON, formatJSONLoose, parseSSE, isSSE, highlightJSON, splitLinesByBudget, linkedModels,
   sessionsForAgent, linkedAgents,
   fmtProgressBytes, analyticsChartSeries, analyticsPointValue, analyticsTableRows, analyticsTickLabel,
@@ -973,6 +975,120 @@ test('quotaWindowForProvider resolves the selected provider, own key then pool e
   assert.equal(quotaWindowForProvider(quota, 'deepseek', now), null);
   assert.equal(quotaWindowForProvider({ zhipu: { Err: 'boom' } }, 'zhipu', now), null);
   assert.equal(quotaWindowForProvider(null, 'zhipu', now), null);
+});
+
+test('per-account token range helpers resolve independently per account snapshot', () => {
+  const now = new Date(2026, 11, 27, 10, 0, 0).getTime();
+  const nowSec = Math.floor(now / 1000);
+  const snapA = { UsageFrom: '2026-12-21T00:00:00+08:00' };
+  const snapB = { UsageFrom: '2026-12-23T12:00:00+08:00' };
+  const fromA = Math.floor(new Date(snapA.UsageFrom).getTime() / 1000);
+  const fromB = Math.floor(new Date(snapB.UsageFrom).getTime() / 1000);
+
+  // Default (absent) range resolves to 'quota' when snap has UsageFrom, else degrades to 'all'.
+  assert.equal(accountEffectiveRange(null, snapA, now).preset, 'quota');
+  assert.equal(accountEffectiveRange(null, null, now).preset, 'all');
+  assert.equal(accountRangeLabel(null, snapA, now), 'Quota Window');
+  assert.equal(accountRangeLabel(null, null, now), 'All Time');
+  assert.equal(accountTokensQuery(null, snapA, now), `?from=${fromA}&to=${nowSec}`);
+  assert.equal(accountTokensQuery(null, snapB, now), `?from=${fromB}&to=${nowSec}`);
+  assert.equal(accountTokensQuery(null, null, now), '');
+
+  // Explicit preset overrides quota independently.
+  const r7d = { preset: '7d', customStart: '', customEnd: '' };
+  assert.equal(accountEffectiveRange(r7d, snapA, now).preset, '7d');
+  assert.equal(accountRangeLabel(r7d, snapA, now), 'Last 7d');
+  assert.equal(accountTokensQuery(r7d, snapA, now), tokensRangeQuery(r7d, now));
+});
+
+test('resolveSelectedProvider keeps current selection or falls back to first alphabetically', () => {
+  const providers = [{ name: 'zhipu' }, { name: 'codex' }, { name: 'step-plan' }];
+  assert.equal(resolveSelectedProvider(providers, 'step-plan').name, 'step-plan');
+  assert.equal(resolveSelectedProvider(providers, 'missing').name, 'codex');
+  assert.equal(resolveSelectedProvider(providers, null).name, 'codex');
+  assert.equal(resolveSelectedProvider([], 'step-plan'), null);
+});
+
+test('accountTokenQueriesPlan keeps sibling accounts independent and deduplicates identical queries', () => {
+  const now = new Date(2026, 11, 27, 10, 0, 0).getTime();
+  const nowSec = Math.floor(now / 1000);
+  const provider = {
+    name: 'step-plan',
+    pooled: true,
+    accounts: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }],
+  };
+  const from1 = '2026-12-21T00:00:00+08:00';
+  const from2 = '2026-12-23T12:00:00+08:00';
+  const sec1 = Math.floor(new Date(from1).getTime() / 1000);
+  const sec2 = Math.floor(new Date(from2).getTime() / 1000);
+  const quota = {
+    'step-plan#a1': { UsageFrom: from1 },
+    'step-plan#a2': { UsageFrom: from2 },
+    // a3 has no quota snapshot → degrades independently to 'all'
+  };
+
+  // Default state: a1 and a2 each get their OWN Quota Window, a3 gets '' (all-time).
+  const p1 = accountTokenQueriesPlan(provider, quota, {}, now);
+  assert.deepEqual(p1.queryByKey, {
+    'step-plan#a1': `?from=${sec1}&to=${nowSec}`,
+    'step-plan#a2': `?from=${sec2}&to=${nowSec}`,
+    'step-plan#a3': '',
+  });
+  assert.deepEqual(p1.uniqueQueries, [
+    `?from=${sec1}&to=${nowSec}`,
+    `?from=${sec2}&to=${nowSec}`,
+    '',
+  ]);
+
+  // Changing ONLY a1 to Last 7d leaves a2 on its Quota Window and a3 on All Time.
+  const ranges = { 'step-plan#a1': { preset: '7d', customStart: '', customEnd: '' } };
+  const p2 = accountTokenQueriesPlan(provider, quota, ranges, now);
+  assert.equal(p2.queryByKey['step-plan#a1'], tokensRangeQuery(ranges['step-plan#a1'], now));
+  assert.equal(p2.queryByKey['step-plan#a2'], `?from=${sec2}&to=${nowSec}`);
+  assert.equal(p2.queryByKey['step-plan#a3'], '');
+
+  // Accounts sharing the same effective query deduplicate into one fetch.
+  const sameQuota = {
+    'step-plan#a1': { UsageFrom: from1 },
+    'step-plan#a2': { UsageFrom: from1 },
+    'step-plan#a3': { UsageFrom: from1 },
+  };
+  const p3 = accountTokenQueriesPlan(provider, sameQuota, {}, now);
+  assert.deepEqual(p3.uniqueQueries, [`?from=${sec1}&to=${nowSec}`]);
+});
+
+test('tokensQueryMinuteKey and accountsNeedsTokensRefetch ignore 1s drift but catch rollovers', () => {
+  assert.equal(tokensQueryMinuteKey(''), '');
+  assert.equal(tokensQueryMinuteKey('?from=125&to=245'), '?from=120&to=240');
+  assert.equal(tokensQueryMinuteKey('?from=120&to=299'), '?from=120&to=240');
+  assert.equal(tokensQueryMinuteKey('?from=0&to=30'), '?from=0&to=30');
+
+  const provider = { name: 'step-plan', pooled: true, accounts: [{ id: 'a1' }, { id: 'a2' }] };
+  const quota = {
+    'step-plan#a1': { UsageFrom: '2026-12-21T00:00:00Z' },
+    'step-plan#a2': { UsageFrom: '2026-12-23T00:00:00Z' },
+  };
+  const t0 = new Date('2026-12-27T10:00:05Z').getTime();
+  const plan0 = accountTokenQueriesPlan(provider, quota, {}, t0);
+
+  // 10 seconds later in the SAME minute → no refetch needed.
+  assert.equal(accountsNeedsTokensRefetch(provider, quota, {}, plan0.queryByKey, t0 + 10_000), false);
+  // Missing account entry (e.g. switched to a provider not yet fetched) → refetch.
+  assert.equal(accountsNeedsTokensRefetch(provider, quota, {}, { 'step-plan#a1': plan0.queryByKey['step-plan#a1'] }, t0), true);
+  // Next minute → refetch.
+  assert.equal(accountsNeedsTokensRefetch(provider, quota, {}, plan0.queryByKey, t0 + 60_000), true);
+  // Quota rollover on one account → refetch.
+  const rolledQuota = { ...quota, 'step-plan#a2': { UsageFrom: '2026-12-27T00:00:00Z' } };
+  assert.equal(accountsNeedsTokensRefetch(provider, rolledQuota, {}, plan0.queryByKey, t0 + 5_000), true);
+});
+
+test('tokenRangePickerHTML triggerTitle adds escaped title attribute on trigger', () => {
+  const html = tokenRangePickerHTML(
+    { preset: 'quota', customStart: '', customEnd: '' },
+    { open: false, view: null, pick: null, selecting: false },
+    'acc',
+    { label: 'Quota Window', triggerTitle: 'Quota Window: since <2026-12-21>' });
+  assert.ok(html.includes('title="Quota Window: since &lt;2026-12-21&gt;"'));
 });
 
 test('tokenRangePickerHTML disabled extra preset renders unclickable', () => {

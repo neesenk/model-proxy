@@ -1289,6 +1289,7 @@ export function tokenRangeTriggerLabel(state) {
 export function tokenRangePickerHTML(range, picker, ns, opts = {}) {
   const now = opts.now ?? Date.now();
   const triggerId = opts.triggerId ? ` id="${opts.triggerId}"` : '';
+  const triggerTitle = opts.triggerTitle ? ` title="${esc(opts.triggerTitle)}"` : '';
   const presetList = [...(opts.extraPresets || []), ...TOKEN_RANGES];
   const presets = presetList.map((w) => {
     const active = w.value === 'custom'
@@ -1334,7 +1335,7 @@ export function tokenRangePickerHTML(range, picker, ns, opts = {}) {
   }
 
   return `<div class="tr-wrap">
-    <button class="btn small tr-trigger" type="button"${triggerId} aria-haspopup="true" aria-expanded="${picker.open}">
+    <button class="btn small tr-trigger" type="button"${triggerId}${triggerTitle} aria-haspopup="true" aria-expanded="${picker.open}">
       <span class="tr-caption">Time Range</span>
       <span class="tr-value">${esc(opts.label ?? tokenRangeTriggerLabel(range))}</span>
       <span class="tr-chevron">▾</span>
@@ -1514,6 +1515,109 @@ export function quotaWindowForProvider(quota, provider, now = Date.now()) {
     if (from != null) return { from, key };
   }
   return null;
+}
+
+// accountEffectiveRange resolves ONE account card's applied range for
+// rendering and querying: an absent range defaults to 'quota', and an
+// unresolvable 'quota' preset (this account's snapshot projects no usable
+// UsageFrom) degrades to 'all' so the checkmark, trigger label, collapsed
+// hint and /api/tokens query all agree independently per account.
+export function accountEffectiveRange(range, snap, now = Date.now()) {
+  const r = range || { preset: 'quota', customStart: '', customEnd: '' };
+  if (r.preset === 'quota' && quotaUsageFromSec(snap, now) == null) {
+    return { preset: 'all', customStart: '', customEnd: '' };
+  }
+  return r;
+}
+
+// accountRangeLabel is the display label for ONE account card's applied range
+// (trigger value, collapsed hint, empty state).
+export function accountRangeLabel(range, snap, now = Date.now()) {
+  const eff = accountEffectiveRange(range, snap, now);
+  return eff.preset === 'quota' ? 'Quota Window' : tokenRangeLabel(eff);
+}
+
+// accountTokensQuery builds the /api/tokens query for ONE account card's
+// applied range: 'quota' → that account's own current billing period
+// [UsageFrom, now]; everything else via tokensRangeQuery ('' = all-time).
+export function accountTokensQuery(range, snap, now = Date.now()) {
+  const eff = accountEffectiveRange(range, snap, now);
+  if (eff.preset === 'quota') {
+    const from = quotaUsageFromSec(snap, now);
+    return from != null ? `?from=${from}&to=${Math.floor(now / 1000)}` : '';
+  }
+  return tokensRangeQuery(eff, now) || '';
+}
+
+// resolveSelectedProvider mirrors renderAccountsNav's provider selection rule
+// (sorted alphabetically; keep selectedName if still present, else fall back
+// to the first) so loadAccountsData can plan per-account /api/tokens queries
+// on the very first load before rendering the sidebar.
+export function resolveSelectedProvider(providers, selectedName) {
+  const sorted = (providers || []).slice().sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  if (sorted.length === 0) return null;
+  return sorted.find((p) => p.name === selectedName) || sorted[0];
+}
+
+// accountTokenQueriesPlan computes the per-account /api/tokens queries for
+// ONE provider's accounts and deduplicates them into uniqueQueries. Each
+// account resolves its own range (default 'quota') against its own quota
+// snapshot (quota[acctKey]) so accounts with different quota windows or
+// independent user picks each query their own window, while accounts sharing
+// an identical query reuse one request.
+export function accountTokenQueriesPlan(provider, quota, rangesByKey, now = Date.now()) {
+  const queryByKey = {};
+  const uniqueQueries = [];
+  const seen = new Set();
+  if (!provider) return { queryByKey, uniqueQueries };
+  for (const a of (provider.accounts || [])) {
+    const key = accountProviderKey(provider, a);
+    const snap = quota ? quota[key] : null;
+    const range = rangesByKey ? rangesByKey[key] : null;
+    const q = accountTokensQuery(range, snap, now);
+    queryByKey[key] = q;
+    if (!seen.has(q)) {
+      seen.add(q);
+      uniqueQueries.push(q);
+    }
+  }
+  return { queryByKey, uniqueQueries };
+}
+
+// tokensQueryMinuteKey normalizes an /api/tokens query string to the
+// minute-aligned bounds the server actually queries (handlers_read.go floors
+// from and to>=60 to 60s). Comparing normalized keys detects provider
+// switches, range changes, quota rollovers and minute boundaries without
+// triggering spurious refetches when a fetch crosses a 1-second tick.
+export function tokensQueryMinuteKey(query) {
+  if (!query) return '';
+  const params = new URLSearchParams(query.startsWith('?') ? query.slice(1) : query);
+  const floorMin = (raw, keepSubMin) => {
+    if (raw == null || raw === '') return '';
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return raw;
+    const f = Math.floor(n / 60) * 60;
+    return String(keepSubMin && f === 0 ? n : f);
+  };
+  const from = floorMin(params.get('from'), false);
+  const to = floorMin(params.get('to'), true);
+  const parts = [];
+  if (from !== '') parts.push(`from=${from}`);
+  if (to !== '') parts.push(`to=${to}`);
+  return parts.length ? '?' + parts.join('&') : '';
+}
+
+// accountsNeedsTokensRefetch reports whether any account of `provider` lacks
+// a fetched token snapshot matching its current minute-aligned query (e.g.
+// first visit to a provider, or a quota rollover discovered by Refresh usage).
+export function accountsNeedsTokensRefetch(provider, quota, rangesByKey, fetchedQueryByKey, now = Date.now()) {
+  if (!provider) return false;
+  const plan = accountTokenQueriesPlan(provider, quota, rangesByKey, now);
+  for (const [key, q] of Object.entries(plan.queryByKey)) {
+    if (!fetchedQueryByKey || !(key in fetchedQueryByKey)) return true;
+    if (tokensQueryMinuteKey(fetchedQueryByKey[key]) !== tokensQueryMinuteKey(q)) return true;
+  }
+  return false;
 }
 
 // prettyJSON returns indented JSON (2-space) for a captured request/response

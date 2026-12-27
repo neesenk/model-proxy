@@ -32,6 +32,8 @@ import {
   settingsDiff, settingsRestartKeys, configSummaryHTML, TOKEN_RANGES, tokensRangeQuery, tokenRangeLabel,
   parseLocalDate, tokenRangeBounds, tokenCustomBounds, tokenRangePickerHTML,
   quotaUsageFromSec, quotaWindowFromSec, quotaWindowForProvider,
+  accountEffectiveRange, accountRangeLabel, accountTokensQuery,
+  resolveSelectedProvider, accountTokenQueriesPlan, tokensQueryMinuteKey, accountsNeedsTokensRefetch,
   shiftMonth, rangePick,
   parseSSE, isSSE, prettyJSON, formatJSONLoose, highlightJSON, splitLinesByBudget, linkedModels,
   sessionsForAgent, linkedAgents,
@@ -7539,86 +7541,40 @@ async function saveConfigYAML() {
 // ===========================================================================
 
 // accountsData holds the last fetched snapshot backing the Accounts tab:
-//   providers - /api/accounts response (per-provider account list)
-//   quota     - /api/status .quota map, keyed by provider name (aqp/codex and
-//               1-entry pools) or virtual id "name#<accountId>" (multi-entry pools)
-//   tokens    - /api/tokens .usage array, keyed the same way per (provider, model)
+//   providers    - /api/accounts response (per-provider account list)
+//   quota        - /api/status .quota map, keyed by provider name (aqp/codex and
+//                  1-entry pools) or virtual id "name#<accountId>" (multi-entry pools)
+//   tokensByKey  - per-account filtered /api/tokens .usage rows, keyed by each
+//                  account's provider key ("name#<accountId>" or "name") so
+//                  accounts with different quota windows or user-picked ranges
+//                  never share or clobber each other's rows
 // accountsSelectedProvider is the sidebar selection, preserved across re-renders
 // (add/remove/tab-switch) so the user doesn't snap back to the first provider.
 let accountsCache = null;
 let accountsQuota = null;
-let accountsTokens = null;
+let accountsTokensByKey = {};
+let accountsTokensQueryByKey = {};
 let accountsSelectedProvider = null;
 
-// accountsRange is the APPLIED time-dimension state of the Accounts tab's
-// Token usage sections (same shape and pure.js helpers as the Status tab's
-// tokensRange). The initial preset is 'quota' — the provider-layer-derived
-// current billing period (QuotaSnapshot.UsageFrom, projected by
-// /api/status: ultimate window's ResetsAt − Duration, 7d vs 30d cycles
-// distinguished server-side), so plan accounts' token numbers default to the
-// SAME window their quota snapshots describe (zhipu resets 09-25 17:50 on a
-// 7d cycle → the default window starts 09-18 17:50). Providers without a
-// resolvable plan window degrade to 'all' (the cumulative view this tab
-// historically showed). accountsRangeTouched marks an explicit user pick —
-// the 'quota' default re-resolves per provider (and as resets roll over)
-// until the user chooses something. accountsRangePicker is the popover's
-// own UI state; accountsRangePickerHost keys WHICH account card's picker
-// hosts the open popover (data-acct — the applied range is provider-wide,
-// the popover only ever renders in the one card it was opened in). All
-// module-level like tokensRange: they persist across re-renders and provider
-// switches, and an open popover defers the 30s tick (data-popup gate).
-let accountsRange = { preset: 'quota', customStart: '', customEnd: '' };
-let accountsRangeTouched = false;
+// accountsRanges holds each account's INDEPENDENT applied time-dimension state
+// (keyed by account provider key "name#<accountId>" or "name", same shape as
+// the Status tab's tokensRange). Any account not yet modified by the user
+// defaults to 'quota' — THAT account's own provider-layer-derived current
+// billing period (quota[key].UsageFrom → now, so sibling accounts with
+// different reset dates each query their own window). Accounts without a
+// resolvable plan window degrade independently to 'all' (cumulative).
+// accountsRangePicker is the popover's UI state (open-in-one-place, keyed by
+// host = acctKey). All module-level like tokensRange: they persist across
+// re-renders and provider switches, and an open popover defers the 30s tick.
+let accountsRanges = {};
 const accountsRangePicker = makeRangePicker(() => accountsPickerRender());
-// accountsTokensQueryLast is the /api/tokens query the current accountsTokens
-// payload was fetched with — a provider switch (or a quota reset rolling
-// over) changes the derived quota window, and comparing against this detects
-// when the cached rows no longer match the selected provider's window.
-let accountsTokensQueryLast = null;
 
-// accountsQuotaFromSec resolves the selected provider's quota-derived window
-// start: the FIRST account whose snapshot projects a usable UsageFrom (pool
-// accounts on one plan share cadence; accounts without quota are skipped).
-function accountsQuotaFromSec() {
-  const providers = (accountsCache && accountsCache.providers) || [];
-  const p = providers.find((x) => x.name === accountsSelectedProvider);
-  if (!p) return null;
-  for (const a of (p.accounts || [])) {
-    const snap = accountsQuota ? accountsQuota[accountProviderKey(p, a)] : null;
-    const from = quotaUsageFromSec(snap);
-    if (from != null) return from;
-  }
-  return null;
+function accountRange(acctKey) {
+  return accountsRanges[acctKey] || { preset: 'quota', customStart: '', customEnd: '' };
 }
 
-// accountsEffectiveRange resolves the applied range for rendering/querying:
-// an unresolvable 'quota' preset (no plan window for this provider) degrades
-// to 'all' so the checkmark, labels and query all agree.
-function accountsEffectiveRange() {
-  if (accountsRange.preset === 'quota' && accountsQuotaFromSec() == null) {
-    return { preset: 'all', customStart: '', customEnd: '' };
-  }
-  return accountsRange;
-}
-
-// accountsRangeLabel is the display label for the applied range (trigger
-// value, collapsed hints, empty states).
-function accountsRangeLabel() {
-  const eff = accountsEffectiveRange();
-  return eff.preset === 'quota' ? 'Quota Window' : tokenRangeLabel(eff);
-}
-
-// accountsTokensQuery builds the /api/tokens query for the applied range:
-// 'quota' → the provider's current billing period [UsageFrom, now] (rolling
-// — recomputed on every fetch, so it follows resets); everything else via
-// the shared tokensRangeQuery ('' = all-time cumulative).
-function accountsTokensQuery() {
-  const eff = accountsEffectiveRange();
-  if (eff.preset === 'quota') {
-    const from = accountsQuotaFromSec();
-    return from != null ? `?from=${from}&to=${Math.floor(Date.now() / 1000)}` : '';
-  }
-  return tokensRangeQuery(eff) || '';
+function setAccountRange(acctKey, range) {
+  accountsRanges[acctKey] = range;
 }
 
 // renderAccountsTab fetches the account list + the quota + token snapshots in
@@ -7692,38 +7648,74 @@ async function loadAccountsData(background = false) {
   const panel = panels.accounts;
   const seq = accountsReqSeq.next();
   try {
-    // Status first: its quota snapshot seeds the tokens query window (the
-    // 'quota' default derives UsageFrom from it), so the FIRST tokens fetch
-    // is already scoped instead of flashing all-time numbers and refetching.
-    // A failed status fetch keeps the LAST known quota (per-part settle: the
-    // quota cards and the derived window survive a transient failure).
-    const st = await apiGet('/api/status').catch(() => null);
-    // Superseded during the status round trip: the newer load carries its
-    // own (newer) quota snapshot and derives the token query for the range
-    // the user is looking at now.
+    // Status + accounts first (in parallel): we need both the selected
+    // provider's account list (each account's virtual key) and the quota
+    // snapshot (each account's own UsageFrom) before planning the per-account
+    // /api/tokens queries, so even the FIRST load scopes each account to its
+    // own Quota Window without flashing all-time rows and refetching.
+    // A failed status fetch keeps the LAST known quota (per-part settle).
+    const [st, acc] = await Promise.all([
+      apiGet('/api/status').catch(() => null),
+      apiGet('/api/accounts'),
+    ]);
+    // Superseded during the status+accounts round trip: the newer load owns
+    // its own (newer) quota snapshot, credential banner and token queries.
     if (!accountsReqSeq.isLatest(seq)) return;
     if (st) renderCredBanner(st);
     if (st && st.quota) accountsQuota = st.quota;
-    // The applied time range rides the /api/tokens query ('' = all-time
-    // cumulative; from/to = SQLite minute-bucket aggregation; 'quota' rolls
-    // with the provider's reset schedule). tokensRangeQuery never returns
-    // null for an applied state — the '||' is defensive only.
-    const tokensQuery = accountsTokensQuery();
-    accountsTokensQueryLast = tokensQuery;
-    const [acc, tok] = await Promise.all([
-      apiGet('/api/accounts'),
-      apiGet('/api/tokens' + tokensQuery).catch(() => ({ usage: [] })),
-    ]);
-    // Superseded in flight (range changed, tick vs foreground): this payload
-    // answers the previous query, and its failure is not the view's.
+
+    const providers = (acc && acc.providers) || [];
+    const selected = resolveSelectedProvider(providers, accountsSelectedProvider);
+    const plan = accountTokenQueriesPlan(selected, accountsQuota, accountsRanges);
+    // Fetch each unique /api/tokens window once in parallel: sibling accounts
+    // sharing the same query share one fetch, while accounts with distinct
+    // Quota Windows or independent user-picked ranges each query their own.
+    const responses = await Promise.all(
+      plan.uniqueQueries.map((q) => apiGet('/api/tokens' + q).then(
+        (data) => ({ ok: true, usage: (data && data.usage) || [] }),
+        () => ({ ok: false, usage: [] }),
+      )),
+    );
+    // Superseded in flight (range changed, provider switched, tick vs
+    // foreground): this payload answers an older plan, and its failure is not
+    // the view's.
     if (!accountsReqSeq.isLatest(seq)) return;
     // Commit-time gate: an interaction that started while the fetches were
     // in flight defers the landing render (the hold watcher re-runs a fresh
     // background load once the user is done).
     if (background && deferAutoRefresh(panel, () => loadAccountsData(true))) return;
+
+    const usageByQuery = {};
+    for (let i = 0; i < plan.uniqueQueries.length; i++) {
+      usageByQuery[plan.uniqueQueries[i]] = responses[i];
+    }
+    const nextTokens = { ...accountsTokensByKey };
+    const nextQueries = { ...accountsTokensQueryByKey };
+    for (const [key, q] of Object.entries(plan.queryByKey)) {
+      const resp = usageByQuery[q];
+      if (resp && resp.ok) {
+        nextTokens[key] = resp.usage.filter((t) => t.provider === key);
+      } else if (tokensQueryMinuteKey(nextQueries[key]) !== tokensQueryMinuteKey(q)) {
+        nextTokens[key] = [];
+      }
+      nextQueries[key] = q;
+    }
+    // Prune cached token rows for accounts no longer present in /api/accounts.
+    const liveKeys = new Set();
+    for (const p of providers) {
+      for (const a of (p.accounts || [])) liveKeys.add(accountProviderKey(p, a));
+    }
+    for (const k of Object.keys(nextTokens)) {
+      if (!liveKeys.has(k)) delete nextTokens[k];
+    }
+    for (const k of Object.keys(nextQueries)) {
+      if (!liveKeys.has(k)) delete nextQueries[k];
+    }
+
     accountsCache = acc;
-    accountsTokens = (tok && tok.usage) || [];
-    renderAccountsNav(acc.providers || []);
+    accountsTokensByKey = nextTokens;
+    accountsTokensQueryByKey = nextQueries;
+    renderAccountsNav(providers, { skipRefetch: true });
     // Success clears the stale banner unconditionally (same recovery rule as
     // the Status panel): a manual re-entry that lands must not leave the
     // banner a failed background refresh put up earlier.
@@ -7740,43 +7732,48 @@ async function loadAccountsData(background = false) {
   }
 }
 
-// accountsPickerHTML renders ONE account card's date-range trigger + popover
-// — the shared pure.js builder `tokenRangePickerHTML` (the same .tr-* look
-// and interaction as the Status→Token usage and Analytics pickers) bound to
-// the accounts range state ('acc' data-attribute ns). The applied range is
-// provider-wide (one /api/tokens window), so every card's trigger shows the
-// same label; the OPEN popover renders only in the card it was opened in
-// (keyed by provider key) — the other cards keep their closed triggers. The
-// provider-local 'Quota Window' preset rides extraPresets (first row) and is
-// only offered when this provider's snapshot resolves a plan window; the
-// effective range (quota → all degradation) drives the checkmark and label.
+// accountsPickerHTML renders ONE account card's independent date-range
+// trigger + popover — the shared pure.js builder `tokenRangePickerHTML`
+// (same .tr-* look and interaction as Status→Token usage and Analytics) bound
+// to THAT account's own range state ('acc' data-attribute ns). The OPEN
+// popover renders only in the card it was opened in (keyed by acctKey);
+// sibling cards keep their own closed triggers with their own labels. The
+// account-local 'Quota Window' preset rides extraPresets (first row) and is
+// offered only when THAT account's snapshot resolves a plan window.
 function accountsPickerHTML(acctKey) {
-  const eff = accountsEffectiveRange();
+  const snap = accountsQuota ? accountsQuota[acctKey] : null;
+  const range = accountRange(acctKey);
+  const eff = accountEffectiveRange(range, snap);
   const open = accountsRangePicker.state.open && acctKey === accountsRangePicker.host;
   const picker = open ? accountsRangePicker.state : { open: false, view: null, pick: null, selecting: false };
-  const extra = accountsQuotaFromSec() != null ? [{ value: 'quota', label: 'Quota Window' }] : [];
-  return tokenRangePickerHTML(eff, picker, 'acc', { extraPresets: extra, label: accountsRangeLabel() });
+  const extra = quotaUsageFromSec(snap) != null ? [{ value: 'quota', label: 'Quota Window' }] : [];
+  const label = accountRangeLabel(range, snap);
+  const triggerTitle = eff.preset === 'quota' && snap && snap.UsageFrom
+    ? `Quota Window: since ${fmtDateTimeSafe(snap.UsageFrom)}`
+    : '';
+  return tokenRangePickerHTML(eff, picker, 'acc', { extraPresets: extra, label, triggerTitle });
 }
 
-// accountsMaybeRefetchRange re-fetches when the derived tokens query no
-// longer matches the payload in hand — the 'quota' preset re-resolves per
-// provider (switching zhipu 7d ↔ codex 30d) and as resets roll over, so a
-// provider switch or a rollover discovered by a fresh status snapshot
-// triggers exactly one refresh. Touched presets (7d/30d/custom/all) are
-// provider-independent and stable across switches.
+// accountsMaybeRefetchRange re-fetches when any account of the selected
+// provider lacks a token snapshot matching its current minute-aligned query
+// (e.g. switching to a provider for the first time, or a quota rollover
+// discovered by Refresh usage).
 function accountsMaybeRefetchRange() {
-  if (accountsTokensQuery() !== accountsTokensQueryLast) loadAccountsData();
+  const providers = (accountsCache && accountsCache.providers) || [];
+  const p = providers.find((x) => x.name === accountsSelectedProvider);
+  if (accountsNeedsTokensRefetch(p, accountsQuota, accountsRanges, accountsTokensQueryByKey)) {
+    loadAccountsData();
+  }
 }
 
 // accountsPickerRender (re)draws the picker into every Token usage section's
 // host (.acc-range-host — one per account card, keyed by data-acct) and wires
-// the interactions. Picker-internal updates (open/close, month navigation,
-// day picking) re-render ONLY these hosts — no refetch; applying a range
-// refetches the tab data so every account card's Token usage section
-// re-renders over the new window (quota snapshots are unaffected — the
-// upstream owns their windows). Clicking another card's trigger while a
-// popover is open MOVES the popover there (open-in-one-place semantics), it
-// does not toggle everything shut.
+// each card's independent interactions. Picker-internal updates (open/close,
+// month navigation, day picking) re-render ONLY these hosts — no refetch;
+// applying a range updates ONLY that card's entry in accountsRanges and
+// refetches the tab data (sibling accounts keep their own ranges untouched;
+// quota snapshots are unaffected). Clicking another card's trigger while a
+// popover is open MOVES the popover there anchored to that card's own range.
 function accountsPickerRender() {
   document.querySelectorAll('.acc-range-host').forEach((host) => {
     const key = host.dataset.acct || '';
@@ -7785,13 +7782,13 @@ function accountsPickerRender() {
       if (accountsRangePicker.state.open && accountsRangePicker.host === key) {
         accountsRangePicker.close();
       } else {
-        accountsRangePicker.open(accountsRange, key);
+        accountsRangePicker.open(accountRange(key), key);
       }
       accountsPickerRender();
     };
-    wireTokenRangeActions(host, 'acc', () => accountsRangePicker.state, () => accountsRange,
-      (value) => { accountsRange = { preset: value, customStart: '', customEnd: '' }; accountsRangeTouched = true; accountsRangePicker.close(); loadAccountsData(); },
-      (start, end) => { accountsRange = { preset: 'custom', customStart: start, customEnd: end }; accountsRangeTouched = true; accountsRangePicker.close(); loadAccountsData(); },
+    wireTokenRangeActions(host, 'acc', () => accountsRangePicker.state, () => accountRange(key),
+      (value) => { setAccountRange(key, { preset: value, customStart: '', customEnd: '' }); accountsRangePicker.close(); loadAccountsData(); },
+      (start, end) => { setAccountRange(key, { preset: 'custom', customStart: start, customEnd: end }); accountsRangePicker.close(); loadAccountsData(); },
       accountsPickerRender);
   });
 }
@@ -7935,7 +7932,7 @@ function renderAccountTestMatrix(host, p, results, total, done, caps) {
 // renderAccountsNav builds the left sidebar (sorted providers + account-count
 // badges) and wires selection. If the previously selected provider is gone
 // (e.g. removed), falls back to the first.
-function renderAccountsNav(providers) {
+function renderAccountsNav(providers, opts = {}) {
   const nav = document.querySelector('.acct-nav');
   if (!nav) return;
   const sorted = providers.slice().sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -7976,14 +7973,14 @@ function renderAccountsNav(providers) {
   }
   // Programmatic default/re-render selection — mirror, don't push (only a
   // user click on a provider item is navigation).
-  selectProviderMirror(accountsSelectedProvider);
+  selectProviderMirror(accountsSelectedProvider, opts);
 }
 
 // selectProviderMirror is the programmatic twin of selectProvider (initial
 // default selection, quota-refresh re-render): the selection is already the
 // app's own follow-up state, so the hash mirrors in place.
-function selectProviderMirror(name) {
-  selectProviderSilent(name);
+function selectProviderMirror(name, opts = {}) {
+  selectProviderSilent(name, opts);
   if (name && activeTab === 'accounts') mirrorHash('#accounts/' + encodeURIComponent(name));
 }
 
@@ -8002,7 +7999,7 @@ function selectProvider(name) {
 
 // selectProviderSilent renders without touching the hash (used by the hashchange
 // listener + the initial boot, where the hash already reflects the target).
-function selectProviderSilent(name) {
+function selectProviderSilent(name, opts = {}) {
   accountsSelectedProvider = name;
   document.querySelectorAll('.acct-nav-item').forEach((b) => {
     b.classList.toggle('active', b.dataset.provider === name);
@@ -8017,10 +8014,11 @@ function selectProviderSilent(name) {
   // the pane - a collapsed Usage section should stay collapsed, an expanded one
   // stay expanded). Sections with data default to open (the `open` attribute in
   // accountUsageDetails/accountTokensDetails; empty ones default to collapsed);
-  // this restore only kicks in for a re-render where the user changed a
-  // section's state.
+  // skip collapsed data-pending sections so newly fetched token rows can still
+  // auto-open once their first load lands.
   const secOpen = {};
   main.querySelectorAll('details.acct-section').forEach((d) => {
+    if (d.hasAttribute('data-pending') && !d.open) return;
     secOpen[(d.dataset.acct || '') + '/' + (d.dataset.sec || '')] = d.open;
   });
   // Like the Status/Analytics pickers, the popover's open/pick state is
@@ -8029,7 +8027,7 @@ function selectProviderSilent(name) {
   // re-render the popover open (in the keyed card) with its view/pick intact
   // — a mid-pick re-render must not throw away the user's in-progress custom
   // range.
-  main.innerHTML = renderProviderDetail(p, accountsQuota, accountsTokens);
+  main.innerHTML = renderProviderDetail(p, accountsQuota, accountsTokensByKey);
   accountsPickerRender();
   main.querySelectorAll('details.acct-section').forEach((d) => {
     const k = (d.dataset.acct || '') + '/' + (d.dataset.sec || '');
@@ -8072,10 +8070,9 @@ function selectProviderSilent(name) {
       startAsyncLogin(p.name, p.provider_id, accountId || undefined);
     });
   });
-  // A provider switch re-resolves the 'quota' default against the new
-  // provider's plan window (zhipu 7d ↔ codex 30d): when the derived window no
-  // longer matches the fetched payload, refresh exactly once.
-  accountsMaybeRefetchRange();
+  // A provider switch (or Refresh usage discovering a quota rollover) may leave
+  // accounts without a matching fetched token snapshot; refresh once when needed.
+  if (!opts.skipRefetch) accountsMaybeRefetchRange();
 }
 
 // renameAccount swaps the card's label line for an inline edit strip
@@ -8137,7 +8134,7 @@ function renameAccount(btn, p, a) {
 // Add button) and the list of account cards (or an empty-state prompt). With
 // two or more accounts the toolbar also carries "Test all" — the batch probe
 // whose matrix lands in #acct-test-matrix between toolbar and cards.
-function renderProviderDetail(p, quota, tokens) {
+function renderProviderDetail(p, quota, tokensByKey) {
   const meta = `${esc(p.provider_id || '?')}${p.billing ? ' · ' + esc(p.billing) : ''}`;
   const accounts = p.accounts || [];
   const testAll = accounts.length >= 2
@@ -8152,7 +8149,7 @@ function renderProviderDetail(p, quota, tokens) {
     : '';
   const body = accounts.length === 0
     ? `<div class="empty-state">No account configured. Click <strong>Add</strong> to sign in, or <strong>Delete Provider</strong> to remove it.</div>`
-    : accounts.map((a) => accountCard(p, a, quota, tokens)).join('');
+    : accounts.map((a) => accountCard(p, a, quota, tokensByKey)).join('');
   return `<div class="acct-toolbar">
       <div class="acct-toolbar-title">
         <h2>${esc(p.name)}</h2>
@@ -8235,14 +8232,16 @@ function displayAnalyticsLabels(series) {
 // Rename / Remove) plus two collapsible <details> sections - Usage (the polled
 // quota snapshot) and Token usage (per-model counters) - both scoped to this
 // account's provider key.
-function accountCard(p, a, quota, tokens) {
+function accountCard(p, a, quota, tokensByKey) {
   const key = accountProviderKey(p, a);
   const label = a.label || a.id;
   const sub = `id: ${a.id || '-'}`;
   const added = a.added_at ? ` · added ${esc(fmtTime(a.added_at))}` : '';
   const mail = a.email ? `<div class="acct-mail">${esc(a.email)}</div>` : '';
   const snap = quota ? quota[key] : null;
-  const tokRows = (tokens || []).filter((t) => t.provider === key);
+  const tokRows = tokensByKey && Object.prototype.hasOwnProperty.call(tokensByKey, key)
+    ? tokensByKey[key]
+    : null;
   // Any POOLED account carries a user-provided label (API-key and OAuth
   // alike); pool-less OAuth providers are identified by their SSO email with
   // no label to edit.
@@ -8274,7 +8273,7 @@ function accountCard(p, a, quota, tokens) {
     </div>
     <div class="acct-sections">
       ${accountUsageDetails(p, snap, key)}
-      ${accountTokensDetails(tokRows, key)}
+      ${accountTokensDetails(tokRows, key, snap)}
     </div>
   </section>`;
 }
@@ -8294,24 +8293,32 @@ function accountUsageDetails(p, snap, acctKey) {
 
 // accountTokensDetails wraps the per-account token counters in a collapsible
 // section. The summary hint previews the model count + request total; when a
-// time window is applied it also carries the window label — the picker itself
-// lives inside the section body, so the collapsed hint is where a reader
-// checks which window the numbers describe.
-function accountTokensDetails(rows, acctKey) {
-  let totalReqs = 0;
-  for (const r of rows) totalReqs += Number(r.requests || 0);
-  const eff = accountsEffectiveRange();
-  const rangeTail = eff.preset === 'all' ? '' : ` · ${accountsRangeLabel()}`;
-  const hint = rows.length
-    ? `${rows.length} model${rows.length > 1 ? 's' : ''} · ${fmtNum(totalReqs)} req${rangeTail}`
-    : `No usage${rangeTail}`;
+// time window is applied it also carries that account's own window label —
+// the picker itself lives inside the section body, so the collapsed hint is
+// where a reader checks which window the numbers describe.
+function accountTokensDetails(rows, acctKey, snap) {
+  const range = accountRange(acctKey);
+  const eff = accountEffectiveRange(range, snap);
+  const rangeTail = eff.preset === 'all' ? '' : ` · ${accountRangeLabel(range, snap)}`;
+  const pending = rows == null;
+  let hint;
+  if (pending) {
+    hint = `loading…${rangeTail}`;
+  } else {
+    let totalReqs = 0;
+    for (const r of rows) totalReqs += Number(r.requests || 0);
+    hint = rows.length
+      ? `${rows.length} model${rows.length > 1 ? 's' : ''} · ${fmtNum(totalReqs)} req${rangeTail}`
+      : `No usage${rangeTail}`;
+  }
   // Default the section to collapsed when there are no token rows ("no usage").
-  const openAttr = rows.length ? ' open' : '';
-  return `<details class="acct-section" data-acct="${esc(acctKey)}" data-sec="tokens"${openAttr}>
+  const openAttr = !pending && rows.length ? ' open' : '';
+  const pendingAttr = pending ? ' data-pending="1"' : '';
+  return `<details class="acct-section" data-acct="${esc(acctKey)}" data-sec="tokens"${openAttr}${pendingAttr}>
     <summary>${iconChevron()}Token usage<span class="acct-hint">${esc(hint)}</span></summary>
     <div class="acct-section-body">
       <div class="acc-range-host" data-acct="${esc(acctKey)}"></div>
-      ${renderAccountTokens(rows)}
+      ${renderAccountTokens(rows, acctKey, snap)}
     </div>
   </details>`;
 }
@@ -8434,16 +8441,20 @@ function renderAccountUsage(p, snap) {
 
 // renderAccountTokens renders the per-account token table (sorted by model)
 // with a totals row. Empty -> inline message.
-function renderAccountTokens(rows) {
-  if (!rows || rows.length === 0) {
+function renderAccountTokens(rows, acctKey, snap) {
+  if (rows == null) {
+    return `<div class="acct-empty">loading…</div>`;
+  }
+  if (rows.length === 0) {
     // Range-aware empty text: with a window applied the zeros mean "nothing
     // in THAT window", not "never used" (the cumulative view keeps the
     // original wording).
-    const eff = accountsEffectiveRange();
+    const range = accountRange(acctKey);
+    const eff = accountEffectiveRange(range, snap);
     const empty = eff.preset === 'all'
       ? 'No token usage observed'
-      : `No token usage in the selected range (${accountsRangeLabel()}).`;
-    return `<div class="acct-empty">${empty}</div>`;
+      : `No token usage in the selected range (${accountRangeLabel(range, snap)}).`;
+    return `<div class="acct-empty">${esc(empty)}</div>`;
   }
   const sorted = rows.slice().sort((a, b) => (a.model || '').localeCompare(b.model || ''));
   let tIn = 0, tOut = 0, tCC = 0, tCR = 0, tReq = 0;
